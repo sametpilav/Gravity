@@ -1,0 +1,71 @@
+# Build & CMake outputs
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+.ninja_deps
+.ninja_log
+compile_commands.json
+.cache/
+
+# Downloaded specification & conformance suites
+third_party/specs/
+
+# Compiled objects, libraries, binaries & debug symbols
+*.obj
+*.o
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.pch
+*.ipch
+*.tlog
+*.lastbuildstate
+
+# Visual Studio & IDEs
+.vs/
+.vscode/
+*.sln
+*.vcxproj*
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+x64/
+x86/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+
+# Sanitizers, coverage & fuzzing artifacts
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+crash-*
+leak-*
+oom-*
+timeout-*
+
+# Python & tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Logs & OS metadata
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini

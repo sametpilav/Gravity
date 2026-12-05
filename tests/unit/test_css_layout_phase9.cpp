@@ -1,0 +1,326 @@
+#include "gravity/gravity.hpp"
+#include "test_harness.h"
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <string_view>
+
+namespace {
+
+constexpr float kEps = 0.75F;
+constexpr uint8_t kColorTol = 3U;
+
+bool approx_eq(float a, float b, float tol = kEps) noexcept {
+    return std::fabs(a - b) <= tol;
+}
+
+int test_css_color4_gradients_transforms_and_shadows() {
+    GravityCssColor c{};
+    /* OKLab pure red: oklab(0.627955 0.224863 0.125846) -> ~(255, 0, 0, 255) */
+    constexpr std::string_view kOklabRed = "oklab(0.627955 0.224863 0.125846)";
+    GRAVITY_TEST_CHECK(gravity_css_parse_color(kOklabRed.data(), kOklabRed.size(), &c));
+    GRAVITY_TEST_CHECK(c.r >= static_cast<uint8_t>(255U - kColorTol) && c.g <= kColorTol &&
+                       c.b <= kColorTol && c.a == 255U);
+
+    constexpr std::string_view kOklch = "oklch(70% 0.15 150deg / 0.5)";
+    GRAVITY_TEST_CHECK(gravity_css_parse_color(kOklch.data(), kOklch.size(), &c));
+    GRAVITY_TEST_CHECK(c.a >= 126U && c.a <= 130U && c.g > c.r);
+
+    constexpr std::string_view kMix = "color-mix(in srgb, #ff0000 50%, #0000ff 50%)";
+    GRAVITY_TEST_CHECK(gravity_css_parse_color(kMix.data(), kMix.size(), &c));
+    GRAVITY_TEST_CHECK(c.r >= 126U && c.r <= 129U && c.g == 0U && c.b >= 126U && c.b <= 129U);
+
+    constexpr std::string_view kCss =
+        "@import \"theme_reset.css\";\n"
+        ".card {\n"
+        "  border: 2px dashed #112233;\n"
+        "  box-shadow: 4px 8px 12px 2px #445566;\n"
+        "  background: linear-gradient(90deg, #ff0000, #00ff00 50%, #0000ff);\n"
+        "  transform: translate(10px, 20px) scale(2);\n"
+        "}\n"
+        ".rot { transform: rotate(90deg); }\n";
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><body><div class='card'>X</div><div class='rot'>Y</div></body></html>";
+
+    GravityCssStylesheet* sheet = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_parse_stylesheet(
+                           kCss.data(), kCss.size(), GRAVITY_CSS_ORIGIN_AUTHOR, nullptr, &sheet) ==
+                       GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_stylesheet_import_count(sheet) == 1U);
+    const GravityStrSpan imp0 = gravity_css_stylesheet_import_at(sheet, 0U);
+    GRAVITY_TEST_CHECK(std::string_view(imp0.data, imp0.length) == "theme_reset.css");
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityStyleTree* styles = nullptr;
+    const GravityCssStylesheet* arr[1] = {sheet};
+    GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, arr, 1U, nullptr, nullptr, &styles) ==
+                       GRAVITY_OK);
+
+    GravityCssSelectorList* card_sel = nullptr;
+    constexpr std::string_view kCardSelStr = ".card";
+    GRAVITY_TEST_CHECK(gravity_css_parse_selector(kCardSelStr.data(), kCardSelStr.size(), nullptr,
+                                                  &card_sel) == GRAVITY_OK);
+    const GravityNodeId card = gravity_css_query_selector(card_sel, doc, GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(card != GRAVITY_NODE_INVALID);
+    const GravityComputedStyle* cs = gravity_css_style_for_node(styles, card);
+    GRAVITY_TEST_CHECK(cs != nullptr);
+    GRAVITY_TEST_CHECK(cs->border_style[0] == GRAVITY_BORDER_DASHED &&
+                       cs->border_style[3] == GRAVITY_BORDER_DASHED);
+    GRAVITY_TEST_CHECK(cs->box_shadow.has_shadow && approx_eq(cs->box_shadow.offset_x_px, 4.0F) &&
+                       approx_eq(cs->box_shadow.offset_y_px, 8.0F) &&
+                       approx_eq(cs->box_shadow.blur_px, 12.0F) &&
+                       approx_eq(cs->box_shadow.spread_px, 2.0F));
+    GRAVITY_TEST_CHECK(cs->background_gradient.has_gradient &&
+                       cs->background_gradient.stop_count == 3U &&
+                       approx_eq(cs->background_gradient.angle_deg, 90.0F) &&
+                       approx_eq(cs->background_gradient.stops[1].position, 0.5F));
+    GRAVITY_TEST_CHECK(cs->transform.has_transform && approx_eq(cs->transform.a, 2.0F) &&
+                       approx_eq(cs->transform.d, 2.0F) && approx_eq(cs->transform.tx, 10.0F) &&
+                       approx_eq(cs->transform.ty, 20.0F));
+
+    GravityCssSelectorList* rot_sel = nullptr;
+    constexpr std::string_view kRotSelStr = ".rot";
+    GRAVITY_TEST_CHECK(gravity_css_parse_selector(kRotSelStr.data(), kRotSelStr.size(), nullptr,
+                                                  &rot_sel) == GRAVITY_OK);
+    const GravityNodeId rot = gravity_css_query_selector(rot_sel, doc, GRAVITY_NODE_INVALID);
+    const GravityComputedStyle* rs = gravity_css_style_for_node(styles, rot);
+    GRAVITY_TEST_CHECK(rs != nullptr && rs->transform.has_transform &&
+                       approx_eq(rs->transform.a, 0.0F, 0.01F) &&
+                       approx_eq(rs->transform.b, 1.0F, 0.01F));
+
+    gravity_css_selector_destroy(card_sel);
+    gravity_css_selector_destroy(rot_sel);
+    gravity_css_style_tree_destroy(styles);
+    gravity_document_destroy(doc);
+    gravity_css_stylesheet_destroy(sheet);
+    return 0;
+}
+
+int test_hover_checked_pseudo_elements_and_keyframes() {
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>\n"
+        ".btn { background-color: #222222; }\n"
+        ".btn:hover { background-color: #ff0000; }\n"
+        "input { opacity: 1; }\n"
+        "input:checked { opacity: 0.25; }\n"
+        ".badge { width: 100px; }\n"
+        ".badge::before { content: \"HI\"; display: inline-block; width: 20px; }\n"
+        "@keyframes fadeMove {\n"
+        "  from { opacity: 0; transform: translateX(0px); }\n"
+        "  to { opacity: 1; transform: translateX(100px); }\n"
+        "}\n"
+        ".anim { animation: fadeMove 2s infinite; }\n"
+        "</style></head><body>\n"
+        "<button id='b' class='btn'>Go</button>\n"
+        "<input id='cb' checked>\n"
+        "<div id='bdg' class='badge'>Text</div>\n"
+        "<div id='an' class='anim'>A</div>\n"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+
+    auto query = [&](std::string_view s) {
+        GravityCssSelectorList* sel = nullptr;
+        gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel);
+        const GravityNodeId id = gravity_css_query_selector(sel, doc, GRAVITY_NODE_INVALID);
+        gravity_css_selector_destroy(sel);
+        return id;
+    };
+    const GravityNodeId btn = query("#b");
+    const GravityNodeId cb = query("#cb");
+    const GravityNodeId bdg = query("#bdg");
+    const GravityNodeId an = query("#an");
+    GRAVITY_TEST_CHECK(btn != GRAVITY_NODE_INVALID && cb != GRAVITY_NODE_INVALID &&
+                       bdg != GRAVITY_NODE_INVALID && an != GRAVITY_NODE_INVALID);
+
+    const std::array<GravityNodeInteractionState, 1> states = {{
+        {btn, GRAVITY_STATE_HOVER},
+    }};
+    GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+    opts.interaction_states = states.data();
+    opts.interaction_state_count = states.size();
+
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(
+        gravity_css_tick_animations(doc, nullptr, 0U, 1.0F, &opts, nullptr, &styles) == GRAVITY_OK);
+
+    const GravityComputedStyle* btn_st = gravity_css_style_for_node(styles, btn);
+    GRAVITY_TEST_CHECK(btn_st != nullptr && btn_st->background_color.r == 0xFFU &&
+                       btn_st->background_color.g == 0x00U);
+
+    const GravityComputedStyle* cb_st = gravity_css_style_for_node(styles, cb);
+    GRAVITY_TEST_CHECK(cb_st != nullptr && approx_eq(cb_st->opacity, 0.25F, 0.02F));
+
+    GravityStrSpan before_text{};
+    const GravityComputedStyle* before_st =
+        gravity_css_before_style_for_node(styles, bdg, &before_text);
+    GRAVITY_TEST_CHECK(before_st != nullptr &&
+                       std::string_view(before_text.data, before_text.length) == "HI");
+
+    const GravityComputedStyle* an_st = gravity_css_style_for_node(styles, an);
+    GRAVITY_TEST_CHECK(an_st != nullptr && approx_eq(an_st->opacity, 0.5F, 0.02F) &&
+                       an_st->transform.has_transform &&
+                       approx_eq(an_st->transform.tx, 50.0F, 0.5F));
+
+    /* Verify ::before generated a real child box wrapper inside #bdg */
+    GravityLayoutOptions lopts = gravity_layout_default_options();
+    GravityLayoutTree* layout = nullptr;
+    GRAVITY_TEST_CHECK(gravity_layout_compute(doc, styles, &lopts, nullptr, &layout) == GRAVITY_OK);
+    const GravityBoxId bdg_box = gravity_layout_box_for_node(layout, bdg);
+    GravityLayoutBoxView bv{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(layout, bdg_box, &bv));
+    GRAVITY_TEST_CHECK(bv.first_child != GRAVITY_BOX_INVALID);
+
+    gravity_layout_destroy(layout);
+    gravity_css_style_tree_destroy(styles);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_table_colspan_fixed_and_auto_layout() {
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><body style='margin:0'>"
+        "<table id='tbl_auto' style='width:300px;border-collapse:collapse'>"
+        "  <tr><td id='hspan' colspan='2' style='height:20px'>Full</td></tr>"
+        "  <tr><td id='c1' style='height:30px'>A</td><td id='c2' style='height:30px'>B</td></tr>"
+        "</table>"
+        "<table id='tbl_fix' style='width:300px;table-layout:fixed'>"
+        "  <tr><td id='f1' style='width:80px'>1</td><td id='f2'>2</td></tr>"
+        "</table>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(
+        gravity_css_resolve_document_styles(doc, nullptr, 0U, nullptr, nullptr, &styles) == GRAVITY_OK);
+    GravityLayoutOptions lopts = gravity_layout_default_options();
+    GravityLayoutTree* layout = nullptr;
+    GRAVITY_TEST_CHECK(gravity_layout_compute(doc, styles, &lopts, nullptr, &layout) == GRAVITY_OK);
+
+    auto get_box = [&](std::string_view sel_str) -> GravityLayoutBoxView {
+        GravityCssSelectorList* sel = nullptr;
+        gravity_css_parse_selector(sel_str.data(), sel_str.size(), nullptr, &sel);
+        const GravityNodeId nid = gravity_css_query_selector(sel, doc, GRAVITY_NODE_INVALID);
+        gravity_css_selector_destroy(sel);
+        GravityLayoutBoxView v{};
+        gravity_layout_get_box(layout, gravity_layout_box_for_node(layout, nid), &v);
+        return v;
+    };
+
+    const GravityLayoutBoxView hspan = get_box("#hspan");
+    const GravityLayoutBoxView c1 = get_box("#c1");
+    const GravityLayoutBoxView c2 = get_box("#c2");
+    GRAVITY_TEST_CHECK(approx_eq(hspan.border_box.width, 300.0F, 1.5F));
+    GRAVITY_TEST_CHECK(approx_eq(c1.border_box.y, c2.border_box.y));
+    GRAVITY_TEST_CHECK(c2.border_box.x >= c1.border_box.x + c1.border_box.width - 1.0F);
+    GRAVITY_TEST_CHECK(c1.border_box.y >= hspan.border_box.y + hspan.border_box.height - 1.0F);
+
+    const GravityLayoutBoxView f1 = get_box("#f1");
+    const GravityLayoutBoxView f2 = get_box("#f2");
+    GRAVITY_TEST_CHECK(approx_eq(f1.border_box.width, 80.0F, 1.5F));
+    GRAVITY_TEST_CHECK(approx_eq(f2.border_box.width, 220.0F, 1.5F));
+
+    gravity_layout_destroy(layout);
+    gravity_css_style_tree_destroy(styles);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_areas_dense_sticky_and_bidi_rtl() {
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><body style='margin:0'>"
+        "<div style='display:grid;width:300px;grid-template-columns:100px 200px;"
+        "            grid-template-areas:\"hdr hdr\" \"side main\"'>"
+        "  <div id='gh' style='grid-area:hdr;height:20px'>H</div>"
+        "  <div id='gm' style='grid-area:main;height:40px'>M</div>"
+        "</div>"
+        "<div style='display:grid;width:200px;grid-template-columns:100px 100px;grid-auto-flow:dense'>"
+        "  <div id='d_col2' style='grid-column:2;height:20px'>2</div>"
+        "  <div id='d_backfill' style='height:20px'>1</div>"
+        "</div>"
+        "<div id='scont' style='width:200px;height:300px'>"
+        "  <div id='stky' style='position:sticky;top:10px;height:40px'>S</div>"
+        "</div>"
+        "<div id='rtlbox' dir='rtl' style='width:200px'><span id='r1'>First</span><span id='r2'>Second</span></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(
+        gravity_css_resolve_document_styles(doc, nullptr, 0U, nullptr, nullptr, &styles) == GRAVITY_OK);
+
+    auto run_layout = [&](float scroll_y) -> GravityLayoutTree* {
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.scroll_y_px = scroll_y;
+        GravityLayoutTree* layout = nullptr;
+        if (gravity_layout_compute(doc, styles, &lopts, nullptr, &layout) != GRAVITY_OK) {
+            return nullptr;
+        }
+        return layout;
+    };
+    auto get_box = [&](GravityLayoutTree* layout, std::string_view sel_str) {
+        GravityCssSelectorList* sel = nullptr;
+        gravity_css_parse_selector(sel_str.data(), sel_str.size(), nullptr, &sel);
+        const GravityNodeId nid = gravity_css_query_selector(sel, doc, GRAVITY_NODE_INVALID);
+        gravity_css_selector_destroy(sel);
+        GravityLayoutBoxView v{};
+        gravity_layout_get_box(layout, gravity_layout_box_for_node(layout, nid), &v);
+        return v;
+    };
+
+    GravityLayoutTree* l0 = run_layout(0.0F);
+    GRAVITY_TEST_CHECK(l0 != nullptr);
+    const GravityLayoutBoxView gh = get_box(l0, "#gh");
+    const GravityLayoutBoxView gm = get_box(l0, "#gm");
+    GRAVITY_TEST_CHECK(approx_eq(gh.border_box.width, 300.0F));
+    GRAVITY_TEST_CHECK(approx_eq(gm.border_box.x, 100.0F));
+    GRAVITY_TEST_CHECK(approx_eq(gm.border_box.width, 200.0F));
+
+    /* Dense grid places d_backfill into column 0 row 0 (ahead of column 2 item!) */
+    const GravityLayoutBoxView d_c2 = get_box(l0, "#d_col2");
+    const GravityLayoutBoxView d_bf = get_box(l0, "#d_backfill");
+    GRAVITY_TEST_CHECK(approx_eq(d_bf.border_box.x, 0.0F) &&
+                       approx_eq(d_bf.border_box.y, d_c2.border_box.y));
+
+    /* RTL orders #r1 strictly to the RIGHT of #r2 */
+    const GravityLayoutBoxView r1 = get_box(l0, "#r1");
+    const GravityLayoutBoxView r2 = get_box(l0, "#r2");
+    GRAVITY_TEST_CHECK(r1.content_box.x > r2.content_box.x);
+
+    /* Sticky positioning moves with scroll_y + inset.top and clamps to container bottom */
+    const GravityLayoutBoxView scont = get_box(l0, "#scont");
+    const GravityLayoutBoxView st_0 = get_box(l0, "#stky");
+    GravityLayoutTree* l_mid = run_layout(st_0.border_box.y + 40.0F);
+    GRAVITY_TEST_CHECK(l_mid != nullptr);
+    const GravityLayoutBoxView st_mid = get_box(l_mid, "#stky");
+    GRAVITY_TEST_CHECK(approx_eq(st_mid.border_box.y, st_0.border_box.y + 40.0F + 10.0F, 1.0F));
+
+    GravityLayoutTree* l_far = run_layout(scont.border_box.y + 5000.0F);
+    GRAVITY_TEST_CHECK(l_far != nullptr);
+    const GravityLayoutBoxView st_far = get_box(l_far, "#stky");
+    GRAVITY_TEST_CHECK(st_far.border_box.y + st_far.border_box.height <=
+                       scont.content_box.y + scont.content_box.height + 1.0F);
+
+    gravity_layout_destroy(l_far);
+    gravity_layout_destroy(l_mid);
+    gravity_layout_destroy(l0);
+    gravity_css_style_tree_destroy(styles);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+} /* namespace */
+
+int main() {
+    GRAVITY_RUN_TEST(test_css_color4_gradients_transforms_and_shadows);
+    GRAVITY_RUN_TEST(test_hover_checked_pseudo_elements_and_keyframes);
+    GRAVITY_RUN_TEST(test_table_colspan_fixed_and_auto_layout);
+    GRAVITY_RUN_TEST(test_grid_areas_dense_sticky_and_bidi_rtl);
+    GRAVITY_TEST_SUMMARY();
+}

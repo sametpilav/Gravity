@@ -1,0 +1,152 @@
+#ifndef GRAVITY_LAYOUT_LAYOUT_H
+#define GRAVITY_LAYOUT_LAYOUT_H
+
+#include "gravity/core/allocator.h"
+#include "gravity/core/span.h"
+#include "gravity/core/spec_constants.h"
+#include "gravity/core/status.h"
+#include "gravity/css/css.h"
+#include "gravity/dom/dom.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef uint32_t GravityBoxId;
+
+enum {
+    GRAVITY_BOX_INVALID = 0
+};
+
+typedef enum GravityBoxKind {
+    GRAVITY_BOX_NONE = 0,
+    GRAVITY_BOX_BLOCK,
+    GRAVITY_BOX_INLINE,
+    GRAVITY_BOX_INLINE_BLOCK,
+    GRAVITY_BOX_FLEX,
+    GRAVITY_BOX_GRID,
+    GRAVITY_BOX_TEXT,
+    GRAVITY_BOX_ANONYMOUS_BLOCK,
+    GRAVITY_BOX_TABLE,
+    GRAVITY_BOX_TABLE_ROW,
+    GRAVITY_BOX_TABLE_CELL
+} GravityBoxKind;
+
+typedef struct GravityRect {
+    float x;
+    float y;
+    float width;
+    float height;
+} GravityRect;
+
+typedef struct GravityEdgeSizes {
+    float top;
+    float right;
+    float bottom;
+    float left;
+} GravityEdgeSizes;
+
+typedef struct GravityTextMetrics {
+    float width_px;
+    float ascent_px;
+    float descent_px;
+} GravityTextMetrics;
+
+typedef GravityTextMetrics (*GravityMeasureTextFn)(const char* utf8,
+                                                   size_t len,
+                                                   float font_size_px,
+                                                   uint16_t font_weight,
+                                                   void* user_ctx);
+
+typedef struct GravityTextPort {
+    GravityMeasureTextFn measure_text;
+    void* user_ctx;
+} GravityTextPort;
+
+typedef void (*GravityShapeTextFn)(const char* utf8,
+                                   size_t len,
+                                   float font_size_px,
+                                   uint16_t font_weight,
+                                   GravityCssDirection direction,
+                                   float* out_advance_px,
+                                   void* user_ctx);
+
+typedef struct GravityTextShapingPort {
+    GravityShapeTextFn shape_run;
+    void* user_ctx;
+} GravityTextShapingPort;
+
+typedef struct GravityScrollOffsetEntry {
+    GravityNodeId scroll_container;
+    float scroll_x_px;
+    float scroll_y_px;
+} GravityScrollOffsetEntry;
+
+typedef struct GravityNodeIntrinsicSize {
+    GravityNodeId dom_node;
+    float width_px;
+    float height_px;
+} GravityNodeIntrinsicSize;
+
+typedef struct GravityLayoutOptions {
+    float viewport_width_px;
+    float viewport_height_px;
+    size_t max_layout_depth;
+    GravityTextPort text_port;
+    GravityTextShapingPort shaping_port;
+    float scroll_x_px;
+    float scroll_y_px;
+    const GravityScrollOffsetEntry* scroll_offsets;
+    size_t scroll_offset_count;
+    const GravityNodeIntrinsicSize* intrinsic_sizes;
+    size_t intrinsic_size_count;
+} GravityLayoutOptions;
+
+typedef struct GravityLayoutBoxView {
+    GravityBoxId id;
+    GravityBoxKind kind;
+    GravityNodeId dom_node;
+    GravityBoxId parent;
+    GravityBoxId first_child;
+    GravityBoxId next_sibling;
+    GravityRect border_box;
+    GravityRect content_box;
+    GravityEdgeSizes margin;
+    GravityEdgeSizes padding;
+    GravityEdgeSizes border;
+    GravityComputedStyle style;
+    GravityStrSpan text;
+} GravityLayoutBoxView;
+
+typedef struct GravityLayoutTree GravityLayoutTree;
+
+GravityLayoutOptions gravity_layout_default_options(void);
+GravityTextMetrics gravity_layout_default_measure_text(const char* utf8,
+                                                       size_t len,
+                                                       float font_size_px,
+                                                       uint16_t font_weight);
+
+GravityStatus gravity_layout_compute(const GravityDocument* doc,
+                                     const GravityStyleTree* styles,
+                                     const GravityLayoutOptions* options,
+                                     const GravityAllocator* allocator,
+                                     GravityLayoutTree** out_layout);
+void gravity_layout_destroy(GravityLayoutTree* tree);
+
+size_t gravity_layout_box_count(const GravityLayoutTree* tree);
+GravityBoxId gravity_layout_root_box(const GravityLayoutTree* tree);
+bool gravity_layout_get_box(const GravityLayoutTree* tree,
+                            GravityBoxId box,
+                            GravityLayoutBoxView* out_view);
+GravityBoxId gravity_layout_box_for_node(const GravityLayoutTree* tree, GravityNodeId node);
+GravityNodeId gravity_layout_hit_test(const GravityLayoutTree* tree, float x_px, float y_px);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GRAVITY_LAYOUT_LAYOUT_H */

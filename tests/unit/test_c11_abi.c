@@ -1,0 +1,177 @@
+#include "gravity/gravity.h"
+#include "gravity/adapters/reference_ports.h"
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+#include "gravity/codecs/codecs.h"
+#endif
+#include "test_harness.h"
+
+#include <string.h>
+
+static void on_c11_click(GravityDomEvent* ev, void* ctx) {
+    int* hits = (int*)ctx;
+    if (ev != NULL && hits != NULL && ev->phase == GRAVITY_EVENT_AT_TARGET) {
+        *hits += 1;
+    }
+}
+
+static int test_c11_version_and_status(void) {
+    const char* ver = gravity_version_string();
+    GRAVITY_TEST_CHECK(ver != NULL);
+    GRAVITY_TEST_CHECK(strcmp(ver, "0.1.0") == 0);
+    GRAVITY_TEST_CHECK(strcmp(gravity_status_string(GRAVITY_OK), "OK") == 0);
+    return 0;
+}
+
+static int test_c11_arena_and_atom(void) {
+    GravityArenaConfig cfg = gravity_arena_default_config();
+    GravityArena* arena = gravity_arena_create(&cfg);
+    GRAVITY_TEST_CHECK(arena != NULL);
+
+    char* copy = gravity_arena_strdup_n(arena, "gravity", 7);
+    GRAVITY_TEST_CHECK(copy != NULL);
+    GRAVITY_TEST_CHECK(strcmp(copy, "gravity") == 0);
+
+    GravityAtomTable* atoms = gravity_atom_table_create(NULL, 128);
+    GRAVITY_TEST_CHECK(atoms != NULL);
+    GRAVITY_TEST_CHECK(gravity_atom_intern_ascii_lower(atoms, "DIV", 3) == GRAVITY_ATOM_DIV);
+    GRAVITY_TEST_CHECK(gravity_atom_intern(atoms, "foreignObject", 13) == GRAVITY_ATOM_FOREIGN_OBJECT);
+
+    gravity_atom_table_destroy(atoms);
+    gravity_arena_destroy(arena);
+    return 0;
+}
+
+static int test_c11_url_encoding_dom_and_css(void) {
+    /* Encoding C11 ABI */
+    GRAVITY_TEST_CHECK(gravity_encoding_from_label("utf-8", 5) == GRAVITY_ENC_UTF8);
+
+    /* URL SearchParams + IDNA C11 ABI */
+    GravityOwnedBuffer ascii_dom = {0};
+    const char u_dom[] = "b\xC3\xBC" "cher.example";
+    GRAVITY_TEST_CHECK(gravity_url_domain_to_ascii(u_dom, strlen(u_dom), NULL, &ascii_dom) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(ascii_dom.length > 0u);
+    gravity_owned_buffer_free(&ascii_dom);
+
+    GravityUrlSearchParams* sp = gravity_url_search_params_create("a=1&b=2", 7, NULL);
+    GRAVITY_TEST_CHECK(sp != NULL && gravity_url_search_params_count(sp) == 2u);
+    GRAVITY_TEST_CHECK(gravity_url_search_params_set(sp, "b", 1, "42", 2) == GRAVITY_OK);
+    GravityStrSpan b_val = {0};
+    GRAVITY_TEST_CHECK(gravity_url_search_params_get(sp, "b", 1, &b_val));
+    GRAVITY_TEST_CHECK(b_val.length == 2u && memcmp(b_val.data, "42", 2) == 0);
+    gravity_url_search_params_destroy(sp);
+
+    /* DOM Events + MutationObserver + Dirty flags */
+    GravityDocument* doc = gravity_document_create(NULL, 0u);
+    GRAVITY_TEST_CHECK(doc != NULL);
+    GravityAtomTable* atoms = gravity_document_atoms(doc);
+    GravityNodeId el = gravity_dom_create_element(
+        doc, GRAVITY_NS_HTML, gravity_atom_intern(atoms, "div", 3));
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(doc, gravity_document_root(doc), el) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK((gravity_dom_node_dirty_flags(doc, gravity_document_root(doc)) & GRAVITY_DIRTY_ALL) != 0u);
+    gravity_dom_clear_dirty_subtree(doc, gravity_document_root(doc));
+
+    int hits = 0;
+    GRAVITY_TEST_CHECK(gravity_dom_add_event_listener(doc, el, "click", 5, on_c11_click, &hits, false) == GRAVITY_OK);
+    GravityDomEvent ev = {0};
+    ev.type = "click";
+    ev.type_len = 5;
+    ev.bubbles = true;
+    GRAVITY_TEST_CHECK(gravity_dom_dispatch_event(doc, el, &ev));
+    GRAVITY_TEST_CHECK(hits == 1);
+    gravity_document_destroy(doc);
+
+    /* CSS Color 4 C11 ABI */
+    GravityCssColor mixed = {0};
+    const char mix_s[] = "color-mix(in srgb, #ff0000 50%, #0000ff 50%)";
+    GRAVITY_TEST_CHECK(gravity_css_parse_color(mix_s, strlen(mix_s), &mixed));
+    GRAVITY_TEST_CHECK(mixed.r > 100u && mixed.b > 100u && mixed.g == 0u);
+    return 0;
+}
+
+static int test_c11_reference_adapters_and_codecs(void) {
+    GravityCountingAllocatorState alloc_state = {0};
+    GRAVITY_TEST_CHECK(gravity_ref_counting_allocator_init(&alloc_state, NULL, 4096u) == GRAVITY_OK);
+    void* p = alloc_state.port.alloc(128u, 8u, alloc_state.port.user_ctx);
+    GRAVITY_TEST_CHECK(p != NULL && alloc_state.live_bytes == 128u);
+    GRAVITY_TEST_CHECK(alloc_state.port.alloc(8192u, 8u, alloc_state.port.user_ctx) == NULL);
+    GRAVITY_TEST_CHECK(alloc_state.rejected_alloc_count == 1u);
+    alloc_state.port.free(p, 128u, 8u, alloc_state.port.user_ctx);
+    GRAVITY_TEST_CHECK(alloc_state.live_bytes == 0u && alloc_state.peak_bytes == 128u);
+
+    GravityFixedTextPortState text_state = {0};
+    GRAVITY_TEST_CHECK(gravity_ref_fixed_text_port_init(&text_state, 0.5F, 0.8F, 0.2F) == GRAVITY_OK);
+    GravityTextMetrics tm = text_state.port.measure_text("ABCD", 4u, 20.0F, 400u, text_state.port.user_ctx);
+    GRAVITY_TEST_CHECK(tm.width_px > 39.9F && tm.width_px < 40.1F);
+
+    const uint8_t ok_body[] = "hello";
+    const GravityStaticRouteEntry routes[1] = {{
+        "https://ref.local/hi", 20u, 200u, "text/plain", 10u, ok_body, 5u
+    }};
+    GravityStaticTransportState tr_state = {0};
+    GRAVITY_TEST_CHECK(gravity_ref_static_transport_init(&tr_state, routes, 1u, &alloc_state.port) == GRAVITY_OK);
+    GravityUrl* u = NULL;
+    GRAVITY_TEST_CHECK(gravity_url_parse("https://ref.local/hi", 20u, NULL, NULL, &u) == GRAVITY_OK);
+    GravityTransportRequest req = {0};
+    req.method = GRAVITY_HTTP_GET;
+    req.url = u;
+    GravityTransportResponse resp = {0};
+    GRAVITY_TEST_CHECK(tr_state.port.execute(&req, &resp, tr_state.port.user_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(resp.status_code == 200u && resp.body_len == 5u && tr_state.request_count == 1u);
+    if (resp.release != NULL) {
+        resp.release(&resp, resp.release_ctx);
+    }
+    gravity_url_destroy(u);
+    GRAVITY_TEST_CHECK(alloc_state.live_bytes == 0u);
+
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    GravityCodecs* codecs = gravity_codecs_create(NULL);
+    GRAVITY_TEST_CHECK(codecs != NULL);
+    GravityImageDecoderPort img_p = gravity_codecs_image_port(codecs);
+    GRAVITY_TEST_CHECK(img_p.decode_image != NULL && img_p.free_image != NULL);
+    GRAVITY_TEST_CHECK(!gravity_codecs_has_font(codecs));
+    gravity_codecs_destroy(codecs);
+#endif
+    return 0;
+}
+
+static int test_c11_full_page_pipeline(void) {
+    const char html[] = "<!DOCTYPE html><html><body style='margin:0'>"
+                        "<div style='width:80px;height:40px;background:linear-gradient(90deg,#112233,#445566)'>C11</div>"
+                        "</body></html>";
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = 160;
+    cfg.viewport_height = 100;
+    GravityPage* page = gravity_page_create(&cfg);
+    GRAVITY_TEST_CHECK(page != NULL);
+    GRAVITY_TEST_CHECK(gravity_page_load_html(page, (const uint8_t*)html, strlen(html),
+                                              "https://c11.test/", 17) == GRAVITY_OK);
+    const GravityNodeId hit = gravity_page_hit_test(page, 10.0F, 10.0F);
+    GRAVITY_TEST_CHECK(hit != GRAVITY_NODE_INVALID);
+    const GravityFramebuffer* fb = gravity_page_framebuffer(page);
+    size_t len = 0;
+    const uint8_t* px = gravity_framebuffer_pixels(fb, &len);
+    GRAVITY_TEST_CHECK(px != NULL && len == 160u * 100u * 4u);
+    GRAVITY_TEST_CHECK(px[(10u * 160u + 10u) * 4u + 0u] > 0x10u);
+
+    /* Explicit Paint DisplayListEx + RasterizeEx C11 symbols */
+    GravityDisplayList* dl = NULL;
+    GRAVITY_TEST_CHECK(gravity_paint_build_display_list_ex(
+        gravity_page_layout(page), NULL, 0u, NULL, &dl) == GRAVITY_OK);
+    GravityFramebuffer* fb2 = NULL;
+    GRAVITY_TEST_CHECK(gravity_framebuffer_create(160u, 100u, NULL, &fb2) == GRAVITY_OK && fb2 != NULL);
+    GRAVITY_TEST_CHECK(gravity_paint_rasterize_ex(dl, NULL, NULL, fb2) == GRAVITY_OK);
+    gravity_framebuffer_destroy(fb2);
+    gravity_display_list_destroy(dl);
+
+    gravity_page_destroy(page);
+    return 0;
+}
+
+int main(void) {
+    GRAVITY_RUN_TEST(test_c11_version_and_status);
+    GRAVITY_RUN_TEST(test_c11_arena_and_atom);
+    GRAVITY_RUN_TEST(test_c11_url_encoding_dom_and_css);
+    GRAVITY_RUN_TEST(test_c11_reference_adapters_and_codecs);
+    GRAVITY_RUN_TEST(test_c11_full_page_pipeline);
+    GRAVITY_TEST_SUMMARY();
+}
