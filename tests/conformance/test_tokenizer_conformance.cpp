@@ -1,6 +1,7 @@
 #include "gravity/html/html.h"
 #include "json_mini.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -221,21 +222,32 @@ int main() {
     size_t total_runs = 0U;
     size_t passed_tokens = 0U;
     size_t passed_error_codes = 0U;
+    size_t passed_error_positions = 0U;
+    size_t total_error_positions = 0U;
     size_t total_with_errors = 0U;
+    size_t streaming_checked = 0U;
+    size_t streaming_passed = 0U;
+    size_t xml_total = 0U;
+    size_t xml_passed = 0U;
     size_t mismatch_printed = 0U;
 
+    constexpr size_t kStreamChunkBytes = 3U;
+
+    std::vector<fs::path> test_files;
     for (const auto& entry : fs::directory_iterator(tok_dir)) {
-        if (entry.path().extension() != ".test") {
-            continue;
+        if (entry.path().extension() == ".test") {
+            test_files.push_back(entry.path());
         }
-        const std::string fname = entry.path().filename().string();
-        if (fname == "xmlViolation.test") {
-            continue; /* XML infoset coercion tested separately */
-        }
-        std::ifstream ifs(entry.path(), std::ios::binary);
+    }
+    std::sort(test_files.begin(), test_files.end());
+
+    for (const fs::path& fpath : test_files) {
+        const std::string fname = fpath.filename().string();
+        std::ifstream ifs(fpath, std::ios::binary);
         const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         const JsonValue root = JsonParser(raw).parse();
-        const JsonValue* tests_val = root.find("tests");
+        const bool is_xml_violation = (fname == "xmlViolation.test");
+        const JsonValue* tests_val = root.find(is_xml_violation ? "xmlViolationTests" : "tests");
         if (tests_val == nullptr) {
             continue;
         }
@@ -248,6 +260,14 @@ int main() {
                 JsonParser::decode_utf8_or_double_escaped(input_raw, double_esc);
             const JsonArray& expected_out = t.find("output")->as_array();
 
+            bool has_lone_surrogate = false;
+            for (uint32_t cp : cps) {
+                if (cp >= 0xD800U && cp <= 0xDFFFU) {
+                    has_lone_surrogate = true;
+                    break;
+                }
+            }
+
             std::vector<std::string> init_states{"Data state"};
             if (const JsonValue* is_val = t.find("initialStates")) {
                 init_states.clear();
@@ -258,7 +278,6 @@ int main() {
             const std::string last_tag = t.find("lastStartTag") ? t.find("lastStartTag")->as_string() : "";
 
             for (const std::string& st_name : init_states) {
-                ++total_runs;
                 CaptureSink sink{};
                 GravityHtmlTokenizerConfig cfg{};
                 cfg.limits = gravity_html_default_limits();
@@ -266,6 +285,7 @@ int main() {
                 cfg.token_ctx = &sink;
                 cfg.on_error = &on_err;
                 cfg.error_ctx = &sink;
+                cfg.xml_infoset_coercion = is_xml_violation;
 
                 GravityHtmlTokenizer* tok = gravity_html_tokenizer_create(&cfg);
                 gravity_html_tokenizer_set_state(tok, state_from_name(st_name));
@@ -279,7 +299,15 @@ int main() {
                 gravity_html_tokenizer_destroy(tok);
 
                 std::string reason;
-                if (match_expected_tokens(expected_out, sink.tokens, double_esc, &reason)) {
+                const bool tok_ok = match_expected_tokens(expected_out, sink.tokens, double_esc, &reason);
+                if (is_xml_violation) {
+                    ++xml_total;
+                    if (tok_ok) ++xml_passed;
+                    continue;
+                }
+
+                ++total_runs;
+                if (tok_ok) {
                     ++passed_tokens;
                 } else if (mismatch_printed < 25U) {
                     ++mismatch_printed;
@@ -287,7 +315,50 @@ int main() {
                               << "': " << reason << "\n";
                 }
 
-                /* Also verify error code sequences when provided */
+                /* Also verify chunked streaming UTF-8 equivalence via feed_utf8_step */
+                if (!has_lone_surrogate && !double_esc) {
+                    const std::string utf8_in = JsonParser::encode_wtf8(cps);
+                    CaptureSink stream_sink{};
+                    GravityHtmlTokenizerConfig scfg = cfg;
+                    scfg.token_ctx = &stream_sink;
+                    scfg.error_ctx = &stream_sink;
+                    GravityHtmlTokenizer* stok = gravity_html_tokenizer_create(&scfg);
+                    gravity_html_tokenizer_set_state(stok, state_from_name(st_name));
+                    if (!last_tag.empty()) {
+                        gravity_html_tokenizer_set_last_start_tag(stok, last_tag.data(), last_tag.size());
+                    }
+                    if (st_name == "CDATA section state") {
+                        gravity_html_tokenizer_set_allow_cdata(stok, true);
+                    }
+                    size_t off = 0U;
+                    while (off < utf8_in.size()) {
+                        const size_t step = std::min(kStreamChunkBytes, utf8_in.size() - off);
+                        const bool eof_now = (off + step == utf8_in.size());
+                        size_t consumed = 0U;
+                        bool paused = false;
+                        gravity_html_tokenizer_feed_utf8_step(
+                            stok, reinterpret_cast<const uint8_t*>(utf8_in.data() + off),
+                            step, eof_now, &consumed, &paused);
+                        off += step;
+                    }
+                    if (utf8_in.empty()) {
+                        size_t consumed = 0U;
+                        bool paused = false;
+                        gravity_html_tokenizer_feed_utf8_step(stok, nullptr, 0U, true, &consumed, &paused);
+                    }
+                    gravity_html_tokenizer_destroy(stok);
+                    ++streaming_checked;
+                    std::string sreason;
+                    if (match_expected_tokens(expected_out, stream_sink.tokens, false, &sreason) &&
+                        stream_sink.errors.size() == sink.errors.size()) {
+                        ++streaming_passed;
+                    } else if (mismatch_printed < 25U) {
+                        ++mismatch_printed;
+                        std::cerr << "[FAIL STREAM] " << fname << " '" << desc << "': " << sreason << "\n";
+                    }
+                }
+
+                /* Verify error code sequences and exact line/col locations when provided */
                 if (const JsonValue* errs_val = t.find("errors")) {
                     ++total_with_errors;
                     const JsonArray& exp_errs = errs_val->as_array();
@@ -298,6 +369,16 @@ int main() {
                             if (ecode != sink.errors[ei].code) {
                                 err_ok = false;
                                 break;
+                            }
+                            if (const JsonValue* line_v = exp_errs[ei].find("line")) {
+                                if (const JsonValue* col_v = exp_errs[ei].find("col")) {
+                                    ++total_error_positions;
+                                    const size_t eline = static_cast<size_t>(line_v->as_number());
+                                    const size_t ecol = static_cast<size_t>(col_v->as_number());
+                                    if (eline == sink.errors[ei].line && ecol == sink.errors[ei].col) {
+                                        ++passed_error_positions;
+                                    }
+                                }
                             }
                         }
                     }
@@ -322,7 +403,13 @@ int main() {
         }
     }
 
-    std::printf("[tokenizer-conformance] tokens: %zu / %zu passed; error-codes: %zu / %zu passed\n",
-                passed_tokens, total_runs, passed_error_codes, total_with_errors);
-    return (passed_tokens == total_runs && passed_error_codes == total_with_errors) ? 0 : 1;
+    std::printf("[tokenizer-conformance] tokens: %zu / %zu passed; error-codes: %zu / %zu passed; "
+                "line-col: %zu / %zu; streaming: %zu / %zu; xmlViolation: %zu / %zu\n",
+                passed_tokens, total_runs, passed_error_codes, total_with_errors,
+                passed_error_positions, total_error_positions,
+                streaming_passed, streaming_checked, xml_passed, xml_total);
+    return (passed_tokens == total_runs &&
+            passed_error_codes == total_with_errors &&
+            streaming_passed == streaming_checked &&
+            xml_passed == xml_total) ? 0 : 1;
 }

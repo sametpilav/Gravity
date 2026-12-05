@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -191,6 +192,47 @@ public:
     [[nodiscard]] std::string_view pathname() const noexcept { return span_view(gravity_url_pathname(raw_)); }
     [[nodiscard]] std::string_view search() const noexcept { return span_view(gravity_url_search(raw_)); }
     [[nodiscard]] std::string_view hash() const noexcept { return span_view(gravity_url_hash(raw_)); }
+    [[nodiscard]] bool has_opaque_path() const noexcept {
+        return gravity_url_has_opaque_path(raw_);
+    }
+    [[nodiscard]] static bool can_parse(std::string_view input,
+                                        const Url* base = nullptr) noexcept {
+        return gravity_url_can_parse(input.data(), input.size(),
+                                     base != nullptr ? base->raw_ : nullptr);
+    }
+    GravityStatus set_href(std::string_view v) noexcept {
+        return gravity_url_set_href(raw_, v.data(), v.size());
+    }
+    GravityStatus set_protocol(std::string_view v) noexcept {
+        return gravity_url_set_protocol(raw_, v.data(), v.size());
+    }
+    GravityStatus set_username(std::string_view v) noexcept {
+        return gravity_url_set_username(raw_, v.data(), v.size());
+    }
+    GravityStatus set_password(std::string_view v) noexcept {
+        return gravity_url_set_password(raw_, v.data(), v.size());
+    }
+    GravityStatus set_host(std::string_view v) noexcept {
+        return gravity_url_set_host(raw_, v.data(), v.size());
+    }
+    GravityStatus set_hostname(std::string_view v) noexcept {
+        return gravity_url_set_hostname(raw_, v.data(), v.size());
+    }
+    GravityStatus set_port(std::string_view v) noexcept {
+        return gravity_url_set_port(raw_, v.data(), v.size());
+    }
+    GravityStatus set_pathname(std::string_view v) noexcept {
+        return gravity_url_set_pathname(raw_, v.data(), v.size());
+    }
+    GravityStatus set_search(std::string_view v) noexcept {
+        return gravity_url_set_search(raw_, v.data(), v.size());
+    }
+    GravityStatus set_hash(std::string_view v) noexcept {
+        return gravity_url_set_hash(raw_, v.data(), v.size());
+    }
+    [[nodiscard]] GravityUrlSearchParams* search_params() noexcept {
+        return gravity_url_search_params(raw_);
+    }
     [[nodiscard]] bool is_special() const noexcept { return gravity_url_is_special(raw_); }
     [[nodiscard]] GravityOrigin origin() const noexcept { return gravity_url_origin(raw_); }
 
@@ -281,6 +323,12 @@ public:
     [[nodiscard]] size_t rule_count() const noexcept {
         return gravity_css_stylesheet_rule_count(raw_);
     }
+    [[nodiscard]] size_t font_face_count() const noexcept {
+        return gravity_css_stylesheet_font_face_count(raw_);
+    }
+    [[nodiscard]] bool font_face_at(size_t index, GravityCssFontFaceRule* out_rule) const noexcept {
+        return gravity_css_stylesheet_font_face_at(raw_, index, out_rule);
+    }
 
 private:
     explicit CssStylesheet(GravityCssStylesheet* raw) noexcept : raw_(raw) {}
@@ -318,6 +366,41 @@ public:
     [[nodiscard]] const GravityStyleTree* handle() const noexcept { return raw_; }
     [[nodiscard]] const GravityComputedStyle* style_for(GravityNodeId node) const noexcept {
         return gravity_css_style_for_node(raw_, node);
+    }
+    [[nodiscard]] const GravityComputedStyleExt* style_ext_for(GravityNodeId node) const noexcept {
+        return gravity_css_style_ext_for_node(raw_, node);
+    }
+    [[nodiscard]] size_t font_face_count() const noexcept {
+        return gravity_css_style_tree_font_face_count(raw_);
+    }
+    [[nodiscard]] bool font_face_at(size_t index, GravityCssFontFaceRule* out_rule) const noexcept {
+        return gravity_css_style_tree_font_face_at(raw_, index, out_rule);
+    }
+    [[nodiscard]] bool eval_calc_for_property(GravityNodeId node,
+                                              std::string_view prop_name,
+                                              const GravityCssCalcContext* ctx,
+                                              GravityCssLength* out_result) const noexcept {
+        return gravity_css_eval_calc_for_property(
+            raw_, node, prop_name.data(), prop_name.size(), ctx, out_result);
+    }
+    [[nodiscard]] std::string serialize_style(GravityNodeId node) const {
+        const GravityComputedStyle* st = style_for(node);
+        const GravityComputedStyleExt* ex = style_ext_for(node);
+        if (st == nullptr) return {};
+        std::string buf(512U, '\0');
+        size_t len = 0U;
+        const GravityStatus rc =
+            gravity_css_serialize_computed_style(st, ex, buf.data(), buf.size(), &len);
+        if (rc == GRAVITY_ERR_OVERFLOW && len >= buf.size()) {
+            buf.resize(len + 1U);
+            if (gravity_css_serialize_computed_style(st, ex, buf.data(), buf.size(), &len) != GRAVITY_OK) {
+                return {};
+            }
+        } else if (rc != GRAVITY_OK) {
+            return {};
+        }
+        buf.resize(len);
+        return buf;
     }
 
 private:
@@ -551,10 +634,73 @@ public:
     [[nodiscard]] GravityNodeId hit_test(float x, float y) const noexcept {
         return gravity_page_hit_test(raw_, x, y);
     }
+    [[nodiscard]] GravityStatus tick(uint64_t advance_ms = 0U) noexcept {
+        return gravity_page_tick(raw_, advance_ms);
+    }
+    [[nodiscard]] uint64_t now_ms() const noexcept { return gravity_page_now_ms(raw_); }
+    [[nodiscard]] size_t pending_task_count() const noexcept {
+        return gravity_page_pending_task_count(raw_);
+    }
+    [[nodiscard]] GravityStatus dispatch_pointer_event(const GravityPointerEvent& ev) noexcept {
+        return gravity_page_dispatch_pointer_event(raw_, &ev);
+    }
+    [[nodiscard]] GravityStatus dispatch_key_event(const GravityKeyEvent& ev) noexcept {
+        return gravity_page_dispatch_key_event(raw_, &ev);
+    }
+    [[nodiscard]] GravityStatus dispatch_scroll_event(float dx,
+                                                      float dy,
+                                                      float at_x = 0.0F,
+                                                      float at_y = 0.0F) noexcept {
+        return gravity_page_dispatch_scroll_event(raw_, dx, dy, at_x, at_y);
+    }
+    [[nodiscard]] GravityNodeId focused_node() const noexcept {
+        return gravity_page_focused_node(raw_);
+    }
+    [[nodiscard]] bool check_form_validity(GravityNodeId node) const noexcept {
+        return gravity_page_check_form_validity(raw_, node);
+    }
+    [[nodiscard]] GravityStatus serialize_form(GravityNodeId form_node,
+                                               GravityOwnedBuffer* out_buf,
+                                               const GravityAllocator* alloc = nullptr) const noexcept {
+        return gravity_page_serialize_form(raw_, form_node, alloc, out_buf);
+    }
 
 private:
     explicit Page(GravityPage* raw) noexcept : raw_(raw) {}
     GravityPage* raw_ = nullptr;
+};
+
+class AccessibilityTree final {
+public:
+    AccessibilityTree() = default;
+    ~AccessibilityTree() { gravity_accessibility_tree_destroy(raw_); }
+    AccessibilityTree(const AccessibilityTree&) = delete;
+    AccessibilityTree& operator=(const AccessibilityTree&) = delete;
+    AccessibilityTree(AccessibilityTree&& other) noexcept : raw_(std::exchange(other.raw_, nullptr)) {}
+    AccessibilityTree& operator=(AccessibilityTree&& other) noexcept {
+        if (this != &other) {
+            gravity_accessibility_tree_destroy(raw_);
+            raw_ = std::exchange(other.raw_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static AccessibilityTree build(const Page& page,
+                                                 const GravityAllocator* alloc = nullptr) noexcept {
+        GravityAccessibilityTree* t = nullptr;
+        (void)gravity_page_build_accessibility_tree(page.handle(), alloc, &t);
+        return AccessibilityTree(t);
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return raw_ != nullptr; }
+    [[nodiscard]] size_t count() const noexcept { return gravity_accessibility_tree_count(raw_); }
+    [[nodiscard]] bool node_at(size_t idx, GravityAccessibilityNode* out_node) const noexcept {
+        return gravity_accessibility_tree_node_at(raw_, idx, out_node);
+    }
+
+private:
+    explicit AccessibilityTree(GravityAccessibilityTree* raw) noexcept : raw_(raw) {}
+    GravityAccessibilityTree* raw_ = nullptr;
 };
 
 [[nodiscard]] inline std::string_view version() noexcept {
@@ -618,6 +764,9 @@ public:
 
     [[nodiscard]] bool valid() const noexcept { return raw_ != nullptr; }
     [[nodiscard]] GravityCodecs* handle() noexcept { return raw_; }
+    [[nodiscard]] const GravityImageDecoderRegistry* registry() const noexcept {
+        return gravity_codecs_registry(raw_);
+    }
     [[nodiscard]] GravityImageDecoderPort image_port() noexcept {
         return gravity_codecs_image_port(raw_);
     }
@@ -627,8 +776,17 @@ public:
     [[nodiscard]] GravityTextPort text_port() noexcept {
         return gravity_codecs_text_port(raw_);
     }
+    [[nodiscard]] GravityTextShapingPort shaping_port() noexcept {
+        return gravity_codecs_shaping_port(raw_);
+    }
+    [[nodiscard]] GravityFontLoaderPort font_loader_port(const GravityAllocator* alloc = nullptr) const noexcept {
+        return gravity_codecs_font_loader_port(alloc);
+    }
     [[nodiscard]] GravityStatus load_ttf(std::span<const uint8_t> bytes) noexcept {
         return gravity_codecs_load_ttf(raw_, bytes.data(), bytes.size());
+    }
+    [[nodiscard]] GravityStatus load_font(std::span<const uint8_t> bytes) noexcept {
+        return gravity_codecs_load_font(raw_, bytes.data(), bytes.size());
     }
     [[nodiscard]] bool has_font() const noexcept { return gravity_codecs_has_font(raw_); }
 

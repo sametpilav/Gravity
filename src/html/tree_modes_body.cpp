@@ -296,19 +296,6 @@ bool handle_in_body_start_tag(TreeBuilder* tb, const GravityHtmlToken* tok, Grav
         }
         return true;
     }
-    if (a == GRAVITY_ATOM_NOBR) {
-        reconstruct_active_formatting(tb);
-        if (is_in_scope(tb, GRAVITY_ATOM_NOBR, ScopeKind::Default)) {
-            record_tree_error(tb);
-            run_adoption_agency(tb, GRAVITY_ATOM_NOBR, tok);
-            reconstruct_active_formatting(tb);
-        }
-        const GravityNodeId elem = insert_html_element(tb, tok);
-        if (elem != GRAVITY_NODE_INVALID) {
-            push_active_formatting(tb, elem, tok);
-        }
-        return true;
-    }
     if (is_formatting_element(GRAVITY_NS_HTML, a)) {
         reconstruct_active_formatting(tb);
         const GravityNodeId elem = insert_html_element(tb, tok);

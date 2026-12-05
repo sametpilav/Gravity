@@ -1,8 +1,12 @@
 #include "gravity/encoding/encoding.h"
 #include "gravity/core/spec_constants.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <vector>
 
 namespace {
 
@@ -240,6 +244,9 @@ struct GravityDecoder {
     GravityEncodingId encoding;
     GravityDecodeErrorMode mode;
     const GravityAllocator* allocator;
+    bool ignore_bom;
+    bool bom_seen;
+    uint8_t utf8_bom_stage;
     /* UTF-8 state per WHATWG Encoding 8.1 */
     uint32_t utf8_code_point;
     uint8_t utf8_bytes_seen;
@@ -602,9 +609,9 @@ GravitySniffResult gravity_encoding_sniff_html(const uint8_t* bytes,
     return result;
 }
 
-GravityDecoder* gravity_decoder_create(GravityEncodingId enc,
-                                       GravityDecodeErrorMode mode,
-                                       const GravityAllocator* allocator) {
+GravityDecoder* gravity_decoder_create_ex(GravityEncodingId enc,
+                                          const GravityDecoderOptions* opts,
+                                          const GravityAllocator* allocator) {
     const GravityAllocator* alloc =
         allocator != nullptr ? allocator : gravity_default_allocator();
     void* mem = gravity_alloc_aligned(alloc, sizeof(GravityDecoder), alignof(GravityDecoder));
@@ -613,9 +620,19 @@ GravityDecoder* gravity_decoder_create(GravityEncodingId enc,
     }
     auto* dec = new (mem) GravityDecoder{};
     dec->allocator = alloc;
-    dec->mode = mode;
+    dec->mode = (opts != nullptr) ? opts->mode : GRAVITY_DECODE_REPLACEMENT;
+    dec->ignore_bom = (opts != nullptr) ? opts->ignore_bom : false;
     gravity_decoder_reset(dec, enc);
     return dec;
+}
+
+GravityDecoder* gravity_decoder_create(GravityEncodingId enc,
+                                       GravityDecodeErrorMode mode,
+                                       const GravityAllocator* allocator) {
+    GravityDecoderOptions opts{};
+    opts.mode = mode;
+    opts.ignore_bom = false;
+    return gravity_decoder_create_ex(enc, &opts, allocator);
 }
 
 void gravity_decoder_destroy(GravityDecoder* decoder) {
@@ -630,6 +647,8 @@ void gravity_decoder_reset(GravityDecoder* decoder, GravityEncodingId enc) {
         return;
     }
     decoder->encoding = enc;
+    decoder->bom_seen = decoder->ignore_bom;
+    decoder->utf8_bom_stage = 0U;
     decoder->utf8_code_point = 0U;
     decoder->utf8_bytes_seen = 0U;
     decoder->utf8_bytes_needed = 0U;
@@ -668,6 +687,42 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
     if (enc == GRAVITY_ENC_UTF8) {
         for (size_t i = 0U; i < chunk_len; ++i) {
             const uint8_t b = chunk[i];
+            if (!decoder->bom_seen && decoder->utf8_bytes_needed == 0U) {
+                if (decoder->utf8_bom_stage == 0U) {
+                    if (b == 0xEFU) {
+                        decoder->utf8_bom_stage = 1U;
+                        continue;
+                    }
+                    decoder->bom_seen = true;
+                } else if (decoder->utf8_bom_stage == 1U) {
+                    if (b == 0xBBU) {
+                        decoder->utf8_bom_stage = 2U;
+                        continue;
+                    }
+                    decoder->bom_seen = true;
+                    decoder->utf8_bom_stage = 0U;
+                    decoder->utf8_bytes_needed = 2U;
+                    decoder->utf8_bytes_seen = 0U;
+                    decoder->utf8_code_point = 0x0FU;
+                    decoder->utf8_lower_boundary = kUtf8ContLowerDefault;
+                    decoder->utf8_upper_boundary = kUtf8ContUpperDefault;
+                    --i;
+                    continue;
+                } else if (decoder->utf8_bom_stage == 2U) {
+                    decoder->bom_seen = true;
+                    decoder->utf8_bom_stage = 0U;
+                    if (b == 0xBFU) {
+                        continue;
+                    }
+                    decoder->utf8_bytes_needed = 2U;
+                    decoder->utf8_bytes_seen = 1U;
+                    decoder->utf8_code_point = (0x0FU << 6U) | 0x3BU;
+                    decoder->utf8_lower_boundary = kUtf8ContLowerDefault;
+                    decoder->utf8_upper_boundary = kUtf8ContUpperDefault;
+                    --i;
+                    continue;
+                }
+            }
             if (decoder->utf8_bytes_needed == 0U) {
                 if (b <= static_cast<uint8_t>(GRAVITY_UNICODE_MAX_ASCII)) {
                     if (!append_utf8_cp(b, alloc, out_utf8_buf, out_utf8_len, out_utf8_cap)) {
@@ -731,6 +786,16 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
                 }
             }
         }
+        if (is_eof && decoder->utf8_bom_stage != 0U) {
+            decoder->utf8_bom_stage = 0U;
+            decoder->bom_seen = true;
+            if (decoder->mode == GRAVITY_DECODE_FATAL) {
+                return GRAVITY_ERR_DECODE_FATAL;
+            }
+            if (!append_utf8_cp(GRAVITY_UNICODE_REPLACEMENT, alloc, out_utf8_buf, out_utf8_len, out_utf8_cap)) {
+                return GRAVITY_ERR_OOM;
+            }
+        }
         if (is_eof && decoder->utf8_bytes_needed != 0U) {
             decoder->utf8_bytes_needed = 0U;
             decoder->utf8_bytes_seen = 0U;
@@ -760,6 +825,13 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
             const uint16_t code_unit =
                 is_be ? static_cast<uint16_t>((static_cast<uint16_t>(decoder->utf16_lead_byte) << 8U) | b)
                       : static_cast<uint16_t>((static_cast<uint16_t>(b) << 8U) | decoder->utf16_lead_byte);
+
+            if (!decoder->bom_seen) {
+                decoder->bom_seen = true;
+                if (code_unit == 0xFEFFU) {
+                    continue;
+                }
+            }
 
             if (decoder->utf16_lead_surrogate != 0U) {
                 const uint16_t lead = decoder->utf16_lead_surrogate;
@@ -888,8 +960,16 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
 
     if (enc == GRAVITY_ENC_GBK || enc == GRAVITY_ENC_GB18030) {
         const bool is_gbk = (enc == GRAVITY_ENC_GBK);
-        for (size_t i = 0U; i < chunk_len; ++i) {
-            const uint8_t b = chunk[i];
+        uint8_t replay[4] = {};
+        size_t replay_head = 0U;
+        size_t replay_len = 0U;
+        size_t i = 0U;
+        while (replay_head < replay_len || i < chunk_len) {
+            const uint8_t b = (replay_head < replay_len) ? replay[replay_head++] : chunk[i++];
+            if (replay_head == replay_len) {
+                replay_head = 0U;
+                replay_len = 0U;
+            }
             if (decoder->gb18030_third != 0U) {
                 const uint8_t first = decoder->gb18030_first;
                 const uint8_t second = decoder->gb18030_second;
@@ -900,7 +980,11 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
                 if (b < 0x30U || b > 0x39U) {
                     const GravityStatus es = emit_err();
                     if (es != GRAVITY_OK) return es;
-                    /* Reprocess trailing bytes if needed */
+                    replay[0] = second;
+                    replay[1] = third;
+                    replay[2] = b;
+                    replay_head = 0U;
+                    replay_len = 3U;
                     continue;
                 }
                 const uint32_t ptr =
@@ -932,10 +1016,15 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
                     decoder->gb18030_third = b;
                     continue;
                 }
+                const uint8_t second = decoder->gb18030_second;
                 decoder->gb18030_first = 0U;
                 decoder->gb18030_second = 0U;
                 const GravityStatus es = emit_err();
                 if (es != GRAVITY_OK) return es;
+                replay[0] = second;
+                replay[1] = b;
+                replay_head = 0U;
+                replay_len = 2U;
                 continue;
             }
             if (decoder->gb18030_first != 0U) {
@@ -1082,37 +1171,84 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
 
     if (enc == GRAVITY_ENC_ISO_2022_JP) {
         /* iso2022_state: 0=ASCII, 1=Roman, 2=Katakana, 3=Lead, 4=Trail, 5=EscStart, 6=EscDollar, 7=EscParen */
-        for (size_t i = 0U; i < chunk_len; ++i) {
-            const uint8_t b = chunk[i];
+        uint8_t replay[2] = {};
+        size_t replay_head = 0U;
+        size_t replay_len = 0U;
+        size_t i = 0U;
+        while (replay_head < replay_len || i < chunk_len) {
+            const uint8_t b = (replay_head < replay_len) ? replay[replay_head++] : chunk[i++];
+            if (replay_head == replay_len) {
+                replay_head = 0U;
+                replay_len = 0U;
+            }
             if (decoder->iso2022_state == 5U) {
-                if (b == '(') { decoder->iso2022_state = 7U; continue; }
-                if (b == '$') { decoder->iso2022_state = 6U; continue; }
+                if (b == '(') {
+                    decoder->iso2022_state = 7U;
+                    continue;
+                }
+                if (b == '$') {
+                    decoder->iso2022_state = 6U;
+                    continue;
+                }
                 decoder->iso2022_state = 0U;
+                decoder->iso2022_output = false;
                 const GravityStatus es = emit_err();
                 if (es != GRAVITY_OK) return es;
+                replay[0] = b;
+                replay_head = 0U;
+                replay_len = 1U;
                 continue;
             }
-            if (decoder->iso2022_state == 7U) {
-                if (b == 'B') decoder->iso2022_state = 0U;
-                else if (b == 'J') decoder->iso2022_state = 1U;
-                else if (b == 'I') decoder->iso2022_state = 2U;
-                else { decoder->iso2022_state = 0U; if (emit_err() != GRAVITY_OK) return GRAVITY_ERR_DECODE_FATAL; }
-                continue;
-            }
-            if (decoder->iso2022_state == 6U) {
-                if (b == '@' || b == 'B') decoder->iso2022_state = 3U;
-                else { decoder->iso2022_state = 0U; if (emit_err() != GRAVITY_OK) return GRAVITY_ERR_DECODE_FATAL; }
-                continue;
-            }
-            if (b == 0x1BU) {
-                decoder->iso2022_state = 5U;
-                decoder->cjk_lead = 0U;
+            if (decoder->iso2022_state == 6U || decoder->iso2022_state == 7U) {
+                const bool is_dollar = (decoder->iso2022_state == 6U);
+                uint8_t next_state = 0U;
+                bool matched = false;
+                if (is_dollar && (b == '@' || b == 'B')) {
+                    next_state = 3U;
+                    matched = true;
+                } else if (!is_dollar && b == 'B') {
+                    next_state = 0U;
+                    matched = true;
+                } else if (!is_dollar && b == 'J') {
+                    next_state = 1U;
+                    matched = true;
+                } else if (!is_dollar && b == 'I') {
+                    next_state = 2U;
+                    matched = true;
+                }
+                if (matched) {
+                    decoder->iso2022_state = next_state;
+                    const bool prev_output = decoder->iso2022_output;
+                    decoder->iso2022_output = true;
+                    if (prev_output) {
+                        const GravityStatus es = emit_err();
+                        if (es != GRAVITY_OK) return es;
+                    }
+                    continue;
+                }
+                decoder->iso2022_state = 0U;
+                decoder->iso2022_output = false;
+                const GravityStatus es = emit_err();
+                if (es != GRAVITY_OK) return es;
+                replay[0] = is_dollar ? static_cast<uint8_t>('$') : static_cast<uint8_t>('(');
+                replay[1] = b;
+                replay_head = 0U;
+                replay_len = 2U;
                 continue;
             }
             if (decoder->iso2022_state == 4U) {
+                if (b == 0x1BU) {
+                    decoder->iso2022_state = 5U;
+                    decoder->cjk_lead = 0U;
+                    decoder->iso2022_output = false;
+                    const GravityStatus es = emit_err();
+                    if (es != GRAVITY_OK) return es;
+                    continue;
+                }
                 const uint8_t lead = decoder->cjk_lead;
                 decoder->cjk_lead = 0U;
                 decoder->iso2022_state = 3U;
+                decoder->iso2022_output = false;
                 if (b >= 0x21U && b <= 0x7EU && lead >= 0x21U && lead <= 0x7EU) {
                     const uint32_t ptr = static_cast<uint32_t>(lead - 0x21U) * 94U + (b - 0x21U);
                     const uint32_t cp = find_ptr(kIdxJis0208, kIdxJis0208Count, ptr);
@@ -1121,39 +1257,76 @@ GravityStatus gravity_decoder_feed(GravityDecoder* decoder,
                         continue;
                     }
                 }
-                if (emit_err() != GRAVITY_OK) return GRAVITY_ERR_DECODE_FATAL;
+                const GravityStatus es = emit_err();
+                if (es != GRAVITY_OK) return es;
+                continue;
+            }
+            if (b == 0x1BU) {
+                decoder->iso2022_state = 5U;
+                decoder->cjk_lead = 0U;
                 continue;
             }
             if (decoder->iso2022_state == 3U) {
-                if (b < 0x20U) {
-                    if (emit_cp(b) != GRAVITY_OK) return GRAVITY_ERR_OOM;
+                if (b == 0x0AU) {
+                    decoder->iso2022_state = 0U;
+                    decoder->iso2022_output = false;
+                    if (emit_cp(0x0AU) != GRAVITY_OK) return GRAVITY_ERR_OOM;
                 } else if (b >= 0x21U && b <= 0x7EU) {
                     decoder->cjk_lead = b;
                     decoder->iso2022_state = 4U;
+                    decoder->iso2022_output = false;
                 } else {
-                    if (emit_err() != GRAVITY_OK) return GRAVITY_ERR_DECODE_FATAL;
+                    decoder->iso2022_output = false;
+                    const GravityStatus es = emit_err();
+                    if (es != GRAVITY_OK) return es;
                 }
                 continue;
             }
-            if (decoder->iso2022_state == 2U && b >= 0x21U && b <= 0x5FU) {
-                const uint32_t cp = find_ptr(kIdxIso2022JpKatakana, kIdxIso2022JpKatakanaCount, b - 0x21U);
-                if (emit_cp(cp) != GRAVITY_OK) return GRAVITY_ERR_OOM;
+            if (decoder->iso2022_state == 2U) {
+                decoder->iso2022_output = false;
+                if (b >= 0x21U && b <= 0x5FU) {
+                    const uint32_t cp =
+                        find_ptr(kIdxIso2022JpKatakana, kIdxIso2022JpKatakanaCount, b - 0x21U);
+                    if (emit_cp(cp) != GRAVITY_OK) return GRAVITY_ERR_OOM;
+                } else {
+                    const GravityStatus es = emit_err();
+                    if (es != GRAVITY_OK) return es;
+                }
+                continue;
+            }
+            decoder->iso2022_output = false;
+            if (b == 0x0EU || b == 0x0FU) {
+                const GravityStatus es = emit_err();
+                if (es != GRAVITY_OK) return es;
                 continue;
             }
             if (decoder->iso2022_state == 1U) {
-                if (b == 0x5CU) { if (emit_cp(0x00A5U) != GRAVITY_OK) return GRAVITY_ERR_OOM; continue; }
-                if (b == 0x7EU) { if (emit_cp(0x203EU) != GRAVITY_OK) return GRAVITY_ERR_OOM; continue; }
+                if (b == 0x5CU) {
+                    if (emit_cp(0x00A5U) != GRAVITY_OK) return GRAVITY_ERR_OOM;
+                    continue;
+                }
+                if (b == 0x7EU) {
+                    if (emit_cp(0x203EU) != GRAVITY_OK) return GRAVITY_ERR_OOM;
+                    continue;
+                }
             }
             if (b < 0x80U) {
                 if (emit_cp(b) != GRAVITY_OK) return GRAVITY_ERR_OOM;
             } else {
-                if (emit_err() != GRAVITY_OK) return GRAVITY_ERR_DECODE_FATAL;
+                const GravityStatus es = emit_err();
+                if (es != GRAVITY_OK) return es;
             }
         }
         if (is_eof && (decoder->iso2022_state >= 4U)) {
+            const uint8_t st_prev = decoder->iso2022_state;
             decoder->iso2022_state = 0U;
             decoder->cjk_lead = 0U;
-            return emit_err();
+            decoder->iso2022_output = false;
+            const GravityStatus es = emit_err();
+            if (es != GRAVITY_OK) return es;
+            if (st_prev == 6U || st_prev == 7U) {
+                if (emit_cp(st_prev == 6U ? '$' : '(') != GRAVITY_OK) return GRAVITY_ERR_OOM;
+            }
         }
         return GRAVITY_OK;
     }
@@ -1264,6 +1437,695 @@ GravityStatus gravity_decode_all_to_utf8(GravityEncodingId enc,
     if (st != GRAVITY_OK) {
         gravity_owned_buffer_free(out_utf8);
         return st;
+    }
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_encode_utf8(const char* wtf8_or_utf8,
+                                  size_t len,
+                                  const GravityAllocator* allocator,
+                                  GravityOwnedBuffer* out_utf8) {
+    if (out_utf8 == nullptr || (wtf8_or_utf8 == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    out_utf8->data = nullptr;
+    out_utf8->length = 0U;
+    out_utf8->capacity = 0U;
+    out_utf8->allocator = alloc;
+
+    const auto* bytes = reinterpret_cast<const uint8_t*>(wtf8_or_utf8);
+    size_t i = 0U;
+    while (i < len) {
+        const uint8_t b0 = bytes[i];
+        uint32_t cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+        if (b0 <= static_cast<uint8_t>(GRAVITY_UNICODE_MAX_ASCII)) {
+            cp = b0;
+            ++i;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1U < len && bytes[i + 1U] >= 0x80U && bytes[i + 1U] <= 0xBFU) {
+                cp = (static_cast<uint32_t>(b0 & 0x1FU) << 6U) | static_cast<uint32_t>(bytes[i + 1U] & 0x3FU);
+                i += 2U;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            const uint8_t lo = (b0 == 0xE0U) ? 0xA0U : 0x80U;
+            if (i + 2U < len && bytes[i + 1U] >= lo && bytes[i + 1U] <= 0xBFU &&
+                bytes[i + 2U] >= 0x80U && bytes[i + 2U] <= 0xBFU) {
+                cp = (static_cast<uint32_t>(b0 & 0x0FU) << 12U) |
+                     (static_cast<uint32_t>(bytes[i + 1U] & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(bytes[i + 2U] & 0x3FU);
+                if (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MIN) &&
+                    cp <= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MAX)) {
+                    cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+                }
+                i += 3U;
+            } else if (i + 1U < len && bytes[i + 1U] >= lo && bytes[i + 1U] <= 0xBFU) {
+                i += 2U;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            const uint8_t lo = (b0 == 0xF0U) ? 0x90U : 0x80U;
+            const uint8_t hi = (b0 == 0xF4U) ? 0x8FU : 0xBFU;
+            if (i + 3U < len && bytes[i + 1U] >= lo && bytes[i + 1U] <= hi &&
+                bytes[i + 2U] >= 0x80U && bytes[i + 2U] <= 0xBFU &&
+                bytes[i + 3U] >= 0x80U && bytes[i + 3U] <= 0xBFU) {
+                cp = (static_cast<uint32_t>(b0 & 0x07U) << 18U) |
+                     (static_cast<uint32_t>(bytes[i + 1U] & 0x3FU) << 12U) |
+                     (static_cast<uint32_t>(bytes[i + 2U] & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(bytes[i + 3U] & 0x3FU);
+                i += 4U;
+            } else if (i + 1U < len && bytes[i + 1U] >= lo && bytes[i + 1U] <= hi) {
+                if (i + 2U < len && bytes[i + 2U] >= 0x80U && bytes[i + 2U] <= 0xBFU) {
+                    i += 3U;
+                } else {
+                    i += 2U;
+                }
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+        if (!append_utf8_cp(cp, alloc, &out_utf8->data, &out_utf8->length, &out_utf8->capacity)) {
+            gravity_owned_buffer_free(out_utf8);
+            return GRAVITY_ERR_OOM;
+        }
+    }
+    if (out_utf8->data == nullptr) {
+        uint8_t* empty = static_cast<uint8_t*>(gravity_alloc_aligned(alloc, 1U, alignof(uint8_t)));
+        if (empty == nullptr) return GRAVITY_ERR_OOM;
+        empty[0] = '\0';
+        out_utf8->data = empty;
+        out_utf8->capacity = 1U;
+    }
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_encode_codepoints_utf8(const uint32_t* cps,
+                                             size_t count,
+                                             const GravityAllocator* allocator,
+                                             GravityOwnedBuffer* out_utf8) {
+    if (out_utf8 == nullptr || (cps == nullptr && count > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    out_utf8->data = nullptr;
+    out_utf8->length = 0U;
+    out_utf8->capacity = 0U;
+    out_utf8->allocator = alloc;
+    for (size_t i = 0U; i < count; ++i) {
+        uint32_t cp = cps[i];
+        if (cp > static_cast<uint32_t>(GRAVITY_UNICODE_MAX_CODE_POINT) ||
+            (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MIN) &&
+             cp <= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MAX))) {
+            cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+        }
+        if (!append_utf8_cp(cp, alloc, &out_utf8->data, &out_utf8->length, &out_utf8->capacity)) {
+            gravity_owned_buffer_free(out_utf8);
+            return GRAVITY_ERR_OOM;
+        }
+    }
+    if (out_utf8->data == nullptr) {
+        uint8_t* empty = static_cast<uint8_t*>(gravity_alloc_aligned(alloc, 1U, alignof(uint8_t)));
+        if (empty == nullptr) return GRAVITY_ERR_OOM;
+        empty[0] = '\0';
+        out_utf8->data = empty;
+        out_utf8->capacity = 1U;
+    }
+    return GRAVITY_OK;
+}
+
+GravityEncodingId gravity_encoding_get_output_encoding(GravityEncodingId enc) {
+    if (enc == GRAVITY_ENC_REPLACEMENT || enc == GRAVITY_ENC_UTF16LE ||
+        enc == GRAVITY_ENC_UTF16BE || enc == GRAVITY_ENC_UNKNOWN) {
+        return GRAVITY_ENC_UTF8;
+    }
+    return enc;
+}
+
+} /* extern "C" */
+
+namespace {
+
+constexpr uint32_t kAsciiEncodeLimit = 0x80U;
+constexpr uint32_t kBig5MinEncodePtr = 5024U;
+constexpr uint32_t kGbMaxTrail = 190U;
+constexpr uint32_t kGbLeadBase = 0x81U;
+constexpr uint32_t kGbTrailLowOffset = 0x40U;
+constexpr uint32_t kGbTrailHighOffset = 0x41U;
+constexpr uint32_t kGbTrailSplit = 0x3FU;
+constexpr uint32_t kGb4DigitBase = 0x30U;
+constexpr uint32_t kGb4RangeB2Stride = 10U * 126U;
+constexpr uint32_t kGb4RangeB1Stride = 10U * 126U * 10U;
+constexpr uint32_t kBig5Span = 157U;
+constexpr uint32_t kBig5TrailHighOffset = 0x62U;
+constexpr uint32_t kJisRowStride = 94U;
+constexpr uint32_t kJisEucOffset = 0xA1U;
+constexpr uint32_t kJisIso2022Offset = 0x21U;
+constexpr uint32_t kSjisColStride = 188U;
+constexpr uint32_t kSjisLeadBoundary = 0x1FU;
+constexpr uint32_t kSjisExcludeStart = 8272U;
+constexpr uint32_t kSjisExcludeEnd = 8835U;
+constexpr uint32_t kIso2022So = 0x0EU;
+constexpr uint32_t kIso2022Si = 0x0FU;
+constexpr uint32_t kIso2022Esc = 0x1BU;
+constexpr uint32_t kYenCodePoint = 0x00A5U;
+constexpr uint32_t kOverlineCodePoint = 0x203EU;
+constexpr uint32_t kMinusSignCodePoint = 0x2212U;
+constexpr uint32_t kFullwidthHyphenCodePoint = 0xFF0DU;
+constexpr uint32_t kHalfwidthKatakanaMin = 0xFF61U;
+constexpr uint32_t kHalfwidthKatakanaMax = 0xFF9FU;
+constexpr uint32_t kEuroCodePoint = 0x20ACU;
+constexpr uint32_t kGbPuaDisallowCodePoint = 0xE5E5U;
+constexpr uint32_t kGbRangeSpecialCp = 0xE7C7U;
+constexpr uint32_t kGbRangeSpecialPtr = 7457U;
+
+bool append_raw_bytes(const uint8_t* bytes,
+                      size_t count,
+                      const GravityAllocator* alloc,
+                      uint8_t** data,
+                      size_t* len,
+                      size_t* cap) {
+    if (count == 0U) return true;
+    size_t req = 0U;
+    if (!gravity_checked_add_size(*len, count + 1U, &req)) return false;
+    if (req > *cap) {
+        size_t new_cap = (*cap == 0U) ? 64U : *cap;
+        while (new_cap < req) {
+            if (!gravity_checked_mul_size(new_cap, 2U, &new_cap)) return false;
+        }
+        auto* nb = static_cast<uint8_t*>(gravity_alloc_aligned(alloc, new_cap, alignof(uint8_t)));
+        if (nb == nullptr) return false;
+        if (*data != nullptr && *len > 0U) {
+            std::memcpy(nb, *data, *len);
+        }
+        if (*data != nullptr) {
+            gravity_free_aligned(alloc, *data, *cap, alignof(uint8_t));
+        }
+        *data = nb;
+        *cap = new_cap;
+    }
+    std::memcpy(*data + *len, bytes, count);
+    *len += count;
+    (*data)[*len] = '\0';
+    return true;
+}
+
+bool append_ncr_error(uint32_t cp,
+                      bool percent_encoded,
+                      const GravityAllocator* alloc,
+                      uint8_t** data,
+                      size_t* len,
+                      size_t* cap) {
+    char buf[40]{};
+    const int n = percent_encoded
+                      ? std::snprintf(buf, sizeof(buf), "%%26%%23%u%%3B", static_cast<unsigned>(cp))
+                      : std::snprintf(buf, sizeof(buf), "&#%u;", static_cast<unsigned>(cp));
+    if (n <= 0) return false;
+    return append_raw_bytes(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n),
+                            alloc, data, len, cap);
+}
+
+#ifdef GRAVITY_HAVE_CJK_ENCODINGS
+struct InversePointerEntry {
+    uint32_t cp;
+    uint32_t ptr;
+};
+
+struct InverseIndexTables {
+    std::vector<InversePointerEntry> gb18030;
+    std::vector<InversePointerEntry> big5;
+    std::vector<InversePointerEntry> jis0208;
+    std::vector<InversePointerEntry> euc_kr;
+};
+
+const InverseIndexTables& get_inverse_tables() {
+    static std::once_flag once;
+    static InverseIndexTables* tbl = nullptr;
+    std::call_once(once, []() {
+        auto* built = new InverseIndexTables();
+        auto build_from = [](const WhatwgPointerEntry* src, size_t n, uint32_t min_ptr,
+                             std::vector<InversePointerEntry>& dst) {
+            dst.reserve(n);
+            for (size_t i = 0U; i < n; ++i) {
+                if (src[i].pointer >= min_ptr) {
+                    dst.push_back(InversePointerEntry{src[i].code_point, src[i].pointer});
+                }
+            }
+            std::sort(dst.begin(), dst.end(),
+                      [](const InversePointerEntry& a, const InversePointerEntry& b) {
+                          if (a.cp != b.cp) return a.cp < b.cp;
+                          return a.ptr < b.ptr;
+                      });
+        };
+        build_from(kIdxGb18030, kIdxGb18030Count, 0U, built->gb18030);
+        build_from(kIdxBig5, kIdxBig5Count, kBig5MinEncodePtr, built->big5);
+        build_from(kIdxJis0208, kIdxJis0208Count, 0U, built->jis0208);
+        build_from(kIdxEucKr, kIdxEucKrCount, 0U, built->euc_kr);
+        tbl = built;
+    });
+    return *tbl;
+}
+
+bool find_first_pointer(const std::vector<InversePointerEntry>& idx,
+                        uint32_t cp,
+                        uint32_t* out_ptr) noexcept {
+    const auto it = std::lower_bound(
+        idx.begin(), idx.end(), cp,
+        [](const InversePointerEntry& e, uint32_t target) { return e.cp < target; });
+    if (it != idx.end() && it->cp == cp) {
+        *out_ptr = it->ptr;
+        return true;
+    }
+    return false;
+}
+
+bool find_last_pointer(const std::vector<InversePointerEntry>& idx,
+                       uint32_t cp,
+                       uint32_t* out_ptr) noexcept {
+    auto it = std::upper_bound(
+        idx.begin(), idx.end(), cp,
+        [](uint32_t target, const InversePointerEntry& e) { return target < e.cp; });
+    if (it != idx.begin()) {
+        --it;
+        if (it->cp == cp) {
+            *out_ptr = it->ptr;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool find_shift_jis_pointer(const std::vector<InversePointerEntry>& idx,
+                            uint32_t cp,
+                            uint32_t* out_ptr) noexcept {
+    auto it = std::lower_bound(
+        idx.begin(), idx.end(), cp,
+        [](const InversePointerEntry& e, uint32_t target) { return e.cp < target; });
+    for (; it != idx.end() && it->cp == cp; ++it) {
+        if (it->ptr < kSjisExcludeStart || it->ptr > kSjisExcludeEnd) {
+            *out_ptr = it->ptr;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool find_gb18030_ranges_pointer(uint32_t cp, uint32_t* out_ptr) noexcept {
+    if (cp == kGbRangeSpecialCp) {
+        *out_ptr = kGbRangeSpecialPtr;
+        return true;
+    }
+    size_t lo = 0U;
+    size_t hi = kIdxGb18030RangesCount;
+    while (lo + 1U < hi) {
+        const size_t mid = lo + (hi - lo) / 2U;
+        if (kIdxGb18030Ranges[mid].code_point <= cp) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if (kIdxGb18030RangesCount > 0U && kIdxGb18030Ranges[lo].code_point <= cp) {
+        *out_ptr = kIdxGb18030Ranges[lo].pointer + (cp - kIdxGb18030Ranges[lo].code_point);
+        return true;
+    }
+    return false;
+}
+#endif /* GRAVITY_HAVE_CJK_ENCODINGS */
+
+} /* namespace */
+
+extern "C" {
+
+GravityStatus gravity_encode_string(GravityEncodingId enc,
+                                    const char* utf8,
+                                    size_t utf8_len,
+                                    GravityEncodeOptions options,
+                                    const GravityAllocator* allocator,
+                                    GravityOwnedBuffer* out_bytes) {
+    if (out_bytes == nullptr || (utf8 == nullptr && utf8_len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    *out_bytes = GravityOwnedBuffer{};
+    out_bytes->allocator = alloc;
+
+    enc = gravity_encoding_get_output_encoding(enc);
+    if (enc == GRAVITY_ENC_UTF8) {
+        return gravity_encode_utf8(utf8, utf8_len, alloc, out_bytes);
+    }
+
+    const WhatwgSingleByteTable* sb_table = nullptr;
+    for (size_t ti = 0U; ti < kSingleByteTableCount; ++ti) {
+        if (kSingleByteTables[ti].id == enc) {
+            sb_table = &kSingleByteTables[ti];
+            break;
+        }
+    }
+
+    enum class IsoEncState : uint8_t { Ascii = 0U, Roman = 1U, Jis0208 = 2U };
+    IsoEncState iso_state = IsoEncState::Ascii;
+
+    auto emit_b = [&](const uint8_t* p, size_t n) -> bool {
+        return append_raw_bytes(p, n, alloc, &out_bytes->data, &out_bytes->length,
+                                &out_bytes->capacity);
+    };
+    auto fail_or_ncr = [&](uint32_t err_cp) -> GravityStatus {
+        if (!options.html_error_mode && !options.url_query_percent_errors) {
+            gravity_owned_buffer_free(out_bytes);
+            return GRAVITY_ERR_SYNTAX;
+        }
+        if (!append_ncr_error(err_cp, options.url_query_percent_errors, alloc, &out_bytes->data,
+                              &out_bytes->length, &out_bytes->capacity)) {
+            gravity_owned_buffer_free(out_bytes);
+            return GRAVITY_ERR_OOM;
+        }
+        return GRAVITY_OK;
+    };
+
+    const uint8_t* in = reinterpret_cast<const uint8_t*>(utf8);
+    size_t i = 0U;
+    while (i < utf8_len) {
+        uint32_t cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+        const uint8_t b0 = in[i];
+        if (b0 < kAsciiHighMask) {
+            cp = b0;
+            ++i;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU && i + 1U < utf8_len &&
+                   in[i + 1U] >= 0x80U && in[i + 1U] <= 0xBFU) {
+            cp = (static_cast<uint32_t>(b0 & 0x1FU) << 6U) | static_cast<uint32_t>(in[i + 1U] & 0x3FU);
+            i += 2U;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            const uint8_t lo = (b0 == 0xE0U) ? 0xA0U : 0x80U;
+            if (i + 2U < utf8_len && in[i + 1U] >= lo && in[i + 1U] <= 0xBFU &&
+                in[i + 2U] >= 0x80U && in[i + 2U] <= 0xBFU) {
+                cp = (static_cast<uint32_t>(b0 & 0x0FU) << 12U) |
+                     (static_cast<uint32_t>(in[i + 1U] & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(in[i + 2U] & 0x3FU);
+                if (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MIN) &&
+                    cp <= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MAX)) {
+                    cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+                }
+                i += 3U;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            const uint8_t lo = (b0 == 0xF0U) ? 0x90U : 0x80U;
+            const uint8_t hi = (b0 == 0xF4U) ? 0x8FU : 0xBFU;
+            if (i + 3U < utf8_len && in[i + 1U] >= lo && in[i + 1U] <= hi &&
+                in[i + 2U] >= 0x80U && in[i + 2U] <= 0xBFU &&
+                in[i + 3U] >= 0x80U && in[i + 3U] <= 0xBFU) {
+                cp = (static_cast<uint32_t>(b0 & 0x07U) << 18U) |
+                     (static_cast<uint32_t>(in[i + 1U] & 0x3FU) << 12U) |
+                     (static_cast<uint32_t>(in[i + 2U] & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(in[i + 3U] & 0x3FU);
+                i += 4U;
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+
+        if (enc == GRAVITY_ENC_ISO_2022_JP) {
+#ifndef GRAVITY_HAVE_CJK_ENCODINGS
+            const GravityStatus st = fail_or_ncr(cp);
+            if (st != GRAVITY_OK) return st;
+            continue;
+#else
+            const auto& inv = get_inverse_tables();
+            for (;;) {
+                if ((iso_state == IsoEncState::Ascii || iso_state == IsoEncState::Roman) &&
+                    (cp == kIso2022So || cp == kIso2022Si || cp == kIso2022Esc)) {
+                    const GravityStatus st =
+                        fail_or_ncr(static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT));
+                    if (st != GRAVITY_OK) return st;
+                    break;
+                }
+                if (iso_state == IsoEncState::Ascii && cp < kAsciiEncodeLimit) {
+                    const uint8_t b = static_cast<uint8_t>(cp);
+                    if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                    break;
+                }
+                if (iso_state == IsoEncState::Roman &&
+                    ((cp < kAsciiEncodeLimit && cp != 0x5CU && cp != 0x7EU) ||
+                     cp == kYenCodePoint || cp == kOverlineCodePoint)) {
+                    uint8_t b = static_cast<uint8_t>(cp);
+                    if (cp == kYenCodePoint) b = 0x5CU;
+                    else if (cp == kOverlineCodePoint) b = 0x7EU;
+                    if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                    break;
+                }
+                if (cp < kAsciiEncodeLimit) {
+                    const uint8_t esc_ascii[3] = {0x1BU, 0x28U, 0x42U};
+                    if (!emit_b(esc_ascii, 3U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                    iso_state = IsoEncState::Ascii;
+                    continue;
+                }
+                if (cp == kYenCodePoint || cp == kOverlineCodePoint) {
+                    const uint8_t esc_roman[3] = {0x1BU, 0x28U, 0x4AU};
+                    if (!emit_b(esc_roman, 3U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                    iso_state = IsoEncState::Roman;
+                    continue;
+                }
+                uint32_t query_cp = (cp == kMinusSignCodePoint) ? kFullwidthHyphenCodePoint : cp;
+                if (query_cp >= kHalfwidthKatakanaMin && query_cp <= kHalfwidthKatakanaMax) {
+                    const uint32_t kat_ptr = query_cp - kHalfwidthKatakanaMin;
+                    if (kat_ptr < kIdxIso2022JpKatakanaCount) {
+                        query_cp = kIdxIso2022JpKatakana[kat_ptr].code_point;
+                    }
+                }
+                uint32_t ptr = 0U;
+                if (!find_first_pointer(inv.jis0208, query_cp, &ptr)) {
+                    if (iso_state != IsoEncState::Ascii) {
+                        const uint8_t esc_ascii[3] = {0x1BU, 0x28U, 0x42U};
+                        if (!emit_b(esc_ascii, 3U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                        iso_state = IsoEncState::Ascii;
+                    }
+                    const GravityStatus st = fail_or_ncr(cp);
+                    if (st != GRAVITY_OK) return st;
+                    break;
+                }
+                if (iso_state != IsoEncState::Jis0208) {
+                    const uint8_t esc_jis[3] = {0x1BU, 0x24U, 0x42U};
+                    if (!emit_b(esc_jis, 3U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                    iso_state = IsoEncState::Jis0208;
+                }
+                const uint8_t pair[2] = {
+                    static_cast<uint8_t>(ptr / kJisRowStride + kJisIso2022Offset),
+                    static_cast<uint8_t>(ptr % kJisRowStride + kJisIso2022Offset)};
+                if (!emit_b(pair, 2U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                break;
+            }
+            continue;
+#endif
+        }
+
+        if (cp < kAsciiEncodeLimit) {
+            const uint8_t b = static_cast<uint8_t>(cp);
+            if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+            continue;
+        }
+
+        if (enc == GRAVITY_ENC_X_USER_DEFINED) {
+            if (cp >= kXUserDefinedBase && cp <= (kXUserDefinedBase + 0x7FU)) {
+                const uint8_t b = static_cast<uint8_t>(cp - kXUserDefinedBase + kAsciiEncodeLimit);
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+            } else {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+            }
+            continue;
+        }
+
+        if (sb_table != nullptr) {
+            bool found = false;
+            for (size_t idx = 0U; idx < 128U; ++idx) {
+                if (sb_table->high_map[idx] == cp) {
+                    const uint8_t b = static_cast<uint8_t>(kAsciiEncodeLimit + idx);
+                    if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+            }
+            continue;
+        }
+
+#ifdef GRAVITY_HAVE_CJK_ENCODINGS
+        const auto& inv = get_inverse_tables();
+        if (enc == GRAVITY_ENC_GBK || enc == GRAVITY_ENC_GB18030) {
+            const bool is_gbk = (enc == GRAVITY_ENC_GBK);
+            if (cp == kGbPuaDisallowCodePoint) {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+                continue;
+            }
+            if (is_gbk && cp == kEuroCodePoint) {
+                const uint8_t b = 0x80U;
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            uint32_t ptr = 0U;
+            if (find_first_pointer(inv.gb18030, cp, &ptr)) {
+                const uint32_t lead = ptr / kGbMaxTrail + kGbLeadBase;
+                const uint32_t trail = ptr % kGbMaxTrail;
+                const uint32_t offset = trail < kGbTrailSplit ? kGbTrailLowOffset : kGbTrailHighOffset;
+                const uint8_t pair[2] = {static_cast<uint8_t>(lead), static_cast<uint8_t>(trail + offset)};
+                if (!emit_b(pair, 2U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            if (is_gbk) {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+                continue;
+            }
+            if (find_gb18030_ranges_pointer(cp, &ptr)) {
+                const uint32_t b1 = ptr / kGb4RangeB1Stride;
+                uint32_t rem = ptr % kGb4RangeB1Stride;
+                const uint32_t b2 = rem / kGb4RangeB2Stride;
+                rem %= kGb4RangeB2Stride;
+                const uint32_t b3 = rem / 10U;
+                const uint32_t b4 = rem % 10U;
+                const uint8_t quad[4] = {
+                    static_cast<uint8_t>(b1 + kGbLeadBase), static_cast<uint8_t>(b2 + kGb4DigitBase),
+                    static_cast<uint8_t>(b3 + kGbLeadBase), static_cast<uint8_t>(b4 + kGb4DigitBase)};
+                if (!emit_b(quad, 4U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            const GravityStatus st = fail_or_ncr(cp);
+            if (st != GRAVITY_OK) return st;
+            continue;
+        }
+
+        if (enc == GRAVITY_ENC_BIG5) {
+            uint32_t ptr = 0U;
+            const bool use_last =
+                (cp == 0x2550U || cp == 0x255EU || cp == 0x2561U ||
+                 cp == 0x256AU || cp == 0x5341U || cp == 0x5345U);
+            const bool found = use_last ? find_last_pointer(inv.big5, cp, &ptr)
+                                        : find_first_pointer(inv.big5, cp, &ptr);
+            if (!found) {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+                continue;
+            }
+            const uint32_t lead = ptr / kBig5Span + kGbLeadBase;
+            const uint32_t trail = ptr % kBig5Span;
+            const uint32_t offset = trail < kGbTrailSplit ? kGbTrailLowOffset : kBig5TrailHighOffset;
+            const uint8_t pair[2] = {static_cast<uint8_t>(lead), static_cast<uint8_t>(trail + offset)};
+            if (!emit_b(pair, 2U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+            continue;
+        }
+
+        if (enc == GRAVITY_ENC_EUC_JP) {
+            if (cp == kYenCodePoint) {
+                const uint8_t b = 0x5CU;
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            if (cp == kOverlineCodePoint) {
+                const uint8_t b = 0x7EU;
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            if (cp >= kHalfwidthKatakanaMin && cp <= kHalfwidthKatakanaMax) {
+                const uint8_t pair[2] = {0x8EU, static_cast<uint8_t>(cp - kHalfwidthKatakanaMin + kJisEucOffset)};
+                if (!emit_b(pair, 2U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            const uint32_t qcp = (cp == kMinusSignCodePoint) ? kFullwidthHyphenCodePoint : cp;
+            uint32_t ptr = 0U;
+            if (!find_first_pointer(inv.jis0208, qcp, &ptr)) {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+                continue;
+            }
+            const uint8_t pair[2] = {
+                static_cast<uint8_t>(ptr / kJisRowStride + kJisEucOffset),
+                static_cast<uint8_t>(ptr % kJisRowStride + kJisEucOffset)};
+            if (!emit_b(pair, 2U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+            continue;
+        }
+
+        if (enc == GRAVITY_ENC_SHIFT_JIS) {
+            if (cp == kAsciiEncodeLimit) {
+                const uint8_t b = 0x80U;
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            if (cp == kYenCodePoint) {
+                const uint8_t b = 0x5CU;
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            if (cp == kOverlineCodePoint) {
+                const uint8_t b = 0x7EU;
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            if (cp >= kHalfwidthKatakanaMin && cp <= kHalfwidthKatakanaMax) {
+                const uint8_t b = static_cast<uint8_t>(cp - kHalfwidthKatakanaMin + kJisEucOffset);
+                if (!emit_b(&b, 1U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+                continue;
+            }
+            const uint32_t qcp = (cp == kMinusSignCodePoint) ? kFullwidthHyphenCodePoint : cp;
+            uint32_t ptr = 0U;
+            if (!find_shift_jis_pointer(inv.jis0208, qcp, &ptr)) {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+                continue;
+            }
+            const uint32_t lead = ptr / kSjisColStride;
+            const uint32_t lead_off = lead < kSjisLeadBoundary ? kGbLeadBase : 0xC1U;
+            const uint32_t trail = ptr % kSjisColStride;
+            const uint32_t trail_off = trail < kGbTrailSplit ? kGbTrailLowOffset : kGbTrailHighOffset;
+            const uint8_t pair[2] = {static_cast<uint8_t>(lead + lead_off),
+                                     static_cast<uint8_t>(trail + trail_off)};
+            if (!emit_b(pair, 2U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+            continue;
+        }
+
+        if (enc == GRAVITY_ENC_EUC_KR) {
+            uint32_t ptr = 0U;
+            if (!find_first_pointer(inv.euc_kr, cp, &ptr)) {
+                const GravityStatus st = fail_or_ncr(cp);
+                if (st != GRAVITY_OK) return st;
+                continue;
+            }
+            const uint8_t pair[2] = {
+                static_cast<uint8_t>(ptr / kGbMaxTrail + kGbLeadBase),
+                static_cast<uint8_t>(ptr % kGbMaxTrail + kGbTrailHighOffset)};
+            if (!emit_b(pair, 2U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+            continue;
+        }
+#endif
+        const GravityStatus st = fail_or_ncr(cp);
+        if (st != GRAVITY_OK) return st;
+    }
+
+    if (enc == GRAVITY_ENC_ISO_2022_JP && iso_state != IsoEncState::Ascii) {
+        const uint8_t esc_ascii[3] = {0x1BU, 0x28U, 0x42U};
+        if (!emit_b(esc_ascii, 3U)) { gravity_owned_buffer_free(out_bytes); return GRAVITY_ERR_OOM; }
+    }
+
+    if (out_bytes->data == nullptr) {
+        auto* empty = static_cast<uint8_t*>(gravity_alloc_aligned(alloc, 1U, alignof(uint8_t)));
+        if (empty == nullptr) return GRAVITY_ERR_OOM;
+        empty[0] = '\0';
+        out_bytes->data = empty;
+        out_bytes->capacity = 1U;
     }
     return GRAVITY_OK;
 }

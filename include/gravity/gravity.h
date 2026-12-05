@@ -4,6 +4,7 @@
 #include "gravity/core/allocator.h"
 #include "gravity/core/arena.h"
 #include "gravity/core/atom.h"
+#include "gravity/core/clock.h"
 #include "gravity/core/jobs.h"
 #include "gravity/core/simd.h"
 #include "gravity/core/span.h"

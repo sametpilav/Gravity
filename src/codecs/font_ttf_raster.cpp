@@ -83,6 +83,9 @@ struct ParsedTrueTypeFont {
     TableSlice cmap;
     TableSlice loca;
     TableSlice glyf;
+    bool has_cff = false;
+    gravity::codecs_internal::CffParsedTable cff;
+    gravity::codecs_internal::FontShapingContext shaping;
 
     uint16_t units_per_em = static_cast<uint16_t>(GRAVITY_DEFAULT_FONT_UPEM);
     int16_t ascent = 800;
@@ -115,16 +118,22 @@ bool find_table(const uint8_t* data, size_t len, const char tag[4], TableSlice& 
     return false;
 }
 
-bool load_truetype(const uint8_t* bytes, size_t len, ParsedTrueTypeFont& font) {
-    if (bytes == nullptr || len < kSfntHeaderSize) return false;
-    const uint32_t sfnt = be32(bytes);
+bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont& font) {
+    if (raw_bytes == nullptr || raw_len < kSfntHeaderSize) return false;
+    std::vector<uint8_t> unpacked;
+    if (gravity::codecs_internal::unpack_font_to_sfnt(raw_bytes, raw_len, unpacked) != GRAVITY_OK ||
+        unpacked.size() < kSfntHeaderSize) {
+        return false;
+    }
+    const uint32_t sfnt = be32(unpacked.data());
     if (sfnt != static_cast<uint32_t>(GRAVITY_TTF_SFNT_VERSION_1) &&
-        sfnt != 0x74727565U /* 'true' */) {
+        sfnt != 0x74727565U /* 'true' */ &&
+        sfnt != static_cast<uint32_t>(GRAVITY_OTF_CFF_SIGNATURE)) {
         return false;
     }
 
     font = ParsedTrueTypeFont{};
-    font.storage.assign(bytes, bytes + len);
+    font.storage = std::move(unpacked);
     const uint8_t* d = font.storage.data();
     const size_t n = font.storage.size();
 
@@ -137,6 +146,11 @@ bool load_truetype(const uint8_t* bytes, size_t len, ParsedTrueTypeFont& font) {
     }
     find_table(d, n, "loca", font.loca);
     find_table(d, n, "glyf", font.glyf);
+    TableSlice cff_slice;
+    if (find_table(d, n, "CFF ", cff_slice)) {
+        font.has_cff = gravity::codecs_internal::parse_cff_table(cff_slice.ptr, cff_slice.len, font.cff);
+    }
+    gravity::codecs_internal::build_shaping_context(d, n, font.shaping);
 
     font.units_per_em = be16(font.head.ptr + 18U);
     if (font.units_per_em == 0U) font.units_per_em = static_cast<uint16_t>(GRAVITY_DEFAULT_FONT_UPEM);
@@ -456,8 +470,20 @@ CachedGlyph rasterize_ttf_glyph(const ParsedTrueTypeFont& f, uint32_t cp, float 
     out.advance_px = glyph_advance_units(f, gid) * scale;
 
     std::vector<GlyphEdge> edges;
-    if (!extract_glyph_contours(f, gid, scale, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0, edges) ||
-        edges.empty()) {
+    if (f.has_cff) {
+        std::vector<gravity::codecs_internal::CffContourSegment> cff_segs;
+        float cff_adv = 0.0F;
+        if (gravity::codecs_internal::extract_cff_glyph_segments(f.cff, gid, scale, cff_segs, cff_adv)) {
+            if (cff_adv > 0.0F && out.advance_px <= 0.0F) out.advance_px = cff_adv;
+            for (const auto& s : cff_segs) {
+                if (std::fabs(s.y0 - s.y1) <= 1e-6F) continue;
+                if (s.y0 < s.y1) edges.push_back(GlyphEdge{s.x0, s.y0, s.x1, s.y1, 1});
+                else edges.push_back(GlyphEdge{s.x1, s.y1, s.x0, s.y0, -1});
+            }
+        }
+        if (edges.empty()) return out;
+    } else if (!extract_glyph_contours(f, gid, scale, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0, edges) ||
+               edges.empty()) {
         return out;
     }
 
@@ -551,173 +577,109 @@ uint32_t decode_utf8_step(const char* s, size_t len, size_t& i) noexcept {
 
 } /* namespace */
 
-struct GravityCodecs {
-    const GravityAllocator* allocator = nullptr;
+namespace gravity::codecs_internal {
+
+struct GravityLoadedFont {
     ParsedTrueTypeFont font{};
-    std::mutex glyph_mutex;
     std::unordered_map<uint64_t, CachedGlyph> glyph_cache;
 };
 
-extern "C" {
-
-GravityCodecs* gravity_codecs_create(const GravityAllocator* allocator) {
-    const GravityAllocator* alloc =
-        allocator != nullptr ? allocator : gravity_default_allocator();
-    void* mem = gravity_alloc_aligned(alloc, sizeof(GravityCodecs), alignof(GravityCodecs));
-    if (mem == nullptr) return nullptr;
-    auto* c = new (mem) GravityCodecs();
-    c->allocator = alloc;
-    return c;
+GravityLoadedFont* font_engine_create() {
+    return new (std::nothrow) GravityLoadedFont();
 }
 
-void gravity_codecs_destroy(GravityCodecs* codecs) {
-    if (codecs == nullptr) return;
-    const GravityAllocator* alloc = codecs->allocator;
-    codecs->~GravityCodecs();
-    gravity_free_aligned(alloc, codecs, sizeof(GravityCodecs), alignof(GravityCodecs));
+void font_engine_destroy(GravityLoadedFont* f) {
+    delete f;
 }
 
-GravityStatus gravity_codecs_decode_image(const uint8_t* bytes,
-                                          size_t len,
-                                          const GravityAllocator* allocator,
-                                          uint32_t* out_width,
-                                          uint32_t* out_height,
-                                          uint8_t** out_rgba,
-                                          size_t* out_rgba_len) {
-    if (bytes == nullptr || len == 0U || out_width == nullptr || out_height == nullptr ||
-        out_rgba == nullptr || out_rgba_len == nullptr) {
-        return GRAVITY_ERR_INVALID_ARG;
-    }
-    *out_width = 0U;
-    *out_height = 0U;
-    *out_rgba = nullptr;
-    *out_rgba_len = 0U;
-
-    uint32_t w = 0U, h = 0U;
-    std::vector<uint8_t> rgba;
-    GravityStatus st = GRAVITY_ERR_SYNTAX;
-    if (gravity::codecs_internal::looks_like_png(bytes, len)) {
-        st = gravity::codecs_internal::decode_png(bytes, len, w, h, rgba);
-    } else if (gravity::codecs_internal::looks_like_gif(bytes, len)) {
-        st = gravity::codecs_internal::decode_gif(bytes, len, w, h, rgba);
-    } else if (gravity::codecs_internal::looks_like_jpeg(bytes, len)) {
-        st = gravity::codecs_internal::decode_jpeg_baseline(bytes, len, w, h, rgba);
-    } else if (gravity::codecs_internal::looks_like_svg(bytes, len)) {
-        st = gravity::codecs_internal::decode_svg_vector(bytes, len, w, h, rgba);
-    }
-    if (st != GRAVITY_OK) return st;
-    if (rgba.empty() || w == 0U || h == 0U) return GRAVITY_ERR_SYNTAX;
-
-    const GravityAllocator* alloc =
-        allocator != nullptr ? allocator : gravity_default_allocator();
-    uint8_t* buf = static_cast<uint8_t*>(gravity_alloc_aligned(alloc, rgba.size(), alignof(uint8_t)));
-    if (buf == nullptr) return GRAVITY_ERR_OOM;
-    std::memcpy(buf, rgba.data(), rgba.size());
-
-    *out_width = w;
-    *out_height = h;
-    *out_rgba = buf;
-    *out_rgba_len = rgba.size();
-    return GRAVITY_OK;
-}
-
-void gravity_codecs_free_image(const GravityAllocator* allocator,
-                               uint8_t* rgba,
-                               size_t rgba_len) {
-    if (rgba == nullptr) return;
-    gravity_free_aligned(allocator, rgba, rgba_len, alignof(uint8_t));
-}
-
-GravityImageDecoderPort gravity_codecs_image_port(GravityCodecs* codecs) {
-    GravityImageDecoderPort port{};
-    port.user_ctx = codecs;
-    port.decode_image = [](const uint8_t* bytes, size_t len, uint32_t* ow, uint32_t* oh,
-                           uint8_t** orgba, size_t* olen, void* ctx) -> GravityStatus {
-        const auto* c = static_cast<const GravityCodecs*>(ctx);
-        return gravity_codecs_decode_image(
-            bytes, len, c != nullptr ? c->allocator : nullptr, ow, oh, orgba, olen);
-    };
-    port.free_image = [](uint8_t* rgba, size_t len, void* ctx) {
-        const auto* c = static_cast<const GravityCodecs*>(ctx);
-        gravity_codecs_free_image(c != nullptr ? c->allocator : nullptr, rgba, len);
-    };
-    return port;
-}
-
-GravityStatus gravity_codecs_load_ttf(GravityCodecs* codecs,
-                                      const uint8_t* ttf_bytes,
-                                      size_t ttf_len) {
-    if (codecs == nullptr || ttf_bytes == nullptr || ttf_len == 0U) {
-        return GRAVITY_ERR_INVALID_ARG;
-    }
+GravityStatus font_engine_load(GravityLoadedFont* f, const uint8_t* bytes, size_t len) {
+    if (f == nullptr || bytes == nullptr || len == 0U) return GRAVITY_ERR_INVALID_ARG;
     ParsedTrueTypeFont parsed;
-    if (!load_truetype(ttf_bytes, ttf_len, parsed)) {
-        return GRAVITY_ERR_SYNTAX;
-    }
-    codecs->font = std::move(parsed);
-    codecs->glyph_cache.clear();
+    if (!load_truetype(bytes, len, parsed)) return GRAVITY_ERR_SYNTAX;
+    f->font = std::move(parsed);
+    f->glyph_cache.clear();
     return GRAVITY_OK;
 }
 
-bool gravity_codecs_has_font(const GravityCodecs* codecs) {
-    return codecs != nullptr && codecs->font.valid;
+bool font_engine_has_font(const GravityLoadedFont* f) noexcept {
+    return f != nullptr && f->font.valid;
 }
 
-GravityGlyphPort gravity_codecs_glyph_port(GravityCodecs* codecs) {
-    GravityGlyphPort port{};
-    port.user_ctx = codecs;
-    port.rasterize_codepoint = [](uint32_t cp, float fs, uint16_t /*weight*/,
-                                  GravityGlyphBitmap* out_bmp, void** out_tok,
-                                  void* ctx) -> bool {
-        auto* c = static_cast<GravityCodecs*>(ctx);
-        if (c == nullptr || !c->font.valid || out_bmp == nullptr) return false;
-        const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F));
-        const uint64_t key = (static_cast<uint64_t>(qpx) << 32U) | cp;
-        std::lock_guard<std::mutex> lock(c->glyph_mutex);
-        auto it = c->glyph_cache.find(key);
-        if (it == c->glyph_cache.end()) {
-            it = c->glyph_cache.emplace(key, rasterize_ttf_glyph(c->font, cp, fs)).first;
-        }
-        const CachedGlyph& cg = it->second;
-        out_bmp->bearing_x = cg.bearing_x;
-        out_bmp->bearing_y = cg.bearing_y;
-        out_bmp->width = cg.width;
-        out_bmp->height = cg.height;
-        out_bmp->advance_px = cg.advance_px;
-        out_bmp->alpha_coverage = cg.alpha.empty() ? nullptr : cg.alpha.data();
-        if (out_tok != nullptr) *out_tok = nullptr; /* owned by glyph_cache */
-        return true;
-    };
-    port.free_glyph = [](void*, void*) {};
-    return port;
+bool font_engine_rasterize(GravityLoadedFont* f,
+                           uint32_t cp,
+                           float fs,
+                           uint16_t /*weight*/,
+                           GravityGlyphBitmap* out_bmp,
+                           void** out_tok) {
+    if (f == nullptr || !f->font.valid || out_bmp == nullptr) return false;
+    const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F));
+    const uint64_t key = (static_cast<uint64_t>(qpx) << 32U) | cp;
+    auto it = f->glyph_cache.find(key);
+    if (it == f->glyph_cache.end()) {
+        it = f->glyph_cache.emplace(key, rasterize_ttf_glyph(f->font, cp, fs)).first;
+    }
+    const CachedGlyph& cg = it->second;
+    out_bmp->bearing_x = cg.bearing_x;
+    out_bmp->bearing_y = cg.bearing_y;
+    out_bmp->width = cg.width;
+    out_bmp->height = cg.height;
+    out_bmp->advance_px = cg.advance_px;
+    out_bmp->alpha_coverage = cg.alpha.empty() ? nullptr : cg.alpha.data();
+    if (out_tok != nullptr) *out_tok = nullptr;
+    return true;
 }
 
-GravityTextPort gravity_codecs_text_port(GravityCodecs* codecs) {
-    GravityTextPort port{};
-    port.user_ctx = codecs;
-    port.measure_text = [](const char* utf8, size_t len, float font_size_px,
-                           uint16_t font_weight, void* ctx) -> GravityTextMetrics {
-        const auto* c = static_cast<const GravityCodecs*>(ctx);
-        if (c == nullptr || !c->font.valid || utf8 == nullptr || len == 0U) {
-            return gravity_layout_default_measure_text(utf8, len, font_size_px, font_weight);
-        }
-        const float fs = font_size_px > 0.0F ? font_size_px
-                                             : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-        const float scale = fs / static_cast<float>(c->font.units_per_em);
-        float total_w = 0.0F;
-        size_t i = 0U;
-        while (i < len) {
-            const uint32_t cp = decode_utf8_step(utf8, len, i);
-            const uint16_t gid = lookup_glyph_index(c->font, cp);
-            total_w += glyph_advance_units(c->font, gid) * scale;
-        }
-        GravityTextMetrics tm{};
-        tm.width_px = total_w;
-        tm.ascent_px = static_cast<float>(c->font.ascent) * scale;
-        tm.descent_px = std::fabs(static_cast<float>(c->font.descent) * scale);
-        return tm;
-    };
-    return port;
+GravityTextMetrics font_engine_measure(const GravityLoadedFont* f,
+                                       const char* utf8,
+                                       size_t len,
+                                       float font_size_px,
+                                       uint16_t font_weight) {
+    if (f == nullptr || !f->font.valid || utf8 == nullptr || len == 0U) {
+        return gravity_layout_default_measure_text(utf8, len, font_size_px, font_weight);
+    }
+    float shaped_w = 0.0F;
+    font_engine_shape_run(f, utf8, len, font_size_px, font_weight, GRAVITY_DIRECTION_LTR, &shaped_w);
+    const float fs = font_size_px > 0.0F ? font_size_px
+                                         : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    const float scale = fs / static_cast<float>(f->font.units_per_em);
+    GravityTextMetrics tm{};
+    tm.width_px = shaped_w;
+    tm.ascent_px = static_cast<float>(f->font.ascent) * scale;
+    tm.descent_px = std::fabs(static_cast<float>(f->font.descent) * scale);
+    return tm;
 }
 
-} /* extern "C" */
+void font_engine_shape_run(const GravityLoadedFont* f,
+                           const char* utf8,
+                           size_t len,
+                           float font_size_px,
+                           uint16_t /*font_weight*/,
+                           GravityCssDirection /*dir*/,
+                           float* out_width_px) {
+    if (out_width_px == nullptr) return;
+    *out_width_px = 0.0F;
+    if (f == nullptr || !f->font.valid || utf8 == nullptr || len == 0U) return;
+
+    const float fs = font_size_px > 0.0F ? font_size_px
+                                         : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    const float scale = fs / static_cast<float>(f->font.units_per_em);
+
+    std::vector<uint16_t> gids;
+    size_t i = 0U;
+    while (i < len) {
+        const uint32_t cp = decode_utf8_step(utf8, len, i);
+        gids.push_back(lookup_glyph_index(f->font, cp));
+    }
+    apply_gsub_ligatures(f->font.shaping, gids);
+
+    float total_w = 0.0F;
+    for (size_t k = 0U; k < gids.size(); ++k) {
+        total_w += glyph_advance_units(f->font, gids[k]) * scale;
+        if (k > 0U) {
+            total_w += static_cast<float>(lookup_kern_delta(f->font.shaping, gids[k - 1U], gids[k])) * scale;
+        }
+    }
+    *out_width_px = std::max(0.0F, total_w);
+}
+
+} /* namespace gravity::codecs_internal */

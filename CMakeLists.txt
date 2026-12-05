@@ -18,7 +18,13 @@ option(GRAVITY_ENABLE_FUZZ "Enable libFuzzer targets on Clang" OFF)
 option(GRAVITY_BUILD_TESTS "Build Gravity unit and conformance tests" ON)
 option(GRAVITY_ENABLE_CJK_ENCODINGS "Build multi-byte WHATWG CJK encoding tables and decoders" ON)
 option(GRAVITY_ENABLE_FULL_IDNA_TABLE "Build full compact UTS #46 binary trie for WPT IDNA conformance" ON)
-option(GRAVITY_ENABLE_BUILTIN_CODECS "Build decoupled PNG/GIF/JPEG/SVG/TTF codecs library" ON)
+option(GRAVITY_ENABLE_BUILTIN_CODECS "Build decoupled pluggable codecs library" ON)
+option(GRAVITY_ENABLE_CODEC_PNG "Enable PNG/APNG image codec port" ON)
+option(GRAVITY_ENABLE_CODEC_GIF "Enable GIF image codec port" ON)
+option(GRAVITY_ENABLE_CODEC_JPEG "Enable Baseline+Progressive JPEG image codec port" ON)
+option(GRAVITY_ENABLE_CODEC_SVG "Enable SVG vector image codec port" ON)
+option(GRAVITY_ENABLE_CODEC_WEBP "Enable WebP (VP8/VP8L) image codec port" ON)
+option(GRAVITY_ENABLE_CODEC_FONT "Enable TTF/OTF/WOFF1/WOFF2 font & OpenType shaping port" ON)
 option(GRAVITY_ENABLE_NET_CURL "Build decoupled HTTP/HTTPS transport adapter (libcurl/WinHTTP)" ON)
 option(GRAVITY_ENABLE_QUICKJS "Build decoupled QuickJS-ng script runtime adapter" ON)
 option(GRAVITY_BUILD_BENCHMARKS "Build Gravity pipeline throughput benchmarks" ON)
@@ -41,6 +47,7 @@ add_library(gravity_core STATIC
     src/core/arena.cpp
     src/core/span.cpp
     src/core/atom.cpp
+    src/core/clock.cpp
     src/core/simd.cpp
     src/core/version.cpp
 )
@@ -103,7 +110,7 @@ target_include_directories(gravity_url PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(gravity_url PUBLIC gravity_core)
+target_link_libraries(gravity_url PUBLIC gravity_core gravity_encoding)
 if(GRAVITY_ENABLE_FULL_IDNA_TABLE)
     target_compile_definitions(gravity_url PUBLIC GRAVITY_HAVE_FULL_IDNA_TABLE=1)
 endif()
@@ -137,6 +144,7 @@ target_link_libraries(gravity_layout PUBLIC gravity_core gravity_dom gravity_css
 gravity_apply_strict_flags(gravity_layout)
 
 add_library(gravity_paint STATIC
+    src/paint/codec_registry.cpp
     src/paint/display_list.cpp
     src/paint/rasterizer.cpp
     src/paint/rasterizer_simd.cpp
@@ -230,17 +238,42 @@ target_link_libraries(gravity_adapters PUBLIC gravity_core gravity_layout gravit
 gravity_apply_strict_flags(gravity_adapters)
 
 if(GRAVITY_ENABLE_BUILTIN_CODECS)
-    add_library(gravity_codecs STATIC
-        src/codecs/image_png_gif_jpeg.cpp
-        src/codecs/image_svg_vector.cpp
-        src/codecs/font_ttf_raster.cpp
-    )
+    set(GRAVITY_CODEC_SOURCES src/codecs/codec_registry.cpp)
+    set(GRAVITY_CODEC_DEFS GRAVITY_HAVE_BUILTIN_CODECS=1)
+    if(GRAVITY_ENABLE_CODEC_PNG OR GRAVITY_ENABLE_CODEC_GIF OR GRAVITY_ENABLE_CODEC_JPEG)
+        list(APPEND GRAVITY_CODEC_SOURCES src/codecs/image_png_gif_jpeg.cpp)
+    endif()
+    if(GRAVITY_ENABLE_CODEC_PNG)
+        list(APPEND GRAVITY_CODEC_DEFS GRAVITY_HAVE_CODEC_PNG=1)
+    endif()
+    if(GRAVITY_ENABLE_CODEC_GIF)
+        list(APPEND GRAVITY_CODEC_DEFS GRAVITY_HAVE_CODEC_GIF=1)
+    endif()
+    if(GRAVITY_ENABLE_CODEC_JPEG)
+        list(APPEND GRAVITY_CODEC_DEFS GRAVITY_HAVE_CODEC_JPEG=1)
+    endif()
+    if(GRAVITY_ENABLE_CODEC_SVG)
+        list(APPEND GRAVITY_CODEC_SOURCES src/codecs/image_svg_vector.cpp)
+        list(APPEND GRAVITY_CODEC_DEFS GRAVITY_HAVE_CODEC_SVG=1)
+    endif()
+    if(GRAVITY_ENABLE_CODEC_WEBP)
+        list(APPEND GRAVITY_CODEC_SOURCES src/codecs/image_webp.cpp)
+        list(APPEND GRAVITY_CODEC_DEFS GRAVITY_HAVE_CODEC_WEBP=1)
+    endif()
+    if(GRAVITY_ENABLE_CODEC_FONT)
+        list(APPEND GRAVITY_CODEC_SOURCES
+            src/codecs/font_ttf_raster.cpp
+            src/codecs/font_woff_shaping.cpp
+        )
+        list(APPEND GRAVITY_CODEC_DEFS GRAVITY_HAVE_CODEC_FONT=1)
+    endif()
+    add_library(gravity_codecs STATIC ${GRAVITY_CODEC_SOURCES})
     target_include_directories(gravity_codecs PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
     )
     target_link_libraries(gravity_codecs PUBLIC gravity_core gravity_css gravity_layout gravity_paint)
-    target_compile_definitions(gravity_codecs PUBLIC GRAVITY_HAVE_BUILTIN_CODECS=1)
+    target_compile_definitions(gravity_codecs PUBLIC ${GRAVITY_CODEC_DEFS})
     gravity_apply_strict_flags(gravity_codecs)
 endif()
 
@@ -304,7 +337,7 @@ if(GRAVITY_ENABLE_QUICKJS)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
     )
-    target_link_libraries(gravity_script_quickjs PUBLIC gravity_core gravity_dom gravity_css gravity_url gravity_net gravity_script)
+    target_link_libraries(gravity_script_quickjs PUBLIC gravity_core gravity_encoding gravity_dom gravity_html gravity_css gravity_url gravity_net gravity_script)
     target_link_libraries(gravity_script_quickjs PRIVATE gravity_quickjs_vendor)
     target_compile_definitions(gravity_script_quickjs PUBLIC GRAVITY_HAVE_QUICKJS=1)
     gravity_apply_strict_flags(gravity_script_quickjs)
@@ -414,6 +447,14 @@ if(GRAVITY_BUILD_TESTS)
     gravity_apply_strict_flags(gravity_test_dom_events_script)
     add_test(NAME unit_dom_events_script COMMAND gravity_test_dom_events_script)
 
+    add_executable(gravity_test_phase19 tests/unit/test_phase19_event_loop_and_webapis.cpp)
+    target_link_libraries(gravity_test_phase19 PRIVATE gravity_engine gravity_adapters)
+    if(GRAVITY_ENABLE_QUICKJS)
+        target_link_libraries(gravity_test_phase19 PRIVATE gravity_script_quickjs)
+    endif()
+    gravity_apply_strict_flags(gravity_test_phase19)
+    add_test(NAME unit_phase19 COMMAND gravity_test_phase19)
+
     add_executable(gravity_test_tokenizer_conformance tests/conformance/test_tokenizer_conformance.cpp)
     target_link_libraries(gravity_test_tokenizer_conformance PRIVATE gravity_engine)
     target_compile_definitions(gravity_test_tokenizer_conformance PRIVATE
@@ -436,7 +477,12 @@ if(GRAVITY_BUILD_TESTS)
     add_test(NAME conformance_url COMMAND gravity_test_url_conformance)
 
     add_executable(gravity_test_css_layout_conformance tests/conformance/test_css_layout_conformance.cpp)
-    target_link_libraries(gravity_test_css_layout_conformance PRIVATE gravity_engine)
+    target_link_libraries(gravity_test_css_layout_conformance PRIVATE gravity_engine gravity_adapters)
+    target_compile_definitions(gravity_test_css_layout_conformance PRIVATE
+        GRAVITY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    if(GRAVITY_ENABLE_BUILTIN_CODECS)
+        target_link_libraries(gravity_test_css_layout_conformance PRIVATE gravity_codecs)
+    endif()
     gravity_apply_strict_flags(gravity_test_css_layout_conformance)
     add_test(NAME conformance_css_layout COMMAND gravity_test_css_layout_conformance)
 endif()

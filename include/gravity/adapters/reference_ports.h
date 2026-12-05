@@ -2,7 +2,9 @@
 #define GRAVITY_ADAPTERS_REFERENCE_PORTS_H
 
 #include "gravity/core/allocator.h"
+#include "gravity/core/clock.h"
 #include "gravity/core/jobs.h"
+#include "gravity/engine/ports.h"
 #include "gravity/layout/layout.h"
 #include "gravity/net/net.h"
 
@@ -97,6 +99,29 @@ GravityStatus gravity_ref_thread_pool_create(uint32_t worker_count,
 void gravity_ref_thread_pool_destroy(GravityThreadPool* pool);
 GravityJobSystemPort gravity_ref_thread_pool_port(GravityThreadPool* pool);
 uint32_t gravity_ref_thread_pool_worker_count(const GravityThreadPool* pool);
+
+/**
+ * Deterministic manual clock adapter backing `GravityClockPort`.
+ */
+typedef struct GravityManualClockState {
+    uint64_t monotonic_ms;
+    int64_t wall_epoch_sec;
+    GravityClockPort port;
+} GravityManualClockState;
+
+GravityStatus gravity_ref_manual_clock_init(GravityManualClockState* state,
+                                            uint64_t initial_ms,
+                                            int64_t initial_epoch_sec);
+
+/**
+ * Software reference Canvas2D renderer backing `GravityCanvas2DPort`.
+ */
+GravityCanvas2DPort gravity_ref_canvas2d_port(const GravityAllocator* allocator);
+
+/**
+ * Lightweight WebAssembly 1.0 stack-machine interpreter backing `GravityWasmPort`.
+ */
+GravityWasmPort gravity_ref_wasm_port(const GravityAllocator* allocator);
 
 #ifdef __cplusplus
 }

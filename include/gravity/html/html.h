@@ -66,6 +66,7 @@ typedef enum GravityHtmlParseErrorCode {
     GRAVITY_HTML_ERR_UNEXPECTED_NULL_CHARACTER,
     GRAVITY_HTML_ERR_UNEXPECTED_SOLIDUS_IN_TAG,
     GRAVITY_HTML_ERR_UNKNOWN_NAMED_CHAR_REF,
+    GRAVITY_HTML_ERR_UNEXPECTED_QUESTION_MARK_INSTEAD_OF_TAG_NAME,
     GRAVITY_HTML_ERR_TREE_CONSTRUCTION
 } GravityHtmlParseErrorCode;
 
@@ -200,6 +201,7 @@ typedef struct GravityHtmlLimits {
     size_t max_attributes_per_token;
     size_t max_reparse_switches;
     size_t max_parse_errors;
+    size_t max_document_write_depth;
 } GravityHtmlLimits;
 
 typedef void (*GravityHtmlTokenCallback)(const GravityHtmlToken* token, void* user_ctx);
@@ -219,6 +221,7 @@ typedef struct GravityHtmlTokenizerConfig {
     void* error_ctx;
     bool discard_bom;
     bool xml_infoset_coercion;
+    bool bogus_comment_on_question_mark;
 } GravityHtmlTokenizerConfig;
 
 GravityHtmlLimits gravity_html_default_limits(void);
@@ -253,6 +256,7 @@ void gravity_html_tokenizer_resume(GravityHtmlTokenizer* tok);
 GravityStatus gravity_html_tokenizer_insert_utf8(GravityHtmlTokenizer* tok,
                                                  const uint8_t* utf8,
                                                  size_t len);
+size_t gravity_html_tokenizer_insert_depth(const GravityHtmlTokenizer* tok);
 
 typedef GravityStatus (*GravityHtmlScriptFn)(GravityDocument* doc,
                                            GravityNodeId script_elem,
@@ -313,6 +317,20 @@ GravityStatus gravity_html_dump_tree(const GravityDocument* doc,
                                      GravityNodeId root_or_fragment,
                                      const GravityAllocator* allocator,
                                      GravityOwnedBuffer* out_utf8);
+
+GravityStatus gravity_html_get_inner_html(const GravityDocument* doc,
+                                          GravityNodeId elem,
+                                          const GravityAllocator* allocator,
+                                          GravityOwnedBuffer* out_utf8);
+GravityStatus gravity_html_set_inner_html(GravityDocument* doc,
+                                          GravityNodeId elem,
+                                          const char* html_utf8,
+                                          size_t len,
+                                          const GravityHtmlParseOptions* opts);
+GravityStatus gravity_html_get_outer_html(const GravityDocument* doc,
+                                          GravityNodeId elem,
+                                          const GravityAllocator* allocator,
+                                          GravityOwnedBuffer* out_utf8);
 
 #ifdef __cplusplus
 }

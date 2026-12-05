@@ -237,7 +237,33 @@ int main() {
             chk("protocol", span_str(gravity_url_scheme(parsed)) + ":");
             chk("username", span_str(gravity_url_username(parsed)));
             chk("password", span_str(gravity_url_password(parsed)));
+            chk("host", span_str(gravity_url_host(parsed)));
             chk("hostname", span_str(gravity_url_hostname(parsed)));
+            {
+                const bool has_p = gravity_url_has_port(parsed);
+                const uint16_t pnum = gravity_url_port(parsed);
+                chk("port", has_p ? std::to_string(pnum) : std::string{});
+                const GravityOrigin orig = gravity_url_origin(parsed);
+                std::string orig_str = "null";
+                if (!orig.is_opaque) {
+                    const std::string sch = span_str(orig.scheme);
+                    orig_str = sch + "://" + span_str(orig.host);
+                    uint16_t def_p = static_cast<uint16_t>(GRAVITY_URL_DEFAULT_PORT_NONE);
+                    if (sch == "http" || sch == "ws") def_p = GRAVITY_URL_HTTP_PORT;
+                    else if (sch == "https" || sch == "wss") def_p = GRAVITY_URL_HTTPS_PORT;
+                    else if (sch == "ftp") def_p = GRAVITY_URL_FTP_PORT;
+                    if (orig.port != def_p) {
+                        orig_str += ":" + std::to_string(orig.port);
+                    }
+                }
+                auto oit = obj.find("origin");
+                if (oit != obj.end() && std::holds_alternative<std::string>(oit->second.v)) {
+                    const std::string& exp_orig = std::get<std::string>(oit->second.v);
+                    if (orig_str != exp_orig) {
+                        ok = false;
+                    }
+                }
+            }
             chk("pathname", span_str(gravity_url_pathname(parsed)));
             chk("search", span_str(gravity_url_search(parsed)));
             chk("hash", span_str(gravity_url_hash(parsed)));
@@ -309,11 +335,186 @@ int main() {
                 idna_total > 0U ? (100.0 * static_cast<double>(idna_passed) / static_cast<double>(idna_total))
                                 : 0.0);
 
+    /* Measure against full WPT IdnaTestV2.json suite (~6000+ vectors) */
+    size_t v2_total = 0U;
+    size_t v2_passed = 0U;
+    const fs::path idna_v2_path = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt" /
+                                  "url" / "resources" / "IdnaTestV2.json";
+    if (fs::exists(idna_v2_path)) {
+        std::ifstream v2fs(idna_v2_path, std::ios::binary);
+        const std::string v2raw((std::istreambuf_iterator<char>(v2fs)), std::istreambuf_iterator<char>());
+        JsonVal v2root;
+        if (MiniJsonParser(v2raw).parse(v2root) && std::holds_alternative<JsonArray>(v2root.v)) {
+            for (const JsonVal& item : std::get<JsonArray>(v2root.v)) {
+                if (!std::holds_alternative<JsonObject>(item.v)) continue;
+                const JsonObject& obj = std::get<JsonObject>(item.v);
+                auto in_it = obj.find("input");
+                auto out_it = obj.find("output");
+                if (in_it == obj.end() || out_it == obj.end() ||
+                    !std::holds_alternative<std::string>(in_it->second.v)) {
+                    continue;
+                }
+                const std::string& in_s = std::get<std::string>(in_it->second.v);
+                const bool expect_null = std::holds_alternative<std::nullptr_t>(out_it->second.v);
+                GravityOwnedBuffer out_buf{};
+                const GravityStatus st =
+                    gravity_url_domain_to_ascii(in_s.data(), in_s.size(), nullptr, &out_buf);
+                ++v2_total;
+                if (expect_null) {
+                    if (st != GRAVITY_OK) ++v2_passed;
+                } else if (st == GRAVITY_OK && std::holds_alternative<std::string>(out_it->second.v)) {
+                    const std::string got(reinterpret_cast<const char*>(out_buf.data), out_buf.length);
+                    if (got == std::get<std::string>(out_it->second.v)) ++v2_passed;
+                }
+                gravity_owned_buffer_free(&out_buf);
+            }
+        }
+        std::printf("[wpt-idna-v2] %zu / %zu passed (%.1f%%)\n", v2_passed, v2_total,
+                    v2_total > 0U ? (100.0 * static_cast<double>(v2_passed) / static_cast<double>(v2_total))
+                                  : 0.0);
+    }
+
+    /* Verify WPT setters_tests.json */
+    size_t set_total = 0U;
+    size_t set_passed = 0U;
+    size_t set_printed = 0U;
+    const fs::path setters_path = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt" /
+                                  "url" / "resources" / "setters_tests.json";
+    if (fs::exists(setters_path)) {
+        std::ifstream sfs(setters_path, std::ios::binary);
+        const std::string sraw((std::istreambuf_iterator<char>(sfs)), std::istreambuf_iterator<char>());
+        JsonVal sroot;
+        if (MiniJsonParser(sraw).parse(sroot) && std::holds_alternative<JsonObject>(sroot.v)) {
+            const JsonObject& sroot_obj = std::get<JsonObject>(sroot.v);
+            const char* attrs[] = {"protocol", "username", "password", "host", "hostname",
+                                   "port", "pathname", "search", "hash", "href"};
+            for (const char* attr : attrs) {
+                auto ait = sroot_obj.find(attr);
+                if (ait == sroot_obj.end() || !std::holds_alternative<JsonArray>(ait->second.v)) continue;
+                for (const JsonVal& tc : std::get<JsonArray>(ait->second.v)) {
+                    if (!std::holds_alternative<JsonObject>(tc.v)) continue;
+                    const JsonObject& obj = std::get<JsonObject>(tc.v);
+                    auto href_it = obj.find("href");
+                    auto nv_it = obj.find("new_value");
+                    auto exp_it = obj.find("expected");
+                    if (href_it == obj.end() || nv_it == obj.end() || exp_it == obj.end() ||
+                        !std::holds_alternative<std::string>(href_it->second.v) ||
+                        !std::holds_alternative<std::string>(nv_it->second.v) ||
+                        !std::holds_alternative<JsonObject>(exp_it->second.v)) {
+                        continue;
+                    }
+                    const std::string& init_href = std::get<std::string>(href_it->second.v);
+                    const std::string& new_val = std::get<std::string>(nv_it->second.v);
+                    const JsonObject& exp_obj = std::get<JsonObject>(exp_it->second.v);
+
+                    GravityUrl* u = nullptr;
+                    if (gravity_url_parse(init_href.data(), init_href.size(), nullptr, nullptr, &u) != GRAVITY_OK ||
+                        u == nullptr) {
+                        ++set_total;
+                        continue;
+                    }
+                    if (std::string_view(attr) == "protocol") (void)gravity_url_set_protocol(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "username") (void)gravity_url_set_username(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "password") (void)gravity_url_set_password(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "host") (void)gravity_url_set_host(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "hostname") (void)gravity_url_set_hostname(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "port") (void)gravity_url_set_port(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "pathname") (void)gravity_url_set_pathname(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "search") (void)gravity_url_set_search(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "hash") (void)gravity_url_set_hash(u, new_val.data(), new_val.size());
+                    else if (std::string_view(attr) == "href") (void)gravity_url_set_href(u, new_val.data(), new_val.size());
+
+                    ++set_total;
+                    bool sok = true;
+                    auto chk = [&](const char* k, const std::string& got) {
+                        auto it = exp_obj.find(k);
+                        if (it != exp_obj.end() && std::holds_alternative<std::string>(it->second.v)) {
+                            if (got != std::get<std::string>(it->second.v)) sok = false;
+                        }
+                    };
+                    chk("href", span_str(gravity_url_href(u)));
+                    chk("protocol", span_str(gravity_url_scheme(u)) + ":");
+                    chk("username", span_str(gravity_url_username(u)));
+                    chk("password", span_str(gravity_url_password(u)));
+                    chk("host", span_str(gravity_url_host(u)));
+                    chk("hostname", span_str(gravity_url_hostname(u)));
+                    chk("port", gravity_url_has_port(u) ? std::to_string(gravity_url_port(u)) : std::string{});
+                    chk("pathname", span_str(gravity_url_pathname(u)));
+                    chk("search", span_str(gravity_url_search(u)));
+                    chk("hash", span_str(gravity_url_hash(u)));
+
+                    if (sok) {
+                        ++set_passed;
+                    } else if (set_printed < 20U) {
+                        ++set_printed;
+                        std::fprintf(stderr, "[WPT SETTER FAIL] attr=%s init='%s' val='%s' got_href='%s'\n",
+                                     attr, init_href.c_str(), new_val.c_str(),
+                                     span_str(gravity_url_href(u)).c_str());
+                    }
+                    gravity_url_destroy(u);
+                }
+            }
+        }
+    }
+    std::printf("[wpt-url-setters] %zu / %zu passed (%.1f%%)\n", set_passed, set_total,
+                set_total > 0U ? (100.0 * static_cast<double>(set_passed) / static_cast<double>(set_total)) : 0.0);
+
+    /* Verify WPT percent-encoding.json */
+    size_t pct_total = 0U;
+    size_t pct_passed = 0U;
+    const fs::path pct_path = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt" /
+                              "url" / "resources" / "percent-encoding.json";
+    if (fs::exists(pct_path)) {
+        std::ifstream pfs(pct_path, std::ios::binary);
+        const std::string praw((std::istreambuf_iterator<char>(pfs)), std::istreambuf_iterator<char>());
+        JsonVal proot;
+        if (MiniJsonParser(praw).parse(proot) && std::holds_alternative<JsonArray>(proot.v)) {
+            for (const JsonVal& item : std::get<JsonArray>(proot.v)) {
+                if (!std::holds_alternative<JsonObject>(item.v)) continue;
+                const JsonObject& obj = std::get<JsonObject>(item.v);
+                auto in_it = obj.find("input");
+                auto out_it = obj.find("output");
+                if (in_it == obj.end() || out_it == obj.end() ||
+                    !std::holds_alternative<std::string>(in_it->second.v) ||
+                    !std::holds_alternative<JsonObject>(out_it->second.v)) {
+                    continue;
+                }
+                const std::string url_in = "https://example.org/?" + std::get<std::string>(in_it->second.v);
+                for (const auto& [enc_name, exp_val] : std::get<JsonObject>(out_it->second.v)) {
+                    if (!std::holds_alternative<std::string>(exp_val.v)) continue;
+                    const GravityEncodingId enc_id =
+                        gravity_encoding_from_label(enc_name.data(), enc_name.size());
+                    ++pct_total;
+                    GravityUrl* u = nullptr;
+                    if (gravity_url_parse_with_encoding(url_in.data(), url_in.size(), nullptr, enc_id,
+                                                        nullptr, &u) == GRAVITY_OK &&
+                        u != nullptr) {
+                        std::string got = span_str(gravity_url_search(u));
+                        if (!got.empty() && got.front() == '?') got.erase(got.begin());
+                        if (got == std::get<std::string>(exp_val.v)) {
+                            ++pct_passed;
+                        } else {
+                            std::fprintf(stderr, "[WPT PCT FAIL] enc=%s got='%s' exp='%s'\n",
+                                         enc_name.c_str(), got.c_str(),
+                                         std::get<std::string>(exp_val.v).c_str());
+                        }
+                        gravity_url_destroy(u);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[wpt-percent-encoding] %zu / %zu passed (%.1f%%)\n", pct_passed, pct_total,
+                pct_total > 0U ? (100.0 * static_cast<double>(pct_passed) / static_cast<double>(pct_total)) : 0.0);
+
 #ifdef GRAVITY_HAVE_FULL_IDNA_TABLE
-    const bool url_ok = (total > 0U && passed == total);
+    const bool url_ok = (total > 0U && passed == total) &&
+                        (set_total > 0U && set_passed == set_total) &&
+                        (pct_total > 0U && pct_passed == pct_total);
     const bool idna_ok = (idna_total > 0U && idna_passed == idna_total);
 #else
-    const bool url_ok = (total > 0U && passed * 100U >= total * 95U);
+    const bool url_ok = (total > 0U && passed * 100U >= total * 95U) &&
+                        (set_total > 0U && set_passed == set_total);
     const bool idna_ok = (idna_total > 0U && idna_passed * 100U >= idna_total * 50U);
 #endif
     return (url_ok && idna_ok) ? 0 : 1;

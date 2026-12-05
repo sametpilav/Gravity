@@ -33,7 +33,14 @@ typedef enum GravityCssDisplay {
     GRAVITY_DISPLAY_TABLE,
     GRAVITY_DISPLAY_TABLE_ROW,
     GRAVITY_DISPLAY_TABLE_CELL,
-    GRAVITY_DISPLAY_NONE
+    GRAVITY_DISPLAY_NONE,
+    GRAVITY_DISPLAY_TABLE_HEADER_GROUP,
+    GRAVITY_DISPLAY_TABLE_ROW_GROUP,
+    GRAVITY_DISPLAY_TABLE_FOOTER_GROUP,
+    GRAVITY_DISPLAY_TABLE_CAPTION,
+    GRAVITY_DISPLAY_INLINE_TABLE,
+    GRAVITY_DISPLAY_CONTENTS,
+    GRAVITY_DISPLAY_FLOW_ROOT
 } GravityCssDisplay;
 
 typedef enum GravityCssPosition {
@@ -66,7 +73,8 @@ typedef enum GravityCssOverflow {
     GRAVITY_OVERFLOW_VISIBLE = 0,
     GRAVITY_OVERFLOW_HIDDEN,
     GRAVITY_OVERFLOW_SCROLL,
-    GRAVITY_OVERFLOW_AUTO
+    GRAVITY_OVERFLOW_AUTO,
+    GRAVITY_OVERFLOW_CLIP
 } GravityCssOverflow;
 
 typedef enum GravityCssFlexDirection {
@@ -143,7 +151,14 @@ typedef enum GravityNodeInteractionBits {
     GRAVITY_STATE_FOCUS = 1 << 1,
     GRAVITY_STATE_ACTIVE = 1 << 2,
     GRAVITY_STATE_FOCUS_VISIBLE = 1 << 3,
-    GRAVITY_STATE_CHECKED = 1 << 4
+    GRAVITY_STATE_CHECKED = 1 << 4,
+    GRAVITY_STATE_LINK = 1 << 5,
+    GRAVITY_STATE_VISITED = 1 << 6,
+    GRAVITY_STATE_DISABLED = 1 << 7,
+    GRAVITY_STATE_INVALID = 1 << 8,
+    GRAVITY_STATE_READ_ONLY = 1 << 9,
+    GRAVITY_STATE_REQUIRED = 1 << 10,
+    GRAVITY_STATE_OPTIONAL = 1 << 11
 } GravityNodeInteractionBits;
 
 typedef struct GravityNodeInteractionState {
@@ -225,6 +240,96 @@ typedef struct GravityCssGradient {
     uint8_t stop_count;
     GravityCssGradientStop stops[GRAVITY_CSS_MAX_GRADIENT_STOPS];
 } GravityCssGradient;
+
+typedef enum GravityCssGradientKind {
+    GRAVITY_GRADIENT_LINEAR = 0,
+    GRAVITY_GRADIENT_RADIAL,
+    GRAVITY_GRADIENT_CONIC
+} GravityCssGradientKind;
+
+typedef enum GravityCssBlendMode {
+    GRAVITY_BLEND_NORMAL = 0,
+    GRAVITY_BLEND_MULTIPLY,
+    GRAVITY_BLEND_SCREEN,
+    GRAVITY_BLEND_OVERLAY,
+    GRAVITY_BLEND_DARKEN,
+    GRAVITY_BLEND_LIGHTEN,
+    GRAVITY_BLEND_COLOR_DODGE,
+    GRAVITY_BLEND_COLOR_BURN,
+    GRAVITY_BLEND_HARD_LIGHT,
+    GRAVITY_BLEND_SOFT_LIGHT,
+    GRAVITY_BLEND_DIFFERENCE,
+    GRAVITY_BLEND_EXCLUSION
+} GravityCssBlendMode;
+
+typedef enum GravityCssClipPathKind {
+    GRAVITY_CLIP_PATH_NONE = 0,
+    GRAVITY_CLIP_PATH_CIRCLE,
+    GRAVITY_CLIP_PATH_ELLIPSE,
+    GRAVITY_CLIP_PATH_INSET,
+    GRAVITY_CLIP_PATH_POLYGON
+} GravityCssClipPathKind;
+
+typedef enum GravityCssBgRepeat {
+    GRAVITY_BG_REPEAT = 0,
+    GRAVITY_BG_NO_REPEAT,
+    GRAVITY_BG_REPEAT_X,
+    GRAVITY_BG_REPEAT_Y
+} GravityCssBgRepeat;
+
+typedef enum GravityCssBgSizeKind {
+    GRAVITY_BG_SIZE_AUTO = 0,
+    GRAVITY_BG_SIZE_COVER,
+    GRAVITY_BG_SIZE_CONTAIN,
+    GRAVITY_BG_SIZE_EXPLICIT
+} GravityCssBgSizeKind;
+
+typedef struct GravityCssClipPath {
+    GravityCssClipPathKind kind;
+    float params[4];
+    float inset_radius;
+    uint8_t point_count;
+    float poly_xy[GRAVITY_CSS_MAX_CLIP_POINTS * 2];
+} GravityCssClipPath;
+
+typedef struct GravityCssFilter {
+    float blur_px;
+    float brightness;
+    float contrast;
+    float grayscale;
+    float opacity;
+    bool has_drop_shadow;
+    GravityCssBoxShadow drop_shadow;
+} GravityCssFilter;
+
+typedef struct GravityCssTransform3D {
+    bool has_3d;
+    float m[16];
+    float perspective_px;
+} GravityCssTransform3D;
+
+typedef struct GravityCssBackgroundLayer {
+    bool active;
+    GravityCssGradient gradient;
+    GravityCssGradientKind grad_kind;
+    bool grad_repeating;
+    float grad_cx_pct;
+    float grad_cy_pct;
+    float pos_x_pct;
+    float pos_y_pct;
+    float size_w_px;
+    float size_h_px;
+    GravityCssBgSizeKind size_kind;
+    GravityCssBgRepeat repeat;
+} GravityCssBackgroundLayer;
+
+typedef struct GravityCssTextShadow {
+    bool has_shadow;
+    float offset_x_px;
+    float offset_y_px;
+    float blur_px;
+    GravityCssColor color;
+} GravityCssTextShadow;
 
 typedef struct GravityCssSpecificity {
     uint16_t a;
@@ -335,7 +440,99 @@ typedef struct GravityCssResolveOptions {
     const GravityNodeInteractionState* interaction_states;
     size_t interaction_state_count;
     float animation_time_sec;
+    GravityStrSpan target_fragment;
+    bool prefers_reduced_motion;
 } GravityCssResolveOptions;
+
+typedef enum GravityCssTextDecorationLine {
+    GRAVITY_TEXT_DEC_NONE = 0,
+    GRAVITY_TEXT_DEC_UNDERLINE = 1 << 0,
+    GRAVITY_TEXT_DEC_OVERLINE = 1 << 1,
+    GRAVITY_TEXT_DEC_LINE_THROUGH = 1 << 2
+} GravityCssTextDecorationLine;
+
+typedef enum GravityCssTextOverflow {
+    GRAVITY_TEXT_OVERFLOW_CLIP = 0,
+    GRAVITY_TEXT_OVERFLOW_ELLIPSIS
+} GravityCssTextOverflow;
+
+typedef enum GravityCssListStyleType {
+    GRAVITY_LIST_DISC = 0,
+    GRAVITY_LIST_NONE,
+    GRAVITY_LIST_CIRCLE,
+    GRAVITY_LIST_SQUARE,
+    GRAVITY_LIST_DECIMAL,
+    GRAVITY_LIST_LOWER_ALPHA,
+    GRAVITY_LIST_UPPER_ALPHA,
+    GRAVITY_LIST_LOWER_ROMAN,
+    GRAVITY_LIST_UPPER_ROMAN
+} GravityCssListStyleType;
+
+typedef struct GravityCssFontFaceRule {
+    char font_family[GRAVITY_CSS_FONT_FAMILY_MAX];
+    char src_url[GRAVITY_CSS_URL_MAX];
+    uint16_t font_weight;
+    bool italic;
+    bool has_src;
+} GravityCssFontFaceRule;
+
+typedef struct GravityComputedStyleExt {
+    GravityCssAlign justify_items;
+    GravityCssAlign justify_self;
+    bool has_justify_self;
+    GravityCssOverflow overflow_x;
+    GravityCssOverflow overflow_y;
+    float aspect_ratio;
+    bool has_aspect_ratio;
+    float letter_spacing_px;
+    float word_spacing_px;
+    uint8_t text_decoration_line;
+    GravityCssColor text_decoration_color;
+    GravityCssTextOverflow text_overflow;
+    GravityCssLength outline_width;
+    GravityCssBorderStyle outline_style;
+    GravityCssColor outline_color;
+    float outline_offset_px;
+    GravityCssListStyleType list_style_type;
+    bool list_style_inside;
+    bool grid_auto_flow_column;
+    uint32_t grid_auto_cols_offset;
+    uint32_t grid_auto_cols_count;
+    uint32_t grid_auto_rows_offset;
+    uint32_t grid_auto_rows_count;
+    bool font_italic;
+    char font_family[GRAVITY_CSS_FONT_FAMILY_MAX];
+    bool has_calc_width;
+    bool has_calc_height;
+    bool has_explicit_min_width;
+    bool has_explicit_min_height;
+    bool grid_col_end_is_span;
+    bool grid_row_end_is_span;
+    uint8_t grid_col_auto_repeat_mode; /* 0=none, 1=auto-fill, 2=auto-fit */
+    GravityCssGridTrack grid_col_auto_repeat_track;
+    bool grid_is_subgrid_cols;
+    bool grid_is_subgrid_rows;
+    bool unicode_bidi_override;
+
+    GravityCssGradientKind gradient_kind;
+    bool gradient_repeating;
+    float gradient_cx_pct;
+    float gradient_cy_pct;
+    uint8_t extra_bg_layer_count;
+    GravityCssBackgroundLayer bg_layers[GRAVITY_CSS_MAX_BG_LAYERS];
+    bool box_shadow_inset;
+    uint8_t extra_shadow_count;
+    GravityCssBoxShadow extra_shadows[GRAVITY_CSS_MAX_SHADOWS];
+    bool extra_shadows_inset[GRAVITY_CSS_MAX_SHADOWS];
+    GravityCssBlendMode mix_blend_mode;
+    bool isolate;
+    GravityCssClipPath clip_path;
+    GravityCssFilter filter;
+    bool has_mask_gradient;
+    GravityCssGradient mask_gradient;
+    GravityCssTransform3D transform_3d;
+    GravityCssTextShadow text_shadow;
+} GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
 typedef struct GravityCssSelectorList GravityCssSelectorList;
@@ -416,6 +613,46 @@ GravityStatus gravity_css_calc_eval(const char* expr,
                                     size_t len,
                                     const GravityCssCalcContext* ctx,
                                     GravityCssLength* out_result);
+
+const GravityComputedStyleExt* gravity_css_style_ext_for_node(const GravityStyleTree* tree,
+                                                                GravityNodeId node);
+const GravityCssGridTrack* gravity_css_grid_auto_cols_for_node(const GravityStyleTree* tree,
+                                                                GravityNodeId node,
+                                                                size_t* out_count);
+const GravityCssGridTrack* gravity_css_grid_auto_rows_for_node(const GravityStyleTree* tree,
+                                                                GravityNodeId node,
+                                                                size_t* out_count);
+
+size_t gravity_css_stylesheet_font_face_count(const GravityCssStylesheet* sheet);
+bool gravity_css_stylesheet_font_face_at(const GravityCssStylesheet* sheet,
+                                         size_t index,
+                                         GravityCssFontFaceRule* out_rule);
+size_t gravity_css_style_tree_font_face_count(const GravityStyleTree* tree);
+bool gravity_css_style_tree_font_face_at(const GravityStyleTree* tree,
+                                         size_t index,
+                                         GravityCssFontFaceRule* out_rule);
+
+const GravityComputedStyle* gravity_css_marker_style_for_node(const GravityStyleTree* tree,
+                                                                GravityNodeId node,
+                                                                GravityStrSpan* out_content);
+const GravityComputedStyle* gravity_css_placeholder_style_for_node(const GravityStyleTree* tree,
+                                                                     GravityNodeId node);
+const GravityComputedStyle* gravity_css_first_line_style_for_node(const GravityStyleTree* tree,
+                                                                    GravityNodeId node);
+const GravityComputedStyle* gravity_css_first_letter_style_for_node(const GravityStyleTree* tree,
+                                                                      GravityNodeId node);
+
+bool gravity_css_eval_calc_for_property(const GravityStyleTree* tree,
+                                        GravityNodeId node,
+                                        const char* prop_name,
+                                        size_t prop_len,
+                                        const GravityCssCalcContext* ctx,
+                                        GravityCssLength* out_result);
+GravityStatus gravity_css_serialize_computed_style(const GravityComputedStyle* style,
+                                                   const GravityComputedStyleExt* ext,
+                                                   char* out_buf,
+                                                   size_t out_cap,
+                                                   size_t* out_len);
 
 #ifdef __cplusplus
 }

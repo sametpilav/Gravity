@@ -1,4 +1,5 @@
 #include "gravity/url/url.h"
+#include "gravity/encoding/encoding.h"
 #include "url_internal.hpp"
 
 #include <algorithm>
@@ -131,6 +132,43 @@ std::string percent_encode_query_str(std::string_view s, bool special) {
             append_pct(out, c);
         } else {
             out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+std::string percent_encode_query_ex(std::string_view s,
+                                    bool special,
+                                    std::string_view scheme,
+                                    GravityEncodingId encoding,
+                                    const GravityAllocator* alloc) {
+    GravityEncodingId eff = gravity_encoding_get_output_encoding(encoding);
+    if (!special || scheme == "ws" || scheme == "wss") {
+        eff = GRAVITY_ENC_UTF8;
+    }
+    if (eff == GRAVITY_ENC_UTF8) {
+        return percent_encode_query_str(s, special);
+    }
+    GravityOwnedBuffer encoded{};
+    const GravityEncodeOptions opts{false, true};
+    if (gravity_encode_string(eff, s.data(), s.size(), opts, alloc, &encoded) != GRAVITY_OK) {
+        gravity_owned_buffer_free(&encoded);
+        return percent_encode_query_str(s, special);
+    }
+    const std::string_view enc_sv(
+        encoded.data != nullptr ? reinterpret_cast<const char*>(encoded.data) : "",
+        encoded.length);
+    std::string out = percent_encode_query_str(enc_sv, special);
+    gravity_owned_buffer_free(&encoded);
+    return out;
+}
+
+std::string strip_tabs_newlines(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c != '\t' && c != '\n' && c != '\r') {
+            out.push_back(c);
         }
     }
     return out;
@@ -500,10 +538,6 @@ std::vector<std::string> normalize_path_segments_ex(const std::vector<std::strin
     return out;
 }
 
-std::vector<std::string> normalize_path_segments(const std::vector<std::string>& raw_segs) {
-    return normalize_path_segments_ex(raw_segs, false);
-}
-
 std::vector<std::string> split_path(std::string_view p) {
     std::vector<std::string> segs;
     if (p.empty()) {
@@ -535,10 +569,6 @@ std::string join_path_ex(const std::vector<std::string>& segs, bool special) {
         out.append(s);
     }
     return out;
-}
-
-std::string join_path(const std::vector<std::string>& segs) {
-    return join_path_ex(segs, true);
 }
 
 bool starts_with_windows_drive(std::string_view sv) noexcept {
@@ -660,11 +690,24 @@ struct GravityUrl {
     bool opaque_path = false;
     bool has_host = false;
     bool has_port = false;
+    bool has_blob_origin = false;
+    std::string blob_origin_scheme;
+    std::string blob_origin_host;
+    uint16_t blob_origin_port = GRAVITY_URL_DEFAULT_PORT_NONE;
+    GravityUrlSearchParams* live_params = nullptr;
 };
 
 namespace {
 
-void rebuild_derived(GravityUrl* u) {
+GravityStatus parse_url_internal(const char* input,
+                                 size_t len,
+                                 const GravityUrl* base,
+                                 GravityEncodingId encoding_override,
+                                 const GravityAllocator* allocator,
+                                 bool resolve_blob_origin,
+                                 GravityUrl** out_url);
+
+void rebuild_derived(GravityUrl* u, bool resolve_blob_origin = true) {
     u->host_with_port = u->host;
     if (u->has_port) {
         u->host_with_port.push_back(':');
@@ -690,17 +733,147 @@ void rebuild_derived(GravityUrl* u) {
     u->href.append(u->pathname);
     u->href.append(u->search);
     u->href.append(u->hash);
+
+    u->has_blob_origin = false;
+    u->blob_origin_scheme.clear();
+    u->blob_origin_host.clear();
+    u->blob_origin_port = GRAVITY_URL_DEFAULT_PORT_NONE;
+    if (resolve_blob_origin && u->scheme == "blob" && !u->pathname.empty()) {
+        GravityUrl* inner = nullptr;
+        if (parse_url_internal(u->pathname.data(), u->pathname.size(), nullptr, GRAVITY_ENC_UTF8,
+                               u->allocator, false, &inner) == GRAVITY_OK &&
+            inner != nullptr) {
+            if ((inner->scheme == "http" || inner->scheme == "https") && !inner->opaque_path) {
+                u->has_blob_origin = true;
+                u->blob_origin_scheme = inner->scheme;
+                u->blob_origin_host = inner->host;
+                u->blob_origin_port =
+                    inner->has_port ? inner->port : special_scheme_default_port(inner->scheme);
+            }
+            gravity_url_destroy(inner);
+        }
+    }
 }
 
-} /* namespace */
+void sync_live_params(GravityUrl* u) {
+    if (u != nullptr && u->live_params != nullptr) {
+        gravity::url_internal::url_params_sync_from_query(u->live_params, u->search);
+    }
+}
 
-extern "C" {
+bool try_parse_port_prefix(std::string_view sv, uint16_t* out_port) noexcept {
+    if (sv.empty() || !is_ascii_digit(static_cast<uint8_t>(sv[0]))) {
+        return false;
+    }
+    uint32_t port_v = 0U;
+    for (unsigned char pc : sv) {
+        if (!is_ascii_digit(pc)) {
+            break; /* WHATWG port state terminates on non-digit under state override */
+        }
+        port_v = port_v * 10U + (pc - '0');
+        if (port_v > static_cast<uint32_t>(GRAVITY_URL_MAX_PORT)) {
+            return false;
+        }
+    }
+    *out_port = static_cast<uint16_t>(port_v);
+    return true;
+}
 
-GravityStatus gravity_url_parse(const char* input,
-                                size_t len,
-                                const GravityUrl* base,
-                                const GravityAllocator* allocator,
-                                GravityUrl** out_url) {
+bool set_host_impl(GravityUrl* url, std::string_view raw, bool allow_port) {
+    if (url == nullptr || url->opaque_path) {
+        return false;
+    }
+    const std::string cleaned = strip_tabs_newlines(raw);
+    size_t stop = cleaned.size();
+    for (size_t i = 0U; i < cleaned.size(); ++i) {
+        const char c = cleaned[i];
+        if (c == '/' || c == '?' || c == '#' || (url->special && c == '\\')) {
+            stop = i;
+            break;
+        }
+    }
+    const std::string_view sv(cleaned.data(), stop);
+    const bool is_file = (url->scheme == "file");
+
+    if (!allow_port || is_file) {
+        bool in_brackets = false;
+        for (char c : sv) {
+            if (c == '[') in_brackets = true;
+            else if (c == ']') in_brackets = false;
+            else if (c == ':' && !in_brackets) return false;
+        }
+        std::string new_host;
+        if (sv.empty()) {
+            if (url->special && !is_file) return false;
+            if (!url->username.empty() || !url->password.empty() || url->has_port) return false;
+        } else {
+            if (!normalize_host(sv, url->special, &new_host)) return false;
+            if (is_file && new_host == "localhost") {
+                new_host.clear();
+            }
+            if (new_host.empty() && !is_file &&
+                (!url->username.empty() || !url->password.empty() || url->has_port)) {
+                return false;
+            }
+        }
+        url->host = std::move(new_host);
+        url->has_host = true;
+        return true;
+    }
+
+    size_t colon_pos = std::string_view::npos;
+    bool in_brackets = false;
+    for (size_t i = 0U; i < sv.size(); ++i) {
+        if (sv[i] == '[') in_brackets = true;
+        else if (sv[i] == ']') in_brackets = false;
+        else if (sv[i] == ':' && !in_brackets) {
+            colon_pos = i;
+            break;
+        }
+    }
+    const std::string_view host_part =
+        (colon_pos == std::string_view::npos) ? sv : sv.substr(0U, colon_pos);
+    const bool has_port_part = (colon_pos != std::string_view::npos);
+    const std::string_view port_part =
+        has_port_part ? sv.substr(colon_pos + 1U) : std::string_view{};
+
+    std::string new_host;
+    if (host_part.empty()) {
+        if (has_port_part) return false;
+        if (url->special) return false;
+        if (!url->username.empty() || !url->password.empty() || url->has_port) return false;
+    } else {
+        if (!normalize_host(host_part, url->special, &new_host)) return false;
+        if (new_host.empty() &&
+            (!url->username.empty() || !url->password.empty() || url->has_port)) {
+            return false;
+        }
+    }
+    url->host = std::move(new_host);
+    url->has_host = true;
+
+    if (has_port_part && !port_part.empty()) {
+        uint16_t pv = 0U;
+        if (try_parse_port_prefix(port_part, &pv)) {
+            if (url->special && pv == special_scheme_default_port(url->scheme)) {
+                url->has_port = false;
+                url->port = static_cast<uint16_t>(GRAVITY_URL_DEFAULT_PORT_NONE);
+            } else {
+                url->has_port = true;
+                url->port = pv;
+            }
+        }
+    }
+    return true;
+}
+
+GravityStatus parse_url_internal(const char* input,
+                                 size_t len,
+                                 const GravityUrl* base,
+                                 GravityEncodingId encoding_override,
+                                 const GravityAllocator* allocator,
+                                 bool resolve_blob_origin,
+                                 GravityUrl** out_url) {
     if (out_url == nullptr || (input == nullptr && len > 0U)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
@@ -779,7 +952,8 @@ GravityStatus gravity_url_parse(const char* input,
     bool has_query = false;
     if (query_pos != std::string_view::npos) {
         has_query = true;
-        u->search = "?" + percent_encode_query_str(rest.substr(query_pos + 1U), u->special);
+        u->search = "?" + percent_encode_query_ex(rest.substr(query_pos + 1U), u->special,
+                                                  u->scheme, encoding_override, alloc);
         rest = rest.substr(0U, query_pos);
     }
 
@@ -961,48 +1135,287 @@ GravityStatus gravity_url_parse(const char* input,
         u->pathname = join_path_ex(normalize_path_segments_ex(raw_segs, is_file), u->special || !raw_segs.empty());
     }
 
-    rebuild_derived(u);
+    rebuild_derived(u, resolve_blob_origin);
     *out_url = u;
     return GRAVITY_OK;
+}
+
+} /* namespace */
+
+namespace gravity::url_internal {
+
+std::string url_get_query_string(const GravityUrl* url) {
+    if (url == nullptr || url->search.size() <= 1U) {
+        return {};
+    }
+    return url->search.substr(1U);
+}
+
+void url_apply_search_params_string(GravityUrl* url, std::string_view serialized_query) {
+    if (url == nullptr) {
+        return;
+    }
+    if (serialized_query.empty()) {
+        url->search.clear();
+    } else {
+        url->search = "?" + std::string(serialized_query);
+    }
+    rebuild_derived(url);
+}
+
+} /* namespace gravity::url_internal */
+
+extern "C" {
+
+GravityStatus gravity_url_parse_with_encoding(const char* input,
+                                              size_t len,
+                                              const GravityUrl* base,
+                                              GravityEncodingId encoding_override,
+                                              const GravityAllocator* allocator,
+                                              GravityUrl** out_url) {
+    return parse_url_internal(input, len, base, encoding_override, allocator, true, out_url);
+}
+
+GravityStatus gravity_url_parse(const char* input,
+                                size_t len,
+                                const GravityUrl* base,
+                                const GravityAllocator* allocator,
+                                GravityUrl** out_url) {
+    return parse_url_internal(input, len, base, GRAVITY_ENC_UTF8, allocator, true, out_url);
+}
+
+bool gravity_url_can_parse(const char* input, size_t len, const GravityUrl* base) {
+    if (input == nullptr && len > 0U) {
+        return false;
+    }
+    GravityUrl* tmp = nullptr;
+    const GravityStatus st = gravity_url_parse(input != nullptr ? input : "", len, base, nullptr, &tmp);
+    gravity_url_destroy(tmp);
+    return st == GRAVITY_OK;
 }
 
 void gravity_url_destroy(GravityUrl* url) {
     if (url == nullptr) {
         return;
     }
+    if (url->live_params != nullptr) {
+        gravity::url_internal::url_params_destroy_owned(url->live_params);
+        url->live_params = nullptr;
+    }
     const GravityAllocator* alloc = url->allocator;
     url->~GravityUrl();
     gravity_free_aligned(alloc, url, sizeof(GravityUrl), alignof(GravityUrl));
+}
+
+GravityStatus gravity_url_set_href(GravityUrl* url, const char* href, size_t len) {
+    if (url == nullptr || (href == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    GravityUrl* parsed = nullptr;
+    const GravityStatus st = gravity_url_parse(href != nullptr ? href : "", len, nullptr,
+                                               url->allocator, &parsed);
+    if (st != GRAVITY_OK || parsed == nullptr) {
+        return st != GRAVITY_OK ? st : GRAVITY_ERR_SYNTAX;
+    }
+    url->scheme = std::move(parsed->scheme);
+    url->username = std::move(parsed->username);
+    url->password = std::move(parsed->password);
+    url->host = std::move(parsed->host);
+    url->port = parsed->port;
+    url->host_with_port = std::move(parsed->host_with_port);
+    url->pathname = std::move(parsed->pathname);
+    url->search = std::move(parsed->search);
+    url->hash = std::move(parsed->hash);
+    url->href = std::move(parsed->href);
+    url->special = parsed->special;
+    url->opaque_path = parsed->opaque_path;
+    url->has_host = parsed->has_host;
+    url->has_port = parsed->has_port;
+    url->has_blob_origin = parsed->has_blob_origin;
+    url->blob_origin_scheme = std::move(parsed->blob_origin_scheme);
+    url->blob_origin_host = std::move(parsed->blob_origin_host);
+    url->blob_origin_port = parsed->blob_origin_port;
+    gravity_url_destroy(parsed);
+    sync_live_params(url);
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_url_set_protocol(GravityUrl* url, const char* protocol, size_t len) {
+    if (url == nullptr || (protocol == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const std::string cleaned = strip_tabs_newlines(
+        std::string_view(protocol != nullptr ? protocol : "", len));
+    if (cleaned.empty() || !is_ascii_alpha(static_cast<uint8_t>(cleaned[0]))) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    std::string new_scheme;
+    new_scheme.reserve(cleaned.size());
+    new_scheme.push_back(static_cast<char>(to_lower(static_cast<uint8_t>(cleaned[0]))));
+    for (size_t i = 1U; i < cleaned.size(); ++i) {
+        const uint8_t c = static_cast<uint8_t>(cleaned[i]);
+        if (c == ':') {
+            break;
+        }
+        if (!is_scheme_char(c)) {
+            return GRAVITY_ERR_SYNTAX;
+        }
+        new_scheme.push_back(static_cast<char>(to_lower(c)));
+    }
+    const bool new_special = is_special_scheme(new_scheme);
+    if (new_special != url->special) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    if ((new_scheme == "file") != (url->scheme == "file")) {
+        if (new_scheme == "file") {
+            if (!url->username.empty() || !url->password.empty() || url->has_port ||
+                url->opaque_path) {
+                return GRAVITY_ERR_SYNTAX;
+            }
+        } else {
+            if (url->host.empty()) {
+                return GRAVITY_ERR_SYNTAX;
+            }
+        }
+    }
+    url->scheme = std::move(new_scheme);
+    url->special = new_special;
+    if (url->scheme == "file" && url->host == "localhost") {
+        url->host.clear();
+    }
+    if (url->has_port && url->special &&
+        url->port == special_scheme_default_port(url->scheme)) {
+        url->has_port = false;
+        url->port = static_cast<uint16_t>(GRAVITY_URL_DEFAULT_PORT_NONE);
+    }
+    rebuild_derived(url);
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_url_set_username(GravityUrl* url, const char* username, size_t len) {
+    if (url == nullptr || (username == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    if (!url->has_host || url->host.empty() || url->scheme == "file") {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    url->username = percent_encode_str(
+        std::string_view(username != nullptr ? username : "", len),
+        needs_percent_encode_userinfo);
+    rebuild_derived(url);
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_url_set_password(GravityUrl* url, const char* password, size_t len) {
+    if (url == nullptr || (password == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    if (!url->has_host || url->host.empty() || url->scheme == "file") {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    url->password = percent_encode_str(
+        std::string_view(password != nullptr ? password : "", len),
+        needs_percent_encode_userinfo);
+    rebuild_derived(url);
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_url_set_host(GravityUrl* url, const char* host, size_t len) {
+    if (url == nullptr || (host == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    if (!set_host_impl(url, std::string_view(host != nullptr ? host : "", len), true)) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    rebuild_derived(url);
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_url_set_hostname(GravityUrl* url, const char* hostname, size_t len) {
+    if (url == nullptr || (hostname == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    if (!set_host_impl(url, std::string_view(hostname != nullptr ? hostname : "", len), false)) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    rebuild_derived(url);
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_url_set_port(GravityUrl* url, const char* port, size_t len) {
+    if (url == nullptr || (port == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    if (!url->has_host || url->host.empty() || url->scheme == "file") {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    if (len == 0U) {
+        url->has_port = false;
+        url->port = static_cast<uint16_t>(GRAVITY_URL_DEFAULT_PORT_NONE);
+        rebuild_derived(url);
+        return GRAVITY_OK;
+    }
+    const std::string cleaned = strip_tabs_newlines(std::string_view(port, len));
+    if (cleaned.empty()) {
+        return GRAVITY_OK; /* WHATWG port state: EOF with empty buffer does not clear port */
+    }
+    uint16_t pv = 0U;
+    if (!try_parse_port_prefix(cleaned, &pv)) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    if (url->special && pv == special_scheme_default_port(url->scheme)) {
+        url->has_port = false;
+        url->port = static_cast<uint16_t>(GRAVITY_URL_DEFAULT_PORT_NONE);
+    } else {
+        url->has_port = true;
+        url->port = pv;
+    }
+    rebuild_derived(url);
+    return GRAVITY_OK;
 }
 
 GravityStatus gravity_url_set_pathname(GravityUrl* url, const char* path, size_t len) {
     if (url == nullptr || url->opaque_path || (path == nullptr && len > 0U)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
-    std::string norm(path != nullptr ? path : "", len);
-    if (url->special) std::replace(norm.begin(), norm.end(), '\\', '/');
-    url->pathname = join_path(normalize_path_segments(split_path(norm)));
+    std::string norm = strip_tabs_newlines(std::string_view(path != nullptr ? path : "", len));
+    if (url->special) {
+        std::replace(norm.begin(), norm.end(), '\\', '/');
+    }
+    if (norm.empty()) {
+        url->pathname = (url->special || !url->has_host) ? "/" : "";
+    } else {
+        const std::vector<std::string> raw_segs = split_path(norm);
+        const bool is_file = (url->scheme == "file");
+        url->pathname = join_path_ex(normalize_path_segments_ex(raw_segs, is_file),
+                                     url->special || !url->has_host || !raw_segs.empty());
+    }
     rebuild_derived(url);
     return GRAVITY_OK;
 }
 
 GravityStatus gravity_url_set_search(GravityUrl* url, const char* search, size_t len) {
     if (url == nullptr || (search == nullptr && len > 0U)) return GRAVITY_ERR_INVALID_ARG;
-    std::string_view sv(search != nullptr ? search : "", len);
-    if (sv.empty() || sv == "?") {
+    const std::string cleaned =
+        strip_tabs_newlines(std::string_view(search != nullptr ? search : "", len));
+    std::string_view sv(cleaned);
+    if (sv.empty()) {
         url->search.clear();
     } else {
         if (sv.front() == '?') sv.remove_prefix(1U);
         url->search = "?" + percent_encode_query_str(sv, url->special);
     }
+    sync_live_params(url);
     rebuild_derived(url);
     return GRAVITY_OK;
 }
 
 GravityStatus gravity_url_set_hash(GravityUrl* url, const char* hash, size_t len) {
     if (url == nullptr || (hash == nullptr && len > 0U)) return GRAVITY_ERR_INVALID_ARG;
-    std::string_view sv(hash != nullptr ? hash : "", len);
-    if (sv.empty() || sv == "#") {
+    const std::string cleaned =
+        strip_tabs_newlines(std::string_view(hash != nullptr ? hash : "", len));
+    std::string_view sv(cleaned);
+    if (sv.empty()) {
         url->hash.clear();
     } else {
         if (sv.front() == '#') sv.remove_prefix(1U);
@@ -1010,6 +1423,16 @@ GravityStatus gravity_url_set_hash(GravityUrl* url, const char* hash, size_t len
     }
     rebuild_derived(url);
     return GRAVITY_OK;
+}
+
+GravityUrlSearchParams* gravity_url_search_params(GravityUrl* url) {
+    if (url == nullptr) {
+        return nullptr;
+    }
+    if (url->live_params == nullptr) {
+        url->live_params = gravity::url_internal::url_params_create_linked(url, url->allocator);
+    }
+    return url->live_params;
 }
 
 GravityStrSpan gravity_url_href(const GravityUrl* url) {
@@ -1033,6 +1456,9 @@ GravityStrSpan gravity_url_hostname(const GravityUrl* url) {
 uint16_t gravity_url_port(const GravityUrl* url) {
     return url != nullptr ? url->port : static_cast<uint16_t>(GRAVITY_URL_DEFAULT_PORT_NONE);
 }
+bool gravity_url_has_port(const GravityUrl* url) {
+    return url != nullptr ? url->has_port : false;
+}
 GravityStrSpan gravity_url_pathname(const GravityUrl* url) {
     return url != nullptr ? GravityStrSpan{url->pathname.data(), url->pathname.size()} : GravityStrSpan{};
 }
@@ -1051,10 +1477,28 @@ GravityStrSpan gravity_url_hash(const GravityUrl* url) {
 bool gravity_url_is_special(const GravityUrl* url) {
     return url != nullptr ? url->special : false;
 }
+bool gravity_url_has_opaque_path(const GravityUrl* url) {
+    return url != nullptr ? url->opaque_path : false;
+}
 
 GravityOrigin gravity_url_origin(const GravityUrl* url) {
     GravityOrigin orig{};
-    if (url == nullptr || url->opaque_path || !url->special || url->scheme == "file") {
+    if (url == nullptr) {
+        orig.is_opaque = true;
+        return orig;
+    }
+    if (url->scheme == "blob") {
+        if (!url->has_blob_origin) {
+            orig.is_opaque = true;
+            return orig;
+        }
+        orig.is_opaque = false;
+        orig.scheme = GravityStrSpan{url->blob_origin_scheme.data(), url->blob_origin_scheme.size()};
+        orig.host = GravityStrSpan{url->blob_origin_host.data(), url->blob_origin_host.size()};
+        orig.port = url->blob_origin_port;
+        return orig;
+    }
+    if (url->opaque_path || !url->special || url->scheme == "file") {
         orig.is_opaque = true;
         return orig;
     }

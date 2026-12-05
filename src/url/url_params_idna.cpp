@@ -906,12 +906,204 @@ bool is_windows_drive_letter_segment(std::string_view seg) noexcept {
 
 struct GravityUrlSearchParams {
     const GravityAllocator* allocator = nullptr;
+    GravityUrl* owner_url = nullptr;
     struct Entry {
         std::string name;
         std::string value;
     };
     std::vector<Entry> entries;
 };
+
+namespace gravity::url_internal {
+
+static std::string sanitize_utf8_lossy(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    size_t i = 0U;
+    while (i < raw.size()) {
+        const uint8_t b0 = static_cast<uint8_t>(raw[i]);
+        uint32_t cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+        if (b0 < 0x80U) {
+            cp = b0;
+            ++i;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU && i + 1U < raw.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(raw[i + 1U]);
+            if (b1 >= 0x80U && b1 <= 0xBFU) {
+                cp = ((static_cast<uint32_t>(b0 & 0x1FU)) << 6U) | static_cast<uint32_t>(b1 & 0x3FU);
+                i += 2U;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            const uint8_t lo = (b0 == 0xE0U) ? 0xA0U : 0x80U;
+            if (i + 2U < raw.size() && static_cast<uint8_t>(raw[i + 1U]) >= lo &&
+                static_cast<uint8_t>(raw[i + 1U]) <= 0xBFU &&
+                static_cast<uint8_t>(raw[i + 2U]) >= 0x80U &&
+                static_cast<uint8_t>(raw[i + 2U]) <= 0xBFU) {
+                cp = ((static_cast<uint32_t>(b0 & 0x0FU)) << 12U) |
+                     ((static_cast<uint32_t>(raw[i + 1U] & 0x3FU)) << 6U) |
+                     static_cast<uint32_t>(raw[i + 2U] & 0x3FU);
+                if (cp >= 0xD800U && cp <= 0xDFFFU) {
+                    cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+                }
+                i += 3U;
+            } else {
+                ++i;
+            }
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            const uint8_t lo = (b0 == 0xF0U) ? 0x90U : 0x80U;
+            const uint8_t hi = (b0 == 0xF4U) ? 0x8FU : 0xBFU;
+            if (i + 3U < raw.size() && static_cast<uint8_t>(raw[i + 1U]) >= lo &&
+                static_cast<uint8_t>(raw[i + 1U]) <= hi &&
+                static_cast<uint8_t>(raw[i + 2U]) >= 0x80U &&
+                static_cast<uint8_t>(raw[i + 2U]) <= 0xBFU &&
+                static_cast<uint8_t>(raw[i + 3U]) >= 0x80U &&
+                static_cast<uint8_t>(raw[i + 3U]) <= 0xBFU) {
+                cp = ((static_cast<uint32_t>(b0 & 0x07U)) << 18U) |
+                     ((static_cast<uint32_t>(raw[i + 1U] & 0x3FU)) << 12U) |
+                     ((static_cast<uint32_t>(raw[i + 2U] & 0x3FU)) << 6U) |
+                     static_cast<uint32_t>(raw[i + 3U] & 0x3FU);
+                i += 4U;
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+        encode_utf8_cp(cp, out);
+    }
+    return out;
+}
+
+static void parse_params_into(std::string_view q,
+                            std::vector<GravityUrlSearchParams::Entry>& dst) {
+    dst.clear();
+    if (q.starts_with("?")) q.remove_prefix(1U);
+    size_t pos = 0U;
+    while (pos < q.size()) {
+        const size_t amp = q.find('&', pos);
+        const std::string_view pair =
+            amp == std::string_view::npos ? q.substr(pos) : q.substr(pos, amp - pos);
+        pos = (amp == std::string_view::npos) ? q.size() : (amp + 1U);
+        if (pair.empty()) continue;
+        const size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) {
+            dst.push_back({sanitize_utf8_lossy(form_decode(pair)), {}});
+        } else {
+            dst.push_back({sanitize_utf8_lossy(form_decode(pair.substr(0U, eq))),
+                           sanitize_utf8_lossy(form_decode(pair.substr(eq + 1U)))});
+        }
+    }
+}
+
+static std::string serialize_params(const std::vector<GravityUrlSearchParams::Entry>& entries) {
+    std::string out;
+    for (size_t i = 0U; i < entries.size(); ++i) {
+        if (i > 0U) out.push_back('&');
+        out.append(form_encode(entries[i].name));
+        out.push_back('=');
+        out.append(form_encode(entries[i].value));
+    }
+    return out;
+}
+
+static void notify_owner(GravityUrlSearchParams* params) {
+    if (params != nullptr && params->owner_url != nullptr) {
+        url_apply_search_params_string(params->owner_url, serialize_params(params->entries));
+    }
+}
+
+static bool next_utf16_unit(std::string_view s,
+                            size_t* pos,
+                            uint16_t* pending_low,
+                            uint16_t* out_unit) noexcept {
+    if (*pending_low != 0U) {
+        *out_unit = *pending_low;
+        *pending_low = 0U;
+        return true;
+    }
+    if (*pos >= s.size()) {
+        return false;
+    }
+    const uint8_t b0 = static_cast<uint8_t>(s[*pos]);
+    uint32_t cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+    if (b0 < 0x80U) {
+        cp = b0;
+        ++(*pos);
+    } else if (b0 >= 0xC2U && b0 <= 0xDFU && *pos + 1U < s.size()) {
+        cp = ((static_cast<uint32_t>(b0 & 0x1FU)) << 6U) |
+             static_cast<uint32_t>(static_cast<uint8_t>(s[*pos + 1U]) & 0x3FU);
+        *pos += 2U;
+    } else if (b0 >= 0xE0U && b0 <= 0xEFU && *pos + 2U < s.size()) {
+        cp = ((static_cast<uint32_t>(b0 & 0x0FU)) << 12U) |
+             ((static_cast<uint32_t>(static_cast<uint8_t>(s[*pos + 1U]) & 0x3FU)) << 6U) |
+             static_cast<uint32_t>(static_cast<uint8_t>(s[*pos + 2U]) & 0x3FU);
+        *pos += 3U;
+    } else if (b0 >= 0xF0U && b0 <= 0xF4U && *pos + 3U < s.size()) {
+        cp = ((static_cast<uint32_t>(b0 & 0x07U)) << 18U) |
+             ((static_cast<uint32_t>(static_cast<uint8_t>(s[*pos + 1U]) & 0x3FU)) << 12U) |
+             ((static_cast<uint32_t>(static_cast<uint8_t>(s[*pos + 2U]) & 0x3FU)) << 6U) |
+             static_cast<uint32_t>(static_cast<uint8_t>(s[*pos + 3U]) & 0x3FU);
+        *pos += 4U;
+    } else {
+        ++(*pos);
+    }
+    if (cp >= 0x10000U) {
+        const uint32_t adj = cp - 0x10000U;
+        *out_unit = static_cast<uint16_t>(0xD800U + (adj >> 10U));
+        *pending_low = static_cast<uint16_t>(0xDC00U + (adj & 0x3FFU));
+    } else {
+        *out_unit = static_cast<uint16_t>(cp);
+    }
+    return true;
+}
+
+static bool compare_utf8_as_utf16_lt(std::string_view a, std::string_view b) noexcept {
+    size_t pa = 0U;
+    size_t pb = 0U;
+    uint16_t loa = 0U;
+    uint16_t lob = 0U;
+    for (;;) {
+        uint16_t ua = 0U;
+        uint16_t ub = 0U;
+        const bool ha = next_utf16_unit(a, &pa, &loa, &ua);
+        const bool hb = next_utf16_unit(b, &pb, &lob, &ub);
+        if (!ha || !hb) {
+            return !ha && hb;
+        }
+        if (ua != ub) {
+            return ua < ub;
+        }
+    }
+}
+
+void url_params_sync_from_query(GravityUrlSearchParams* params, std::string_view raw_query) {
+    if (params == nullptr) return;
+    parse_params_into(raw_query, params->entries);
+}
+
+GravityUrlSearchParams* url_params_create_linked(GravityUrl* owner, const GravityAllocator* alloc) {
+    const GravityAllocator* eff = alloc != nullptr ? alloc : gravity_default_allocator();
+    void* mem = gravity_alloc_aligned(eff, sizeof(GravityUrlSearchParams),
+                                      alignof(GravityUrlSearchParams));
+    if (mem == nullptr) return nullptr;
+    auto* params = new (mem) GravityUrlSearchParams();
+    params->allocator = eff;
+    params->owner_url = owner;
+    parse_params_into(url_get_query_string(owner), params->entries);
+    return params;
+}
+
+void url_params_destroy_owned(GravityUrlSearchParams* params) {
+    if (params == nullptr) return;
+    const GravityAllocator* alloc = params->allocator;
+    params->owner_url = nullptr;
+    params->~GravityUrlSearchParams();
+    gravity_free_aligned(alloc, params, sizeof(GravityUrlSearchParams),
+                         alignof(GravityUrlSearchParams));
+}
+
+} /* namespace gravity::url_internal */
 
 extern "C" {
 
@@ -953,33 +1145,14 @@ GravityUrlSearchParams* gravity_url_search_params_create(const char* query,
     if (mem == nullptr) return nullptr;
     auto* params = new (mem) GravityUrlSearchParams();
     params->allocator = alloc;
-
-    std::string_view q(query != nullptr ? query : "", len);
-    if (q.starts_with("?")) q.remove_prefix(1U);
-    size_t pos = 0U;
-    while (pos < q.size()) {
-        const size_t amp = q.find('&', pos);
-        const std::string_view pair =
-            amp == std::string_view::npos ? q.substr(pos) : q.substr(pos, amp - pos);
-        pos = (amp == std::string_view::npos) ? q.size() : (amp + 1U);
-        if (pair.empty()) continue;
-        const size_t eq = pair.find('=');
-        if (eq == std::string_view::npos) {
-            params->entries.push_back({gravity::url_internal::form_decode(pair), {}});
-        } else {
-            params->entries.push_back({gravity::url_internal::form_decode(pair.substr(0U, eq)),
-                                       gravity::url_internal::form_decode(pair.substr(eq + 1U))});
-        }
-    }
+    gravity::url_internal::parse_params_into(
+        std::string_view(query != nullptr ? query : "", len), params->entries);
     return params;
 }
 
 void gravity_url_search_params_destroy(GravityUrlSearchParams* params) {
-    if (params == nullptr) return;
-    const GravityAllocator* alloc = params->allocator;
-    params->~GravityUrlSearchParams();
-    gravity_free_aligned(alloc, params, sizeof(GravityUrlSearchParams),
-                         alignof(GravityUrlSearchParams));
+    if (params == nullptr || params->owner_url != nullptr) return;
+    gravity::url_internal::url_params_destroy_owned(params);
 }
 
 size_t gravity_url_search_params_count(const GravityUrlSearchParams* params) {
@@ -1000,8 +1173,8 @@ bool gravity_url_search_params_get(const GravityUrlSearchParams* params,
                                    const char* name,
                                    size_t name_len,
                                    GravityStrSpan* out_value) {
-    if (params == nullptr || name == nullptr || out_value == nullptr) return false;
-    const std::string_view target(name, name_len);
+    if (params == nullptr || (name == nullptr && name_len > 0U) || out_value == nullptr) return false;
+    const std::string_view target(name != nullptr ? name : "", name_len);
     for (const auto& e : params->entries) {
         if (e.name == target) {
             *out_value = GravityStrSpan{e.value.data(), e.value.size()};
@@ -1034,6 +1207,7 @@ GravityStatus gravity_url_search_params_set(GravityUrlSearchParams* params,
     }
     if (!updated) next.push_back({n, v});
     params->entries = std::move(next);
+    gravity::url_internal::notify_owner(params);
     return GRAVITY_OK;
 }
 
@@ -1045,16 +1219,111 @@ GravityStatus gravity_url_search_params_append(GravityUrlSearchParams* params,
     if (params == nullptr || (name == nullptr && name_len > 0U)) return GRAVITY_ERR_INVALID_ARG;
     params->entries.push_back({std::string(name != nullptr ? name : "", name_len),
                                std::string(value != nullptr ? value : "", value_len)});
+    gravity::url_internal::notify_owner(params);
     return GRAVITY_OK;
 }
 
 void gravity_url_search_params_delete(GravityUrlSearchParams* params,
                                       const char* name,
                                       size_t name_len) {
-    if (params == nullptr || name == nullptr) return;
-    const std::string_view target(name, name_len);
+    if (params == nullptr || (name == nullptr && name_len > 0U)) return;
+    const std::string_view target(name != nullptr ? name : "", name_len);
     std::erase_if(params->entries,
                   [&](const GravityUrlSearchParams::Entry& e) { return e.name == target; });
+    gravity::url_internal::notify_owner(params);
+}
+
+void gravity_url_search_params_delete_value(GravityUrlSearchParams* params,
+                                            const char* name,
+                                            size_t name_len,
+                                            const char* value,
+                                            size_t value_len) {
+    if (params == nullptr || (name == nullptr && name_len > 0U)) return;
+    const std::string_view tn(name != nullptr ? name : "", name_len);
+    const std::string_view tv(value != nullptr ? value : "", value_len);
+    std::erase_if(params->entries, [&](const GravityUrlSearchParams::Entry& e) {
+        return e.name == tn && e.value == tv;
+    });
+    gravity::url_internal::notify_owner(params);
+}
+
+bool gravity_url_search_params_has(const GravityUrlSearchParams* params,
+                                   const char* name,
+                                   size_t name_len) {
+    if (params == nullptr || (name == nullptr && name_len > 0U)) return false;
+    const std::string_view target(name != nullptr ? name : "", name_len);
+    for (const auto& e : params->entries) {
+        if (e.name == target) return true;
+    }
+    return false;
+}
+
+bool gravity_url_search_params_has_value(const GravityUrlSearchParams* params,
+                                         const char* name,
+                                         size_t name_len,
+                                         const char* value,
+                                         size_t value_len) {
+    if (params == nullptr || (name == nullptr && name_len > 0U)) return false;
+    const std::string_view tn(name != nullptr ? name : "", name_len);
+    const std::string_view tv(value != nullptr ? value : "", value_len);
+    for (const auto& e : params->entries) {
+        if (e.name == tn && e.value == tv) return true;
+    }
+    return false;
+}
+
+GravityStatus gravity_url_search_params_get_all(const GravityUrlSearchParams* params,
+                                                const char* name,
+                                                size_t name_len,
+                                                const GravityAllocator* allocator,
+                                                GravityStrSpan** out_values,
+                                                size_t* out_count) {
+    if (params == nullptr || (name == nullptr && name_len > 0U) ||
+        out_values == nullptr || out_count == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    *out_values = nullptr;
+    *out_count = 0U;
+    const std::string_view target(name != nullptr ? name : "", name_len);
+    size_t cnt = 0U;
+    for (const auto& e : params->entries) {
+        if (e.name == target) ++cnt;
+    }
+    if (cnt == 0U) return GRAVITY_OK;
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    auto* arr = static_cast<GravityStrSpan*>(
+        gravity_alloc_aligned(alloc, cnt * sizeof(GravityStrSpan), alignof(GravityStrSpan)));
+    if (arr == nullptr) return GRAVITY_ERR_OOM;
+    size_t idx = 0U;
+    for (const auto& e : params->entries) {
+        if (e.name == target) {
+            arr[idx++] = GravityStrSpan{e.value.data(), e.value.size()};
+        }
+    }
+    *out_values = arr;
+    *out_count = cnt;
+    return GRAVITY_OK;
+}
+
+void gravity_url_search_params_free_values(const GravityAllocator* allocator,
+                                           GravityStrSpan* values,
+                                           size_t count) {
+    if (values == nullptr || count == 0U) return;
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    gravity_free_aligned(alloc, values, count * sizeof(GravityStrSpan), alignof(GravityStrSpan));
+}
+
+GravityStatus gravity_url_search_params_sort(GravityUrlSearchParams* params) {
+    if (params == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    std::stable_sort(params->entries.begin(), params->entries.end(),
+                     [](const GravityUrlSearchParams::Entry& a,
+                        const GravityUrlSearchParams::Entry& b) {
+                         return gravity::url_internal::compare_utf8_as_utf16_lt(a.name, b.name);
+                     });
+    gravity::url_internal::notify_owner(params);
+    return GRAVITY_OK;
 }
 
 GravityStatus gravity_url_search_params_to_string(const GravityUrlSearchParams* params,
@@ -1062,13 +1331,7 @@ GravityStatus gravity_url_search_params_to_string(const GravityUrlSearchParams* 
                                                   GravityOwnedBuffer* out_str) {
     if (params == nullptr || out_str == nullptr) return GRAVITY_ERR_INVALID_ARG;
     *out_str = GravityOwnedBuffer{};
-    std::string out;
-    for (size_t i = 0U; i < params->entries.size(); ++i) {
-        if (i > 0U) out.push_back('&');
-        out.append(gravity::url_internal::form_encode(params->entries[i].name));
-        out.push_back('=');
-        out.append(gravity::url_internal::form_encode(params->entries[i].value));
-    }
+    const std::string out = gravity::url_internal::serialize_params(params->entries);
     return gravity::url_internal::make_owned_buf(allocator, out, out_str);
 }
 

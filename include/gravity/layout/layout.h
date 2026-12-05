@@ -144,6 +144,12 @@ bool gravity_layout_get_box(const GravityLayoutTree* tree,
                             GravityLayoutBoxView* out_view);
 GravityBoxId gravity_layout_box_for_node(const GravityLayoutTree* tree, GravityNodeId node);
 GravityNodeId gravity_layout_hit_test(const GravityLayoutTree* tree, float x_px, float y_px);
+bool gravity_layout_box_scroll_size(const GravityLayoutTree* tree,
+                                    GravityBoxId box,
+                                    float* out_scroll_w,
+                                    float* out_scroll_h);
+const GravityComputedStyleExt* gravity_layout_box_style_ext(const GravityLayoutTree* tree,
+                                                            GravityBoxId box);
 
 #ifdef __cplusplus
 }

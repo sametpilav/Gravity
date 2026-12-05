@@ -2,11 +2,14 @@
 #include "gravity/core/spec_constants.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -440,6 +443,737 @@ GravityJobSystemPort gravity_ref_thread_pool_port(GravityThreadPool* pool) {
 
 uint32_t gravity_ref_thread_pool_worker_count(const GravityThreadPool* pool) {
     return pool != nullptr ? pool->total_workers : 0U;
+}
+
+} /* extern "C" */
+
+namespace {
+
+/* ---------------- Manual Clock Port ---------------- */
+uint64_t manual_clock_ms(void* ctx) {
+    const auto* s = static_cast<const GravityManualClockState*>(ctx);
+    return s != nullptr ? s->monotonic_ms : 0ULL;
+}
+
+int64_t manual_clock_epoch(void* ctx) {
+    const auto* s = static_cast<const GravityManualClockState*>(ctx);
+    return s != nullptr ? s->wall_epoch_sec : 0LL;
+}
+
+/* ---------------- Software Canvas 2D Port ---------------- */
+constexpr size_t kCanvasRgbaBytes = 4U;
+constexpr size_t kCanvasChannelMax = 255U;
+constexpr float kCanvasHalf = 0.5F;
+constexpr float kCanvasPi = 3.14159265358979323846F;
+constexpr uint32_t kCanvasMaxDim = 4096U;
+constexpr uint32_t kCanvasArcSteps = 24U;
+
+struct CanvasPoint {
+    float x = 0.0F;
+    float y = 0.0F;
+    bool move_to = false;
+};
+
+struct CanvasMatrix {
+    float a = 1.0F, b = 0.0F, c = 0.0F, d = 1.0F, tx = 0.0F, ty = 0.0F;
+    CanvasPoint apply(float x, float y) const noexcept {
+        return CanvasPoint{a * x + c * y + tx, b * x + d * y + ty, false};
+    }
+    void multiply(const CanvasMatrix& m) noexcept {
+        const float na = a * m.a + c * m.b;
+        const float nb = b * m.a + d * m.b;
+        const float nc = a * m.c + c * m.d;
+        const float nd = b * m.c + d * m.d;
+        const float ntx = a * m.tx + c * m.ty + tx;
+        const float nty = b * m.tx + d * m.ty + ty;
+        a = na; b = nb; c = nc; d = nd; tx = ntx; ty = nty;
+    }
+};
+
+struct SoftwareCanvasCtx {
+    uint32_t width = 0U;
+    uint32_t height = 0U;
+    std::vector<uint8_t> rgba;
+    CanvasMatrix cur_xform{};
+    std::vector<CanvasMatrix> xform_stack;
+    std::vector<CanvasPoint> path_pts;
+    float sub_x = 0.0F;
+    float sub_y = 0.0F;
+};
+
+void canvas_blend_px(SoftwareCanvasCtx* c, int px, int py, GravityCssColor col, float cov = 1.0F) noexcept {
+    if (c == nullptr || px < 0 || py < 0 || px >= static_cast<int>(c->width) ||
+        py >= static_cast<int>(c->height) || col.a == 0U || cov <= 0.0F) {
+        return;
+    }
+    const float max_c = static_cast<float>(kCanvasChannelMax);
+    const float sa = (static_cast<float>(col.a) / max_c) * std::clamp(cov, 0.0F, 1.0F);
+    if (sa <= 1e-6F) return;
+    uint8_t* dp = c->rgba.data() + (static_cast<size_t>(py) * c->width + static_cast<size_t>(px)) * kCanvasRgbaBytes;
+    if (sa >= 0.999F) {
+        dp[0] = col.r; dp[1] = col.g; dp[2] = col.b; dp[3] = static_cast<uint8_t>(kCanvasChannelMax);
+        return;
+    }
+    const float da = static_cast<float>(dp[3]) / max_c;
+    const float oa = sa + da * (1.0F - sa);
+    if (oa <= 1e-6F) return;
+    const float inv = da * (1.0F - sa);
+    dp[0] = static_cast<uint8_t>(std::clamp(std::lround((col.r * sa + dp[0] * inv) / oa), 0L, static_cast<long>(kCanvasChannelMax)));
+    dp[1] = static_cast<uint8_t>(std::clamp(std::lround((col.g * sa + dp[1] * inv) / oa), 0L, static_cast<long>(kCanvasChannelMax)));
+    dp[2] = static_cast<uint8_t>(std::clamp(std::lround((col.b * sa + dp[2] * inv) / oa), 0L, static_cast<long>(kCanvasChannelMax)));
+    dp[3] = static_cast<uint8_t>(std::clamp(std::lround(oa * max_c), 0L, static_cast<long>(kCanvasChannelMax)));
+}
+
+void canvas_draw_thick_segment(SoftwareCanvasCtx* c,
+                               CanvasPoint p0,
+                               CanvasPoint p1,
+                               float radius,
+                               GravityCssColor col) noexcept {
+    const float min_x = std::min(p0.x, p1.x) - radius - 1.0F;
+    const float max_x = std::max(p0.x, p1.x) + radius + 1.0F;
+    const float min_y = std::min(p0.y, p1.y) - radius - 1.0F;
+    const float max_y = std::max(p0.y, p1.y) + radius + 1.0F;
+    const int ix0 = std::max(0, static_cast<int>(std::floor(min_x)));
+    const int iy0 = std::max(0, static_cast<int>(std::floor(min_y)));
+    const int ix1 = std::min(static_cast<int>(c->width), static_cast<int>(std::ceil(max_x)));
+    const int iy1 = std::min(static_cast<int>(c->height), static_cast<int>(std::ceil(max_y)));
+    const float dx = p1.x - p0.x;
+    const float dy = p1.y - p0.y;
+    const float l2 = dx * dx + dy * dy;
+    for (int py = iy0; py < iy1; ++py) {
+        const float fcy = static_cast<float>(py) + kCanvasHalf;
+        for (int px = ix0; px < ix1; ++px) {
+            const float fcx = static_cast<float>(px) + kCanvasHalf;
+            float t = (l2 > 1e-6F) ? (((fcx - p0.x) * dx + (fcy - p0.y) * dy) / l2) : 0.0F;
+            t = std::clamp(t, 0.0F, 1.0F);
+            const float dist = std::hypot(fcx - (p0.x + t * dx), fcy - (p0.y + t * dy)) - radius;
+            const float cov = std::clamp(kCanvasHalf + 0.25F - dist, 0.0F, 1.0F);
+            if (cov > 0.0F) canvas_blend_px(c, px, py, col, cov);
+        }
+    }
+}
+
+void* c2d_create(uint32_t w, uint32_t h, void*) {
+    if (w == 0U || h == 0U || w > kCanvasMaxDim || h > kCanvasMaxDim) return nullptr;
+    auto* ctx = new (std::nothrow) SoftwareCanvasCtx{};
+    if (ctx == nullptr) return nullptr;
+    ctx->width = w;
+    ctx->height = h;
+    ctx->rgba.assign(static_cast<size_t>(w) * h * kCanvasRgbaBytes, 0U);
+    return ctx;
+}
+
+void c2d_destroy(void* raw, void*) {
+    delete static_cast<SoftwareCanvasCtx*>(raw);
+}
+
+void c2d_resize(void* raw, uint32_t w, uint32_t h, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || w == 0U || h == 0U || w > kCanvasMaxDim || h > kCanvasMaxDim) return;
+    c->width = w;
+    c->height = h;
+    c->rgba.assign(static_cast<size_t>(w) * h * kCanvasRgbaBytes, 0U);
+}
+
+void c2d_clear_rect(void* raw, float x, float y, float w, float h, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || w <= 0.0F || h <= 0.0F) return;
+    const CanvasPoint p0 = c->cur_xform.apply(x, y);
+    const CanvasPoint p1 = c->cur_xform.apply(x + w, y + h);
+    const int ix0 = std::max(0, static_cast<int>(std::floor(std::min(p0.x, p1.x))));
+    const int iy0 = std::max(0, static_cast<int>(std::floor(std::min(p0.y, p1.y))));
+    const int ix1 = std::min(static_cast<int>(c->width), static_cast<int>(std::ceil(std::max(p0.x, p1.x))));
+    const int iy1 = std::min(static_cast<int>(c->height), static_cast<int>(std::ceil(std::max(p0.y, p1.y))));
+    for (int py = iy0; py < iy1; ++py) {
+        for (int px = ix0; px < ix1; ++px) {
+            std::memset(c->rgba.data() + (static_cast<size_t>(py) * c->width + px) * kCanvasRgbaBytes,
+                        0, kCanvasRgbaBytes);
+        }
+    }
+}
+
+void c2d_fill_rect(void* raw, float x, float y, float w, float h, GravityCssColor col, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || w <= 0.0F || h <= 0.0F || col.a == 0U) return;
+    const std::array<CanvasPoint, 4> corners = {
+        c->cur_xform.apply(x, y), c->cur_xform.apply(x + w, y),
+        c->cur_xform.apply(x + w, y + h), c->cur_xform.apply(x, y + h)};
+    float min_x = corners[0].x, max_x = corners[0].x, min_y = corners[0].y, max_y = corners[0].y;
+    for (const auto& pt : corners) {
+        min_x = std::min(min_x, pt.x); max_x = std::max(max_x, pt.x);
+        min_y = std::min(min_y, pt.y); max_y = std::max(max_y, pt.y);
+    }
+    const int ix0 = std::max(0, static_cast<int>(std::floor(min_x)));
+    const int iy0 = std::max(0, static_cast<int>(std::floor(min_y)));
+    const int ix1 = std::min(static_cast<int>(c->width), static_cast<int>(std::ceil(max_x)));
+    const int iy1 = std::min(static_cast<int>(c->height), static_cast<int>(std::ceil(max_y)));
+    for (int py = iy0; py < iy1; ++py) {
+        const float fcy = static_cast<float>(py) + kCanvasHalf;
+        for (int px = ix0; px < ix1; ++px) {
+            const float fcx = static_cast<float>(px) + kCanvasHalf;
+            bool inside = false;
+            for (size_t i = 0U, j = 3U; i < 4U; j = i++) {
+                if (((corners[i].y > fcy) != (corners[j].y > fcy)) &&
+                    (fcx < corners[j].x + (fcy - corners[j].y) * (corners[i].x - corners[j].x) /
+                                              (corners[i].y - corners[j].y))) {
+                    inside = !inside;
+                }
+            }
+            if (inside) canvas_blend_px(c, px, py, col);
+        }
+    }
+}
+
+void c2d_stroke_rect(void* raw, float x, float y, float w, float h, GravityCssColor col, float lw, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || lw <= 0.0F || col.a == 0U) return;
+    const float rad = std::max(kCanvasHalf, lw * kCanvasHalf);
+    const CanvasPoint p0 = c->cur_xform.apply(x, y);
+    const CanvasPoint p1 = c->cur_xform.apply(x + w, y);
+    const CanvasPoint p2 = c->cur_xform.apply(x + w, y + h);
+    const CanvasPoint p3 = c->cur_xform.apply(x, y + h);
+    canvas_draw_thick_segment(c, p0, p1, rad, col);
+    canvas_draw_thick_segment(c, p1, p2, rad, col);
+    canvas_draw_thick_segment(c, p2, p3, rad, col);
+    canvas_draw_thick_segment(c, p3, p0, rad, col);
+}
+
+void c2d_begin_path(void* raw, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c != nullptr) c->path_pts.clear();
+}
+
+void c2d_move_to(void* raw, float x, float y, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || c->path_pts.size() >= static_cast<size_t>(GRAVITY_CANVAS2D_MAX_PATH_OPS)) return;
+    CanvasPoint p = c->cur_xform.apply(x, y);
+    p.move_to = true;
+    c->path_pts.push_back(p);
+    c->sub_x = p.x; c->sub_y = p.y;
+}
+
+void c2d_line_to(void* raw, float x, float y, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || c->path_pts.size() >= static_cast<size_t>(GRAVITY_CANVAS2D_MAX_PATH_OPS)) return;
+    CanvasPoint p = c->cur_xform.apply(x, y);
+    p.move_to = c->path_pts.empty();
+    if (p.move_to) { c->sub_x = p.x; c->sub_y = p.y; }
+    c->path_pts.push_back(p);
+}
+
+void c2d_arc(void* raw, float cx, float cy, float r, float sa, float ea, bool ccw, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || r <= 0.0F) return;
+    float sweep = ea - sa;
+    if (ccw && sweep > 0.0F) sweep -= 2.0F * kCanvasPi;
+    else if (!ccw && sweep < 0.0F) sweep += 2.0F * kCanvasPi;
+    const uint32_t steps = std::max<uint32_t>(8U, std::min<uint32_t>(kCanvasArcSteps * 2U,
+        static_cast<uint32_t>(std::ceil(std::fabs(sweep) * static_cast<float>(kCanvasArcSteps) / kCanvasPi))));
+    for (uint32_t i = 0U; i <= steps; ++i) {
+        const float ang = sa + sweep * (static_cast<float>(i) / static_cast<float>(steps));
+        const float px = cx + r * std::cos(ang);
+        const float py = cy + r * std::sin(ang);
+        if (i == 0U && c->path_pts.empty()) c2d_move_to(raw, px, py, nullptr);
+        else c2d_line_to(raw, px, py, nullptr);
+    }
+}
+
+void c2d_close_path(void* raw, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || c->path_pts.empty()) return;
+    c->path_pts.push_back(CanvasPoint{c->sub_x, c->sub_y, false});
+}
+
+void c2d_fill_path(void* raw, GravityCssColor col, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || c->path_pts.size() < 3U || col.a == 0U) return;
+    float min_x = c->path_pts[0].x, max_x = c->path_pts[0].x;
+    float min_y = c->path_pts[0].y, max_y = c->path_pts[0].y;
+    for (const auto& pt : c->path_pts) {
+        min_x = std::min(min_x, pt.x); max_x = std::max(max_x, pt.x);
+        min_y = std::min(min_y, pt.y); max_y = std::max(max_y, pt.y);
+    }
+    const int ix0 = std::max(0, static_cast<int>(std::floor(min_x)));
+    const int iy0 = std::max(0, static_cast<int>(std::floor(min_y)));
+    const int ix1 = std::min(static_cast<int>(c->width), static_cast<int>(std::ceil(max_x)));
+    const int iy1 = std::min(static_cast<int>(c->height), static_cast<int>(std::ceil(max_y)));
+    for (int py = iy0; py < iy1; ++py) {
+        const float fcy = static_cast<float>(py) + kCanvasHalf;
+        for (int px = ix0; px < ix1; ++px) {
+            const float fcx = static_cast<float>(px) + kCanvasHalf;
+            int winding = 0;
+            size_t sub_start = 0U;
+            for (size_t i = 0U; i < c->path_pts.size(); ++i) {
+                if (c->path_pts[i].move_to) { sub_start = i; continue; }
+                const CanvasPoint& a = c->path_pts[i - 1U];
+                const CanvasPoint& b = c->path_pts[i];
+                const float dx = b.x - a.x;
+                const float dy = b.y - a.y;
+                if (a.y <= fcy && b.y > fcy && (dx * (fcy - a.y) - (fcx - a.x) * dy) > 0.0F) ++winding;
+                else if (a.y > fcy && b.y <= fcy && (dx * (fcy - a.y) - (fcx - a.x) * dy) < 0.0F) --winding;
+                if (i + 1U == c->path_pts.size() || c->path_pts[i + 1U].move_to) {
+                    const CanvasPoint& s0 = c->path_pts[i];
+                    const CanvasPoint& s1 = c->path_pts[sub_start];
+                    const float cdx = s1.x - s0.x;
+                    const float cdy = s1.y - s0.y;
+                    if (s0.y <= fcy && s1.y > fcy && (cdx * (fcy - s0.y) - (fcx - s0.x) * cdy) > 0.0F) ++winding;
+                    else if (s0.y > fcy && s1.y <= fcy && (cdx * (fcy - s0.y) - (fcx - s0.x) * cdy) < 0.0F) --winding;
+                }
+            }
+            if (winding != 0) canvas_blend_px(c, px, py, col);
+        }
+    }
+}
+
+void c2d_stroke_path(void* raw, GravityCssColor col, float lw, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c == nullptr || c->path_pts.size() < 2U || lw <= 0.0F || col.a == 0U) return;
+    const float rad = std::max(kCanvasHalf, lw * kCanvasHalf);
+    for (size_t i = 1U; i < c->path_pts.size(); ++i) {
+        if (c->path_pts[i].move_to) continue;
+        canvas_draw_thick_segment(c, c->path_pts[i - 1U], c->path_pts[i], rad, col);
+    }
+}
+
+void c2d_fill_text(void* raw, const char* utf8, size_t len, float x, float y, float font_px, GravityCssColor col, void*) {
+    if (utf8 == nullptr || len == 0U || col.a == 0U) return;
+    const float fs = font_px > 0.0F ? font_px : 14.0F;
+    const float cw = fs * kDefaultAdvanceRatio;
+    for (size_t i = 0U; i < len; ++i) {
+        if (utf8[i] != ' ') {
+            c2d_fill_rect(raw, x + static_cast<float>(i) * cw, y - fs * kDefaultAscentRatio,
+                          cw * 0.75F, fs * kDefaultAscentRatio, col, nullptr);
+        }
+    }
+}
+
+void c2d_save(void* raw, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c != nullptr) c->xform_stack.push_back(c->cur_xform);
+}
+void c2d_restore(void* raw, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c != nullptr && !c->xform_stack.empty()) {
+        c->cur_xform = c->xform_stack.back();
+        c->xform_stack.pop_back();
+    }
+}
+void c2d_translate(void* raw, float tx, float ty, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c != nullptr) c->cur_xform.multiply(CanvasMatrix{1, 0, 0, 1, tx, ty});
+}
+void c2d_rotate(void* raw, float rad, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c != nullptr) {
+        const float cs = std::cos(rad), sn = std::sin(rad);
+        c->cur_xform.multiply(CanvasMatrix{cs, sn, -sn, cs, 0, 0});
+    }
+}
+void c2d_scale(void* raw, float sx, float sy, void*) {
+    auto* c = static_cast<SoftwareCanvasCtx*>(raw);
+    if (c != nullptr) c->cur_xform.multiply(CanvasMatrix{sx, 0, 0, sy, 0, 0});
+}
+const uint8_t* c2d_read_rgba(void* raw, uint32_t* ow, uint32_t* oh, size_t* ol, void*) {
+    const auto* c = static_cast<const SoftwareCanvasCtx*>(raw);
+    if (c == nullptr) return nullptr;
+    if (ow != nullptr) *ow = c->width;
+    if (oh != nullptr) *oh = c->height;
+    if (ol != nullptr) *ol = c->rgba.size();
+    return c->rgba.data();
+}
+
+/* ---------------- WebAssembly 1.0 Interpreter Port ---------------- */
+constexpr uint32_t kWasmMagic = 0x6D736100U; /* "\0asm" little-endian */
+constexpr uint32_t kWasmVersion = 1U;
+constexpr size_t kWasmMaxFuel = 100000U;
+constexpr int kWasmMaxDepth = 32;
+
+struct WasmFuncType {
+    std::vector<uint8_t> params;
+    std::vector<uint8_t> results;
+};
+struct WasmFuncBody {
+    std::vector<uint8_t> local_types;
+    std::vector<uint8_t> code;
+};
+struct WasmExport {
+    std::string name;
+    uint8_t kind = 0U;
+    uint32_t index = 0U;
+};
+struct WasmModuleInst {
+    std::vector<WasmFuncType> types;
+    std::vector<uint32_t> func_type_idxs;
+    std::vector<WasmExport> exports;
+    std::vector<WasmFuncBody> bodies;
+};
+
+bool wasm_read_u32(const uint8_t* b, size_t len, size_t& pos, uint32_t& out) noexcept {
+    out = 0U;
+    uint32_t shift = 0U;
+    for (int i = 0; i < 5; ++i) {
+        if (pos >= len) return false;
+        const uint8_t byte = b[pos++];
+        out |= static_cast<uint32_t>(byte & 0x7FU) << shift;
+        if ((byte & 0x80U) == 0U) return true;
+        shift += 7U;
+    }
+    return false;
+}
+
+bool wasm_read_s32(const uint8_t* b, size_t len, size_t& pos, int32_t& out) noexcept {
+    int64_t val = 0;
+    uint32_t shift = 0U;
+    uint8_t byte = 0U;
+    for (int i = 0; i < 5; ++i) {
+        if (pos >= len) return false;
+        byte = b[pos++];
+        val |= static_cast<int64_t>(byte & 0x7FU) << shift;
+        shift += 7U;
+        if ((byte & 0x80U) == 0U) break;
+    }
+    if ((byte & 0x40U) != 0U && shift < 64U) val |= -(1LL << shift);
+    out = static_cast<int32_t>(val);
+    return true;
+}
+
+void* wasm_instantiate(const uint8_t* bytes, size_t len, void*) {
+    if (bytes == nullptr || len < 8U) return nullptr;
+    uint32_t magic = 0U, ver = 0U;
+    std::memcpy(&magic, bytes, 4U);
+    std::memcpy(&ver, bytes + 4U, 4U);
+    if (magic != kWasmMagic || ver != kWasmVersion) return nullptr;
+
+    auto* mod = new (std::nothrow) WasmModuleInst{};
+    if (mod == nullptr) return nullptr;
+    size_t pos = 8U;
+    while (pos < len) {
+        const uint8_t sec_id = bytes[pos++];
+        uint32_t sec_size = 0U;
+        if (!wasm_read_u32(bytes, len, pos, sec_size) || pos + sec_size > len) {
+            delete mod;
+            return nullptr;
+        }
+        const size_t sec_end = pos + sec_size;
+        if (sec_id == 1U) {
+            uint32_t cnt = 0U;
+            if (!wasm_read_u32(bytes, sec_end, pos, cnt)) { delete mod; return nullptr; }
+            for (uint32_t i = 0U; i < cnt; ++i) {
+                if (pos >= sec_end || bytes[pos++] != 0x60U) { delete mod; return nullptr; }
+                WasmFuncType ft;
+                uint32_t np = 0U, nr = 0U;
+                if (!wasm_read_u32(bytes, sec_end, pos, np) || pos + np > sec_end) { delete mod; return nullptr; }
+                ft.params.assign(bytes + pos, bytes + pos + np); pos += np;
+                if (!wasm_read_u32(bytes, sec_end, pos, nr) || pos + nr > sec_end) { delete mod; return nullptr; }
+                ft.results.assign(bytes + pos, bytes + pos + nr); pos += nr;
+                mod->types.push_back(std::move(ft));
+            }
+        } else if (sec_id == 3U) {
+            uint32_t cnt = 0U;
+            if (!wasm_read_u32(bytes, sec_end, pos, cnt)) { delete mod; return nullptr; }
+            for (uint32_t i = 0U; i < cnt; ++i) {
+                uint32_t ti = 0U;
+                if (!wasm_read_u32(bytes, sec_end, pos, ti)) { delete mod; return nullptr; }
+                mod->func_type_idxs.push_back(ti);
+            }
+        } else if (sec_id == 7U) {
+            uint32_t cnt = 0U;
+            if (!wasm_read_u32(bytes, sec_end, pos, cnt)) { delete mod; return nullptr; }
+            for (uint32_t i = 0U; i < cnt; ++i) {
+                uint32_t nlen = 0U;
+                if (!wasm_read_u32(bytes, sec_end, pos, nlen) || pos + nlen + 1U > sec_end) {
+                    delete mod; return nullptr;
+                }
+                WasmExport ex;
+                ex.name.assign(reinterpret_cast<const char*>(bytes + pos), nlen);
+                pos += nlen;
+                ex.kind = bytes[pos++];
+                if (!wasm_read_u32(bytes, sec_end, pos, ex.index)) { delete mod; return nullptr; }
+                mod->exports.push_back(std::move(ex));
+            }
+        } else if (sec_id == 10U) {
+            uint32_t cnt = 0U;
+            if (!wasm_read_u32(bytes, sec_end, pos, cnt)) { delete mod; return nullptr; }
+            for (uint32_t i = 0U; i < cnt; ++i) {
+                uint32_t bsz = 0U;
+                if (!wasm_read_u32(bytes, sec_end, pos, bsz) || pos + bsz > sec_end) {
+                    delete mod; return nullptr;
+                }
+                const size_t body_end = pos + bsz;
+                WasmFuncBody fb;
+                uint32_t nld = 0U;
+                if (!wasm_read_u32(bytes, body_end, pos, nld)) { delete mod; return nullptr; }
+                for (uint32_t li = 0U; li < nld; ++li) {
+                    uint32_t rc = 0U;
+                    if (!wasm_read_u32(bytes, body_end, pos, rc) || pos >= body_end) {
+                        delete mod; return nullptr;
+                    }
+                    const uint8_t vt = bytes[pos++];
+                    for (uint32_t k = 0U; k < rc && fb.local_types.size() < 256U; ++k) {
+                        fb.local_types.push_back(vt);
+                    }
+                }
+                fb.code.assign(bytes + pos, bytes + body_end);
+                mod->bodies.push_back(std::move(fb));
+                pos = body_end;
+            }
+        }
+        pos = sec_end;
+    }
+    return mod;
+}
+
+void wasm_destroy(void* inst, void*) { delete static_cast<WasmModuleInst*>(inst); }
+size_t wasm_export_count(void* inst, void*) {
+    const auto* m = static_cast<const WasmModuleInst*>(inst);
+    return m != nullptr ? m->exports.size() : 0U;
+}
+bool wasm_export_name_at(void* inst, size_t idx, char* out, size_t cap, void*) {
+    const auto* m = static_cast<const WasmModuleInst*>(inst);
+    if (m == nullptr || idx >= m->exports.size() || out == nullptr || cap == 0U) return false;
+    const size_t n = std::min(m->exports[idx].name.size(), cap - 1U);
+    std::memcpy(out, m->exports[idx].name.data(), n);
+    out[n] = '\0';
+    return true;
+}
+
+bool wasm_exec_func(const WasmModuleInst* m,
+                    uint32_t func_idx,
+                    const std::vector<int64_t>& args,
+                    int64_t& out_ret,
+                    bool& out_has_ret,
+                    size_t& fuel,
+                    int depth) {
+    if (depth > kWasmMaxDepth || func_idx >= m->func_type_idxs.size() ||
+        func_idx >= m->bodies.size()) {
+        return false;
+    }
+    const uint32_t tidx = m->func_type_idxs[func_idx];
+    if (tidx >= m->types.size()) return false;
+    const WasmFuncType& ft = m->types[tidx];
+    const WasmFuncBody& fb = m->bodies[func_idx];
+
+    std::vector<int64_t> locals(ft.params.size() + fb.local_types.size(), 0);
+    for (size_t i = 0U; i < std::min(ft.params.size(), args.size()); ++i) locals[i] = args[i];
+
+    std::vector<int64_t> stk;
+    struct CtrlFrame { size_t start_pc = 0U; size_t sp_base = 0U; bool is_loop = false; };
+    std::vector<CtrlFrame> ctrl;
+    const uint8_t* code = fb.code.data();
+    const size_t clen = fb.code.size();
+    size_t pc = 0U;
+
+    auto find_matching_end = [&](size_t from_pc, bool stop_at_else) -> size_t {
+        int d = 1;
+        size_t q = from_pc;
+        while (q < clen) {
+            const uint8_t op = code[q++];
+            if (op == 0x02U || op == 0x03U || op == 0x04U) { ++d; if (q < clen) ++q; }
+            else if (op == 0x05U && d == 1 && stop_at_else) return q;
+            else if (op == 0x0BU) { --d; if (d == 0) return q; }
+            else if (op == 0x0CU || op == 0x0DU || op == 0x10U || op == 0x20U ||
+                     op == 0x21U || op == 0x22U) { uint32_t u = 0U; (void)wasm_read_u32(code, clen, q, u); }
+            else if (op == 0x41U) { int32_t s = 0; (void)wasm_read_s32(code, clen, q, s); }
+        }
+        return clen;
+    };
+
+    while (pc < clen) {
+        if (--fuel == 0U) return false;
+        const uint8_t op = code[pc++];
+        if (op == 0x0BU) {
+            if (!ctrl.empty()) ctrl.pop_back();
+            else break;
+        } else if (op == 0x0FU) {
+            break;
+        } else if (op == 0x02U || op == 0x03U) {
+            if (pc < clen) ++pc;
+            ctrl.push_back(CtrlFrame{pc, stk.size(), op == 0x03U});
+        } else if (op == 0x04U) {
+            if (pc < clen) ++pc;
+            if (stk.empty()) return false;
+            const int64_t cond = stk.back(); stk.pop_back();
+            if (cond != 0) ctrl.push_back(CtrlFrame{pc, stk.size(), false});
+            else {
+                const size_t ep = find_matching_end(pc, true);
+                if (ep > pc && ep <= clen && code[ep - 1U] == 0x05U) {
+                    ctrl.push_back(CtrlFrame{ep, stk.size(), false});
+                    pc = ep;
+                } else {
+                    pc = ep;
+                }
+            }
+        } else if (op == 0x05U) {
+            pc = find_matching_end(pc, false);
+            if (!ctrl.empty()) ctrl.pop_back();
+        } else if (op == 0x0CU || op == 0x0DU) {
+            uint32_t lbl = 0U;
+            if (!wasm_read_u32(code, clen, pc, lbl)) return false;
+            bool do_br = (op == 0x0CU);
+            if (op == 0x0DU) {
+                if (stk.empty()) return false;
+                do_br = (stk.back() != 0); stk.pop_back();
+            }
+            if (do_br) {
+                if (lbl >= ctrl.size()) break;
+                const size_t idx = ctrl.size() - 1U - lbl;
+                const CtrlFrame target = ctrl[idx];
+                if (target.is_loop) {
+                    ctrl.resize(idx + 1U);
+                    pc = target.start_pc;
+                } else {
+                    ctrl.resize(idx);
+                    pc = find_matching_end(target.start_pc, false);
+                }
+            }
+        } else if (op == 0x10U) {
+            uint32_t cf = 0U;
+            if (!wasm_read_u32(code, clen, pc, cf) || cf >= m->func_type_idxs.size()) return false;
+            const WasmFuncType& cft = m->types[m->func_type_idxs[cf]];
+            if (stk.size() < cft.params.size()) return false;
+            std::vector<int64_t> cargs(cft.params.size());
+            for (size_t k = cft.params.size(); k > 0U; --k) { cargs[k - 1U] = stk.back(); stk.pop_back(); }
+            int64_t cret = 0; bool chas = false;
+            if (!wasm_exec_func(m, cf, cargs, cret, chas, fuel, depth + 1)) return false;
+            if (chas) stk.push_back(cret);
+        } else if (op == 0x1AU) {
+            if (!stk.empty()) stk.pop_back();
+        } else if (op == 0x1BU) {
+            if (stk.size() < 3U) return false;
+            const int64_t c = stk.back(); stk.pop_back();
+            const int64_t b = stk.back(); stk.pop_back();
+            const int64_t a = stk.back(); stk.pop_back();
+            stk.push_back(c != 0 ? a : b);
+        } else if (op == 0x20U || op == 0x21U || op == 0x22U) {
+            uint32_t li = 0U;
+            if (!wasm_read_u32(code, clen, pc, li) || li >= locals.size()) return false;
+            if (op == 0x20U) stk.push_back(locals[li]);
+            else {
+                if (stk.empty()) return false;
+                locals[li] = stk.back();
+                if (op == 0x21U) stk.pop_back();
+            }
+        } else if (op == 0x41U) {
+            int32_t v = 0;
+            if (!wasm_read_s32(code, clen, pc, v)) return false;
+            stk.push_back(static_cast<int64_t>(v));
+        } else if (op == 0x45U) {
+            if (stk.empty()) return false;
+            const int32_t a = static_cast<int32_t>(stk.back()); stk.pop_back();
+            stk.push_back(a == 0 ? 1 : 0);
+        } else if (op >= 0x46U && op <= 0x4FU) {
+            if (stk.size() < 2U) return false;
+            const int32_t b = static_cast<int32_t>(stk.back()); stk.pop_back();
+            const int32_t a = static_cast<int32_t>(stk.back()); stk.pop_back();
+            int32_t r = 0;
+            if (op == 0x46U) r = (a == b);
+            else if (op == 0x47U) r = (a != b);
+            else if (op == 0x48U) r = (a < b);
+            else if (op == 0x49U) r = (static_cast<uint32_t>(a) < static_cast<uint32_t>(b));
+            else if (op == 0x4AU) r = (a > b);
+            else if (op == 0x4BU) r = (static_cast<uint32_t>(a) > static_cast<uint32_t>(b));
+            else if (op == 0x4CU) r = (a <= b);
+            else if (op == 0x4EU) r = (a >= b);
+            stk.push_back(r);
+        } else if (op >= 0x6AU && op <= 0x73U) {
+            if (stk.size() < 2U) return false;
+            const int32_t b = static_cast<int32_t>(stk.back()); stk.pop_back();
+            const int32_t a = static_cast<int32_t>(stk.back()); stk.pop_back();
+            uint32_t r = 0U;
+            const uint32_t ua = static_cast<uint32_t>(a), ub = static_cast<uint32_t>(b);
+            if (op == 0x6AU) r = ua + ub;
+            else if (op == 0x6BU) r = ua - ub;
+            else if (op == 0x6CU) r = ua * ub;
+            else if (op == 0x6DU) { if (b == 0 || (a == INT32_MIN && b == -1)) return false; r = static_cast<uint32_t>(a / b); }
+            else if (op == 0x6FU) { if (b == 0 || (a == INT32_MIN && b == -1)) return false; r = static_cast<uint32_t>(a % b); }
+            else if (op == 0x71U) r = ua & ub;
+            else if (op == 0x72U) r = ua | ub;
+            else if (op == 0x73U) r = ua ^ ub;
+            stk.push_back(static_cast<int32_t>(r));
+        } else {
+            return false;
+        }
+    }
+    out_has_ret = !ft.results.empty() && !stk.empty();
+    if (out_has_ret) out_ret = stk.back();
+    return true;
+}
+
+GravityStatus wasm_call_export(void* inst,
+                               const char* fn,
+                               size_t fn_len,
+                               const GravityWasmValue* args,
+                               size_t arg_count,
+                               GravityWasmValue* out_res,
+                               void*) {
+    const auto* m = static_cast<const WasmModuleInst*>(inst);
+    if (m == nullptr || fn == nullptr || fn_len == 0U) return GRAVITY_ERR_INVALID_ARG;
+    const std::string_view fname(fn, fn_len);
+    for (const auto& ex : m->exports) {
+        if (ex.kind == 0U && ex.name == fname) {
+            std::vector<int64_t> a(arg_count, 0);
+            for (size_t i = 0U; i < arg_count; ++i) a[i] = args[i].v.i32;
+            int64_t r = 0; bool hr = false; size_t fuel = kWasmMaxFuel;
+            if (!wasm_exec_func(m, ex.index, a, r, hr, fuel, 0)) return GRAVITY_ERR_SYNTAX;
+            if (out_res != nullptr) {
+                out_res->kind = 0U;
+                out_res->v.i32 = hr ? static_cast<int32_t>(r) : 0;
+            }
+            return GRAVITY_OK;
+        }
+    }
+    return GRAVITY_ERR_NOT_FOUND;
+}
+
+} /* namespace */
+
+extern "C" {
+
+GravityStatus gravity_ref_manual_clock_init(GravityManualClockState* state,
+                                            uint64_t initial_ms,
+                                            int64_t initial_epoch_sec) {
+    if (state == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    state->monotonic_ms = initial_ms;
+    state->wall_epoch_sec = initial_epoch_sec;
+    state->port.monotonic_ms = &manual_clock_ms;
+    state->port.wall_epoch_sec = &manual_clock_epoch;
+    state->port.user_ctx = state;
+    return GRAVITY_OK;
+}
+
+GravityCanvas2DPort gravity_ref_canvas2d_port(const GravityAllocator*) {
+    GravityCanvas2DPort p{};
+    p.create_context = &c2d_create;
+    p.destroy_context = &c2d_destroy;
+    p.resize_context = &c2d_resize;
+    p.clear_rect = &c2d_clear_rect;
+    p.fill_rect = &c2d_fill_rect;
+    p.stroke_rect = &c2d_stroke_rect;
+    p.begin_path = &c2d_begin_path;
+    p.move_to = &c2d_move_to;
+    p.line_to = &c2d_line_to;
+    p.arc = &c2d_arc;
+    p.close_path = &c2d_close_path;
+    p.fill_path = &c2d_fill_path;
+    p.stroke_path = &c2d_stroke_path;
+    p.fill_text = &c2d_fill_text;
+    p.save = &c2d_save;
+    p.restore = &c2d_restore;
+    p.translate = &c2d_translate;
+    p.rotate = &c2d_rotate;
+    p.scale = &c2d_scale;
+    p.read_rgba = &c2d_read_rgba;
+    return p;
+}
+
+GravityWasmPort gravity_ref_wasm_port(const GravityAllocator*) {
+    GravityWasmPort p{};
+    p.instantiate = &wasm_instantiate;
+    p.destroy_instance = &wasm_destroy;
+    p.export_count = &wasm_export_count;
+    p.export_name_at = &wasm_export_name_at;
+    p.call_export = &wasm_call_export;
+    return p;
 }
 
 } /* extern "C" */

@@ -184,6 +184,7 @@ struct InputItem {
     size_t line;
     size_t col;
     bool stream_checked;
+    size_t insert_depth;
 };
 
 struct InternalAttr {
@@ -203,6 +204,7 @@ struct GravityHtmlTokenizer {
     void* error_ctx = nullptr;
     bool discard_bom = false;
     bool xml_infoset_coercion = false;
+    bool bogus_comment_on_question_mark = false;
     bool allow_cdata = false;
 
     GravityHtmlTokenizerState state = GRAVITY_TOK_DATA;
@@ -219,6 +221,8 @@ struct GravityHtmlTokenizer {
     size_t err_line = 1U;
     size_t err_col = 1U;
     size_t error_count = 0U;
+    size_t active_insert_depth = 0U;
+    size_t current_item_depth = 0U;
 
     /* UTF-8 incremental state */
     uint32_t utf8_cp = 0U;
@@ -333,6 +337,22 @@ void emit_current_token(GravityHtmlTokenizer* tok) {
             ev.attr_count = tok->attr_views.size();
             break;
         case GRAVITY_HTML_TOK_COMMENT:
+            if (tok->xml_infoset_coercion) {
+                std::string coerced;
+                coerced.reserve(tok->text_buf.size());
+                for (size_t i = 0U; i < tok->text_buf.size(); ++i) {
+                    const char ch = tok->text_buf[i];
+                    if (ch == static_cast<char>(GRAVITY_UNICODE_FF)) {
+                        coerced.push_back(' ');
+                    } else if (ch == '-' && !coerced.empty() && coerced.back() == '-') {
+                        coerced.push_back(' ');
+                        coerced.push_back('-');
+                    } else {
+                        coerced.push_back(ch);
+                    }
+                }
+                tok->text_buf.swap(coerced);
+            }
             ev.data = GravityStrSpan{tok->text_buf.data(), tok->text_buf.size()};
             break;
         case GRAVITY_HTML_TOK_PROCESSING_INSTRUCTION:
@@ -446,12 +466,13 @@ void push_preprocessed_cp(GravityHtmlTokenizer* tok, uint32_t cp) {
     const size_t line = tok->cursor_line;
     const size_t col = tok->cursor_col;
 
-    tok->queue.push_back(InputItem{cp, line, col, false});
+    tok->queue.push_back(InputItem{cp, line, col, false, tok->active_insert_depth});
     if (cp == static_cast<uint32_t>(GRAVITY_UNICODE_LF)) {
         tok->cursor_line += 1U;
         tok->cursor_col = 1U;
     } else {
-        tok->cursor_col += 1U;
+        tok->cursor_col +=
+            (cp >= static_cast<uint32_t>(GRAVITY_UTF8_FOUR_BYTE_MIN)) ? 2U : 1U;
     }
 }
 
@@ -509,10 +530,12 @@ uint32_t consume_cp(GravityHtmlTokenizer* tok) {
         validate_stream_item(tok, item);
         tok->err_line = item.line;
         tok->err_col = item.col;
+        tok->current_item_depth = item.insert_depth;
         return item.cp;
     }
     tok->err_line = tok->cursor_line;
     tok->err_col = tok->cursor_col;
+    tok->current_item_depth = 0U;
     return kEofCodePoint;
 }
 
@@ -727,8 +750,19 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 start_tag_token(tok, false);
                 tok->state = GRAVITY_TOK_TAG_NAME;
             } else if (cp == '?') {
-                consume_cp(tok);
-                tok->state = GRAVITY_TOK_PI_OPEN;
+                if (tok->bogus_comment_on_question_mark) {
+                    current_pos(tok, &cl, &cc);
+                    emit_error(tok,
+                               GRAVITY_HTML_ERR_UNEXPECTED_QUESTION_MARK_INSTEAD_OF_TAG_NAME,
+                               cl,
+                               cc);
+                    tok->current_kind = GRAVITY_HTML_TOK_COMMENT;
+                    tok->text_buf.clear();
+                    tok->state = GRAVITY_TOK_BOGUS_COMMENT;
+                } else {
+                    consume_cp(tok);
+                    tok->state = GRAVITY_TOK_PI_OPEN;
+                }
             } else if (cp == kEofCodePoint) {
                 current_pos(tok, &cl, &cc);
                 emit_error(tok, GRAVITY_HTML_ERR_EOF_BEFORE_TAG_NAME, cl, cc);
@@ -1478,8 +1512,7 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 if (tok->allow_cdata) {
                     tok->state = GRAVITY_TOK_CDATA_SECTION;
                 } else {
-                    current_pos(tok, &cl, &cc);
-                    emit_error(tok, GRAVITY_HTML_ERR_CDATA_IN_HTML_CONTENT, cl, cc);
+                    emit_error(tok, GRAVITY_HTML_ERR_CDATA_IN_HTML_CONTENT, tok->err_line, tok->err_col);
                     tok->current_kind = GRAVITY_HTML_TOK_COMMENT;
                     tok->text_buf = "[CDATA[";
                     tok->state = GRAVITY_TOK_BOGUS_COMMENT;
@@ -1800,7 +1833,8 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 advance_n(tok, 6U);
                 tok->state = GRAVITY_TOK_AFTER_DOCTYPE_SYSTEM_KEYWORD;
             } else {
-                emit_error(tok, GRAVITY_HTML_ERR_INVALID_CHAR_SEQUENCE_AFTER_DOCTYPE_NAME, tok->err_line, tok->err_col);
+                current_pos(tok, &cl, &cc);
+                emit_error(tok, GRAVITY_HTML_ERR_INVALID_CHAR_SEQUENCE_AFTER_DOCTYPE_NAME, cl, cc);
                 tok->force_quirks = true;
                 tok->state = GRAVITY_TOK_BOGUS_DOCTYPE;
             }
@@ -2533,6 +2567,7 @@ const char* gravity_html_parse_error_name(GravityHtmlParseErrorCode code) {
         case GRAVITY_HTML_ERR_UNEXPECTED_NULL_CHARACTER: return "unexpected-null-character";
         case GRAVITY_HTML_ERR_UNEXPECTED_SOLIDUS_IN_TAG: return "unexpected-solidus-in-tag";
         case GRAVITY_HTML_ERR_UNKNOWN_NAMED_CHAR_REF: return "unknown-named-character-reference";
+        case GRAVITY_HTML_ERR_UNEXPECTED_QUESTION_MARK_INSTEAD_OF_TAG_NAME: return "unexpected-question-mark-instead-of-tag-name";
         case GRAVITY_HTML_ERR_TREE_CONSTRUCTION: return "tree-construction-error";
     }
     return "unknown";
@@ -2545,6 +2580,7 @@ GravityHtmlLimits gravity_html_default_limits(void) {
     lim.max_attributes_per_token = static_cast<size_t>(GRAVITY_DEFAULT_MAX_ATTRIBUTES_PER_TOKEN);
     lim.max_reparse_switches = static_cast<size_t>(GRAVITY_DEFAULT_MAX_REPARSE_SWITCHES);
     lim.max_parse_errors = 0U;
+    lim.max_document_write_depth = static_cast<size_t>(GRAVITY_HTML_MAX_DOC_WRITE_DEPTH);
     return lim;
 }
 
@@ -2567,6 +2603,7 @@ GravityHtmlTokenizer* gravity_html_tokenizer_create(const GravityHtmlTokenizerCo
         tok->error_ctx = config->error_ctx;
         tok->discard_bom = config->discard_bom;
         tok->xml_infoset_coercion = config->xml_infoset_coercion;
+        tok->bogus_comment_on_question_mark = config->bogus_comment_on_question_mark;
     } else {
         tok->limits = gravity_html_default_limits();
     }
@@ -2616,6 +2653,8 @@ void gravity_html_tokenizer_reset(GravityHtmlTokenizer* tok) {
     tok->err_line = 1U;
     tok->err_col = 1U;
     tok->error_count = 0U;
+    tok->active_insert_depth = 0U;
+    tok->current_item_depth = 0U;
     tok->utf8_cp = 0U;
     tok->utf8_seen = 0U;
     tok->utf8_needed = 0U;
@@ -2729,6 +2768,7 @@ GravityStatus gravity_html_tokenizer_insert_utf8(GravityHtmlTokenizer* tok,
     const uint8_t saved_needed = tok->utf8_needed;
     const uint8_t saved_lo = tok->utf8_lo;
     const uint8_t saved_hi = tok->utf8_hi;
+    const size_t saved_insert_depth = tok->active_insert_depth;
 
     tok->pending_cr = false;
     tok->utf8_cp = 0U;
@@ -2736,6 +2776,7 @@ GravityStatus gravity_html_tokenizer_insert_utf8(GravityHtmlTokenizer* tok,
     tok->utf8_needed = 0U;
     tok->utf8_lo = 0x80U;
     tok->utf8_hi = 0xBFU;
+    tok->active_insert_depth = tok->current_item_depth + 1U;
 
     size_t i = 0U;
     while (i < len) {
@@ -2764,7 +2805,12 @@ GravityStatus gravity_html_tokenizer_insert_utf8(GravityHtmlTokenizer* tok,
     tok->utf8_needed = saved_needed;
     tok->utf8_lo = saved_lo;
     tok->utf8_hi = saved_hi;
+    tok->active_insert_depth = saved_insert_depth;
     return GRAVITY_OK;
+}
+
+size_t gravity_html_tokenizer_insert_depth(const GravityHtmlTokenizer* tok) {
+    return tok != nullptr ? tok->current_item_depth : 0U;
 }
 
 GravityStatus gravity_html_tokenizer_feed_utf8_step(GravityHtmlTokenizer* tok,

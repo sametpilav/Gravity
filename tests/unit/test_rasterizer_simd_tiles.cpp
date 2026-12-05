@@ -227,6 +227,41 @@ int main() {
         gravity_document_destroy(mdoc);
     }
 
+    /* Phase 18 SIMD-vs-scalar parity across tile seams for radial/conic, clip-path, inset shadow, blend & blur */
+    {
+        constexpr std::string_view kP18Html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+            "<div style='width:140px;height:70px;background:radial-gradient(#ff2200,#0044ff);"
+            "clip-path:polygon(0% 0%,100% 10%,90% 100%,10% 90%);border:3px solid #222;border-radius:12px;"
+            "box-shadow:inset 6px 4px 4px rgba(0,0,0,0.4)'></div>"
+            "<div style='width:140px;height:60px;background:conic-gradient(#ff0000,#00ff00,#0000ff);"
+            "filter:blur(1.5px);mix-blend-mode:multiply'></div>"
+            "</body></html>";
+        GravityDocument* p18doc = nullptr;
+        check(gravity_html_parse_utf8(kP18Html.data(), kP18Html.size(), nullptr, &p18doc) == GRAVITY_OK &&
+                  p18doc != nullptr,
+              "parse_p18_parity");
+        auto pst = gravity::StyleTree::resolve_document(p18doc);
+        GravityLayoutOptions plo = gravity_layout_default_options();
+        plo.viewport_width_px = 160.0F;
+        plo.viewport_height_px = 140.0F;
+        auto play = gravity::LayoutTree::compute(p18doc, pst.handle(), &plo);
+        auto pdl = gravity::DisplayList::build(play.handle());
+
+        GravityRasterizeOptions p18_s{};
+        p18_s.disable_simd = true;
+        GravityRasterizeOptions p18_p{};
+        p18_p.disable_simd = false;
+        p18_p.job_system = pool.port();
+
+        const auto pv1 = rasterize_to_vec(pdl.handle(), 160U, 140U, p18_s);
+        const auto pv2 = rasterize_to_vec(pdl.handle(), 160U, 140U, p18_p);
+        const int p18_diff = max_pixel_diff(pv1, pv2);
+        std::printf("[tile-simd] phase18_fx_max_diff=%d\n", p18_diff);
+        check(p18_diff <= 1, "phase18_simd_parallel_matches_scalar");
+        gravity_document_destroy(p18doc);
+    }
+
     gravity_document_destroy(doc);
 
     if (g_failures == 0) {

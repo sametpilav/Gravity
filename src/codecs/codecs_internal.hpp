@@ -4,38 +4,156 @@
 #include "gravity/codecs/codecs.h"
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace gravity::codecs_internal {
 
+struct DecodedImageFrame {
+    uint32_t width = 0U;
+    uint32_t height = 0U;
+    uint32_t delay_ms = 0U;
+    std::vector<uint8_t> rgba;
+};
+
+/* Shared RFC 1950/1951 DEFLATE/zlib inflater (used by PNG/APNG and WOFF1) */
+GravityStatus inflate_zlib_stream(const uint8_t* src,
+                                  size_t len,
+                                  std::vector<uint8_t>& out);
+GravityStatus inflate_deflate_raw(const uint8_t* src,
+                                  size_t len,
+                                  std::vector<uint8_t>& out);
+
+/* Shared C11 allocator transfer helper for GravityImageCodecPort */
+GravityStatus copy_rgba_to_frame(const DecodedImageFrame& src,
+                                 const GravityAllocator* allocator,
+                                 GravityImageFrame* out_frame) noexcept;
+
+#ifdef GRAVITY_HAVE_CODEC_PNG
 bool looks_like_png(const uint8_t* bytes, size_t len) noexcept;
+uint32_t png_frame_count(const uint8_t* bytes, size_t len) noexcept;
+GravityStatus decode_png_frame(const uint8_t* bytes,
+                               size_t len,
+                               uint32_t frame_index,
+                               DecodedImageFrame& out_frame);
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_GIF
 bool looks_like_gif(const uint8_t* bytes, size_t len) noexcept;
+uint32_t gif_frame_count(const uint8_t* bytes, size_t len) noexcept;
+GravityStatus decode_gif_frame(const uint8_t* bytes,
+                               size_t len,
+                               uint32_t frame_index,
+                               DecodedImageFrame& out_frame);
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_JPEG
 bool looks_like_jpeg(const uint8_t* bytes, size_t len) noexcept;
+GravityStatus decode_jpeg(const uint8_t* bytes,
+                          size_t len,
+                          uint32_t& out_w,
+                          uint32_t& out_h,
+                          std::vector<uint8_t>& out_rgba);
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_SVG
 bool looks_like_svg(const uint8_t* bytes, size_t len) noexcept;
-
-GravityStatus decode_png(const uint8_t* bytes,
-                         size_t len,
-                         uint32_t& out_w,
-                         uint32_t& out_h,
-                         std::vector<uint8_t>& out_rgba);
-
-GravityStatus decode_gif(const uint8_t* bytes,
-                         size_t len,
-                         uint32_t& out_w,
-                         uint32_t& out_h,
-                         std::vector<uint8_t>& out_rgba);
-
-GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
-                                   size_t len,
-                                   uint32_t& out_w,
-                                   uint32_t& out_h,
-                                   std::vector<uint8_t>& out_rgba);
-
 GravityStatus decode_svg_vector(const uint8_t* bytes,
                                 size_t len,
                                 uint32_t& out_w,
                                 uint32_t& out_h,
                                 std::vector<uint8_t>& out_rgba);
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_WEBP
+bool looks_like_webp(const uint8_t* bytes, size_t len) noexcept;
+uint32_t webp_frame_count(const uint8_t* bytes, size_t len) noexcept;
+GravityStatus decode_webp_frame(const uint8_t* bytes,
+                                size_t len,
+                                uint32_t frame_index,
+                                DecodedImageFrame& out_frame);
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_FONT
+/* Font container unpackers (TTF / OTF CFF / WOFF1 / WOFF2 Brotli + OpenType shaping) */
+GravityStatus unpack_font_to_sfnt(const uint8_t* font_bytes,
+                                  size_t font_len,
+                                  std::vector<uint8_t>& out_sfnt);
+
+struct FontShapingContext {
+    struct LigatureEntry {
+        uint16_t first_glyph = 0U;
+        std::vector<uint16_t> comp_glyphs;
+        uint16_t lig_glyph = 0U;
+    };
+    struct KernPair {
+        uint32_t key = 0U; /* (left << 16) | right */
+        int16_t value = 0;
+    };
+    std::vector<KernPair> kern_pairs;
+    std::vector<LigatureEntry> ligatures;
+    bool valid = false;
+};
+
+void build_shaping_context(const uint8_t* sfnt_bytes,
+                           size_t sfnt_len,
+                           FontShapingContext& out_ctx);
+int16_t lookup_kern_delta(const FontShapingContext& ctx,
+                          uint16_t left_gid,
+                          uint16_t right_gid) noexcept;
+void apply_gsub_ligatures(const FontShapingContext& ctx,
+                          std::vector<uint16_t>& gids);
+
+/* OTF CFF Type 2 glyph outline evaluator */
+struct CffContourSegment {
+    float x0 = 0.0F;
+    float y0 = 0.0F;
+    float x1 = 0.0F;
+    float y1 = 0.0F;
+};
+
+struct CffParsedTable {
+    bool valid = false;
+    uint16_t num_glyphs = 0U;
+    int32_t default_width_x = 0;
+    int32_t nominal_width_x = 0;
+    std::vector<std::pair<size_t, size_t>> charstrings;
+    std::vector<std::pair<size_t, size_t>> global_subrs;
+    std::vector<std::pair<size_t, size_t>> local_subrs;
+    std::vector<uint8_t> raw_cff;
+};
+
+bool parse_cff_table(const uint8_t* cff_bytes, size_t cff_len, CffParsedTable& out_cff);
+bool extract_cff_glyph_segments(const CffParsedTable& cff,
+                                uint16_t glyph_id,
+                                float scale,
+                                std::vector<CffContourSegment>& out_segments,
+                                float& out_advance_scaled);
+
+struct GravityLoadedFont;
+GravityLoadedFont* font_engine_create();
+void font_engine_destroy(GravityLoadedFont* f);
+GravityStatus font_engine_load(GravityLoadedFont* f, const uint8_t* bytes, size_t len);
+bool font_engine_has_font(const GravityLoadedFont* f) noexcept;
+bool font_engine_rasterize(GravityLoadedFont* f,
+                           uint32_t cp,
+                           float fs,
+                           uint16_t weight,
+                           GravityGlyphBitmap* out_bmp,
+                           void** out_tok);
+GravityTextMetrics font_engine_measure(const GravityLoadedFont* f,
+                                       const char* utf8,
+                                       size_t len,
+                                       float fs,
+                                       uint16_t weight);
+void font_engine_shape_run(const GravityLoadedFont* f,
+                           const char* utf8,
+                           size_t len,
+                           float fs,
+                           uint16_t weight,
+                           GravityCssDirection dir,
+                           float* out_width_px);
+#endif
 
 } /* namespace gravity::codecs_internal */
 

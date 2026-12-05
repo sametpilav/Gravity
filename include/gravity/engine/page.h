@@ -2,12 +2,14 @@
 #define GRAVITY_ENGINE_PAGE_H
 
 #include "gravity/core/allocator.h"
+#include "gravity/core/clock.h"
 #include "gravity/core/jobs.h"
 #include "gravity/core/span.h"
 #include "gravity/core/spec_constants.h"
 #include "gravity/core/status.h"
 #include "gravity/css/css.h"
 #include "gravity/dom/dom.h"
+#include "gravity/engine/ports.h"
 #include "gravity/html/html.h"
 #include "gravity/layout/layout.h"
 #include "gravity/net/net.h"
@@ -32,13 +34,93 @@ typedef struct GravityPageConfig {
     const GravityAllocator* allocator;
     GravityTransportPort transport;
     GravityTextPort text_port;
+    GravityTextShapingPort shaping_port;
     GravityGlyphPort glyph_port;
+    GravityFontLoaderPort font_loader_port;
     GravityImageDecoderPort image_port;
     GravityScriptRuntimePort script_port;
     GravityJobSystemPort job_system;
+    GravityClockPort clock_port;
+    GravityCanvas2DPort canvas2d_port;
+    GravityMediaPort media_port;
+    GravityWasmPort wasm_port;
+    GravityWebSocketPort websocket_port;
     GravityPreloadSink preload_sink;
     GravityDiagnosticSink diagnostic_sink;
 } GravityPageConfig;
+
+typedef enum GravityPointerEventKind {
+    GRAVITY_POINTER_MOVE = 0,
+    GRAVITY_POINTER_DOWN,
+    GRAVITY_POINTER_UP,
+    GRAVITY_POINTER_CLICK
+} GravityPointerEventKind;
+
+typedef struct GravityPointerEvent {
+    GravityPointerEventKind kind;
+    float x_px;
+    float y_px;
+    uint32_t button;
+    uint32_t modifiers;
+} GravityPointerEvent;
+
+typedef enum GravityKeyEventKind {
+    GRAVITY_KEY_DOWN = 0,
+    GRAVITY_KEY_UP,
+    GRAVITY_KEY_PRESS
+} GravityKeyEventKind;
+
+typedef struct GravityKeyEvent {
+    GravityKeyEventKind kind;
+    char key[GRAVITY_KEY_NAME_MAX];
+    char code[GRAVITY_KEY_NAME_MAX];
+    uint32_t codepoint;
+    uint32_t modifiers;
+} GravityKeyEvent;
+
+typedef enum GravityAriaRole {
+    GRAVITY_ARIA_NONE = 0,
+    GRAVITY_ARIA_DOCUMENT,
+    GRAVITY_ARIA_HEADING,
+    GRAVITY_ARIA_REGION,
+    GRAVITY_ARIA_BANNER,
+    GRAVITY_ARIA_NAVIGATION,
+    GRAVITY_ARIA_MAIN,
+    GRAVITY_ARIA_CONTENTINFO,
+    GRAVITY_ARIA_ARTICLE,
+    GRAVITY_ARIA_LIST,
+    GRAVITY_ARIA_LIST_ITEM,
+    GRAVITY_ARIA_LINK,
+    GRAVITY_ARIA_BUTTON,
+    GRAVITY_ARIA_CHECKBOX,
+    GRAVITY_ARIA_RADIO,
+    GRAVITY_ARIA_TEXTBOX,
+    GRAVITY_ARIA_COMBOBOX,
+    GRAVITY_ARIA_IMG,
+    GRAVITY_ARIA_TABLE,
+    GRAVITY_ARIA_ROW,
+    GRAVITY_ARIA_CELL,
+    GRAVITY_ARIA_STATIC_TEXT
+} GravityAriaRole;
+
+typedef struct GravityAccessibilityNode {
+    GravityNodeId dom_node;
+    GravityAriaRole role;
+    uint8_t heading_level;
+    bool focusable;
+    bool focused;
+    bool checked;
+    bool disabled;
+    bool hidden;
+    GravityRect bounds;
+    char name[GRAVITY_ACCESSIBILITY_MAX_NAME];
+    char value[GRAVITY_ACCESSIBILITY_MAX_NAME];
+    int32_t parent_idx;
+    int32_t first_child_idx;
+    int32_t next_sibling_idx;
+} GravityAccessibilityNode;
+
+typedef struct GravityAccessibilityTree GravityAccessibilityTree;
 
 typedef struct GravityPage GravityPage;
 
@@ -71,6 +153,36 @@ GravityNodeId gravity_page_query_selector(const GravityPage* page,
                                           const char* selector_utf8,
                                           size_t selector_len);
 GravityNodeId gravity_page_hit_test(const GravityPage* page, float x_px, float y_px);
+
+/* Phase 19: Event loop, interactive input, forms, and WAI-ARIA Accessibility Tree */
+GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms);
+uint64_t gravity_page_now_ms(const GravityPage* page);
+size_t gravity_page_pending_task_count(const GravityPage* page);
+
+GravityStatus gravity_page_dispatch_pointer_event(GravityPage* page,
+                                                  const GravityPointerEvent* ev);
+GravityStatus gravity_page_dispatch_key_event(GravityPage* page, const GravityKeyEvent* ev);
+GravityStatus gravity_page_dispatch_scroll_event(GravityPage* page,
+                                                 float delta_x_px,
+                                                 float delta_y_px,
+                                                 float at_x_px,
+                                                 float at_y_px);
+GravityNodeId gravity_page_focused_node(const GravityPage* page);
+
+bool gravity_page_check_form_validity(const GravityPage* page, GravityNodeId form_or_control);
+GravityStatus gravity_page_serialize_form(const GravityPage* page,
+                                          GravityNodeId form_node,
+                                          const GravityAllocator* allocator,
+                                          GravityOwnedBuffer* out_urlencoded);
+
+GravityStatus gravity_page_build_accessibility_tree(const GravityPage* page,
+                                                    const GravityAllocator* allocator,
+                                                    GravityAccessibilityTree** out_tree);
+size_t gravity_accessibility_tree_count(const GravityAccessibilityTree* tree);
+bool gravity_accessibility_tree_node_at(const GravityAccessibilityTree* tree,
+                                        size_t index,
+                                        GravityAccessibilityNode* out_node);
+void gravity_accessibility_tree_destroy(GravityAccessibilityTree* tree);
 
 #ifdef __cplusplus
 }

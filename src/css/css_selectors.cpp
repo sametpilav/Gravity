@@ -23,6 +23,26 @@ std::string_view from_span(GravityStrSpan s) noexcept {
     return s.data != nullptr ? std::string_view{s.data, s.length} : std::string_view{};
 }
 
+bool is_html_ci_attr_name(std::string_view name_lower) noexcept {
+    /* HTML §4.15.1 list of ASCII case-insensitive attribute values for CSS matching */
+    return name_lower == "accept" || name_lower == "accept-charset" ||
+           name_lower == "align" || name_lower == "alink" || name_lower == "axis" ||
+           name_lower == "bgcolor" || name_lower == "charset" || name_lower == "checked" ||
+           name_lower == "clear" || name_lower == "codetype" || name_lower == "color" ||
+           name_lower == "compact" || name_lower == "declare" || name_lower == "defer" ||
+           name_lower == "dir" || name_lower == "direction" || name_lower == "disabled" ||
+           name_lower == "enctype" || name_lower == "face" || name_lower == "frame" ||
+           name_lower == "hreflang" || name_lower == "http-equiv" || name_lower == "lang" ||
+           name_lower == "language" || name_lower == "link" || name_lower == "media" ||
+           name_lower == "method" || name_lower == "multiple" || name_lower == "nohref" ||
+           name_lower == "noresize" || name_lower == "noshade" || name_lower == "nowrap" ||
+           name_lower == "readonly" || name_lower == "rel" || name_lower == "rev" ||
+           name_lower == "rules" || name_lower == "scope" || name_lower == "scrolling" ||
+           name_lower == "selected" || name_lower == "shape" || name_lower == "target" ||
+           name_lower == "text" || name_lower == "type" || name_lower == "valign" ||
+           name_lower == "valuetype" || name_lower == "vlink";
+}
+
 std::vector<std::string_view> split_ws_tokens(std::string_view s) {
     std::vector<std::string_view> out;
     size_t i = 0U;
@@ -44,8 +64,10 @@ std::vector<std::string_view> split_ws_tokens(std::string_view s) {
 }
 
 bool match_string_attr(std::string_view attr_val, const AttrMatcher& m) {
-    std::string a = m.case_insensitive ? ascii_lower(attr_val) : std::string(attr_val);
-    std::string b = m.case_insensitive ? ascii_lower(m.value) : m.value;
+    const bool ci = (m.case_mode == AttrCaseMode::AsciiInsensitive) ||
+                    (m.case_mode == AttrCaseMode::Default && is_html_ci_attr_name(m.name_lower));
+    std::string a = ci ? ascii_lower(attr_val) : std::string(attr_val);
+    std::string b = ci ? ascii_lower(m.value) : m.value;
     switch (m.op) {
         case AttrOp::Exists:
             return true;
@@ -156,6 +178,15 @@ GravityCssSpecificity compute_compound_specificity(const CompoundSelector& c) no
             spec.a = static_cast<uint16_t>(spec.a + best.a);
             spec.b = static_cast<uint16_t>(spec.b + best.b);
             spec.c = static_cast<uint16_t>(spec.c + best.c);
+        } else if ((p.kind == PseudoKind::NthChild || p.kind == PseudoKind::NthLastChild) &&
+                   !p.of_selectors.empty()) {
+            GravityCssSpecificity best{};
+            for (const ComplexSelector& sub : p.of_selectors) {
+                best = max_spec(best, sub.specificity);
+            }
+            spec.a = static_cast<uint16_t>(spec.a + best.a);
+            spec.b = static_cast<uint16_t>(spec.b + 1U + best.b);
+            spec.c = static_cast<uint16_t>(spec.c + best.c);
         } else {
             spec.b = static_cast<uint16_t>(spec.b + 1U);
         }
@@ -203,18 +234,22 @@ void finalize_complex_selector(ComplexSelector& sel) {
     sel.required_ancestor_bloom_mask = bloom;
 }
 
-bool parse_complex_list(const std::vector<Token>& tokens,
-                        size_t& pos,
-                        size_t end,
-                        size_t depth,
-                        size_t max_depth,
-                        std::vector<ComplexSelector>& out);
+bool parse_complex_list_ex(const std::vector<Token>& tokens,
+                           size_t& pos,
+                           size_t end,
+                           size_t depth,
+                           size_t max_depth,
+                           bool allow_relative,
+                           bool in_has,
+                           bool allow_forgiving,
+                           std::vector<ComplexSelector>& out);
 
 bool parse_compound(const std::vector<Token>& tokens,
                     size_t& pos,
                     size_t end,
                     size_t depth,
                     size_t max_depth,
+                    bool in_has,
                     CompoundSelector& out,
                     bool& matched_any) {
     matched_any = false;
@@ -283,7 +318,9 @@ bool parse_compound(const std::vector<Token>& tokens,
                 while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
                 if (pos < end && tokens[pos].kind == TokenKind::Ident) {
                     const std::string flag = ascii_lower(tokens[pos].text);
-                    if (flag == "i") attr.case_insensitive = true;
+                    if (flag == "i") attr.case_mode = AttrCaseMode::AsciiInsensitive;
+                    else if (flag == "s") attr.case_mode = AttrCaseMode::CaseSensitive;
+                    else return false;
                     ++pos;
                     while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
                 }
@@ -295,16 +332,19 @@ bool parse_compound(const std::vector<Token>& tokens,
         } else if (t.kind == TokenKind::Colon) {
             ++pos;
             if (pos < end && tokens[pos].kind == TokenKind::Colon) {
-                /* Pseudo-element (::before / ::after) */
+                /* Pseudo-element (::before / ::after / ::first-line / ::first-letter / ::placeholder / ::marker / ::selection) */
                 ++pos;
                 if (pos < end && tokens[pos].kind == TokenKind::Ident) {
                     const std::string pe = ascii_lower(tokens[pos].text);
                     ++pos;
-                    if (pe == "before") {
-                        out.pseudo_element = PseudoElementKind::Before;
-                    } else if (pe == "after") {
-                        out.pseudo_element = PseudoElementKind::After;
-                    }
+                    if (pe == "before") out.pseudo_element = PseudoElementKind::Before;
+                    else if (pe == "after") out.pseudo_element = PseudoElementKind::After;
+                    else if (pe == "first-line") out.pseudo_element = PseudoElementKind::FirstLine;
+                    else if (pe == "first-letter") out.pseudo_element = PseudoElementKind::FirstLetter;
+                    else if (pe == "placeholder") out.pseudo_element = PseudoElementKind::Placeholder;
+                    else if (pe == "marker") out.pseudo_element = PseudoElementKind::Marker;
+                    else if (pe == "selection") out.pseudo_element = PseudoElementKind::Selection;
+                    else return false;
                     matched_any = true;
                     continue;
                 }
@@ -323,6 +363,16 @@ bool parse_compound(const std::vector<Token>& tokens,
                     matched_any = true;
                     continue;
                 }
+                if (name == "first-line") {
+                    out.pseudo_element = PseudoElementKind::FirstLine;
+                    matched_any = true;
+                    continue;
+                }
+                if (name == "first-letter") {
+                    out.pseudo_element = PseudoElementKind::FirstLetter;
+                    matched_any = true;
+                    continue;
+                }
                 PseudoMatcher pm;
                 if (name == "root") pm.kind = PseudoKind::Root;
                 else if (name == "empty") pm.kind = PseudoKind::Empty;
@@ -337,8 +387,21 @@ bool parse_compound(const std::vector<Token>& tokens,
                 else if (name == "active") pm.kind = PseudoKind::Active;
                 else if (name == "focus-visible") pm.kind = PseudoKind::FocusVisible;
                 else if (name == "checked") pm.kind = PseudoKind::Checked;
+                else if (name == "link") pm.kind = PseudoKind::Link;
+                else if (name == "visited") pm.kind = PseudoKind::Visited;
+                else if (name == "any-link") pm.kind = PseudoKind::AnyLink;
+                else if (name == "enabled") pm.kind = PseudoKind::Enabled;
+                else if (name == "disabled") pm.kind = PseudoKind::Disabled;
+                else if (name == "read-only") pm.kind = PseudoKind::ReadOnly;
+                else if (name == "read-write") pm.kind = PseudoKind::ReadWrite;
+                else if (name == "required") pm.kind = PseudoKind::Required;
+                else if (name == "optional") pm.kind = PseudoKind::Optional;
+                else if (name == "valid") pm.kind = PseudoKind::Valid;
+                else if (name == "invalid") pm.kind = PseudoKind::Invalid;
+                else if (name == "focus-within") pm.kind = PseudoKind::FocusWithin;
+                else if (name == "target") pm.kind = PseudoKind::Target;
                 else {
-                    /* Unknown dynamic pseudo stays non-matching safely */
+                    /* Unknown dynamic pseudo invalidates selector safely */
                     return false;
                 }
                 out.pseudos.push_back(std::move(pm));
@@ -365,6 +428,41 @@ bool parse_compound(const std::vector<Token>& tokens,
                 PseudoMatcher pm;
                 if (fn == "nth-child" || fn == "nth-last-child") {
                     pm.kind = (fn == "nth-child") ? PseudoKind::NthChild : PseudoKind::NthLastChild;
+                    size_t of_idx = arg_end;
+                    size_t inner_depth = 0U;
+                    for (size_t k = arg_start; k < arg_end; ++k) {
+                        if (tokens[k].kind == TokenKind::Function ||
+                            tokens[k].kind == TokenKind::LeftParen) {
+                            ++inner_depth;
+                        } else if (tokens[k].kind == TokenKind::RightParen && inner_depth > 0U) {
+                            --inner_depth;
+                        } else if (inner_depth == 0U && tokens[k].kind == TokenKind::Ident &&
+                                   ascii_lower(tokens[k].text) == "of") {
+                            of_idx = k;
+                            break;
+                        }
+                    }
+                    std::string expr;
+                    for (size_t k = arg_start; k < of_idx; ++k) {
+                        expr.append(tokens[k].text);
+                        if (tokens[k].kind == TokenKind::Dimension ||
+                            tokens[k].kind == TokenKind::Percentage) {
+                            expr.append(tokens[k].unit);
+                        }
+                    }
+                    if (!parse_an_plus_b(expr, pm.nth_a, pm.nth_b)) return false;
+                    if (of_idx < arg_end) {
+                        if (depth + 1U > max_depth) return false;
+                        size_t sub_pos = of_idx + 1U;
+                        if (!parse_complex_list_ex(tokens, sub_pos, arg_end, depth + 1U, max_depth,
+                                                   false, in_has, false, pm.of_selectors) ||
+                            pm.of_selectors.empty()) {
+                            return false;
+                        }
+                    }
+                } else if (fn == "nth-of-type" || fn == "nth-last-of-type") {
+                    pm.kind = (fn == "nth-of-type") ? PseudoKind::NthOfType
+                                                    : PseudoKind::NthLastOfType;
                     std::string expr;
                     for (size_t k = arg_start; k < arg_end; ++k) {
                         expr.append(tokens[k].text);
@@ -374,17 +472,39 @@ bool parse_compound(const std::vector<Token>& tokens,
                         }
                     }
                     if (!parse_an_plus_b(expr, pm.nth_a, pm.nth_b)) return false;
+                } else if (fn == "lang") {
+                    pm.kind = PseudoKind::Lang;
+                    for (size_t k = arg_start; k < arg_end; ++k) {
+                        pm.arg_text.append(tokens[k].text);
+                    }
+                    pm.arg_text = ascii_lower(trim_ascii_ws(pm.arg_text));
+                    if (pm.arg_text.empty()) return false;
+                } else if (fn == "dir") {
+                    pm.kind = PseudoKind::Dir;
+                    for (size_t k = arg_start; k < arg_end; ++k) {
+                        if (tokens[k].kind != TokenKind::Whitespace) {
+                            pm.arg_text.append(tokens[k].text);
+                        }
+                    }
+                    pm.arg_text = ascii_lower(pm.arg_text);
+                    if (pm.arg_text != "ltr" && pm.arg_text != "rtl") return false;
                 } else if (fn == "not" || fn == "is" || fn == "where" || fn == "has") {
                     if (depth + 1U > max_depth) return false;
+                    if (fn == "has" && in_has) return false; /* CSS Selectors L4 §4.4: no nested :has() */
                     if (fn == "not") pm.kind = PseudoKind::Not;
                     else if (fn == "is") pm.kind = PseudoKind::Is;
                     else if (fn == "where") pm.kind = PseudoKind::Where;
                     else pm.kind = PseudoKind::Has;
 
+                    const bool is_forgiving = (fn == "is" || fn == "where");
+                    const bool is_rel = (fn == "has");
                     size_t sub_pos = arg_start;
-                    if (!parse_complex_list(tokens, sub_pos, arg_end, depth + 1U, max_depth,
-                                            pm.sub_selectors) ||
-                        pm.sub_selectors.empty()) {
+                    if (!parse_complex_list_ex(tokens, sub_pos, arg_end, depth + 1U, max_depth,
+                                               is_rel, in_has || is_rel, is_forgiving,
+                                               pm.sub_selectors)) {
+                        return false;
+                    }
+                    if (!is_forgiving && pm.sub_selectors.empty()) {
                         return false;
                     }
                 } else {
@@ -402,89 +522,179 @@ bool parse_compound(const std::vector<Token>& tokens,
     return true;
 }
 
-bool parse_complex_list(const std::vector<Token>& tokens,
-                        size_t& pos,
-                        size_t end,
-                        size_t depth,
-                        size_t max_depth,
-                        std::vector<ComplexSelector>& out) {
-    while (pos < end && tokens[pos].kind != TokenKind::Eof) {
-        while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
-        if (pos >= end || tokens[pos].kind == TokenKind::Eof) break;
+bool parse_single_complex(const std::vector<Token>& tokens,
+                          size_t& pos,
+                          size_t end,
+                          size_t depth,
+                          size_t max_depth,
+                          bool allow_relative,
+                          bool in_has,
+                          ComplexSelector& out_sel) {
+    out_sel = ComplexSelector{};
+    while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
+    if (pos >= end || tokens[pos].kind == TokenKind::Eof || tokens[pos].kind == TokenKind::Comma) {
+        return false;
+    }
 
-        ComplexSelector sel;
-        Combinator pending_comb = Combinator::None;
+    Combinator pending_comb = Combinator::None;
+    if (tokens[pos].kind == TokenKind::Delim) {
+        const char d = tokens[pos].delim;
+        if (d == '>' || d == '+' || d == '~') {
+            if (!allow_relative) return false;
+            out_sel.has_leading_combinator = true;
+            out_sel.leading_combinator =
+                (d == '>') ? Combinator::Child
+                           : (d == '+' ? Combinator::NextSibling : Combinator::SubsequentSibling);
+            ++pos;
+            while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
+        }
+    }
+
+    while (pos < end && tokens[pos].kind != TokenKind::Comma && tokens[pos].kind != TokenKind::Eof) {
+        CompoundSelector comp;
+        bool matched = false;
+        if (!parse_compound(tokens, pos, end, depth, max_depth, in_has, comp, matched) || !matched) {
+            return false;
+        }
+        ComplexPart part;
+        part.combinator = pending_comb;
+        part.compound = std::move(comp);
+        out_sel.parts.push_back(std::move(part));
+
+        bool saw_ws = false;
+        while (pos < end && tokens[pos].kind == TokenKind::Whitespace) {
+            saw_ws = true;
+            ++pos;
+        }
+        if (pos >= end || tokens[pos].kind == TokenKind::Comma || tokens[pos].kind == TokenKind::Eof) {
+            break;
+        }
         if (tokens[pos].kind == TokenKind::Delim) {
             const char d = tokens[pos].delim;
-            if (d == '>' || d == '+' || d == '~') {
-                /* Relative selector syntax inside :has() */
-                pending_comb = (d == '>') ? Combinator::Child
-                                          : (d == '+' ? Combinator::NextSibling
-                                                      : Combinator::SubsequentSibling);
+            if (d == '>') {
+                pending_comb = Combinator::Child;
                 ++pos;
-                while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
-            }
-        }
-
-        while (pos < end && tokens[pos].kind != TokenKind::Comma &&
-               tokens[pos].kind != TokenKind::Eof) {
-            CompoundSelector comp;
-            bool matched = false;
-            if (!parse_compound(tokens, pos, end, depth, max_depth, comp, matched) || !matched) {
-                return false;
-            }
-            ComplexPart part;
-            part.combinator = pending_comb;
-            part.compound = std::move(comp);
-            sel.parts.push_back(std::move(part));
-
-            bool saw_ws = false;
-            while (pos < end && tokens[pos].kind == TokenKind::Whitespace) {
-                saw_ws = true;
+            } else if (d == '+') {
+                pending_comb = Combinator::NextSibling;
                 ++pos;
-            }
-            if (pos >= end || tokens[pos].kind == TokenKind::Comma ||
-                tokens[pos].kind == TokenKind::Eof) {
-                break;
-            }
-            if (tokens[pos].kind == TokenKind::Delim) {
-                const char d = tokens[pos].delim;
-                if (d == '>') {
-                    pending_comb = Combinator::Child;
-                    ++pos;
-                } else if (d == '+') {
-                    pending_comb = Combinator::NextSibling;
-                    ++pos;
-                } else if (d == '~') {
-                    pending_comb = Combinator::SubsequentSibling;
-                    ++pos;
-                } else if (saw_ws) {
-                    pending_comb = Combinator::Descendant;
-                    continue;
-                } else {
-                    return false;
-                }
-                while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
+            } else if (d == '~') {
+                pending_comb = Combinator::SubsequentSibling;
+                ++pos;
             } else if (saw_ws) {
                 pending_comb = Combinator::Descendant;
+                continue;
             } else {
                 return false;
             }
+            while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
+        } else if (saw_ws) {
+            pending_comb = Combinator::Descendant;
+        } else {
+            return false;
         }
+    }
+    if (out_sel.parts.empty()) return false;
+    finalize_complex_selector(out_sel);
+    return true;
+}
 
-        if (sel.parts.empty()) return false;
-        finalize_complex_selector(sel);
+bool parse_complex_list_ex(const std::vector<Token>& tokens,
+                           size_t& pos,
+                           size_t end,
+                           size_t depth,
+                           size_t max_depth,
+                           bool allow_relative,
+                           bool in_has,
+                           bool allow_forgiving,
+                           std::vector<ComplexSelector>& out) {
+    if (allow_forgiving) {
+        /* Split [pos..end) by top-level commas; discard invalid items individually */
+        size_t cur = pos;
+        while (cur < end && tokens[cur].kind != TokenKind::Eof) {
+            size_t seg_end = cur;
+            size_t p_depth = 0U;
+            size_t sq_depth = 0U;
+            while (seg_end < end && tokens[seg_end].kind != TokenKind::Eof) {
+                const TokenKind k = tokens[seg_end].kind;
+                if (k == TokenKind::Function || k == TokenKind::LeftParen) ++p_depth;
+                else if (k == TokenKind::RightParen && p_depth > 0U) --p_depth;
+                else if (k == TokenKind::LeftSquare) ++sq_depth;
+                else if (k == TokenKind::RightSquare && sq_depth > 0U) --sq_depth;
+                else if (p_depth == 0U && sq_depth == 0U && k == TokenKind::Comma) break;
+                ++seg_end;
+            }
+            size_t s_pos = cur;
+            ComplexSelector item;
+            if (parse_single_complex(tokens, s_pos, seg_end, depth, max_depth, allow_relative,
+                                     in_has, item)) {
+                out.push_back(std::move(item));
+            }
+            cur = (seg_end < end && tokens[seg_end].kind == TokenKind::Comma) ? (seg_end + 1U) : seg_end;
+        }
+        pos = end;
+        return true;
+    }
+
+    while (pos < end && tokens[pos].kind != TokenKind::Eof) {
+        ComplexSelector sel;
+        if (!parse_single_complex(tokens, pos, end, depth, max_depth, allow_relative, in_has, sel)) {
+            return false;
+        }
         out.push_back(std::move(sel));
         if (pos < end && tokens[pos].kind == TokenKind::Comma) {
             ++pos;
+            while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
+            if (pos >= end || tokens[pos].kind == TokenKind::Eof ||
+                tokens[pos].kind == TokenKind::Comma) {
+                return false; /* Trailing or empty item in strict selector list */
+            }
         }
     }
     return true;
 }
 
-int32_t element_child_index(const GravityDocument* doc, GravityNodeId elem, bool from_end, bool same_type) {
+struct SelectorMatchCtx {
+    const GravityNodeInteractionState* states = nullptr;
+    size_t state_count = 0U;
+    std::string_view target_fragment{};
+    GravityNodeId has_anchor = GRAVITY_NODE_INVALID;
+    Combinator has_leading = Combinator::Descendant;
+};
+
+bool match_complex_at_ctx(const ComplexSelector& sel,
+                          size_t part_idx,
+                          const GravityDocument* doc,
+                          GravityNodeId elem,
+                          const SelectorMatchCtx& mctx);
+
+bool match_compound_ctx(const CompoundSelector& comp,
+                        const GravityDocument* doc,
+                        GravityNodeId element,
+                        const SelectorMatchCtx& mctx);
+
+bool selector_list_matches_raw(const std::vector<ComplexSelector>& list,
+                               const GravityDocument* doc,
+                               GravityNodeId elem,
+                               const SelectorMatchCtx& mctx) {
+    SelectorMatchCtx local = mctx;
+    local.has_anchor = GRAVITY_NODE_INVALID;
+    for (const ComplexSelector& s : list) {
+        if (!s.parts.empty() && match_complex_at_ctx(s, 0U, doc, elem, local)) return true;
+    }
+    return false;
+}
+
+int32_t element_child_index(const GravityDocument* doc,
+                            GravityNodeId elem,
+                            bool from_end,
+                            bool same_type,
+                            const std::vector<ComplexSelector>& of_sels,
+                            const SelectorMatchCtx& mctx) {
     const GravityNodeId parent = gravity_dom_node_parent(doc, elem);
     if (parent == GRAVITY_NODE_INVALID) return 0;
+    if (!of_sels.empty() && !selector_list_matches_raw(of_sels, doc, elem, mctx)) {
+        return 0;
+    }
     const GravityAtom target_tag = gravity_dom_node_local_name(doc, elem);
     int32_t count = 0;
     if (!from_end) {
@@ -492,20 +702,20 @@ int32_t element_child_index(const GravityDocument* doc, GravityNodeId elem, bool
              cur != GRAVITY_NODE_INVALID;
              cur = gravity_dom_node_next_sibling(doc, cur)) {
             if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) continue;
-            if (!same_type || gravity_dom_node_local_name(doc, cur) == target_tag) {
-                ++count;
-                if (cur == elem) return count;
-            }
+            if (same_type && gravity_dom_node_local_name(doc, cur) != target_tag) continue;
+            if (!of_sels.empty() && !selector_list_matches_raw(of_sels, doc, cur, mctx)) continue;
+            ++count;
+            if (cur == elem) return count;
         }
     } else {
         for (GravityNodeId cur = gravity_dom_node_last_child(doc, parent);
              cur != GRAVITY_NODE_INVALID;
              cur = gravity_dom_node_prev_sibling(doc, cur)) {
             if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) continue;
-            if (!same_type || gravity_dom_node_local_name(doc, cur) == target_tag) {
-                ++count;
-                if (cur == elem) return count;
-            }
+            if (same_type && gravity_dom_node_local_name(doc, cur) != target_tag) continue;
+            if (!of_sels.empty() && !selector_list_matches_raw(of_sels, doc, cur, mctx)) continue;
+            ++count;
+            if (cur == elem) return count;
         }
     }
     return 0;
@@ -524,21 +734,236 @@ bool has_sibling_element(const GravityDocument* doc, GravityNodeId elem, bool fo
     return false;
 }
 
-bool has_relative_match(const ComplexSelector& rel, const GravityDocument* doc, GravityNodeId anchor) {
-    /* Walk descendants of anchor to see if any matches rel and reaches anchor */
-    std::vector<GravityNodeId> stack;
-    for (GravityNodeId ch = gravity_dom_node_first_child(doc, anchor);
-         ch != GRAVITY_NODE_INVALID;
-         ch = gravity_dom_node_next_sibling(doc, ch)) {
-        stack.push_back(ch);
+bool get_elem_attr_ci(const GravityDocument* doc,
+                      GravityNodeId elem,
+                      std::string_view name_lower,
+                      std::string_view& out_val) {
+    const size_t n_attrs = gravity_dom_element_attr_count(doc, elem);
+    for (size_t ai = 0U; ai < n_attrs; ++ai) {
+        GravityAttrView av{};
+        if (gravity_dom_element_attr_at(doc, elem, ai, &av) &&
+            gravity_str_eq_ascii_ci(av.name_str, to_span(name_lower))) {
+            out_val = from_span(av.value);
+            return true;
+        }
     }
+    return false;
+}
+
+bool is_rtl_strong_char(uint32_t cp) noexcept {
+    return (cp >= 0x0590U && cp <= 0x08FFU) || (cp >= 0xFB1DU && cp <= 0xFEFCU);
+}
+
+bool is_ltr_strong_char(uint32_t cp) noexcept {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+           (cp >= 0x00C0U && cp <= 0x02AFU) || (cp >= 0x0370U && cp <= 0x052FU);
+}
+
+bool detect_auto_dir_rtl(const GravityDocument* doc, GravityNodeId node, bool& out_decided) {
+    out_decided = false;
+    std::vector<GravityNodeId> stack{node};
     while (!stack.empty()) {
         const GravityNodeId cur = stack.back();
         stack.pop_back();
-        if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT) {
-            if (complex_selector_matches_raw(rel, doc, cur)) {
-                return true;
+        const GravityNodeKind k = gravity_dom_node_kind(doc, cur);
+        if (k == GRAVITY_NODE_TEXT) {
+            const std::string_view tv = from_span(gravity_dom_node_text(doc, cur));
+            size_t i = 0U;
+            while (i < tv.size()) {
+                const uint8_t b = static_cast<uint8_t>(tv[i]);
+                uint32_t cp = b;
+                if (b < 0x80U) {
+                    ++i;
+                } else if ((b & 0xE0U) == 0xC0U && i + 1U < tv.size()) {
+                    cp = ((b & 0x1FU) << 6) | (static_cast<uint8_t>(tv[i + 1U]) & 0x3FU);
+                    i += 2U;
+                } else if ((b & 0xF0U) == 0xE0U && i + 2U < tv.size()) {
+                    cp = ((b & 0x0FU) << 12) |
+                         ((static_cast<uint8_t>(tv[i + 1U]) & 0x3FU) << 6) |
+                         (static_cast<uint8_t>(tv[i + 2U]) & 0x3FU);
+                    i += 3U;
+                } else {
+                    ++i;
+                    continue;
+                }
+                if (is_rtl_strong_char(cp)) { out_decided = true; return true; }
+                if (is_ltr_strong_char(cp)) { out_decided = true; return false; }
             }
+        } else if (k == GRAVITY_NODE_ELEMENT) {
+            if (cur != node) {
+                std::string_view dv;
+                if (get_elem_attr_ci(doc, cur, "dir", dv)) continue;
+                const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, cur)));
+                if (tag == "bdi" || tag == "script" || tag == "style") continue;
+            }
+            std::vector<GravityNodeId> chs;
+            for (GravityNodeId c = gravity_dom_node_first_child(doc, cur);
+                 c != GRAVITY_NODE_INVALID;
+                 c = gravity_dom_node_next_sibling(doc, c)) {
+                chs.push_back(c);
+            }
+            for (auto it = chs.rbegin(); it != chs.rend(); ++it) stack.push_back(*it);
+        }
+    }
+    return false;
+}
+
+bool compute_element_is_rtl(const GravityDocument* doc, GravityNodeId element) {
+    for (GravityNodeId cur = element; cur != GRAVITY_NODE_INVALID;
+         cur = gravity_dom_node_parent(doc, cur)) {
+        if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) continue;
+        std::string_view dv;
+        const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, cur)));
+        if (get_elem_attr_ci(doc, cur, "dir", dv)) {
+            const std::string dl = ascii_lower(trim_ascii_ws(dv));
+            if (dl == "rtl") return true;
+            if (dl == "ltr") return false;
+            if (dl == "auto") {
+                bool decided = false;
+                const bool rtl = detect_auto_dir_rtl(doc, cur, decided);
+                if (decided) return rtl;
+                return false;
+            }
+        } else if (tag == "bdi") {
+            bool decided = false;
+            const bool rtl = detect_auto_dir_rtl(doc, cur, decided);
+            return decided ? rtl : false;
+        }
+    }
+    return false;
+}
+
+bool is_form_control_tag(std::string_view tag_lower) noexcept {
+    return tag_lower == "button" || tag_lower == "input" || tag_lower == "select" ||
+           tag_lower == "textarea" || tag_lower == "optgroup" || tag_lower == "option" ||
+           tag_lower == "fieldset";
+}
+
+uint32_t lookup_interaction_bits(GravityNodeId element,
+                                 const GravityNodeInteractionState* states,
+                                 size_t state_count) noexcept;
+
+bool is_element_disabled(const GravityDocument* doc,
+                         GravityNodeId elem,
+                         const SelectorMatchCtx& mctx) {
+    const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, elem)));
+    if (!is_form_control_tag(tag)) return false;
+    if ((lookup_interaction_bits(elem, mctx.states, mctx.state_count) & GRAVITY_STATE_DISABLED) != 0U) {
+        return true;
+    }
+    std::string_view unused;
+    if (get_elem_attr_ci(doc, elem, "disabled", unused)) return true;
+    if (tag == "option") {
+        const GravityNodeId p = gravity_dom_node_parent(doc, elem);
+        if (p != GRAVITY_NODE_INVALID &&
+            ascii_lower(from_span(gravity_dom_node_tag_name(doc, p))) == "optgroup" &&
+            get_elem_attr_ci(doc, p, "disabled", unused)) {
+            return true;
+        }
+    }
+    /* HTML §4.10.17: controls inside disabled fieldset (outside first legend child) */
+    GravityNodeId child_under_fs = elem;
+    for (GravityNodeId p = gravity_dom_node_parent(doc, elem);
+         p != GRAVITY_NODE_INVALID;
+         child_under_fs = p, p = gravity_dom_node_parent(doc, p)) {
+        if (gravity_dom_node_kind(doc, p) != GRAVITY_NODE_ELEMENT) continue;
+        if (ascii_lower(from_span(gravity_dom_node_tag_name(doc, p))) == "fieldset" &&
+            get_elem_attr_ci(doc, p, "disabled", unused)) {
+            GravityNodeId first_legend = GRAVITY_NODE_INVALID;
+            for (GravityNodeId fc = gravity_dom_node_first_child(doc, p);
+                 fc != GRAVITY_NODE_INVALID;
+                 fc = gravity_dom_node_next_sibling(doc, fc)) {
+                if (gravity_dom_node_kind(doc, fc) == GRAVITY_NODE_ELEMENT &&
+                    ascii_lower(from_span(gravity_dom_node_tag_name(doc, fc))) == "legend") {
+                    first_legend = fc;
+                    break;
+                }
+            }
+            if (child_under_fs != first_legend) return true;
+        }
+    }
+    return false;
+}
+
+bool satisfies_has_anchor(const GravityDocument* doc,
+                          GravityNodeId anchor,
+                          GravityNodeId top_node,
+                          Combinator leading) noexcept {
+    if (anchor == GRAVITY_NODE_INVALID || top_node == GRAVITY_NODE_INVALID) return false;
+    switch (leading) {
+        case Combinator::None:
+        case Combinator::Descendant:
+            for (GravityNodeId p = gravity_dom_node_parent(doc, top_node);
+                 p != GRAVITY_NODE_INVALID;
+                 p = gravity_dom_node_parent(doc, p)) {
+                if (p == anchor) return true;
+            }
+            return false;
+        case Combinator::Child:
+            return gravity_dom_node_parent(doc, top_node) == anchor;
+        case Combinator::NextSibling:
+            for (GravityNodeId s = gravity_dom_node_prev_sibling(doc, top_node);
+                 s != GRAVITY_NODE_INVALID;
+                 s = gravity_dom_node_prev_sibling(doc, s)) {
+                if (gravity_dom_node_kind(doc, s) == GRAVITY_NODE_ELEMENT) {
+                    return s == anchor;
+                }
+            }
+            return false;
+        case Combinator::SubsequentSibling:
+            for (GravityNodeId s = gravity_dom_node_prev_sibling(doc, top_node);
+                 s != GRAVITY_NODE_INVALID;
+                 s = gravity_dom_node_prev_sibling(doc, s)) {
+                if (gravity_dom_node_kind(doc, s) == GRAVITY_NODE_ELEMENT && s == anchor) {
+                    return true;
+                }
+            }
+            return false;
+    }
+    return false;
+}
+
+bool has_relative_match(const ComplexSelector& rel,
+                        const GravityDocument* doc,
+                        GravityNodeId anchor,
+                        const SelectorMatchCtx& caller_ctx) {
+    if (rel.parts.empty()) return false;
+    SelectorMatchCtx rctx = caller_ctx;
+    rctx.has_anchor = anchor;
+    rctx.has_leading = rel.has_leading_combinator ? rel.leading_combinator : Combinator::Descendant;
+
+    std::vector<GravityNodeId> stack;
+    if (!rel.has_leading_combinator ||
+        rel.leading_combinator == Combinator::Descendant ||
+        rel.leading_combinator == Combinator::Child) {
+        for (GravityNodeId ch = gravity_dom_node_first_child(doc, anchor);
+             ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(doc, ch)) {
+            stack.push_back(ch);
+        }
+    } else {
+        /* + or ~: candidates can be later siblings OR descendants of later siblings */
+        for (GravityNodeId sib = gravity_dom_node_next_sibling(doc, anchor);
+             sib != GRAVITY_NODE_INVALID;
+             sib = gravity_dom_node_next_sibling(doc, sib)) {
+            if (gravity_dom_node_kind(doc, sib) == GRAVITY_NODE_ELEMENT) {
+                stack.push_back(sib);
+                if (rel.leading_combinator == Combinator::NextSibling && rel.parts.size() == 1U) {
+                    /* Fast path for :has(+ X) single compound */
+                    if (match_complex_at_ctx(rel, 0U, doc, sib, rctx)) return true;
+                    return false;
+                }
+            }
+        }
+    }
+
+    while (!stack.empty()) {
+        const GravityNodeId cur = stack.back();
+        stack.pop_back();
+        if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) continue;
+        if (match_complex_at_ctx(rel, 0U, doc, cur, rctx)) return true;
+        if (!rel.has_leading_combinator || rel.leading_combinator == Combinator::Descendant ||
+            rel.parts.size() > 1U) {
             for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
                  ch != GRAVITY_NODE_INVALID;
                  ch = gravity_dom_node_next_sibling(doc, ch)) {
@@ -559,18 +984,12 @@ uint32_t lookup_interaction_bits(GravityNodeId element,
     return GRAVITY_STATE_NONE;
 }
 
-bool match_complex_at_state(const ComplexSelector& sel,
-                            size_t part_idx,
-                            const GravityDocument* doc,
-                            GravityNodeId elem,
-                            const GravityNodeInteractionState* states,
-                            size_t state_count);
-
-bool match_compound_state(const CompoundSelector& comp,
-                          const GravityDocument* doc,
-                          GravityNodeId element,
-                          const GravityNodeInteractionState* states,
-                          size_t state_count) {
+bool match_compound_ctx(const CompoundSelector& comp,
+                        const GravityDocument* doc,
+                        GravityNodeId element,
+                        const SelectorMatchCtx& mctx) {
+    const GravityNodeInteractionState* states = mctx.states;
+    const size_t state_count = mctx.state_count;
     if (element == GRAVITY_NODE_INVALID ||
         gravity_dom_node_kind(doc, element) != GRAVITY_NODE_ELEMENT) {
         return false;
@@ -660,12 +1079,26 @@ bool match_compound_state(const CompoundSelector& comp,
                 }
                 break;
             case PseudoKind::NthChild:
-                if (!match_nth(element_child_index(doc, element, false, false), pm.nth_a, pm.nth_b)) {
+                if (!match_nth(element_child_index(doc, element, false, false, pm.of_selectors, mctx),
+                               pm.nth_a, pm.nth_b)) {
                     return false;
                 }
                 break;
             case PseudoKind::NthLastChild:
-                if (!match_nth(element_child_index(doc, element, true, false), pm.nth_a, pm.nth_b)) {
+                if (!match_nth(element_child_index(doc, element, true, false, pm.of_selectors, mctx),
+                               pm.nth_a, pm.nth_b)) {
+                    return false;
+                }
+                break;
+            case PseudoKind::NthOfType:
+                if (!match_nth(element_child_index(doc, element, false, true, {}, mctx),
+                               pm.nth_a, pm.nth_b)) {
+                    return false;
+                }
+                break;
+            case PseudoKind::NthLastOfType:
+                if (!match_nth(element_child_index(doc, element, true, true, {}, mctx),
+                               pm.nth_a, pm.nth_b)) {
                     return false;
                 }
                 break;
@@ -712,20 +1145,25 @@ bool match_compound_state(const CompoundSelector& comp,
                 if (!runtime_checked && !attr_checked) return false;
                 break;
             }
-            case PseudoKind::Not:
+            case PseudoKind::Not: {
+                SelectorMatchCtx inner = mctx;
+                inner.has_anchor = GRAVITY_NODE_INVALID;
                 for (const ComplexSelector& sub : pm.sub_selectors) {
                     if (!sub.parts.empty() &&
-                        match_complex_at_state(sub, 0U, doc, element, states, state_count)) {
+                        match_complex_at_ctx(sub, 0U, doc, element, inner)) {
                         return false;
                     }
                 }
                 break;
+            }
             case PseudoKind::Is:
             case PseudoKind::Where: {
+                SelectorMatchCtx inner = mctx;
+                inner.has_anchor = GRAVITY_NODE_INVALID;
                 bool any = false;
                 for (const ComplexSelector& sub : pm.sub_selectors) {
                     if (!sub.parts.empty() &&
-                        match_complex_at_state(sub, 0U, doc, element, states, state_count)) {
+                        match_complex_at_ctx(sub, 0U, doc, element, inner)) {
                         any = true;
                         break;
                     }
@@ -736,7 +1174,7 @@ bool match_compound_state(const CompoundSelector& comp,
             case PseudoKind::Has: {
                 bool any = false;
                 for (const ComplexSelector& sub : pm.sub_selectors) {
-                    if (has_relative_match(sub, doc, element)) {
+                    if (has_relative_match(sub, doc, element, mctx)) {
                         any = true;
                         break;
                     }
@@ -744,37 +1182,201 @@ bool match_compound_state(const CompoundSelector& comp,
                 if (!any) return false;
                 break;
             }
+            case PseudoKind::Link:
+            case PseudoKind::Visited:
+            case PseudoKind::AnyLink: {
+                const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                std::string_view href;
+                const uint32_t bits = lookup_interaction_bits(element, states, state_count);
+                const bool is_link_el = ((tag == "a" || tag == "area") &&
+                                         get_elem_attr_ci(doc, element, "href", href)) ||
+                                        ((bits & (GRAVITY_STATE_LINK | GRAVITY_STATE_VISITED)) != 0U);
+                const bool is_vis = (bits & GRAVITY_STATE_VISITED) != 0U;
+                if (pm.kind == PseudoKind::AnyLink && !is_link_el) return false;
+                if (pm.kind == PseudoKind::Visited && !is_vis) return false;
+                if (pm.kind == PseudoKind::Link && (!is_link_el || is_vis)) return false;
+                break;
+            }
+            case PseudoKind::Disabled:
+                if (!is_element_disabled(doc, element, mctx)) return false;
+                break;
+            case PseudoKind::Enabled: {
+                const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                if (!is_form_control_tag(tag) || is_element_disabled(doc, element, mctx)) return false;
+                break;
+            }
+            case PseudoKind::ReadOnly:
+            case PseudoKind::ReadWrite: {
+                const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                std::string_view v;
+                const uint32_t bits = lookup_interaction_bits(element, states, state_count);
+                bool editable = false;
+                if ((bits & GRAVITY_STATE_READ_ONLY) == 0U && !is_element_disabled(doc, element, mctx)) {
+                    if (tag == "textarea") {
+                        editable = !get_elem_attr_ci(doc, element, "readonly", v);
+                    } else if (tag == "input") {
+                        std::string type_l = get_elem_attr_ci(doc, element, "type", v)
+                                                 ? ascii_lower(v)
+                                                 : "text";
+                        const bool ro_type = (type_l == "hidden" || type_l == "range" ||
+                                              type_l == "color" || type_l == "checkbox" ||
+                                              type_l == "radio" || type_l == "file" ||
+                                              type_l == "submit" || type_l == "reset" ||
+                                              type_l == "button" || type_l == "image");
+                        editable = !ro_type && !get_elem_attr_ci(doc, element, "readonly", v);
+                    } else if (get_elem_attr_ci(doc, element, "contenteditable", v)) {
+                        const std::string ce = ascii_lower(v);
+                        editable = (ce != "false");
+                    }
+                }
+                if (pm.kind == PseudoKind::ReadWrite && !editable) return false;
+                if (pm.kind == PseudoKind::ReadOnly && editable) return false;
+                break;
+            }
+            case PseudoKind::Required:
+            case PseudoKind::Optional: {
+                const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                if (tag != "input" && tag != "select" && tag != "textarea") return false;
+                std::string_view req;
+                const uint32_t bits = lookup_interaction_bits(element, states, state_count);
+                const bool is_req = get_elem_attr_ci(doc, element, "required", req) ||
+                                    ((bits & GRAVITY_STATE_REQUIRED) != 0U);
+                const bool is_opt = (bits & GRAVITY_STATE_OPTIONAL) != 0U;
+                if (pm.kind == PseudoKind::Required && (!is_req || is_opt)) return false;
+                if (pm.kind == PseudoKind::Optional && (is_req && !is_opt)) return false;
+                break;
+            }
+            case PseudoKind::Valid:
+            case PseudoKind::Invalid: {
+                const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                if (tag != "input" && tag != "select" && tag != "textarea" && tag != "form") {
+                    return false;
+                }
+                const uint32_t bits = lookup_interaction_bits(element, states, state_count);
+                bool invalid = (bits & GRAVITY_STATE_INVALID) != 0U;
+                if (!invalid && !is_element_disabled(doc, element, mctx) &&
+                    (tag == "input" || tag == "textarea" || tag == "select")) {
+                    std::string_view req;
+                    std::string_view val;
+                    get_elem_attr_ci(doc, element, "value", val);
+                    if (get_elem_attr_ci(doc, element, "required", req) && val.empty()) {
+                        invalid = true;
+                    }
+                    std::string_view tp;
+                    if (!invalid && tag == "input" && get_elem_attr_ci(doc, element, "type", tp) &&
+                        ascii_lower(tp) == "email" && !val.empty() &&
+                        val.find('@') == std::string_view::npos) {
+                        invalid = true;
+                    }
+                }
+                if (pm.kind == PseudoKind::Invalid && !invalid) return false;
+                if (pm.kind == PseudoKind::Valid && invalid) return false;
+                break;
+            }
+            case PseudoKind::FocusWithin: {
+                bool has_focused = (lookup_interaction_bits(element, states, state_count) &
+                                    GRAVITY_STATE_FOCUS) != 0U;
+                if (!has_focused && states != nullptr) {
+                    for (size_t si = 0U; si < state_count; ++si) {
+                        if ((states[si].state_bits & GRAVITY_STATE_FOCUS) == 0U) continue;
+                        for (GravityNodeId p = states[si].node; p != GRAVITY_NODE_INVALID;
+                             p = gravity_dom_node_parent(doc, p)) {
+                            if (p == element) {
+                                has_focused = true;
+                                break;
+                            }
+                        }
+                        if (has_focused) break;
+                    }
+                }
+                if (!has_focused) return false;
+                break;
+            }
+            case PseudoKind::Target: {
+                if (mctx.target_fragment.empty()) return false;
+                std::string_view id_v;
+                if (!get_elem_attr_ci(doc, element, "id", id_v) ||
+                    id_v != mctx.target_fragment) {
+                    return false;
+                }
+                break;
+            }
+            case PseudoKind::Dir: {
+                const bool is_rtl = compute_element_is_rtl(doc, element);
+                if (pm.arg_text == "rtl" && !is_rtl) return false;
+                if (pm.arg_text == "ltr" && is_rtl) return false;
+                break;
+            }
+            case PseudoKind::Lang: {
+                std::string elem_lang;
+                for (GravityNodeId p = element; p != GRAVITY_NODE_INVALID;
+                     p = gravity_dom_node_parent(doc, p)) {
+                    if (gravity_dom_node_kind(doc, p) != GRAVITY_NODE_ELEMENT) continue;
+                    std::string_view lv;
+                    if (get_elem_attr_ci(doc, p, "lang", lv) ||
+                        get_elem_attr_ci(doc, p, "xml:lang", lv)) {
+                        elem_lang = ascii_lower(trim_ascii_ws(lv));
+                        break;
+                    }
+                }
+                if (elem_lang.empty()) return false;
+                bool matched_lang = false;
+                size_t lp = 0U;
+                while (lp < pm.arg_text.size()) {
+                    size_t comma = pm.arg_text.find(',', lp);
+                    if (comma == std::string::npos) comma = pm.arg_text.size();
+                    std::string pat = trim_ascii_ws(
+                        std::string_view(pm.arg_text).substr(lp, comma - lp));
+                    if (pat.size() >= 2U && pat.front() == '"' && pat.back() == '"') {
+                        pat = pat.substr(1U, pat.size() - 2U);
+                    }
+                    if (pat == "*" || elem_lang == pat ||
+                        (elem_lang.size() > pat.size() && elem_lang.starts_with(pat) &&
+                         elem_lang[pat.size()] == '-')) {
+                        matched_lang = true;
+                        break;
+                    }
+                    lp = comma + 1U;
+                }
+                if (!matched_lang) return false;
+                break;
+            }
         }
     }
     return true;
 }
 
-bool match_complex_at_state(const ComplexSelector& sel,
-                            size_t part_idx,
-                            const GravityDocument* doc,
-                            GravityNodeId elem,
-                            const GravityNodeInteractionState* states,
-                            size_t state_count) {
-    if (!match_compound_state(sel.parts[part_idx].compound, doc, elem, states, state_count)) {
+bool match_complex_at_ctx(const ComplexSelector& sel,
+                          size_t part_idx,
+                          const GravityDocument* doc,
+                          GravityNodeId elem,
+                          const SelectorMatchCtx& mctx) {
+    if (!match_compound_ctx(sel.parts[part_idx].compound, doc, elem, mctx)) {
         return false;
     }
     if (part_idx + 1U >= sel.parts.size()) {
+        if (mctx.has_anchor != GRAVITY_NODE_INVALID) {
+            return satisfies_has_anchor(doc, mctx.has_anchor, elem, mctx.has_leading);
+        }
         return true;
     }
     const Combinator comb = sel.parts[part_idx].combinator;
     switch (comb) {
         case Combinator::None:
+            if (mctx.has_anchor != GRAVITY_NODE_INVALID) {
+                return satisfies_has_anchor(doc, mctx.has_anchor, elem, mctx.has_leading);
+            }
             return true;
         case Combinator::Child: {
             const GravityNodeId p = gravity_dom_node_parent(doc, elem);
             return p != GRAVITY_NODE_INVALID &&
-                   match_complex_at_state(sel, part_idx + 1U, doc, p, states, state_count);
+                   match_complex_at_ctx(sel, part_idx + 1U, doc, p, mctx);
         }
         case Combinator::Descendant: {
             for (GravityNodeId p = gravity_dom_node_parent(doc, elem);
                  p != GRAVITY_NODE_INVALID;
                  p = gravity_dom_node_parent(doc, p)) {
-                if (match_complex_at_state(sel, part_idx + 1U, doc, p, states, state_count)) {
+                if (match_complex_at_ctx(sel, part_idx + 1U, doc, p, mctx)) {
                     return true;
                 }
             }
@@ -785,7 +1387,7 @@ bool match_complex_at_state(const ComplexSelector& sel,
                  s != GRAVITY_NODE_INVALID;
                  s = gravity_dom_node_prev_sibling(doc, s)) {
                 if (gravity_dom_node_kind(doc, s) == GRAVITY_NODE_ELEMENT) {
-                    return match_complex_at_state(sel, part_idx + 1U, doc, s, states, state_count);
+                    return match_complex_at_ctx(sel, part_idx + 1U, doc, s, mctx);
                 }
             }
             return false;
@@ -795,7 +1397,7 @@ bool match_complex_at_state(const ComplexSelector& sel,
                  s != GRAVITY_NODE_INVALID;
                  s = gravity_dom_node_prev_sibling(doc, s)) {
                 if (gravity_dom_node_kind(doc, s) == GRAVITY_NODE_ELEMENT &&
-                    match_complex_at_state(sel, part_idx + 1U, doc, s, states, state_count)) {
+                    match_complex_at_ctx(sel, part_idx + 1U, doc, s, mctx)) {
                     return true;
                 }
             }
@@ -868,14 +1470,16 @@ bool parse_selector_list_from_tokens(const std::vector<Token>& tokens,
                                      std::vector<ComplexSelector>& out_selectors) {
     out_selectors.clear();
     size_t pos = 0U;
-    return parse_complex_list(tokens, pos, tokens.size(), 0U, max_depth, out_selectors);
+    return parse_complex_list_ex(tokens, pos, tokens.size(), 0U, max_depth,
+                                 false, false, false, out_selectors);
 }
 
 bool complex_selector_matches_raw(const ComplexSelector& sel,
                                   const GravityDocument* doc,
                                   GravityNodeId element) {
     if (sel.parts.empty()) return false;
-    return match_complex_at_state(sel, 0U, doc, element, nullptr, 0U);
+    SelectorMatchCtx mctx{};
+    return match_complex_at_ctx(sel, 0U, doc, element, mctx);
 }
 
 bool selector_matches_element_with_state(const ComplexSelector& sel,
@@ -884,13 +1488,16 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          uint64_t ancestor_bloom,
                                          PseudoElementKind target_pseudo,
                                          const GravityNodeInteractionState* states,
-                                         size_t state_count) {
+                                         size_t state_count,
+                                         std::string_view target_fragment) {
     if (sel.pseudo_element != target_pseudo) return false;
     if ((ancestor_bloom & sel.required_ancestor_bloom_mask) != sel.required_ancestor_bloom_mask) {
         return false;
     }
     if (sel.parts.empty()) return false;
-    return match_complex_at_state(sel, 0U, doc, element, states, state_count);
+    SelectorMatchCtx mctx{states, state_count, target_fragment, GRAVITY_NODE_INVALID,
+                           Combinator::Descendant};
+    return match_complex_at_ctx(sel, 0U, doc, element, mctx);
 }
 
 bool selector_matches_element(const ComplexSelector& sel,

@@ -1,0 +1,715 @@
+#include "gravity/gravity.hpp"
+#include "gravity/adapters/reference_ports.h"
+#ifdef GRAVITY_HAVE_QUICKJS
+#include "gravity/adapters/script_quickjs.h"
+#endif
+#include "test_harness.h"
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t kViewportW = 320U;
+constexpr uint32_t kViewportH = 240U;
+constexpr uint64_t kInitialClockMs = 1000ULL;
+constexpr int64_t kInitialEpochSec = 1700000000LL;
+constexpr uint64_t kTimerStepMs = 10ULL;
+constexpr uint64_t kFrameStepMs = 16ULL;
+constexpr uint32_t kRgbaBytesPerPixel = 4U;
+constexpr uint8_t kChannelFull = 0xFFU;
+constexpr uint8_t kChannelThresholdHigh = 200U;
+constexpr uint8_t kChannelThresholdLow = 60U;
+constexpr uint32_t kMediaFrameW = 64U;
+constexpr uint32_t kMediaFrameH = 32U;
+constexpr uint16_t kHttpOk = 200U;
+constexpr size_t kMinimalNumFormAttrs = 5U;
+
+struct MockMediaPlayerState {
+    uint32_t step_count = 0U;
+    std::vector<uint8_t> frame_rgba;
+    std::string loaded_src;
+};
+
+struct MockWsState {
+    GravityWebSocketCallbacks callbacks{};
+    GravityWebSocketState state = GRAVITY_WS_CONNECTING;
+    std::string connected_url;
+    std::vector<std::string> sent_messages;
+    bool open_emitted = false;
+    bool close_emitted = false;
+    uint16_t closed_code = 0U;
+    std::string closed_reason;
+};
+
+void* mock_media_create(const char* url_utf8, size_t url_len, bool is_video, void* port_ctx) {
+    (void)is_video;
+    auto* st = static_cast<MockMediaPlayerState*>(port_ctx);
+    if (st == nullptr || url_utf8 == nullptr) return nullptr;
+    st->loaded_src.assign(url_utf8, url_len);
+    st->step_count = 0U;
+    st->frame_rgba.assign(static_cast<size_t>(kMediaFrameW) * kMediaFrameH * kRgbaBytesPerPixel, 0U);
+    return st;
+}
+
+void mock_media_destroy(void*, void*) {}
+void mock_media_play(void*, void*) {}
+void mock_media_pause(void*, void*) {}
+
+bool mock_media_step(void* player,
+                     uint64_t advance_ms,
+                     uint32_t* out_w,
+                     uint32_t* out_h,
+                     const uint8_t** out_rgba,
+                     size_t* out_len,
+                     double* out_cur_time_sec,
+                     double* out_dur_sec,
+                     void*) {
+    auto* st = static_cast<MockMediaPlayerState*>(player);
+    if (st == nullptr || advance_ms == 0U) return false;
+    ++st->step_count;
+    for (size_t i = 0U; i < st->frame_rgba.size(); i += kRgbaBytesPerPixel) {
+        st->frame_rgba[i + 0U] = 0x10U;
+        st->frame_rgba[i + 1U] = 0x20U;
+        st->frame_rgba[i + 2U] = 0xFAU;
+        st->frame_rgba[i + 3U] = kChannelFull;
+    }
+    if (out_w != nullptr) *out_w = kMediaFrameW;
+    if (out_h != nullptr) *out_h = kMediaFrameH;
+    if (out_rgba != nullptr) *out_rgba = st->frame_rgba.data();
+    if (out_len != nullptr) *out_len = st->frame_rgba.size();
+    if (out_cur_time_sec != nullptr) *out_cur_time_sec = static_cast<double>(st->step_count) * 0.016;
+    if (out_dur_sec != nullptr) *out_dur_sec = 10.0;
+    return true;
+}
+
+GravityStatus mock_ws_connect(const char* url,
+                              size_t url_len,
+                              const GravityStrSpan*,
+                              size_t,
+                              const GravityWebSocketCallbacks* callbacks,
+                              void** out_handle,
+                              void* port_ctx) {
+    auto* ws = static_cast<MockWsState*>(port_ctx);
+    if (ws == nullptr || callbacks == nullptr || out_handle == nullptr || url == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    ws->callbacks = *callbacks;
+    ws->connected_url.assign(url, url_len);
+    ws->state = GRAVITY_WS_CONNECTING;
+    ws->open_emitted = false;
+    ws->close_emitted = false;
+    ws->sent_messages.clear();
+    *out_handle = ws;
+    return GRAVITY_OK;
+}
+
+GravityStatus mock_ws_send_text(void* handle, const char* utf8, size_t len, void*) {
+    auto* ws = static_cast<MockWsState*>(handle);
+    if (ws == nullptr || utf8 == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    ws->sent_messages.emplace_back(utf8, len);
+    return GRAVITY_OK;
+}
+
+GravityStatus mock_ws_send_binary(void*, const uint8_t*, size_t, void*) {
+    return GRAVITY_OK;
+}
+
+GravityStatus mock_ws_close(void* handle, uint16_t code, const char* reason, size_t len, void*) {
+    auto* ws = static_cast<MockWsState*>(handle);
+    if (ws == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    ws->state = GRAVITY_WS_CLOSED;
+    ws->closed_code = code;
+    if (reason != nullptr && len > 0U) ws->closed_reason.assign(reason, len);
+    if (!ws->close_emitted) {
+        ws->close_emitted = true;
+        if (ws->callbacks.on_close != nullptr) {
+            ws->callbacks.on_close(code, reason, len, true, ws->callbacks.user_ctx);
+        }
+    }
+    return GRAVITY_OK;
+}
+
+GravityStatus mock_ws_poll(void* handle, void*) {
+    auto* ws = static_cast<MockWsState*>(handle);
+    if (ws == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    if (!ws->open_emitted && ws->state == GRAVITY_WS_CONNECTING) {
+        ws->open_emitted = true;
+        ws->state = GRAVITY_WS_OPEN;
+        if (ws->callbacks.on_open != nullptr) {
+            ws->callbacks.on_open(ws->callbacks.user_ctx);
+        }
+        static constexpr char kReply[] = "ws-echo";
+        if (ws->callbacks.on_message != nullptr) {
+            ws->callbacks.on_message(reinterpret_cast<const uint8_t*>(kReply),
+                                     sizeof(kReply) - 1U, false, ws->callbacks.user_ctx);
+        }
+    }
+    return GRAVITY_OK;
+}
+
+GravityWebSocketState mock_ws_state(const void* handle, void*) {
+    const auto* ws = static_cast<const MockWsState*>(handle);
+    return ws != nullptr ? ws->state : GRAVITY_WS_CLOSED;
+}
+
+int test_interactive_pointer_key_scroll_and_focus() {
+    auto tr = gravity::MemoryTransport::create();
+    GRAVITY_TEST_CHECK(tr.valid());
+    static constexpr std::string_view kNextHtml =
+        "<!DOCTYPE html><html><body><p id='arrived'>next-page</p></body></html>";
+    const std::array<GravityHttpHeaderView, 1> html_hdr = {{
+        {{"Content-Type", 12U}, {"text/html; charset=utf-8", 24U}},
+    }};
+    GRAVITY_TEST_CHECK(tr.add_route("https://p19.local/next.html", kHttpOk, html_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kNextHtml.data()),
+                                     kNextHtml.size()}) == GRAVITY_OK);
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.transport = tr.port();
+    cfg.enable_scripting = false;
+
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "body{margin:0}"
+        "#btn{display:block;width:100px;height:30px;background:#112233}"
+        "#btn:hover{background:#ff0000}"
+        "#cb{display:block;width:24px;height:24px;background:#444444}"
+        "#cb:checked{background:#00ff00}"
+        "#in1{display:block;width:120px;height:24px}"
+        "#rb1,#rb2{display:block;width:20px;height:20px}"
+        "#sc{display:block;width:120px;height:40px;overflow:auto}"
+        "#sc-inner{display:block;width:100px;height:180px}"
+        "#lnk{display:block;width:80px;height:24px}"
+        "</style></head><body>"
+        "<button id='btn' tabindex='2'>Go</button>"
+        "<input id='cb' type='checkbox' tabindex='3'>"
+        "<input id='in1' type='text' tabindex='1' value='ab'>"
+        "<input id='rb1' type='radio' name='grp' value='one' checked>"
+        "<input id='rb2' type='radio' name='grp' value='two'>"
+        "<div id='sc'><div id='sc-inner'>scroll me</div></div>"
+        "<a id='lnk' href='/next.html'>Link</a>"
+        "</body></html>";
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://p19.local/index.html") == GRAVITY_OK);
+
+    const GravityNodeId btn = page.query_selector("#btn");
+    const GravityNodeId cb = page.query_selector("#cb");
+    const GravityNodeId in1 = page.query_selector("#in1");
+    const GravityNodeId rb1 = page.query_selector("#rb1");
+    const GravityNodeId rb2 = page.query_selector("#rb2");
+    const GravityNodeId sc = page.query_selector("#sc");
+    const GravityNodeId lnk = page.query_selector("#lnk");
+    GRAVITY_TEST_CHECK(btn != GRAVITY_NODE_INVALID && cb != GRAVITY_NODE_INVALID &&
+                       in1 != GRAVITY_NODE_INVALID && rb1 != GRAVITY_NODE_INVALID &&
+                       rb2 != GRAVITY_NODE_INVALID && sc != GRAVITY_NODE_INVALID &&
+                       lnk != GRAVITY_NODE_INVALID);
+
+    /* Hover over #btn -> :hover turns pixels red (sample right side clear of "Go" text glyph) */
+    GravityLayoutBoxView btn_bv{}, cb_bv{}, rb2_bv{}, sc_bv{}, lnk_bv{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(
+        page.layout(), gravity_layout_box_for_node(page.layout(), btn), &btn_bv));
+    GravityPointerEvent pev{};
+    pev.kind = GRAVITY_POINTER_MOVE;
+    pev.x_px = btn_bv.border_box.x + 80.0F;
+    pev.y_px = btn_bv.border_box.y + 15.0F;
+    GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+
+    const GravityComputedStyle* btn_st = gravity_css_style_for_node(page.styles(), btn);
+    GRAVITY_TEST_CHECK(btn_st != nullptr && btn_st->background_color.r > kChannelThresholdHigh &&
+                       btn_st->background_color.g < kChannelThresholdLow);
+
+    size_t fb_bytes = 0U;
+    const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_bytes);
+    GRAVITY_TEST_CHECK(px != nullptr);
+    const uint32_t bx = static_cast<uint32_t>(btn_bv.border_box.x + 80.0F);
+    const uint32_t by = static_cast<uint32_t>(btn_bv.border_box.y + 15.0F);
+    const size_t btn_off = (static_cast<size_t>(by) * kViewportW + bx) * kRgbaBytesPerPixel;
+    GRAVITY_TEST_CHECK(px[btn_off + 0U] > kChannelThresholdHigh &&
+                       px[btn_off + 1U] < kChannelThresholdLow &&
+                       px[btn_off + 2U] < kChannelThresholdLow);
+
+    /* Click #cb -> :checked activates */
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(
+        page.layout(), gravity_layout_box_for_node(page.layout(), cb), &cb_bv));
+    pev.kind = GRAVITY_POINTER_CLICK;
+    pev.x_px = cb_bv.border_box.x + 8.0F;
+    pev.y_px = cb_bv.border_box.y + 8.0F;
+    GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+    GravityAtomTable* atoms = gravity_document_atoms(page.document_mut());
+    const GravityAtom checked_atom = gravity_atom_lookup(atoms, "checked", 7U);
+    GRAVITY_TEST_CHECK(checked_atom != GRAVITY_ATOM_INVALID &&
+                       gravity_dom_element_has_attr(page.document(), cb, checked_atom));
+
+    /* Click #rb2 -> switches checked radio in group 'grp' */
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(
+        page.layout(), gravity_layout_box_for_node(page.layout(), rb2), &rb2_bv));
+    pev.kind = GRAVITY_POINTER_CLICK;
+    pev.x_px = rb2_bv.border_box.x + 8.0F;
+    pev.y_px = rb2_bv.border_box.y + 8.0F;
+    GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(!gravity_dom_element_has_attr(page.document(), rb1, checked_atom));
+    GRAVITY_TEST_CHECK(gravity_dom_element_has_attr(page.document(), rb2, checked_atom));
+
+    /* Tab order respects positive tabindex (tabindex=1 -> #in1, then tabindex=2 -> #btn) */
+    GravityKeyEvent kev{};
+    kev.kind = GRAVITY_KEY_DOWN;
+    std::memcpy(kev.key, "Tab", 4U);
+    GRAVITY_TEST_CHECK(page.dispatch_key_event(kev) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(page.focused_node() == in1);
+
+    /* Type 'c' into #in1 -> value becomes "abc", then Backspace -> "ab" */
+    GravityKeyEvent type_c{};
+    type_c.kind = GRAVITY_KEY_DOWN;
+    type_c.key[0] = 'c';
+    type_c.codepoint = 'c';
+    GRAVITY_TEST_CHECK(page.dispatch_key_event(type_c) == GRAVITY_OK);
+    const GravityAtom val_atom = gravity_atom_lookup(atoms, "value", 5U);
+    GravityStrSpan val_sp{};
+    GRAVITY_TEST_CHECK(val_atom != GRAVITY_ATOM_INVALID &&
+                       gravity_dom_element_get_attr(page.document(), in1, val_atom, &val_sp));
+    GRAVITY_TEST_CHECK(std::string_view(val_sp.data, val_sp.length) == "abc");
+
+    GravityKeyEvent bs_ev{};
+    bs_ev.kind = GRAVITY_KEY_DOWN;
+    std::memcpy(bs_ev.key, "Backspace", 10U);
+    GRAVITY_TEST_CHECK(page.dispatch_key_event(bs_ev) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_element_get_attr(page.document(), in1, val_atom, &val_sp));
+    GRAVITY_TEST_CHECK(std::string_view(val_sp.data, val_sp.length) == "ab");
+
+    /* Advance Tab again -> moves focus to #btn (tabindex=2) */
+    GRAVITY_TEST_CHECK(page.dispatch_key_event(kev) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(page.focused_node() == btn);
+
+    /* Scroll inside #sc -> container scroll event dispatches onto #sc */
+    int sc_scroll_hits = 0;
+    auto on_sc_scroll = +[](GravityDomEvent* ev, void* ctx) {
+        if (ev != nullptr && ev->phase == GRAVITY_EVENT_AT_TARGET) {
+            *static_cast<int*>(ctx) += 1;
+        }
+    };
+    GRAVITY_TEST_CHECK(gravity_dom_add_event_listener(
+        page.document_mut(), sc, "scroll", 6U, on_sc_scroll, &sc_scroll_hits, false) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(
+        page.layout(), gravity_layout_box_for_node(page.layout(), sc), &sc_bv));
+    GRAVITY_TEST_CHECK(page.dispatch_scroll_event(
+        0.0F, 50.0F, sc_bv.border_box.x + 10.0F, sc_bv.border_box.y + 10.0F) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(sc_scroll_hits == 1);
+
+    /* Click <a href="/next.html"> -> navigates page cleanly */
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(
+        page.layout(), gravity_layout_box_for_node(page.layout(), lnk), &lnk_bv));
+    pev.kind = GRAVITY_POINTER_CLICK;
+    pev.x_px = lnk_bv.border_box.x + 10.0F;
+    pev.y_px = lnk_bv.border_box.y + 10.0F;
+    GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(page.query_selector("#arrived") != GRAVITY_NODE_INVALID);
+    return 0;
+}
+
+int test_forms_validation_and_urlencoded_serialization() {
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.enable_scripting = false;
+
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kFormHtml =
+        "<!DOCTYPE html><html><body>"
+        "<form id='f' action='/submit' method='post'>"
+        "<input id='u' name='user' required minlength='3' value='ok'>"
+        "<input id='m' name='mail' type='email' value='badmail'>"
+        "<input id='n' name='age' type='number' min='10' max='99' value='25'>"
+        "<input id='c' name='agree' type='checkbox' value='yes' checked>"
+        "<textarea id='t' name='bio'>hi there</textarea>"
+        "</form></body></html>";
+    GRAVITY_TEST_CHECK(page.load_html(kFormHtml, "https://form.local/") == GRAVITY_OK);
+
+    const GravityNodeId form = page.query_selector("#f");
+    const GravityNodeId u = page.query_selector("#u");
+    const GravityNodeId m = page.query_selector("#m");
+    GRAVITY_TEST_CHECK(form != GRAVITY_NODE_INVALID && u != GRAVITY_NODE_INVALID &&
+                       m != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(!page.check_form_validity(u));
+    GRAVITY_TEST_CHECK(!page.check_form_validity(m));
+    GRAVITY_TEST_CHECK(!page.check_form_validity(form));
+
+    GravityAtomTable* atoms = gravity_document_atoms(page.document_mut());
+    const GravityAtom val_atom = gravity_atom_intern_ascii_lower(atoms, "value", 5U);
+    GRAVITY_TEST_CHECK(gravity_dom_element_set_attr(
+        page.document_mut(), u, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID, val_atom, "alice", 5U) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_element_set_attr(
+        page.document_mut(), m, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID, val_atom, "a@b.c", 5U) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(page.check_form_validity(form));
+
+    GravityOwnedBuffer encoded{};
+    GRAVITY_TEST_CHECK(page.serialize_form(form, &encoded) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(encoded.data != nullptr && encoded.length > kMinimalNumFormAttrs);
+    const std::string qs(reinterpret_cast<const char*>(encoded.data), encoded.length);
+    gravity_owned_buffer_free(&encoded);
+    GRAVITY_TEST_CHECK(qs == "user=alice&mail=a%40b.c&age=25&agree=yes&bio=hi+there");
+    return 0;
+}
+
+int test_wai_aria_accessibility_tree() {
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.enable_scripting = false;
+
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kAriaHtml =
+        "<!DOCTYPE html><html><body>"
+        "<header>Top</header>"
+        "<nav aria-label='Main Nav'><a href='/home'>Home</a></nav>"
+        "<main>"
+        "<h1>Welcome Title</h1>"
+        "<button>Go</button>"
+        "<input type='checkbox' aria-label='Accept' checked>"
+        "<img src='a.png' alt='Logo'>"
+        "<div aria-hidden='true'><button>HiddenBtn</button></div>"
+        "<div style='display:none'><button>DisplayNone</button></div>"
+        "</main></body></html>";
+    GRAVITY_TEST_CHECK(page.load_html(kAriaHtml, "https://a11y.local/") == GRAVITY_OK);
+
+    auto ax = gravity::AccessibilityTree::build(page);
+    GRAVITY_TEST_CHECK(ax.valid() && ax.count() >= 6U);
+
+    bool saw_banner = false, saw_nav = false, saw_link = false, saw_heading = false;
+    bool saw_button = false, saw_checkbox = false, saw_img = false;
+    for (size_t i = 0U; i < ax.count(); ++i) {
+        GravityAccessibilityNode n{};
+        GRAVITY_TEST_CHECK(ax.node_at(i, &n));
+        if (n.role == GRAVITY_ARIA_BANNER) saw_banner = true;
+        if (n.role == GRAVITY_ARIA_NAVIGATION && std::string_view(n.name) == "Main Nav") saw_nav = true;
+        if (n.role == GRAVITY_ARIA_LINK && std::string_view(n.name) == "Home") saw_link = true;
+        if (n.role == GRAVITY_ARIA_HEADING && n.heading_level == 1U &&
+            std::string_view(n.name) == "Welcome Title") {
+            saw_heading = true;
+        }
+        if (n.role == GRAVITY_ARIA_BUTTON) {
+            GRAVITY_TEST_CHECK(std::string_view(n.name) != "HiddenBtn");
+            GRAVITY_TEST_CHECK(std::string_view(n.name) != "DisplayNone");
+            if (std::string_view(n.name) == "Go") saw_button = true;
+        }
+        if (n.role == GRAVITY_ARIA_CHECKBOX && std::string_view(n.name) == "Accept" && n.checked) {
+            saw_checkbox = true;
+        }
+        if (n.role == GRAVITY_ARIA_IMG && std::string_view(n.name) == "Logo") saw_img = true;
+    }
+    GRAVITY_TEST_CHECK(saw_banner && saw_nav && saw_link && saw_heading &&
+                       saw_button && saw_checkbox && saw_img);
+    return 0;
+}
+
+int test_reference_wasm_and_media_port_direct() {
+    /* Verify GravityWasmPort interpreter directly on valid WASM 1.0 binary: add(i32, i32) -> i32 */
+    static constexpr uint8_t kWasmFullAdd[] = {
+        0x00U, 0x61U, 0x73U, 0x6DU, 0x01U, 0x00U, 0x00U, 0x00U,
+        0x01U, 0x07U, 0x01U, 0x60U, 0x02U, 0x7FU, 0x7FU, 0x01U, 0x7FU,
+        0x03U, 0x02U, 0x01U, 0x00U,
+        0x07U, 0x07U, 0x01U, 0x03U, 0x61U, 0x64U, 0x64U, 0x00U, 0x00U,
+        0x0AU, 0x09U, 0x01U, 0x07U, 0x00U, 0x20U, 0x00U, 0x20U, 0x01U, 0x6AU, 0x0BU,
+    };
+    GravityWasmPort wasm = gravity_ref_wasm_port(nullptr);
+    void* inst = wasm.instantiate(kWasmFullAdd, sizeof(kWasmFullAdd), wasm.port_ctx);
+    GRAVITY_TEST_CHECK(inst != nullptr);
+    GRAVITY_TEST_CHECK(wasm.export_count(inst, wasm.port_ctx) == 1U);
+    char ename[32]{};
+    GRAVITY_TEST_CHECK(wasm.export_name_at(inst, 0U, ename, sizeof(ename), wasm.port_ctx));
+    GRAVITY_TEST_CHECK(std::string_view(ename) == "add");
+
+    GravityWasmValue args[2]{};
+    args[0].kind = GRAVITY_WASM_VAL_I32; args[0].v.i32 = 19;
+    args[1].kind = GRAVITY_WASM_VAL_I32; args[1].v.i32 = 23;
+    GravityWasmValue res{};
+    GRAVITY_TEST_CHECK(wasm.call_export(inst, "add", 3U, args, 2U, &res, wasm.port_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(res.v.i32 == 42);
+    wasm.destroy_instance(inst, wasm.port_ctx);
+
+    /* Verify MediaPort stepping inside GravityPage::tick */
+    MockMediaPlayerState media_state{};
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.media_port.create_player = &mock_media_create;
+    cfg.media_port.destroy_player = &mock_media_destroy;
+    cfg.media_port.play = &mock_media_play;
+    cfg.media_port.pause = &mock_media_pause;
+    cfg.media_port.step_and_get_frame = &mock_media_step;
+    cfg.media_port.port_ctx = &media_state;
+
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+    static constexpr std::string_view kVidHtml =
+        "<!DOCTYPE html><html><body style='margin:0'>"
+        "<video id='v' width='64' height='32' src='/clip.mp4' style='display:block'></video>"
+        "</body></html>";
+    GRAVITY_TEST_CHECK(page.load_html(kVidHtml, "https://media.local/") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(media_state.loaded_src == "/clip.mp4");
+    GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(media_state.step_count == 1U);
+
+    size_t fb_bytes = 0U;
+    const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_bytes);
+    GRAVITY_TEST_CHECK(px != nullptr);
+    const size_t p_mid = (16U * kViewportW + 16U) * kRgbaBytesPerPixel;
+    GRAVITY_TEST_CHECK(px[p_mid + 0U] == 0x10U && px[p_mid + 1U] == 0x20U &&
+                       px[p_mid + 2U] == 0xFAU);
+    return 0;
+}
+
+#ifdef GRAVITY_HAVE_QUICKJS
+int test_event_loop_manual_clock_modules_and_async_apis() {
+    GravityManualClockState clock{};
+    GRAVITY_TEST_CHECK(gravity_ref_manual_clock_init(&clock, kInitialClockMs, kInitialEpochSec) == GRAVITY_OK);
+
+    auto tr = gravity::MemoryTransport::create();
+    GRAVITY_TEST_CHECK(tr.valid());
+    const std::array<GravityHttpHeaderView, 1> js_hdr = {{
+        {{"Content-Type", 12U}, {"application/javascript", 22U}},
+    }};
+    const std::array<GravityHttpHeaderView, 1> json_hdr = {{
+        {{"Content-Type", 12U}, {"application/json", 16U}},
+    }};
+    static constexpr std::string_view kModMath = "export function sq(x) { return x * x; }\n";
+    static constexpr std::string_view kModMain =
+        "import { sq } from './mod_math.js';\n"
+        "globalThis._modVal = sq(7);\n";
+    static constexpr std::string_view kAsyncJs = "globalThis._asyncRan = true;\n";
+    static constexpr std::string_view kPingJson = R"({"pong":77})";
+
+    GRAVITY_TEST_CHECK(tr.add_route("https://ev.local/mod_math.js", kHttpOk, js_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kModMath.data()),
+                                     kModMath.size()}) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(tr.add_route("https://ev.local/main_mod.js", kHttpOk, js_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kModMain.data()),
+                                     kModMain.size()}) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(tr.add_route("https://ev.local/async.js", kHttpOk, js_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kAsyncJs.data()),
+                                     kAsyncJs.size()}) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(tr.add_route("https://ev.local/api/ping.json", kHttpOk, json_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kPingJson.data()),
+                                     kPingJson.size()}) == GRAVITY_OK);
+
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.clock_port = clock.port;
+    cfg.transport = tr.port();
+    cfg.script_port = qjs.port();
+
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "@keyframes fade { 0% { opacity: 0; } 100% { opacity: 1; } }"
+        "#anim { width: 20px; height: 20px; animation: fade 1s linear; }"
+        "</style></head><body>"
+        "<div id='out'></div><div id='anim'></div>"
+        "<script type='module' src='/main_mod.js'></script>"
+        "<script async src='/async.js'></script>"
+        "<script>"
+        "globalThis.events = [];"
+        "window.addEventListener('load', function(){ events.push('load'); });"
+        "const badT = setTimeout(function(){ events.push('BAD'); }, 10);"
+        "clearTimeout(badT);"
+        "setTimeout(function(){ events.push('t10'); }, 10);"
+        "let ivN = 0;"
+        "const ivId = setInterval(function(){ ivN++; events.push('iv' + ivN); if (ivN >= 2) clearInterval(ivId); }, 20);"
+        "requestAnimationFrame(function(ts){ events.push('raf:' + Math.floor(ts)); });"
+        "queueMicrotask(function(){ events.push('micro'); });"
+        "fetch('/api/ping.json').then(r => r.json()).then(d => {"
+        "  events.push('fetch:' + d.pong);"
+        "  document.getElementById('out').setAttribute('data-res', events.join(',') + '|m=' + globalThis._modVal + '|a=' + globalThis._asyncRan);"
+        "});"
+        "setTimeout(function(){"
+        "  document.getElementById('out').setAttribute('data-final', events.join(','));"
+        "}, 45);"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://ev.local/page.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(page.now_ms() == kInitialClockMs);
+
+    /* tick(0): drains async.js, async fetch('/api/ping.json'), 'load' event, and queueMicrotask */
+    GRAVITY_TEST_CHECK(page.tick(0U) == GRAVITY_OK);
+
+    /* Advance 16ms: fires t10 + rAF(1016) */
+    clock.monotonic_ms += kFrameStepMs;
+    GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+
+    /* Advance to 1050ms in steps: fires iv1 (@20), iv2 (@40), t45 (@45) */
+    clock.monotonic_ms += kTimerStepMs;
+    GRAVITY_TEST_CHECK(page.tick(kTimerStepMs) == GRAVITY_OK);
+    clock.monotonic_ms += kFrameStepMs;
+    GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+    clock.monotonic_ms += kTimerStepMs;
+    GRAVITY_TEST_CHECK(page.tick(kTimerStepMs) == GRAVITY_OK);
+
+    const GravityNodeId out = page.query_selector("#out");
+    GRAVITY_TEST_CHECK(out != GRAVITY_NODE_INVALID);
+    GravityAtomTable* atoms = gravity_document_atoms(page.document_mut());
+    const GravityAtom res_atom = gravity_atom_lookup(atoms, "data-res", 8U);
+    const GravityAtom fin_atom = gravity_atom_lookup(atoms, "data-final", 10U);
+    GravityStrSpan res_sp{}, fin_sp{};
+    GRAVITY_TEST_CHECK(res_atom != GRAVITY_ATOM_INVALID && fin_atom != GRAVITY_ATOM_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_element_get_attr(page.document(), out, res_atom, &res_sp));
+    GRAVITY_TEST_CHECK(gravity_dom_element_get_attr(page.document(), out, fin_atom, &fin_sp));
+
+    const std::string_view res_sv(res_sp.data, res_sp.length);
+    const std::string_view fin_sv(fin_sp.data, fin_sp.length);
+    GRAVITY_TEST_CHECK(res_sv.find("|m=49|a=true") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("BAD") == std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("load") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("micro") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("t10") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("raf:") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("iv1") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("iv2") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(fin_sv.find("iv3") == std::string_view::npos);
+    return 0;
+}
+
+int test_quickjs_webapis_canvas_wasm_ws_and_observers() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    MockWsState ws_state{};
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.script_port = qjs.port();
+    cfg.canvas2d_port = gravity_ref_canvas2d_port(nullptr);
+    cfg.wasm_port = gravity_ref_wasm_port(nullptr);
+    cfg.websocket_port.connect = &mock_ws_connect;
+    cfg.websocket_port.send_text = &mock_ws_send_text;
+    cfg.websocket_port.send_binary = &mock_ws_send_binary;
+    cfg.websocket_port.close = &mock_ws_close;
+    cfg.websocket_port.poll = &mock_ws_poll;
+    cfg.websocket_port.state = &mock_ws_state;
+    cfg.websocket_port.port_ctx = &ws_state;
+
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><body style='margin:0'>"
+        "<div id='box' style='width:60px;height:40px'>init</div>"
+        "<canvas id='cv' width='80' height='80' style='display:block'></canvas>"
+        "<div id='report'></div>"
+        "<script>"
+        "const box = document.getElementById('box');"
+        "box.innerHTML = '<span>hi</span>';"
+        "box.classList.add('alpha', 'beta');"
+        "box.classList.remove('alpha');"
+        "const tog = box.classList.toggle('gamma');"
+        "box.style.backgroundColor = '#ff0000';"
+        "box.dataset.userKey = 'v42';"
+        "let obsHits = 0;"
+        "const mo = new MutationObserver(recs => { obsHits += recs.length; });"
+        "mo.observe(box, { attributes: true, childList: true, subtree: true });"
+        "box.setAttribute('data-ping', '1');"
+        "let customDetail = 0;"
+        "box.addEventListener('customPing', e => { customDetail = e.detail.score; });"
+        "box.dispatchEvent(new CustomEvent('customPing', { bubbles: true, detail: { score: 99 } }));"
+        "const u = new URL('https://example.com:8080/p/a?x=1&y=2#h');"
+        "const p = new URLSearchParams(u.search);"
+        "p.set('z', '3');"
+        "const enc = new TextEncoder().encode('OK!');"
+        "const dec = new TextDecoder().decode(enc);"
+        "const b64 = atob(btoa('gravity'));"
+        "localStorage.setItem('k', 'val1');"
+        "sessionStorage.setItem('sk', 'val2');"
+        "const cv = document.getElementById('cv');"
+        "const c2d = cv.getContext('2d');"
+        "c2d.fillStyle = '#00ff00';"
+        "c2d.fillRect(0, 0, 80, 80);"
+        "const wasmBytes = new Uint8Array([0,97,115,109,1,0,0,0, 1,7,1,96,2,127,127,1,127, 3,2,1,0, 7,7,1,3,97,100,100,0,0, 10,9,1,7,0,32,0,32,1,106,11]);"
+        "WebAssembly.instantiate(wasmBytes).then(res => {"
+        "  globalThis._wasmSum = res.instance.exports.add(19, 23);"
+        "});"
+        "const ws = new WebSocket('wss://chat.local/room');"
+        "globalThis._wsMsgs = [];"
+        "ws.onopen = () => { ws.send('hello-ws'); };"
+        "ws.onmessage = ev => { globalThis._wsMsgs.push(ev.data); ws.close(1000, 'bye'); };"
+        "ws.onclose = () => { globalThis._wsClosed = true; };"
+        "queueMicrotask(() => {"
+        "  const rep = ["
+        "    box.outerHTML.includes('<span>hi</span>') ? 1 : 0,"
+        "    box.classList.contains('beta') && tog ? 1 : 0,"
+        "    box.getAttribute('data-user-key') === 'v42' ? 1 : 0,"
+        "    obsHits >= 1 ? 1 : 0,"
+        "    customDetail,"
+        "    u.hostname + ':' + p.get('z'),"
+        "    dec + ':' + b64,"
+        "    localStorage.getItem('k') + ':' + sessionStorage.getItem('sk'),"
+        "    Math.round(box.getBoundingClientRect().width),"
+        "    getComputedStyle(box).backgroundColor,"
+        "    globalThis._wasmSum"
+        "  ].join('|');"
+        "  document.getElementById('report').setAttribute('data-summary', rep);"
+        "});"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://webapi.local/") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+
+    const GravityNodeId rep = page.query_selector("#report");
+    GRAVITY_TEST_CHECK(rep != GRAVITY_NODE_INVALID);
+    GravityAtomTable* atoms = gravity_document_atoms(page.document_mut());
+    const GravityAtom sum_atom = gravity_atom_lookup(atoms, "data-summary", 12U);
+    GravityStrSpan sum_sp{};
+    GRAVITY_TEST_CHECK(sum_atom != GRAVITY_ATOM_INVALID &&
+                       gravity_dom_element_get_attr(page.document(), rep, sum_atom, &sum_sp));
+    const std::string_view sum_sv(sum_sp.data, sum_sp.length);
+    GRAVITY_TEST_CHECK(sum_sv.find("1|1|1|1|99|example.com:3|OK!:gravity|val1:val2|") !=
+                       std::string_view::npos);
+    GRAVITY_TEST_CHECK(sum_sv.find("|42") != std::string_view::npos);
+
+    /* Verify Canvas2D pixels rendered green inside <canvas> region (below 40px box) */
+    size_t fb_bytes = 0U;
+    const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_bytes);
+    GRAVITY_TEST_CHECK(px != nullptr);
+    const size_t cv_px = (60U * kViewportW + 20U) * kRgbaBytesPerPixel;
+    GRAVITY_TEST_CHECK(px[cv_px + 0U] < kChannelThresholdLow &&
+                       px[cv_px + 1U] > kChannelThresholdHigh &&
+                       px[cv_px + 2U] < kChannelThresholdLow);
+
+    /* Verify WebSocket port interactions */
+    GRAVITY_TEST_CHECK(ws_state.connected_url == "wss://chat.local/room");
+    GRAVITY_TEST_CHECK(!ws_state.sent_messages.empty() && ws_state.sent_messages[0] == "hello-ws");
+    GRAVITY_TEST_CHECK(ws_state.closed_code == 1000U && ws_state.closed_reason == "bye");
+    return 0;
+}
+#endif
+
+} /* namespace */
+
+int main() {
+    GRAVITY_RUN_TEST(test_interactive_pointer_key_scroll_and_focus);
+    GRAVITY_RUN_TEST(test_forms_validation_and_urlencoded_serialization);
+    GRAVITY_RUN_TEST(test_wai_aria_accessibility_tree);
+    GRAVITY_RUN_TEST(test_reference_wasm_and_media_port_direct);
+#ifdef GRAVITY_HAVE_QUICKJS
+    GRAVITY_RUN_TEST(test_event_loop_manual_clock_modules_and_async_apis);
+    GRAVITY_RUN_TEST(test_quickjs_webapis_canvas_wasm_ws_and_observers);
+#endif
+    GRAVITY_TEST_SUMMARY();
+}

@@ -26,267 +26,8 @@ uint32_t read_be32(const uint8_t* p) noexcept {
            (static_cast<uint32_t>(p[2]) << 8U) | static_cast<uint32_t>(p[3]);
 }
 
-/* =========================== RFC 1951 DEFLATE / RFC 1950 ZLIB =========================== */
-
-struct DeflateBitReader {
-    const uint8_t* data = nullptr;
-    size_t len = 0U;
-    size_t byte_pos = 0U;
-    uint32_t bit_buf = 0U;
-    int bit_cnt = 0;
-
-    bool ensure(int n) noexcept {
-        while (bit_cnt < n) {
-            if (byte_pos >= len) return false;
-            bit_buf |= static_cast<uint32_t>(data[byte_pos++]) << bit_cnt;
-            bit_cnt += 8;
-        }
-        return true;
-    }
-
-    bool read_bits(int n, uint32_t& out) noexcept {
-        if (n == 0) { out = 0U; return true; }
-        if (!ensure(n)) return false;
-        out = bit_buf & ((1U << n) - 1U);
-        bit_buf >>= n;
-        bit_cnt -= n;
-        return true;
-    }
-
-    void align_byte() noexcept {
-        const int discard = bit_cnt & 7;
-        bit_buf >>= discard;
-        bit_cnt -= discard;
-    }
-
-    bool read_aligned_u16_le(uint16_t& out) noexcept {
-        align_byte();
-        while (bit_cnt >= 16) {
-            out = static_cast<uint16_t>(bit_buf & 0xFFFFU);
-            bit_buf >>= 16;
-            bit_cnt -= 16;
-            return true;
-        }
-        if (bit_cnt == 8) {
-            if (byte_pos >= len) return false;
-            const uint16_t lo = static_cast<uint16_t>(bit_buf & 0xFFU);
-            bit_buf = 0U;
-            bit_cnt = 0;
-            out = static_cast<uint16_t>(lo | (static_cast<uint16_t>(data[byte_pos++]) << 8U));
-            return true;
-        }
-        if (byte_pos + 2U > len) return false;
-        out = read_le16(data + byte_pos);
-        byte_pos += 2U;
-        return true;
-    }
-};
-
-struct HuffTable {
-    static constexpr int kMaxBits = GRAVITY_DEFLATE_MAX_BITS;
-    std::array<int, kMaxBits + 1> count{};
-    std::array<int, kMaxBits + 1> first_code{};
-    std::array<int, kMaxBits + 1> first_sym{};
-    std::vector<uint16_t> symbols;
-
-    bool build(const uint8_t* lengths, size_t n) {
-        count.fill(0);
-        for (size_t i = 0U; i < n; ++i) {
-            if (lengths[i] > kMaxBits) return false;
-            if (lengths[i] > 0U) ++count[lengths[i]];
-        }
-        int code = 0;
-        int idx = 0;
-        for (int b = 1; b <= kMaxBits; ++b) {
-            code = (code + count[b - 1]) << 1;
-            first_code[b] = code;
-            first_sym[b] = idx;
-            idx += count[b];
-        }
-        symbols.assign(static_cast<size_t>(idx), 0U);
-        std::array<int, kMaxBits + 1> offsets = first_sym;
-        for (size_t i = 0U; i < n; ++i) {
-            const uint8_t l = lengths[i];
-            if (l > 0U) {
-                symbols[static_cast<size_t>(offsets[l]++)] = static_cast<uint16_t>(i);
-            }
-        }
-        return true;
-    }
-
-    bool decode(DeflateBitReader& br, uint16_t& out_sym) const noexcept {
-        int code = 0;
-        for (int len = 1; len <= kMaxBits; ++len) {
-            uint32_t bit = 0U;
-            if (!br.read_bits(1, bit)) return false;
-            code = (code << 1) | static_cast<int>(bit);
-            const int cnt = count[len];
-            if (cnt > 0 && code >= first_code[len] && code < first_code[len] + cnt) {
-                out_sym = symbols[static_cast<size_t>(first_sym[len] + (code - first_code[len]))];
-                return true;
-            }
-        }
-        return false;
-    }
-};
-
-constexpr std::array<uint16_t, 29> kLenBase = {
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-constexpr std::array<uint8_t, 29> kLenExtra = {
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-constexpr std::array<uint16_t, 30> kDistBase = {
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-constexpr std::array<uint8_t, 30> kDistExtra = {
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
-constexpr std::array<uint8_t, 19> kCodeLenOrder = {
-    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-
-bool build_fixed_trees(HuffTable& lit_tree, HuffTable& dist_tree) {
-    std::array<uint8_t, 288> lit_lens{};
-    for (size_t i = 0U; i <= 143U; ++i) lit_lens[i] = 8U;
-    for (size_t i = 144U; i <= 255U; ++i) lit_lens[i] = 9U;
-    for (size_t i = 256U; i <= 279U; ++i) lit_lens[i] = 7U;
-    for (size_t i = 280U; i <= 287U; ++i) lit_lens[i] = 8U;
-    std::array<uint8_t, 32> dist_lens{};
-    dist_lens.fill(5U);
-    return lit_tree.build(lit_lens.data(), lit_lens.size()) &&
-           dist_tree.build(dist_lens.data(), dist_lens.size());
-}
-
-bool decode_huff_block(DeflateBitReader& br,
-                       const HuffTable& lit_tree,
-                       const HuffTable& dist_tree,
-                       std::vector<uint8_t>& out) {
-    while (true) {
-        uint16_t sym = 0U;
-        if (!lit_tree.decode(br, sym)) return false;
-        if (sym < 256U) {
-            if (out.size() >= static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) return false;
-            out.push_back(static_cast<uint8_t>(sym));
-        } else if (sym == 256U) {
-            return true;
-        } else {
-            const size_t lidx = static_cast<size_t>(sym - 257U);
-            if (lidx >= kLenBase.size()) return false;
-            uint32_t lextra = 0U;
-            if (!br.read_bits(kLenExtra[lidx], lextra)) return false;
-            const size_t match_len = static_cast<size_t>(kLenBase[lidx]) + lextra;
-
-            uint16_t dsym = 0U;
-            if (!dist_tree.decode(br, dsym) || dsym >= kDistBase.size()) return false;
-            uint32_t dextra = 0U;
-            if (!br.read_bits(kDistExtra[dsym], dextra)) return false;
-            const size_t dist = static_cast<size_t>(kDistBase[dsym]) + dextra;
-            if (dist == 0U || dist > out.size() ||
-                out.size() + match_len > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
-                return false;
-            }
-            for (size_t k = 0U; k < match_len; ++k) {
-                out.push_back(out[out.size() - dist]);
-            }
-        }
-    }
-}
-
-GravityStatus inflate_zlib_stream(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
-    out.clear();
-    if (src == nullptr || len < 6U) return GRAVITY_ERR_SYNTAX;
-    const uint8_t cmf = src[0];
-    const uint8_t flg = src[1];
-    if ((cmf & 0x0FU) != 8U || (((static_cast<uint16_t>(cmf) << 8U) | flg) % 31U) != 0U) {
-        return GRAVITY_ERR_SYNTAX;
-    }
-    size_t start = 2U;
-    if ((flg & 0x20U) != 0U) {
-        if (len < 10U) return GRAVITY_ERR_SYNTAX;
-        start += 4U;
-    }
-    if (len < start + 4U) return GRAVITY_ERR_SYNTAX;
-    DeflateBitReader br{src + start, len - start - 4U, 0U, 0U, 0};
-
-    uint32_t bfinal = 0U;
-    do {
-        uint32_t btype = 0U;
-        if (!br.read_bits(1, bfinal) || !br.read_bits(2, btype)) return GRAVITY_ERR_SYNTAX;
-        if (btype == 0U) {
-            uint16_t raw_len = 0U, raw_nlen = 0U;
-            if (!br.read_aligned_u16_le(raw_len) || !br.read_aligned_u16_le(raw_nlen) ||
-                static_cast<uint16_t>(raw_len ^ 0xFFFFU) != raw_nlen ||
-                br.byte_pos + raw_len > br.len ||
-                out.size() + raw_len > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
-                return GRAVITY_ERR_SYNTAX;
-            }
-            out.insert(out.end(), br.data + br.byte_pos, br.data + br.byte_pos + raw_len);
-            br.byte_pos += raw_len;
-        } else if (btype == 1U) {
-            HuffTable lit_tree, dist_tree;
-            if (!build_fixed_trees(lit_tree, dist_tree) ||
-                !decode_huff_block(br, lit_tree, dist_tree, out)) {
-                return GRAVITY_ERR_SYNTAX;
-            }
-        } else if (btype == 2U) {
-            uint32_t hlit_r = 0U, hdist_r = 0U, hclen_r = 0U;
-            if (!br.read_bits(5, hlit_r) || !br.read_bits(5, hdist_r) || !br.read_bits(4, hclen_r)) {
-                return GRAVITY_ERR_SYNTAX;
-            }
-            const size_t hlit = 257U + hlit_r;
-            const size_t hdist = 1U + hdist_r;
-            const size_t hclen = 4U + hclen_r;
-            if (hlit > 286U || hdist > 30U || hclen > 19U) return GRAVITY_ERR_SYNTAX;
-
-            std::array<uint8_t, 19> cl_lens{};
-            for (size_t i = 0U; i < hclen; ++i) {
-                uint32_t v = 0U;
-                if (!br.read_bits(3, v)) return GRAVITY_ERR_SYNTAX;
-                cl_lens[kCodeLenOrder[i]] = static_cast<uint8_t>(v);
-            }
-            HuffTable cl_tree;
-            if (!cl_tree.build(cl_lens.data(), cl_lens.size())) return GRAVITY_ERR_SYNTAX;
-
-            std::vector<uint8_t> combined(hlit + hdist, 0U);
-            size_t idx = 0U;
-            while (idx < combined.size()) {
-                uint16_t sym = 0U;
-                if (!cl_tree.decode(br, sym)) return GRAVITY_ERR_SYNTAX;
-                if (sym < 16U) {
-                    combined[idx++] = static_cast<uint8_t>(sym);
-                } else {
-                    uint8_t rep_val = 0U;
-                    size_t rep_cnt = 0U;
-                    uint32_t ex = 0U;
-                    if (sym == 16U) {
-                        if (idx == 0U || !br.read_bits(2, ex)) return GRAVITY_ERR_SYNTAX;
-                        rep_val = combined[idx - 1U];
-                        rep_cnt = 3U + ex;
-                    } else if (sym == 17U) {
-                        if (!br.read_bits(3, ex)) return GRAVITY_ERR_SYNTAX;
-                        rep_cnt = 3U + ex;
-                    } else if (sym == 18U) {
-                        if (!br.read_bits(7, ex)) return GRAVITY_ERR_SYNTAX;
-                        rep_cnt = 11U + ex;
-                    } else {
-                        return GRAVITY_ERR_SYNTAX;
-                    }
-                    if (idx + rep_cnt > combined.size()) return GRAVITY_ERR_SYNTAX;
-                    for (size_t k = 0U; k < rep_cnt; ++k) combined[idx++] = rep_val;
-                }
-            }
-            HuffTable lit_tree, dist_tree;
-            if (!lit_tree.build(combined.data(), hlit) ||
-                !dist_tree.build(combined.data() + hlit, hdist) ||
-                !decode_huff_block(br, lit_tree, dist_tree, out)) {
-                return GRAVITY_ERR_SYNTAX;
-            }
-        } else {
-            return GRAVITY_ERR_SYNTAX;
-        }
-    } while (bfinal == 0U);
-    return GRAVITY_OK;
-}
+#ifdef GRAVITY_HAVE_CODEC_PNG
+/* =========================== PNG & APNG DECODER =========================== */
 
 uint8_t paeth_predictor(int a, int b, int c) noexcept {
     const int p = a + b - c;
@@ -429,206 +170,27 @@ void write_png_pixel_rgba(const uint8_t* row_bytes,
     }
 }
 
-/* =============================== JPEG BASELINE IDCT =============================== */
-
-constexpr std::array<uint8_t, 64> kJpegZigzag = {
-    0,  1,  8,  16, 9,  2,  3,  10,
-    17, 24, 32, 25, 18, 11, 4,  5,
-    12, 19, 26, 33, 40, 48, 41, 34,
-    27, 20, 13, 6,  7,  14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36,
-    29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46,
-    53, 60, 61, 54, 47, 55, 62, 63};
-
-struct JpegHuffTable {
-    bool valid = false;
-    std::array<int, 17> mincode{};
-    std::array<int, 17> maxcode{};
-    std::array<int, 17> valptr{};
-    std::vector<uint8_t> huffval;
-};
-
-struct JpegBitReader {
-    const uint8_t* data = nullptr;
-    size_t len = 0U;
-    size_t pos = 0U;
-    uint32_t bit_buf = 0U;
-    int bit_cnt = 0;
-
-    void reset_scan(size_t new_pos) noexcept {
-        pos = new_pos;
-        bit_buf = 0U;
-        bit_cnt = 0;
-    }
-
-    bool fill_byte() noexcept {
-        if (pos >= len) return false;
-        const uint8_t b = data[pos++];
-        if (b == 0xFFU) {
-            if (pos >= len) return false;
-            const uint8_t nxt = data[pos++];
-            if (nxt != 0x00U) {
-                pos -= 2U;
-                return false;
-            }
-        }
-        bit_buf = (bit_buf << 8U) | b;
-        bit_cnt += 8;
-        return true;
-    }
-
-    bool read_bits(int n, uint32_t& out) noexcept {
-        if (n == 0) { out = 0U; return true; }
-        while (bit_cnt < n) {
-            if (!fill_byte()) return false;
-        }
-        bit_cnt -= n;
-        out = (bit_buf >> bit_cnt) & ((1U << n) - 1U);
-        return true;
-    }
-
-    bool decode_huff(const JpegHuffTable& ht, uint8_t& sym) noexcept {
-        int code = 0;
-        for (int len_b = 1; len_b <= 16; ++len_b) {
-            uint32_t bit = 0U;
-            if (!read_bits(1, bit)) return false;
-            code = (code << 1) | static_cast<int>(bit);
-            if (ht.maxcode[len_b] >= 0 && code <= ht.maxcode[len_b]) {
-                const int idx = ht.valptr[len_b] + (code - ht.mincode[len_b]);
-                if (idx < 0 || static_cast<size_t>(idx) >= ht.huffval.size()) return false;
-                sym = ht.huffval[static_cast<size_t>(idx)];
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool read_signed_ext(int nbits, int& out_val) noexcept {
-        if (nbits == 0) { out_val = 0; return true; }
-        uint32_t raw = 0U;
-        if (!read_bits(nbits, raw)) return false;
-        const uint32_t half = 1U << (nbits - 1);
-        out_val = (raw < half) ? (static_cast<int>(raw) - static_cast<int>((1U << nbits) - 1U))
-                               : static_cast<int>(raw);
-        return true;
-    }
-};
-
-void idct_8x8(const std::array<float, 64>& coef, std::array<uint8_t, 64>& out_px) noexcept {
-    constexpr float kInvSqrt2 = 0.70710678118654752440F;
-    constexpr float kPi16 = 3.14159265358979323846F / 16.0F;
-    std::array<float, 64> tmp{};
-
-    for (int r = 0; r < 8; ++r) {
-        for (int x = 0; x < 8; ++x) {
-            float sum = 0.0F;
-            for (int u = 0; u < 8; ++u) {
-                const float cu = (u == 0) ? kInvSqrt2 : 1.0F;
-                sum += cu * coef[static_cast<size_t>(r * 8 + u)] *
-                       std::cos(static_cast<float>(2 * x + 1) * static_cast<float>(u) * kPi16);
-            }
-            tmp[static_cast<size_t>(r * 8 + x)] = sum * 0.5F;
-        }
-    }
-    for (int x = 0; x < 8; ++x) {
-        for (int y = 0; y < 8; ++y) {
-            float sum = 0.0F;
-            for (int v = 0; v < 8; ++v) {
-                const float cv = (v == 0) ? kInvSqrt2 : 1.0F;
-                sum += cv * tmp[static_cast<size_t>(v * 8 + x)] *
-                       std::cos(static_cast<float>(2 * y + 1) * static_cast<float>(v) * kPi16);
-            }
-            const long shifted = std::lround(sum * 0.5F + 128.0F);
-            out_px[static_cast<size_t>(y * 8 + x)] = static_cast<uint8_t>(
-                std::clamp(shifted, 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
-        }
-    }
-}
-
-} /* namespace */
-
-bool looks_like_png(const uint8_t* bytes, size_t len) noexcept {
-    return bytes != nullptr && len >= static_cast<size_t>(GRAVITY_PNG_SIGNATURE_LEN) &&
-           std::memcmp(bytes, kPngSig.data(), kPngSig.size()) == 0;
-}
-
-bool looks_like_gif(const uint8_t* bytes, size_t len) noexcept {
-    if (bytes == nullptr || len < 6U) return false;
-    return std::memcmp(bytes, "GIF87a", 6U) == 0 || std::memcmp(bytes, "GIF89a", 6U) == 0;
-}
-
-bool looks_like_jpeg(const uint8_t* bytes, size_t len) noexcept {
-    return bytes != nullptr && len >= 3U && bytes[0] == 0xFFU && bytes[1] == 0xD8U && bytes[2] == 0xFFU;
-}
-
-GravityStatus decode_png(const uint8_t* bytes,
-                         size_t len,
-                         uint32_t& out_w,
-                         uint32_t& out_h,
-                         std::vector<uint8_t>& out_rgba) {
-    if (!looks_like_png(bytes, len)) return GRAVITY_ERR_SYNTAX;
-    size_t pos = static_cast<size_t>(GRAVITY_PNG_SIGNATURE_LEN);
-    bool seen_ihdr = false;
-    bool seen_iend = false;
-    uint32_t w = 0U, h = 0U;
-    uint8_t bit_depth = 0U, color_type = 0U, interlace = 0U;
-    std::vector<uint8_t> plte;
-    std::vector<uint8_t> trns;
-    std::vector<uint8_t> idat;
-
-    while (pos + 12U <= len) {
-        const uint32_t clen = read_be32(bytes + pos);
-        const uint8_t* ctype = bytes + pos + 4U;
-        const size_t data_pos = pos + 8U;
-        if (clen > len - data_pos - 4U) return GRAVITY_ERR_SYNTAX;
-        const uint8_t* cdata = bytes + data_pos;
-
-        if (std::memcmp(ctype, "IHDR", 4U) == 0) {
-            if (seen_ihdr || clen != 13U) return GRAVITY_ERR_SYNTAX;
-            w = read_be32(cdata);
-            h = read_be32(cdata + 4U);
-            bit_depth = cdata[8];
-            color_type = cdata[9];
-            interlace = cdata[12];
-            if (w == 0U || h == 0U || w > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
-                h > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
-                cdata[10] != 0U || cdata[11] != 0U || interlace > 1U) {
-                return GRAVITY_ERR_SYNTAX;
-            }
-            seen_ihdr = true;
-        } else if (std::memcmp(ctype, "PLTE", 4U) == 0) {
-            plte.assign(cdata, cdata + clen);
-        } else if (std::memcmp(ctype, "tRNS", 4U) == 0) {
-            trns.assign(cdata, cdata + clen);
-        } else if (std::memcmp(ctype, "IDAT", 4U) == 0) {
-            if (idat.size() + clen > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
-                return GRAVITY_ERR_BUDGET_EXCEEDED;
-            }
-            idat.insert(idat.end(), cdata, cdata + clen);
-        } else if (std::memcmp(ctype, "IEND", 4U) == 0) {
-            seen_iend = true;
-            break;
-        }
-        pos = data_pos + clen + 4U;
-    }
-
-    if (!seen_ihdr || !seen_iend || idat.empty()) return GRAVITY_ERR_SYNTAX;
+GravityStatus decode_png_region(uint32_t w,
+                                uint32_t h,
+                                uint8_t color_type,
+                                uint8_t bit_depth,
+                                uint8_t interlace,
+                                const std::vector<uint8_t>& plte,
+                                const std::vector<uint8_t>& trns,
+                                const std::vector<uint8_t>& zdata,
+                                std::vector<uint8_t>& out_rgba) {
+    if (w == 0U || h == 0U || zdata.empty()) return GRAVITY_ERR_SYNTAX;
     size_t total_px = 0U, rgba_bytes = 0U;
     if (!gravity_checked_mul_size(w, h, &total_px) ||
         total_px > static_cast<size_t>(GRAVITY_MAX_IMAGE_PIXELS) ||
         !gravity_checked_mul_size(total_px, kRgbaStride, &rgba_bytes)) {
         return GRAVITY_ERR_BUDGET_EXCEEDED;
     }
-
     std::vector<uint8_t> raw;
-    const GravityStatus zst = inflate_zlib_stream(idat.data(), idat.size(), raw);
+    const GravityStatus zst = inflate_zlib_stream(zdata.data(), zdata.size(), raw);
     if (zst != GRAVITY_OK) return zst;
 
-    out_w = w;
-    out_h = h;
     out_rgba.assign(rgba_bytes, 0U);
-
     if (interlace == 0U) {
         size_t consumed = 0U;
         std::vector<uint8_t> pixels_raw;
@@ -678,11 +240,448 @@ GravityStatus decode_png(const uint8_t* bytes,
     return GRAVITY_OK;
 }
 
-GravityStatus decode_gif(const uint8_t* bytes,
-                         size_t len,
-                         uint32_t& out_w,
-                         uint32_t& out_h,
-                         std::vector<uint8_t>& out_rgba) {
+void composite_apng_region(std::vector<uint8_t>& canvas,
+                           uint32_t cw,
+                           uint32_t ch,
+                           const std::vector<uint8_t>& src,
+                           uint32_t fw,
+                           uint32_t fh,
+                           uint32_t x_off,
+                           uint32_t y_off,
+                           uint8_t blend_op) noexcept {
+    constexpr float kMaxC = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+    for (uint32_t y = 0U; y < fh && (y_off + y) < ch; ++y) {
+        for (uint32_t x = 0U; x < fw && (x_off + x) < cw; ++x) {
+            const size_t si = (static_cast<size_t>(y) * fw + x) * kRgbaStride;
+            const size_t di =
+                (static_cast<size_t>(y_off + y) * cw + (x_off + x)) * kRgbaStride;
+            if (blend_op == 0U) {
+                std::memcpy(&canvas[di], &src[si], kRgbaStride);
+            } else {
+                const uint8_t sa = src[si + 3U];
+                if (sa == 0U) continue;
+                if (sa == static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)) {
+                    std::memcpy(&canvas[di], &src[si], kRgbaStride);
+                } else {
+                    const float af = static_cast<float>(sa) / kMaxC;
+                    const float ad = static_cast<float>(canvas[di + 3U]) / kMaxC;
+                    const float ao = af + ad * (1.0F - af);
+                    if (ao > 0.0F) {
+                        for (size_t k = 0U; k < 3U; ++k) {
+                            const float v =
+                                (src[si + k] * af + canvas[di + k] * ad * (1.0F - af)) / ao;
+                            canvas[di + k] = static_cast<uint8_t>(std::clamp(
+                                std::lround(v), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                        }
+                        canvas[di + 3U] = static_cast<uint8_t>(std::clamp(
+                            std::lround(ao * kMaxC), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#endif /* GRAVITY_HAVE_CODEC_PNG */
+
+#ifdef GRAVITY_HAVE_CODEC_GIF
+/* =========================== GIF & ANIMATED GIF =========================== */
+
+struct LzwBitReader {
+    const uint8_t* data = nullptr;
+    size_t len = 0U;
+    size_t byte_pos = 0U;
+    uint32_t bit_buf = 0U;
+    int bit_cnt = 0;
+
+    bool read_bits(int n, uint32_t& out) noexcept {
+        while (bit_cnt < n) {
+            if (byte_pos >= len) return false;
+            bit_buf |= static_cast<uint32_t>(data[byte_pos++]) << bit_cnt;
+            bit_cnt += 8;
+        }
+        out = bit_buf & ((1U << n) - 1U);
+        bit_buf >>= n;
+        bit_cnt -= n;
+        return true;
+    }
+};
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_JPEG
+/* ===================== JPEG BASELINE (SOF0) + PROGRESSIVE (SOF2) ===================== */
+
+constexpr std::array<uint8_t, 64> kJpegZigzag = {
+    0,  1,  8,  16, 9,  2,  3,  10,
+    17, 24, 32, 25, 18, 11, 4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6,  7,  14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63};
+
+struct JpegHuffTable {
+    bool valid = false;
+    std::array<int, 17> mincode{};
+    std::array<int, 17> maxcode{};
+    std::array<int, 17> valptr{};
+    std::vector<uint8_t> huffval;
+};
+
+struct JpegBitReader {
+    const uint8_t* data = nullptr;
+    size_t len = 0U;
+    size_t pos = 0U;
+    uint32_t bit_buf = 0U;
+    int bit_cnt = 0;
+
+    void reset_scan(size_t new_pos) noexcept {
+        pos = new_pos;
+        bit_buf = 0U;
+        bit_cnt = 0;
+    }
+
+    bool fill_byte() noexcept {
+        if (pos >= len) return false;
+        const uint8_t b = data[pos++];
+        if (b == 0xFFU) {
+            if (pos >= len) return false;
+            const uint8_t nxt = data[pos++];
+            if (nxt != 0x00U) {
+                pos -= 2U;
+                return false;
+            }
+        }
+        bit_buf = (bit_buf << 8U) | b;
+        bit_cnt += 8;
+        return true;
+    }
+
+    bool read_bits(int n, uint32_t& out) noexcept {
+        if (n == 0) {
+            out = 0U;
+            return true;
+        }
+        while (bit_cnt < n) {
+            if (!fill_byte()) return false;
+        }
+        bit_cnt -= n;
+        out = (bit_buf >> bit_cnt) & ((1U << n) - 1U);
+        return true;
+    }
+
+    bool decode_huff(const JpegHuffTable& ht, uint8_t& sym) noexcept {
+        int code = 0;
+        for (int len_b = 1; len_b <= 16; ++len_b) {
+            uint32_t bit = 0U;
+            if (!read_bits(1, bit)) return false;
+            code = (code << 1) | static_cast<int>(bit);
+            if (ht.maxcode[len_b] >= 0 && code <= ht.maxcode[len_b]) {
+                const int idx = ht.valptr[len_b] + (code - ht.mincode[len_b]);
+                if (idx < 0 || static_cast<size_t>(idx) >= ht.huffval.size()) return false;
+                sym = ht.huffval[static_cast<size_t>(idx)];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool read_signed_ext(int nbits, int& out_val) noexcept {
+        if (nbits == 0) {
+            out_val = 0;
+            return true;
+        }
+        uint32_t raw = 0U;
+        if (!read_bits(nbits, raw)) return false;
+        const uint32_t half = 1U << (nbits - 1);
+        out_val = (raw < half) ? (static_cast<int>(raw) - static_cast<int>((1U << nbits) - 1U))
+                               : static_cast<int>(raw);
+        return true;
+    }
+};
+
+void idct_8x8(const std::array<float, 64>& coef, std::array<uint8_t, 64>& out_px) noexcept {
+    constexpr float kInvSqrt2 = 0.70710678118654752440F;
+    constexpr float kPi16 = 3.14159265358979323846F / 16.0F;
+    std::array<float, 64> tmp{};
+
+    for (int r = 0; r < 8; ++r) {
+        for (int x = 0; x < 8; ++x) {
+            float sum = 0.0F;
+            for (int u = 0; u < 8; ++u) {
+                const float cu = (u == 0) ? kInvSqrt2 : 1.0F;
+                sum += cu * coef[static_cast<size_t>(r * 8 + u)] *
+                       std::cos(static_cast<float>(2 * x + 1) * static_cast<float>(u) * kPi16);
+            }
+            tmp[static_cast<size_t>(r * 8 + x)] = sum * 0.5F;
+        }
+    }
+    for (int x = 0; x < 8; ++x) {
+        for (int y = 0; y < 8; ++y) {
+            float sum = 0.0F;
+            for (int v = 0; v < 8; ++v) {
+                const float cv = (v == 0) ? kInvSqrt2 : 1.0F;
+                sum += cv * tmp[static_cast<size_t>(v * 8 + x)] *
+                       std::cos(static_cast<float>(2 * y + 1) * static_cast<float>(v) * kPi16);
+            }
+            const long shifted = std::lround(sum * 0.5F + 128.0F);
+            out_px[static_cast<size_t>(y * 8 + x)] = static_cast<uint8_t>(
+                std::clamp(shifted, 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+        }
+    }
+}
+
+void build_jpeg_huff(JpegHuffTable& ht, const uint8_t* mdata, size_t hoff, int total_vals) {
+    ht.valid = true;
+    std::array<uint8_t, 16> bits{};
+    for (int b = 0; b < 16; ++b) bits[static_cast<size_t>(b)] = mdata[hoff - 16U + static_cast<size_t>(b)];
+    ht.huffval.assign(mdata + hoff, mdata + hoff + total_vals);
+    int code = 0;
+    int vptr = 0;
+    for (int b = 1; b <= 16; ++b) {
+        const int cnt = bits[static_cast<size_t>(b - 1)];
+        if (cnt == 0) {
+            ht.maxcode[b] = -1;
+        } else {
+            ht.valptr[b] = vptr;
+            ht.mincode[b] = code;
+            ht.maxcode[b] = code + cnt - 1;
+            vptr += cnt;
+            code += cnt;
+        }
+        code <<= 1;
+    }
+}
+#endif
+
+} /* namespace */
+
+#ifdef GRAVITY_HAVE_CODEC_PNG
+bool looks_like_png(const uint8_t* bytes, size_t len) noexcept {
+    return bytes != nullptr && len >= static_cast<size_t>(GRAVITY_PNG_SIGNATURE_LEN) &&
+           std::memcmp(bytes, kPngSig.data(), kPngSig.size()) == 0;
+}
+
+uint32_t png_frame_count(const uint8_t* bytes, size_t len) noexcept {
+    if (!looks_like_png(bytes, len)) return 0U;
+    size_t pos = static_cast<size_t>(GRAVITY_PNG_SIGNATURE_LEN);
+    uint32_t num_frames = 1U;
+    while (pos + 12U <= len) {
+        const uint32_t clen = read_be32(bytes + pos);
+        const uint8_t* ctype = bytes + pos + 4U;
+        const size_t dpos = pos + 8U;
+        if (clen > len - dpos - 4U) break;
+        if (std::memcmp(ctype, "acTL", 4U) == 0 && clen == 8U) {
+            const uint32_t nf = read_be32(bytes + dpos);
+            if (nf > 0U) {
+                num_frames = std::min(nf, static_cast<uint32_t>(GRAVITY_CODEC_MAX_FRAMES));
+            }
+            break;
+        }
+        if (std::memcmp(ctype, "IEND", 4U) == 0) break;
+        pos = dpos + clen + 4U;
+    }
+    return num_frames;
+}
+
+GravityStatus decode_png_frame(const uint8_t* bytes,
+                               size_t len,
+                               uint32_t frame_index,
+                               DecodedImageFrame& out_frame) {
+    if (!looks_like_png(bytes, len)) return GRAVITY_ERR_SYNTAX;
+    size_t pos = static_cast<size_t>(GRAVITY_PNG_SIGNATURE_LEN);
+    bool seen_ihdr = false;
+    bool seen_iend = false;
+    bool is_apng = false;
+    uint32_t canvas_w = 0U, canvas_h = 0U;
+    uint8_t bit_depth = 0U, color_type = 0U, interlace = 0U;
+    std::vector<uint8_t> plte;
+    std::vector<uint8_t> trns;
+
+    struct ApngFrame {
+        uint32_t fw = 0U, fh = 0U, x_off = 0U, y_off = 0U;
+        uint32_t delay_ms = 0U;
+        uint8_t dispose_op = 0U;
+        uint8_t blend_op = 0U;
+        std::vector<uint8_t> zdata;
+    };
+    std::vector<ApngFrame> frames;
+    std::vector<uint8_t> idat_bytes;
+    int active_fctl_idx = -1;
+
+    while (pos + 12U <= len) {
+        const uint32_t clen = read_be32(bytes + pos);
+        const uint8_t* ctype = bytes + pos + 4U;
+        const size_t data_pos = pos + 8U;
+        if (clen > len - data_pos - 4U) return GRAVITY_ERR_SYNTAX;
+        const uint8_t* cdata = bytes + data_pos;
+
+        if (std::memcmp(ctype, "IHDR", 4U) == 0) {
+            if (seen_ihdr || clen != 13U) return GRAVITY_ERR_SYNTAX;
+            canvas_w = read_be32(cdata);
+            canvas_h = read_be32(cdata + 4U);
+            bit_depth = cdata[8];
+            color_type = cdata[9];
+            interlace = cdata[12];
+            if (canvas_w == 0U || canvas_h == 0U ||
+                canvas_w > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
+                canvas_h > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
+                cdata[10] != 0U || cdata[11] != 0U || interlace > 1U) {
+                return GRAVITY_ERR_SYNTAX;
+            }
+            seen_ihdr = true;
+        } else if (std::memcmp(ctype, "PLTE", 4U) == 0) {
+            plte.assign(cdata, cdata + clen);
+        } else if (std::memcmp(ctype, "tRNS", 4U) == 0) {
+            trns.assign(cdata, cdata + clen);
+        } else if (std::memcmp(ctype, "acTL", 4U) == 0 && clen == 8U) {
+            is_apng = true;
+        } else if (std::memcmp(ctype, "fcTL", 4U) == 0 && clen == 26U) {
+            if (frames.size() >= static_cast<size_t>(GRAVITY_CODEC_MAX_FRAMES)) {
+                return GRAVITY_ERR_BUDGET_EXCEEDED;
+            }
+            ApngFrame fr{};
+            fr.fw = read_be32(cdata + 4U);
+            fr.fh = read_be32(cdata + 8U);
+            fr.x_off = read_be32(cdata + 12U);
+            fr.y_off = read_be32(cdata + 16U);
+            const uint16_t dnum = read_be16(cdata + 20U);
+            uint16_t dden = read_be16(cdata + 22U);
+            if (dden == 0U) dden = 100U;
+            fr.delay_ms = (static_cast<uint32_t>(dnum) * 1000U) / dden;
+            fr.dispose_op = cdata[24];
+            fr.blend_op = cdata[25];
+            active_fctl_idx = static_cast<int>(frames.size());
+            frames.push_back(std::move(fr));
+        } else if (std::memcmp(ctype, "IDAT", 4U) == 0) {
+            if (idat_bytes.size() + clen > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
+                return GRAVITY_ERR_BUDGET_EXCEEDED;
+            }
+            idat_bytes.insert(idat_bytes.end(), cdata, cdata + clen);
+        } else if (std::memcmp(ctype, "fdAT", 4U) == 0 && clen > 4U) {
+            if (active_fctl_idx >= 0 && static_cast<size_t>(active_fctl_idx) < frames.size()) {
+                auto& dst = frames[static_cast<size_t>(active_fctl_idx)].zdata;
+                if (dst.size() + (clen - 4U) > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
+                    return GRAVITY_ERR_BUDGET_EXCEEDED;
+                }
+                dst.insert(dst.end(), cdata + 4U, cdata + clen);
+            }
+        } else if (std::memcmp(ctype, "IEND", 4U) == 0) {
+            seen_iend = true;
+            break;
+        }
+        pos = data_pos + clen + 4U;
+    }
+
+    if (!seen_ihdr || !seen_iend) return GRAVITY_ERR_SYNTAX;
+    if (!is_apng || frames.empty()) {
+        if (frame_index != 0U || idat_bytes.empty()) {
+            return frame_index != 0U ? GRAVITY_ERR_INVALID_ARG : GRAVITY_ERR_SYNTAX;
+        }
+        out_frame.width = canvas_w;
+        out_frame.height = canvas_h;
+        out_frame.delay_ms = 0U;
+        return decode_png_region(
+            canvas_w, canvas_h, color_type, bit_depth, interlace, plte, trns, idat_bytes,
+            out_frame.rgba);
+    }
+
+    if (frame_index >= frames.size()) return GRAVITY_ERR_INVALID_ARG;
+    if (frames[0].zdata.empty()) frames[0].zdata = std::move(idat_bytes);
+
+    std::vector<uint8_t> canvas(static_cast<size_t>(canvas_w) * canvas_h * kRgbaStride, 0U);
+    std::vector<uint8_t> prev_canvas;
+    for (uint32_t fi = 0U; fi <= frame_index; ++fi) {
+        const ApngFrame& fr = frames[fi];
+        if (fr.dispose_op == 2U) prev_canvas = canvas;
+        std::vector<uint8_t> sub_rgba;
+        const GravityStatus st = decode_png_region(
+            fr.fw, fr.fh, color_type, bit_depth, interlace, plte, trns, fr.zdata, sub_rgba);
+        if (st != GRAVITY_OK) return st;
+        composite_apng_region(
+            canvas, canvas_w, canvas_h, sub_rgba, fr.fw, fr.fh, fr.x_off, fr.y_off, fr.blend_op);
+        if (fi == frame_index) {
+            out_frame.width = canvas_w;
+            out_frame.height = canvas_h;
+            out_frame.delay_ms = fr.delay_ms;
+            out_frame.rgba = std::move(canvas);
+            return GRAVITY_OK;
+        }
+        if (fr.dispose_op == 1U) {
+            for (uint32_t y = 0U; y < fr.fh && (fr.y_off + y) < canvas_h; ++y) {
+                for (uint32_t x = 0U; x < fr.fw && (fr.x_off + x) < canvas_w; ++x) {
+                    const size_t di =
+                        (static_cast<size_t>(fr.y_off + y) * canvas_w + (fr.x_off + x)) * kRgbaStride;
+                    std::memset(&canvas[di], 0, kRgbaStride);
+                }
+            }
+        } else if (fr.dispose_op == 2U && prev_canvas.size() == canvas.size()) {
+            canvas = prev_canvas;
+        }
+    }
+    return GRAVITY_ERR_INTERNAL;
+}
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_GIF
+bool looks_like_gif(const uint8_t* bytes, size_t len) noexcept {
+    if (bytes == nullptr || len < 6U) return false;
+    return std::memcmp(bytes, "GIF87a", 6U) == 0 || std::memcmp(bytes, "GIF89a", 6U) == 0;
+}
+
+uint32_t gif_frame_count(const uint8_t* bytes, size_t len) noexcept {
+    if (!looks_like_gif(bytes, len) || len < 13U) return 0U;
+    const uint8_t gpacked = bytes[10];
+    size_t pos = 13U;
+    if ((gpacked & 0x80U) != 0U) {
+        const size_t gct_bytes = (1ULL << ((gpacked & 0x07U) + 1U)) * 3U;
+        if (pos + gct_bytes > len) return 0U;
+        pos += gct_bytes;
+    }
+    uint32_t frames = 0U;
+    while (pos < len) {
+        const uint8_t block = bytes[pos++];
+        if (block == 0x3BU) break;
+        if (block == 0x21U) {
+            if (pos >= len) break;
+            ++pos;
+            while (pos < len) {
+                const uint8_t sub = bytes[pos++];
+                if (sub == 0U) break;
+                if (pos + sub > len) return frames;
+                pos += sub;
+            }
+        } else if (block == 0x2CU) {
+            if (pos + 9U > len) break;
+            const uint8_t ipacked = bytes[pos + 8U];
+            pos += 9U;
+            if ((ipacked & 0x80U) != 0U) {
+                const size_t lct_bytes = (1ULL << ((ipacked & 0x07U) + 1U)) * 3U;
+                if (pos + lct_bytes > len) break;
+                pos += lct_bytes;
+            }
+            if (pos >= len) break;
+            ++pos;
+            while (pos < len) {
+                const uint8_t sub = bytes[pos++];
+                if (sub == 0U) break;
+                if (pos + sub > len) return frames;
+                pos += sub;
+            }
+            ++frames;
+            if (frames >= static_cast<uint32_t>(GRAVITY_CODEC_MAX_FRAMES)) break;
+        } else {
+            break;
+        }
+    }
+    return frames;
+}
+
+GravityStatus decode_gif_frame(const uint8_t* bytes,
+                               size_t len,
+                               uint32_t frame_index,
+                               DecodedImageFrame& out_frame) {
     if (!looks_like_gif(bytes, len) || len < 13U) return GRAVITY_ERR_SYNTAX;
     const uint32_t canvas_w = read_le16(bytes + 6U);
     const uint32_t canvas_h = read_le16(bytes + 8U);
@@ -693,17 +692,29 @@ GravityStatus decode_gif(const uint8_t* bytes,
         return GRAVITY_ERR_SYNTAX;
     }
 
+    size_t total_px = 0U, rgba_bytes = 0U;
+    if (!gravity_checked_mul_size(canvas_w, canvas_h, &total_px) ||
+        total_px > static_cast<size_t>(GRAVITY_MAX_IMAGE_PIXELS) ||
+        !gravity_checked_mul_size(total_px, kRgbaStride, &rgba_bytes)) {
+        return GRAVITY_ERR_BUDGET_EXCEEDED;
+    }
+
     size_t pos = 13U;
     std::vector<uint8_t> gct;
     if ((gpacked & 0x80U) != 0U) {
-        const size_t gct_entries = 1ULL << ((gpacked & 0x07U) + 1U);
-        const size_t gct_bytes = gct_entries * 3U;
+        const size_t gct_bytes = (1ULL << ((gpacked & 0x07U) + 1U)) * 3U;
         if (pos + gct_bytes > len) return GRAVITY_ERR_SYNTAX;
         gct.assign(bytes + pos, bytes + pos + gct_bytes);
         pos += gct_bytes;
     }
 
+    std::vector<uint8_t> canvas(rgba_bytes, 0U);
+    std::vector<uint8_t> prev_canvas;
     int trans_idx = -1;
+    uint8_t disposal = 0U;
+    uint32_t delay_ms = 0U;
+    uint32_t cur_frame = 0U;
+
     while (pos < len) {
         const uint8_t block = bytes[pos++];
         if (block == 0x3BU) break;
@@ -711,7 +722,10 @@ GravityStatus decode_gif(const uint8_t* bytes,
             if (pos >= len) return GRAVITY_ERR_SYNTAX;
             const uint8_t label = bytes[pos++];
             if (label == 0xF9U && pos + 5U <= len && bytes[pos] == 4U) {
-                if ((bytes[pos + 1U] & 0x01U) != 0U) trans_idx = bytes[pos + 4U];
+                const uint8_t gce = bytes[pos + 1U];
+                disposal = (gce >> 2U) & 0x07U;
+                delay_ms = static_cast<uint32_t>(read_le16(bytes + pos + 2U)) * 10U;
+                trans_idx = ((gce & 0x01U) != 0U) ? static_cast<int>(bytes[pos + 4U]) : -1;
             }
             while (pos < len) {
                 const uint8_t sub_len = bytes[pos++];
@@ -730,8 +744,7 @@ GravityStatus decode_gif(const uint8_t* bytes,
 
             std::vector<uint8_t> lct = gct;
             if ((ipacked & 0x80U) != 0U) {
-                const size_t lct_entries = 1ULL << ((ipacked & 0x07U) + 1U);
-                const size_t lct_bytes = lct_entries * 3U;
+                const size_t lct_bytes = (1ULL << ((ipacked & 0x07U) + 1U)) * 3U;
                 if (pos + lct_bytes > len) return GRAVITY_ERR_SYNTAX;
                 lct.assign(bytes + pos, bytes + pos + lct_bytes);
                 pos += lct_bytes;
@@ -751,7 +764,8 @@ GravityStatus decode_gif(const uint8_t* bytes,
                 pos += sz;
             }
 
-            /* Decode GIF LZW stream */
+            if (disposal == 3U) prev_canvas = canvas;
+
             const uint16_t clear_code = static_cast<uint16_t>(1U << min_cs);
             const uint16_t eoi_code = static_cast<uint16_t>(clear_code + 1U);
             constexpr uint16_t kMaxDict = 1U << GRAVITY_GIF_MAX_LZW_BITS;
@@ -765,7 +779,7 @@ GravityStatus decode_gif(const uint8_t* bytes,
             uint16_t old_code = UINT16_MAX;
             uint8_t first_char = 0U;
 
-            DeflateBitReader br{lzw_bytes.data(), lzw_bytes.size(), 0U, 0U, 0};
+            LzwBitReader br{lzw_bytes.data(), lzw_bytes.size(), 0U, 0U, 0};
             std::vector<uint8_t> indices;
             indices.reserve(static_cast<size_t>(iw) * ih);
 
@@ -816,16 +830,6 @@ GravityStatus decode_gif(const uint8_t* bytes,
             }
             if (indices.size() < static_cast<size_t>(iw) * ih) return GRAVITY_ERR_SYNTAX;
 
-            size_t total_px = 0U, rgba_bytes = 0U;
-            if (!gravity_checked_mul_size(canvas_w, canvas_h, &total_px) ||
-                total_px > static_cast<size_t>(GRAVITY_MAX_IMAGE_PIXELS) ||
-                !gravity_checked_mul_size(total_px, kRgbaStride, &rgba_bytes)) {
-                return GRAVITY_ERR_BUDGET_EXCEEDED;
-            }
-            out_w = canvas_w;
-            out_h = canvas_h;
-            out_rgba.assign(rgba_bytes, 0U);
-
             const bool interlaced = (ipacked & 0x40U) != 0U;
             static constexpr std::array<uint32_t, 4> kGifStart = {0U, 4U, 2U, 1U};
             static constexpr std::array<uint32_t, 4> kGifStep = {8U, 8U, 4U, 2U};
@@ -838,10 +842,10 @@ GravityStatus decode_gif(const uint8_t* bytes,
                     if (pi + 2U < lct.size()) {
                         const size_t di =
                             (static_cast<size_t>(iy + local_y) * canvas_w + (ix + x)) * kRgbaStride;
-                        out_rgba[di + 0U] = lct[pi + 0U];
-                        out_rgba[di + 1U] = lct[pi + 1U];
-                        out_rgba[di + 2U] = lct[pi + 2U];
-                        out_rgba[di + 3U] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+                        canvas[di + 0U] = lct[pi + 0U];
+                        canvas[di + 1U] = lct[pi + 1U];
+                        canvas[di + 2U] = lct[pi + 2U];
+                        canvas[di + 3U] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
                     }
                 }
                 ++src_row;
@@ -853,17 +857,45 @@ GravityStatus decode_gif(const uint8_t* bytes,
                     for (uint32_t y = kGifStart[pass]; y < ih; y += kGifStep[pass]) emit_row(y);
                 }
             }
-            return GRAVITY_OK;
+
+            if (cur_frame == frame_index) {
+                out_frame.width = canvas_w;
+                out_frame.height = canvas_h;
+                out_frame.delay_ms = delay_ms;
+                out_frame.rgba = std::move(canvas);
+                return GRAVITY_OK;
+            }
+            if (disposal == 2U) {
+                for (uint32_t y = 0U; y < ih; ++y) {
+                    for (uint32_t x = 0U; x < iw; ++x) {
+                        const size_t di =
+                            (static_cast<size_t>(iy + y) * canvas_w + (ix + x)) * kRgbaStride;
+                        std::memset(&canvas[di], 0, kRgbaStride);
+                    }
+                }
+            } else if (disposal == 3U && prev_canvas.size() == canvas.size()) {
+                canvas = prev_canvas;
+            }
+            trans_idx = -1;
+            disposal = 0U;
+            delay_ms = 0U;
+            ++cur_frame;
         }
     }
-    return GRAVITY_ERR_SYNTAX;
+    return GRAVITY_ERR_INVALID_ARG;
+}
+#endif
+
+#ifdef GRAVITY_HAVE_CODEC_JPEG
+bool looks_like_jpeg(const uint8_t* bytes, size_t len) noexcept {
+    return bytes != nullptr && len >= 3U && bytes[0] == 0xFFU && bytes[1] == 0xD8U && bytes[2] == 0xFFU;
 }
 
-GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
-                                   size_t len,
-                                   uint32_t& out_w,
-                                   uint32_t& out_h,
-                                   std::vector<uint8_t>& out_rgba) {
+GravityStatus decode_jpeg(const uint8_t* bytes,
+                          size_t len,
+                          uint32_t& out_w,
+                          uint32_t& out_h,
+                          std::vector<uint8_t>& out_rgba) {
     if (!looks_like_jpeg(bytes, len)) return GRAVITY_ERR_SYNTAX;
 
     struct CompInfo {
@@ -874,6 +906,7 @@ GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
         uint8_t dc_tbl = 0U;
         uint8_t ac_tbl = 0U;
         int dc_pred = 0;
+        std::vector<int> prog_coefs; /* mcus_x * mcus_y * h_samp * v_samp * 64 */
     };
     std::array<std::array<uint16_t, 64>, 4> qtables{};
     std::array<bool, 4> qt_valid{};
@@ -884,8 +917,14 @@ GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
     uint32_t w = 0U, h = 0U;
     uint16_t restart_interval = 0U;
     bool seen_sof = false;
+    bool is_progressive = false;
+
+    uint8_t max_h = 1U, max_v = 1U;
+    uint32_t mcu_w = 8U, mcu_h = 8U, mcus_x = 0U, mcus_y = 0U;
 
     size_t pos = 2U;
+    bool handled_baseline = false;
+
     while (pos + 1U < len) {
         while (pos < len && bytes[pos] != 0xFFU) ++pos;
         while (pos < len && bytes[pos] == 0xFFU) ++pos;
@@ -921,38 +960,19 @@ GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
                 const uint8_t cls = tc_th >> 4U;
                 const uint8_t tid = tc_th & 0x0FU;
                 if (cls > 1U || tid >= 4U) return GRAVITY_ERR_SYNTAX;
-                std::array<uint8_t, 16> bits{};
                 int total_vals = 0;
-                for (int b = 0; b < 16; ++b) {
-                    bits[static_cast<size_t>(b)] = mdata[hoff + static_cast<size_t>(b)];
-                    total_vals += bits[static_cast<size_t>(b)];
-                }
+                for (int b = 0; b < 16; ++b) total_vals += mdata[hoff + static_cast<size_t>(b)];
                 hoff += 16U;
                 if (hoff + static_cast<size_t>(total_vals) > mdlen) return GRAVITY_ERR_SYNTAX;
                 JpegHuffTable& ht = (cls == 0U) ? dc_huff[tid] : ac_huff[tid];
-                ht.valid = true;
-                ht.huffval.assign(mdata + hoff, mdata + hoff + total_vals);
-                int code = 0;
-                int vptr = 0;
-                for (int b = 1; b <= 16; ++b) {
-                    const int cnt = bits[static_cast<size_t>(b - 1)];
-                    if (cnt == 0) {
-                        ht.maxcode[b] = -1;
-                    } else {
-                        ht.valptr[b] = vptr;
-                        ht.mincode[b] = code;
-                        ht.maxcode[b] = code + cnt - 1;
-                        vptr += cnt;
-                        code += cnt;
-                    }
-                    code <<= 1;
-                }
+                build_jpeg_huff(ht, mdata, hoff, total_vals);
                 hoff += static_cast<size_t>(total_vals);
             }
         } else if (marker == 0xDDU) { /* DRI */
             if (mdlen == 2U) restart_interval = read_be16(mdata);
-        } else if (marker == 0xC0U) { /* SOF0 */
+        } else if (marker == 0xC0U || marker == 0xC2U) { /* SOF0 Baseline or SOF2 Progressive */
             if (mdlen < 6U || mdata[0] != 8U) return GRAVITY_ERR_SYNTAX;
+            is_progressive = (marker == 0xC2U);
             h = read_be16(mdata + 1U);
             w = read_be16(mdata + 3U);
             ncomp = mdata[5];
@@ -961,6 +981,8 @@ GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
                 (ncomp != 1U && ncomp != 3U) || mdlen < 6U + static_cast<size_t>(ncomp) * 3U) {
                 return GRAVITY_ERR_SYNTAX;
             }
+            max_h = 1U;
+            max_v = 1U;
             for (uint8_t c = 0U; c < ncomp; ++c) {
                 comps[c].id = mdata[6U + c * 3U];
                 const uint8_t hv = mdata[6U + c * 3U + 1U];
@@ -970,129 +992,384 @@ GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
                 if (comps[c].qt_idx >= 4U || comps[c].h_samp > 2U || comps[c].v_samp > 2U) {
                     return GRAVITY_ERR_SYNTAX;
                 }
+                max_h = std::max(max_h, comps[c].h_samp);
+                max_v = std::max(max_v, comps[c].v_samp);
+            }
+            mcu_w = max_h * 8U;
+            mcu_h = max_v * 8U;
+            mcus_x = (w + mcu_w - 1U) / mcu_w;
+            mcus_y = (h + mcu_h - 1U) / mcu_h;
+            if (is_progressive) {
+                for (uint8_t c = 0U; c < ncomp; ++c) {
+                    const size_t blk_cnt = static_cast<size_t>(mcus_x) * mcus_y *
+                                           comps[c].h_samp * comps[c].v_samp;
+                    comps[c].prog_coefs.assign(blk_cnt * 64U, 0);
+                }
             }
             seen_sof = true;
         } else if (marker == 0xDAU) { /* SOS */
-            if (!seen_sof || mdlen < 1U + static_cast<size_t>(ncomp) * 2U + 3U) {
+            if (!seen_sof || mdlen < 4U) return GRAVITY_ERR_SYNTAX;
+            const uint8_t s_comp = mdata[0];
+            if (s_comp == 0U || s_comp > ncomp || mdlen < 1U + static_cast<size_t>(s_comp) * 2U + 3U) {
                 return GRAVITY_ERR_SYNTAX;
             }
-            const uint8_t s_comp = mdata[0];
-            if (s_comp != ncomp) return GRAVITY_ERR_SYNTAX;
+            std::array<uint8_t, 3> scan_cidx{};
             for (uint8_t sc = 0U; sc < s_comp; ++sc) {
                 const uint8_t cid = mdata[1U + sc * 2U];
                 const uint8_t tbl = mdata[1U + sc * 2U + 1U];
+                uint8_t found = ncomp;
                 for (uint8_t c = 0U; c < ncomp; ++c) {
                     if (comps[c].id == cid) {
                         comps[c].dc_tbl = tbl >> 4U;
                         comps[c].ac_tbl = tbl & 0x0FU;
+                        found = c;
+                        break;
+                    }
+                }
+                if (found >= ncomp) return GRAVITY_ERR_SYNTAX;
+                scan_cidx[sc] = found;
+            }
+            const uint8_t ss = mdata[1U + s_comp * 2U];
+            const uint8_t se = mdata[2U + s_comp * 2U];
+            const uint8_t ah_al = mdata[3U + s_comp * 2U];
+            const uint8_t ah = ah_al >> 4U;
+            const uint8_t al = ah_al & 0x0FU;
+            pos += mlen;
+
+            if (!is_progressive) {
+                if (s_comp != ncomp) return GRAVITY_ERR_SYNTAX;
+                size_t total_px = 0U, rgba_bytes = 0U;
+                if (!gravity_checked_mul_size(w, h, &total_px) ||
+                    total_px > static_cast<size_t>(GRAVITY_MAX_IMAGE_PIXELS) ||
+                    !gravity_checked_mul_size(total_px, kRgbaStride, &rgba_bytes)) {
+                    return GRAVITY_ERR_BUDGET_EXCEEDED;
+                }
+                out_w = w;
+                out_h = h;
+                out_rgba.assign(rgba_bytes, static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX));
+                JpegBitReader br{bytes, len, pos, 0U, 0};
+
+                auto decode_block = [&](CompInfo& comp, std::array<uint8_t, 64>& px_out) -> bool {
+                    if (comp.dc_tbl >= 4U || comp.ac_tbl >= 4U || !dc_huff[comp.dc_tbl].valid ||
+                        !ac_huff[comp.ac_tbl].valid || !qt_valid[comp.qt_idx]) {
+                        return false;
+                    }
+                    std::array<int, 64> zz{};
+                    uint8_t dcsym = 0U;
+                    if (!br.decode_huff(dc_huff[comp.dc_tbl], dcsym)) return false;
+                    int dc_diff = 0;
+                    if (!br.read_signed_ext(dcsym & 0x0FU, dc_diff)) return false;
+                    comp.dc_pred += dc_diff;
+                    zz[0] = comp.dc_pred;
+                    size_t k = 1U;
+                    while (k < 64U) {
+                        uint8_t rsss = 0U;
+                        if (!br.decode_huff(ac_huff[comp.ac_tbl], rsss)) return false;
+                        if (rsss == 0x00U) break;
+                        if (rsss == 0xF0U) { k += 16U; continue; }
+                        k += (rsss >> 4U);
+                        if (k >= 64U) return false;
+                        int ac_val = 0;
+                        if (!br.read_signed_ext(rsss & 0x0FU, ac_val)) return false;
+                        zz[k++] = ac_val;
+                    }
+                    std::array<float, 64> coef{};
+                    const auto& qt = qtables[comp.qt_idx];
+                    for (size_t i = 0U; i < 64U; ++i) {
+                        coef[kJpegZigzag[i]] = static_cast<float>(zz[i] * static_cast<int>(qt[i]));
+                    }
+                    idct_8x8(coef, px_out);
+                    return true;
+                };
+
+                uint32_t mcu_idx = 0U;
+                std::array<std::array<std::array<uint8_t, 64>, 4>, 3> blocks{};
+                for (uint32_t my = 0U; my < mcus_y; ++my) {
+                    for (uint32_t mx = 0U; mx < mcus_x; ++mx) {
+                        if (restart_interval > 0U && mcu_idx > 0U && (mcu_idx % restart_interval) == 0U) {
+                            for (uint8_t c = 0U; c < ncomp; ++c) comps[c].dc_pred = 0;
+                            size_t rpos = br.pos;
+                            while (rpos + 1U < len && bytes[rpos] != 0xFFU) ++rpos;
+                            if (rpos + 1U < len && bytes[rpos] == 0xFFU &&
+                                bytes[rpos + 1U] >= 0xD0U && bytes[rpos + 1U] <= 0xD7U) {
+                                br.reset_scan(rpos + 2U);
+                            }
+                        }
+                        ++mcu_idx;
+                        for (uint8_t c = 0U; c < ncomp; ++c) {
+                            const uint8_t cnt = comps[c].h_samp * comps[c].v_samp;
+                            for (uint8_t bi = 0U; bi < cnt; ++bi) {
+                                if (!decode_block(comps[c], blocks[c][bi])) return GRAVITY_ERR_SYNTAX;
+                            }
+                        }
+                        for (uint32_t ly = 0U; ly < mcu_h; ++ly) {
+                            const uint32_t py = my * mcu_h + ly;
+                            if (py >= h) continue;
+                            for (uint32_t lx = 0U; lx < mcu_w; ++lx) {
+                                const uint32_t px = mx * mcu_w + lx;
+                                if (px >= w) continue;
+                                auto sample_comp = [&](uint8_t c) -> float {
+                                    const uint32_t cx = (lx * comps[c].h_samp) / max_h;
+                                    const uint32_t cy = (ly * comps[c].v_samp) / max_v;
+                                    const uint32_t bi = (cy / 8U) * comps[c].h_samp + (cx / 8U);
+                                    return static_cast<float>(blocks[c][bi][(cy & 7U) * 8U + (cx & 7U)]);
+                                };
+                                const size_t di = (static_cast<size_t>(py) * w + px) * kRgbaStride;
+                                if (ncomp == 1U) {
+                                    const uint8_t yv = static_cast<uint8_t>(sample_comp(0U));
+                                    out_rgba[di + 0U] = yv;
+                                    out_rgba[di + 1U] = yv;
+                                    out_rgba[di + 2U] = yv;
+                                } else {
+                                    const float yv = sample_comp(0U);
+                                    const float cb = sample_comp(1U) - 128.0F;
+                                    const float cr = sample_comp(2U) - 128.0F;
+                                    out_rgba[di + 0U] = static_cast<uint8_t>(std::clamp(
+                                        std::lround(yv + 1.402F * cr), 0L,
+                                        static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                                    out_rgba[di + 1U] = static_cast<uint8_t>(std::clamp(
+                                        std::lround(yv - 0.344136F * cb - 0.714136F * cr), 0L,
+                                        static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                                    out_rgba[di + 2U] = static_cast<uint8_t>(std::clamp(
+                                        std::lround(yv + 1.772F * cb), 0L,
+                                        static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                                }
+                                out_rgba[di + 3U] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+                            }
+                        }
+                    }
+                }
+                handled_baseline = true;
+                break;
+            }
+
+            /* Progressive scan decoder */
+            if (ss > se || se >= 64U) return GRAVITY_ERR_SYNTAX;
+            for (uint8_t c = 0U; c < ncomp; ++c) comps[c].dc_pred = 0;
+            JpegBitReader br{bytes, len, pos, 0U, 0};
+            uint32_t eobrun = 0U;
+            uint32_t rst_idx = 0U;
+
+            auto handle_restart = [&]() {
+                if (restart_interval > 0U && rst_idx > 0U && (rst_idx % restart_interval) == 0U) {
+                    for (uint8_t c = 0U; c < ncomp; ++c) comps[c].dc_pred = 0;
+                    eobrun = 0U;
+                    size_t rpos = br.pos;
+                    while (rpos + 1U < len && bytes[rpos] != 0xFFU) ++rpos;
+                    if (rpos + 1U < len && bytes[rpos] == 0xFFU &&
+                        bytes[rpos + 1U] >= 0xD0U && bytes[rpos + 1U] <= 0xD7U) {
+                        br.reset_scan(rpos + 2U);
+                    }
+                }
+                ++rst_idx;
+            };
+
+            if (ss == 0U) {
+                for (uint32_t my = 0U; my < mcus_y; ++my) {
+                    for (uint32_t mx = 0U; mx < mcus_x; ++mx) {
+                        handle_restart();
+                        for (uint8_t si = 0U; si < s_comp; ++si) {
+                            CompInfo& comp = comps[scan_cidx[si]];
+                            if (comp.dc_tbl >= 4U || (ah == 0U && !dc_huff[comp.dc_tbl].valid)) {
+                                return GRAVITY_ERR_SYNTAX;
+                            }
+                            const size_t mcu_base =
+                                (static_cast<size_t>(my) * mcus_x + mx) * comp.h_samp * comp.v_samp;
+                            const uint8_t cnt = comp.h_samp * comp.v_samp;
+                            for (uint8_t bi = 0U; bi < cnt; ++bi) {
+                                int* coef = &comp.prog_coefs[(mcu_base + bi) * 64U];
+                                if (ah == 0U) {
+                                    uint8_t dcsym = 0U;
+                                    if (!br.decode_huff(dc_huff[comp.dc_tbl], dcsym)) {
+                                        return GRAVITY_ERR_SYNTAX;
+                                    }
+                                    int dc_diff = 0;
+                                    if (!br.read_signed_ext(dcsym & 0x0FU, dc_diff)) {
+                                        return GRAVITY_ERR_SYNTAX;
+                                    }
+                                    comp.dc_pred += dc_diff;
+                                    coef[0] = comp.dc_pred << al;
+                                } else {
+                                    uint32_t bit = 0U;
+                                    if (!br.read_bits(1, bit)) return GRAVITY_ERR_SYNTAX;
+                                    if (bit != 0U) coef[0] |= (1 << al);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (s_comp != 1U) return GRAVITY_ERR_SYNTAX;
+                CompInfo& comp = comps[scan_cidx[0]];
+                if (comp.ac_tbl >= 4U || !ac_huff[comp.ac_tbl].valid) return GRAVITY_ERR_SYNTAX;
+                const uint32_t bx_cnt = mcus_x * comp.h_samp;
+                const uint32_t by_cnt = mcus_y * comp.v_samp;
+                const uint32_t valid_bx =
+                    std::min(bx_cnt, ((w * comp.h_samp) / max_h + 7U) / 8U);
+                const uint32_t valid_by =
+                    std::min(by_cnt, ((h * comp.v_samp) / max_v + 7U) / 8U);
+                const int p1 = 1 << al;
+                const int m1 = -(1 << al);
+
+                for (uint32_t by = 0U; by < valid_by; ++by) {
+                    for (uint32_t bx = 0U; bx < valid_bx; ++bx) {
+                        handle_restart();
+                        const uint32_t my = by / comp.v_samp;
+                        const uint32_t mx = bx / comp.h_samp;
+                        const uint32_t bi = (by % comp.v_samp) * comp.h_samp + (bx % comp.h_samp);
+                        const size_t block_idx =
+                            (static_cast<size_t>(my) * mcus_x + mx) * comp.h_samp * comp.v_samp + bi;
+                        int* coef = &comp.prog_coefs[block_idx * 64U];
+
+                        if (ah == 0U) {
+                            if (eobrun > 0U) {
+                                --eobrun;
+                                continue;
+                            }
+                            uint8_t k = ss;
+                            while (k <= se) {
+                                uint8_t rsss = 0U;
+                                if (!br.decode_huff(ac_huff[comp.ac_tbl], rsss)) {
+                                    return GRAVITY_ERR_SYNTAX;
+                                }
+                                const uint8_t r = rsss >> 4U;
+                                const uint8_t s = rsss & 0x0FU;
+                                if (s != 0U) {
+                                    k = static_cast<uint8_t>(k + r);
+                                    if (k > se) return GRAVITY_ERR_SYNTAX;
+                                    int val = 0;
+                                    if (!br.read_signed_ext(s, val)) return GRAVITY_ERR_SYNTAX;
+                                    coef[k++] = val * p1;
+                                } else {
+                                    if (r == 15U) {
+                                        k = static_cast<uint8_t>(k + 16U);
+                                    } else {
+                                        uint32_t ex = 0U;
+                                        if (!br.read_bits(r, ex)) return GRAVITY_ERR_SYNTAX;
+                                        eobrun = (1U << r) + ex - 1U;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            uint8_t k = ss;
+                            if (eobrun > 0U) {
+                                while (k <= se) {
+                                    if (coef[k] != 0) {
+                                        uint32_t bit = 0U;
+                                        if (!br.read_bits(1, bit)) return GRAVITY_ERR_SYNTAX;
+                                        if (bit != 0U && (coef[k] & p1) == 0) {
+                                            coef[k] += (coef[k] > 0) ? p1 : m1;
+                                        }
+                                    }
+                                    ++k;
+                                }
+                                --eobrun;
+                                continue;
+                            }
+                            while (k <= se) {
+                                uint8_t rsss = 0U;
+                                if (!br.decode_huff(ac_huff[comp.ac_tbl], rsss)) {
+                                    return GRAVITY_ERR_SYNTAX;
+                                }
+                                uint8_t r = rsss >> 4U;
+                                const uint8_t s = rsss & 0x0FU;
+                                int new_val = 0;
+                                if (s != 0U) {
+                                    if (s != 1U) return GRAVITY_ERR_SYNTAX;
+                                    uint32_t sign_bit = 0U;
+                                    if (!br.read_bits(1, sign_bit)) return GRAVITY_ERR_SYNTAX;
+                                    new_val = (sign_bit != 0U) ? p1 : m1;
+                                } else if (r != 15U) {
+                                    uint32_t ex = 0U;
+                                    if (!br.read_bits(r, ex)) return GRAVITY_ERR_SYNTAX;
+                                    eobrun = (1U << r) + ex;
+                                    while (k <= se) {
+                                        if (coef[k] != 0) {
+                                            uint32_t bit = 0U;
+                                            if (!br.read_bits(1, bit)) return GRAVITY_ERR_SYNTAX;
+                                            if (bit != 0U && (coef[k] & p1) == 0) {
+                                                coef[k] += (coef[k] > 0) ? p1 : m1;
+                                            }
+                                        }
+                                        ++k;
+                                    }
+                                    if (eobrun > 0U) --eobrun;
+                                    break;
+                                }
+                                while (k <= se) {
+                                    if (coef[k] != 0) {
+                                        uint32_t bit = 0U;
+                                        if (!br.read_bits(1, bit)) return GRAVITY_ERR_SYNTAX;
+                                        if (bit != 0U && (coef[k] & p1) == 0) {
+                                            coef[k] += (coef[k] > 0) ? p1 : m1;
+                                        }
+                                        ++k;
+                                    } else {
+                                        if (r == 0U) {
+                                            if (s != 0U) coef[k] = new_val;
+                                            ++k;
+                                            break;
+                                        }
+                                        --r;
+                                        ++k;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            pos += mlen;
-            break;
+            pos = br.pos;
+            continue;
         }
         pos += mlen;
     }
 
-    if (!seen_sof || w == 0U || h == 0U) return GRAVITY_ERR_SYNTAX;
+    if (handled_baseline) return GRAVITY_OK;
+    if (!seen_sof || !is_progressive || w == 0U || h == 0U) return GRAVITY_ERR_SYNTAX;
+
     size_t total_px = 0U, rgba_bytes = 0U;
     if (!gravity_checked_mul_size(w, h, &total_px) ||
         total_px > static_cast<size_t>(GRAVITY_MAX_IMAGE_PIXELS) ||
         !gravity_checked_mul_size(total_px, kRgbaStride, &rgba_bytes)) {
         return GRAVITY_ERR_BUDGET_EXCEEDED;
     }
-
-    uint8_t max_h = 1U, max_v = 1U;
-    for (uint8_t c = 0U; c < ncomp; ++c) {
-        max_h = std::max(max_h, comps[c].h_samp);
-        max_v = std::max(max_v, comps[c].v_samp);
-    }
-    const uint32_t mcu_w = max_h * 8U;
-    const uint32_t mcu_h = max_v * 8U;
-    const uint32_t mcus_x = (w + mcu_w - 1U) / mcu_w;
-    const uint32_t mcus_y = (h + mcu_h - 1U) / mcu_h;
-
     out_w = w;
     out_h = h;
     out_rgba.assign(rgba_bytes, static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX));
-    JpegBitReader br{bytes, len, pos, 0U, 0};
 
-    auto decode_block = [&](CompInfo& comp, std::array<uint8_t, 64>& px_out) -> bool {
-        if (comp.dc_tbl >= 4U || comp.ac_tbl >= 4U || !dc_huff[comp.dc_tbl].valid ||
-            !ac_huff[comp.ac_tbl].valid || !qt_valid[comp.qt_idx]) {
-            return false;
-        }
-        std::array<int, 64> zz{};
-        uint8_t dcsym = 0U;
-        if (!br.decode_huff(dc_huff[comp.dc_tbl], dcsym)) return false;
-        int dc_diff = 0;
-        if (!br.read_signed_ext(dcsym & 0x0FU, dc_diff)) return false;
-        comp.dc_pred += dc_diff;
-        zz[0] = comp.dc_pred;
-
-        size_t k = 1U;
-        while (k < 64U) {
-            uint8_t rsss = 0U;
-            if (!br.decode_huff(ac_huff[comp.ac_tbl], rsss)) return false;
-            if (rsss == 0x00U) break; /* EOB */
-            if (rsss == 0xF0U) { k += 16U; continue; } /* ZRL */
-            const size_t run = rsss >> 4U;
-            const int ssss = rsss & 0x0FU;
-            k += run;
-            if (k >= 64U) return false;
-            int ac_val = 0;
-            if (!br.read_signed_ext(ssss, ac_val)) return false;
-            zz[k++] = ac_val;
-        }
-
-        std::array<float, 64> coef{};
-        const auto& qt = qtables[comp.qt_idx];
-        for (size_t i = 0U; i < 64U; ++i) {
-            coef[kJpegZigzag[i]] = static_cast<float>(zz[i] * static_cast<int>(qt[i]));
-        }
-        idct_8x8(coef, px_out);
-        return true;
-    };
-
-    uint32_t mcu_idx = 0U;
     std::array<std::array<std::array<uint8_t, 64>, 4>, 3> blocks{};
     for (uint32_t my = 0U; my < mcus_y; ++my) {
         for (uint32_t mx = 0U; mx < mcus_x; ++mx) {
-            if (restart_interval > 0U && mcu_idx > 0U && (mcu_idx % restart_interval) == 0U) {
-                for (uint8_t c = 0U; c < ncomp; ++c) comps[c].dc_pred = 0;
-                size_t rpos = br.pos;
-                while (rpos + 1U < len && bytes[rpos] != 0xFFU) ++rpos;
-                if (rpos + 1U < len && bytes[rpos] == 0xFFU &&
-                    bytes[rpos + 1U] >= 0xD0U && bytes[rpos + 1U] <= 0xD7U) {
-                    br.reset_scan(rpos + 2U);
-                }
-            }
-            ++mcu_idx;
-
             for (uint8_t c = 0U; c < ncomp; ++c) {
+                if (!qt_valid[comps[c].qt_idx]) return GRAVITY_ERR_SYNTAX;
+                const auto& qt = qtables[comps[c].qt_idx];
+                const size_t mcu_base =
+                    (static_cast<size_t>(my) * mcus_x + mx) * comps[c].h_samp * comps[c].v_samp;
                 const uint8_t cnt = comps[c].h_samp * comps[c].v_samp;
                 for (uint8_t bi = 0U; bi < cnt; ++bi) {
-                    if (!decode_block(comps[c], blocks[c][bi])) return GRAVITY_ERR_SYNTAX;
+                    const int* src_c = &comps[c].prog_coefs[(mcu_base + bi) * 64U];
+                    std::array<float, 64> coef{};
+                    for (size_t i = 0U; i < 64U; ++i) {
+                        coef[kJpegZigzag[i]] = static_cast<float>(src_c[i] * static_cast<int>(qt[i]));
+                    }
+                    idct_8x8(coef, blocks[c][bi]);
                 }
             }
-
             for (uint32_t ly = 0U; ly < mcu_h; ++ly) {
                 const uint32_t py = my * mcu_h + ly;
                 if (py >= h) continue;
                 for (uint32_t lx = 0U; lx < mcu_w; ++lx) {
                     const uint32_t px = mx * mcu_w + lx;
                     if (px >= w) continue;
-
                     auto sample_comp = [&](uint8_t c) -> float {
                         const uint32_t cx = (lx * comps[c].h_samp) / max_h;
                         const uint32_t cy = (ly * comps[c].v_samp) / max_v;
                         const uint32_t bi = (cy / 8U) * comps[c].h_samp + (cx / 8U);
-                        const uint32_t bx = cx & 7U;
-                        const uint32_t by = cy & 7U;
-                        return static_cast<float>(blocks[c][bi][by * 8U + bx]);
+                        return static_cast<float>(blocks[c][bi][(cy & 7U) * 8U + (cx & 7U)]);
                     };
-
-                    const size_t di = (static_cast<size_t>(py) * w + static_cast<size_t>(px)) * kRgbaStride;
+                    const size_t di = (static_cast<size_t>(py) * w + px) * kRgbaStride;
                     if (ncomp == 1U) {
                         const uint8_t yv = static_cast<uint8_t>(sample_comp(0U));
                         out_rgba[di + 0U] = yv;
@@ -1103,12 +1380,14 @@ GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
                         const float cb = sample_comp(1U) - 128.0F;
                         const float cr = sample_comp(2U) - 128.0F;
                         out_rgba[di + 0U] = static_cast<uint8_t>(std::clamp(
-                            std::lround(yv + 1.402F * cr), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                            std::lround(yv + 1.402F * cr), 0L,
+                            static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
                         out_rgba[di + 1U] = static_cast<uint8_t>(std::clamp(
                             std::lround(yv - 0.344136F * cb - 0.714136F * cr), 0L,
                             static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
                         out_rgba[di + 2U] = static_cast<uint8_t>(std::clamp(
-                            std::lround(yv + 1.772F * cb), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                            std::lround(yv + 1.772F * cb), 0L,
+                            static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
                     }
                     out_rgba[di + 3U] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
                 }
@@ -1117,5 +1396,6 @@ GravityStatus decode_jpeg_baseline(const uint8_t* bytes,
     }
     return GRAVITY_OK;
 }
+#endif
 
 } /* namespace gravity::codecs_internal */

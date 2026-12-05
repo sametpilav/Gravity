@@ -29,15 +29,24 @@ typedef enum GravityNodeKind {
     GRAVITY_NODE_TEXT,
     GRAVITY_NODE_COMMENT,
     GRAVITY_NODE_DOCUMENT_FRAGMENT,
-    GRAVITY_NODE_PROCESSING_INSTRUCTION
+    GRAVITY_NODE_PROCESSING_INSTRUCTION,
+    GRAVITY_NODE_SHADOW_ROOT
 } GravityNodeKind;
 
 typedef enum GravityNamespace {
     GRAVITY_NS_NONE = 0,
     GRAVITY_NS_HTML,
     GRAVITY_NS_SVG,
-    GRAVITY_NS_MATHML
+    GRAVITY_NS_MATHML,
+    GRAVITY_NS_XLINK,
+    GRAVITY_NS_XML,
+    GRAVITY_NS_XMLNS
 } GravityNamespace;
+
+typedef enum GravityShadowMode {
+    GRAVITY_SHADOW_MODE_OPEN = 0,
+    GRAVITY_SHADOW_MODE_CLOSED = 1
+} GravityShadowMode;
 
 typedef enum GravityQuirksMode {
     GRAVITY_QUIRKS_NO = 0,
@@ -77,15 +86,36 @@ typedef struct GravityDomEvent {
     bool default_prevented;
     bool propagation_stopped;
     void* detail;
+    bool stop_immediate_propagation;
+    bool composed;
+    bool in_passive_listener;
+    GravityNodeId related_target;
+    const GravityNodeId* composed_path;
+    size_t composed_path_len;
+    size_t detail_len;
 } GravityDomEvent;
 
 typedef void (*GravityEventListenerFn)(GravityDomEvent* ev, void* user_ctx);
+
+typedef struct GravityAbortSignal GravityAbortSignal;
+typedef struct GravityAbortController GravityAbortController;
+
+typedef struct GravityEventListenerOptions {
+    bool capture;
+    bool once;
+    bool passive;
+    const GravityAbortSignal* signal;
+} GravityEventListenerOptions;
 
 typedef struct GravityMutationObserverInit {
     bool child_list;
     bool attributes;
     bool character_data;
     bool subtree;
+    bool attribute_old_value;
+    bool character_data_old_value;
+    const GravityStrSpan* attribute_filter;
+    size_t attribute_filter_count;
 } GravityMutationObserverInit;
 
 typedef struct GravityMutationRecord {
@@ -93,9 +123,31 @@ typedef struct GravityMutationRecord {
     GravityNodeId target;
     GravityStrSpan attribute_name;
     GravityStrSpan old_value;
+    const GravityNodeId* added_nodes;
+    size_t added_count;
+    const GravityNodeId* removed_nodes;
+    size_t removed_count;
+    GravityNodeId previous_sibling;
+    GravityNodeId next_sibling;
 } GravityMutationRecord;
 
 typedef struct GravityMutationObserver GravityMutationObserver;
+
+typedef void (*GravityMutationCallbackFn)(GravityMutationObserver* observer,
+                                            const GravityMutationRecord* records,
+                                            size_t count,
+                                            void* user_ctx);
+
+typedef struct GravityDomRange GravityDomRange;
+
+typedef enum GravityRangeCompareHow {
+    GRAVITY_RANGE_START_TO_START = 0,
+    GRAVITY_RANGE_START_TO_END = 1,
+    GRAVITY_RANGE_END_TO_START = 2,
+    GRAVITY_RANGE_END_TO_END = 3
+} GravityRangeCompareHow;
+
+typedef struct GravityDomNodeList GravityDomNodeList;
 
 typedef struct GravityAttrView {
     GravityNamespace ns;
@@ -121,6 +173,8 @@ GravityNodeId gravity_document_root(const GravityDocument* doc);
 GravityNodeId gravity_document_element(const GravityDocument* doc);
 GravityQuirksMode gravity_document_quirks_mode(const GravityDocument* doc);
 void gravity_document_set_quirks_mode(GravityDocument* doc, GravityQuirksMode mode);
+bool gravity_document_scripting_enabled(const GravityDocument* doc);
+void gravity_document_set_scripting_enabled(GravityDocument* doc, bool enabled);
 
 GravityAtomTable* gravity_document_atoms(GravityDocument* doc);
 const GravityAtomTable* gravity_document_atoms_const(const GravityDocument* doc);
@@ -149,16 +203,54 @@ GravityStatus gravity_dom_insert_before(GravityDocument* doc,
                                         GravityNodeId parent,
                                         GravityNodeId child,
                                         GravityNodeId ref_child);
+GravityStatus gravity_dom_replace_child(GravityDocument* doc,
+                                        GravityNodeId parent,
+                                        GravityNodeId new_child,
+                                        GravityNodeId old_child);
 GravityStatus gravity_dom_remove_child(GravityDocument* doc, GravityNodeId child);
 GravityStatus gravity_dom_append_text_to_node(GravityDocument* doc,
                                               GravityNodeId parent,
                                               const char* text,
                                               size_t len);
+GravityStatus gravity_dom_clone_node(GravityDocument* doc,
+                                     GravityNodeId node,
+                                     bool deep,
+                                     GravityNodeId* out_clone);
+bool gravity_dom_contains(const GravityDocument* doc, GravityNodeId root, GravityNodeId other);
+GravityStatus gravity_dom_normalize(GravityDocument* doc, GravityNodeId root);
+GravityStatus gravity_dom_text_content(const GravityDocument* doc,
+                                     GravityNodeId node,
+                                     const GravityAllocator* allocator,
+                                     GravityOwnedBuffer* out_utf8);
+GravityStatus gravity_dom_set_text_content(GravityDocument* doc,
+                                         GravityNodeId node,
+                                         const char* text,
+                                         size_t len);
 
 GravityStatus gravity_dom_set_template_content(GravityDocument* doc,
                                                GravityNodeId template_elem,
                                                GravityNodeId fragment);
 GravityNodeId gravity_dom_template_content(const GravityDocument* doc, GravityNodeId template_elem);
+
+GravityNodeId gravity_dom_attach_shadow(GravityDocument* doc,
+                                        GravityNodeId host,
+                                        GravityShadowMode mode);
+GravityNodeId gravity_dom_shadow_root(const GravityDocument* doc, GravityNodeId host);
+GravityNodeId gravity_dom_shadow_host(const GravityDocument* doc, GravityNodeId shadow_root);
+GravityShadowMode gravity_dom_shadow_mode(const GravityDocument* doc, GravityNodeId shadow_root);
+GravityNodeId gravity_dom_assigned_slot(const GravityDocument* doc, GravityNodeId child_node);
+GravityStatus gravity_dom_slot_assigned_nodes(const GravityDocument* doc,
+                                            GravityNodeId slot_elem,
+                                            bool flatten,
+                                            const GravityAllocator* allocator,
+                                            GravityNodeId** out_nodes,
+                                            size_t* out_count);
+void gravity_dom_assigned_nodes_free(const GravityAllocator* allocator, GravityNodeId* nodes);
+
+GravityStatus gravity_dom_set_form_owner(GravityDocument* doc,
+                                         GravityNodeId elem,
+                                         GravityNodeId form_elem);
+GravityNodeId gravity_dom_form_owner(const GravityDocument* doc, GravityNodeId elem);
 
 GravityStatus gravity_dom_element_set_attr(GravityDocument* doc,
                                            GravityNodeId elem,
@@ -202,6 +294,38 @@ bool gravity_dom_element_get_attr(const GravityDocument* doc,
                                   GravityNodeId elem,
                                   GravityAtom name,
                                   GravityStrSpan* out_value);
+bool gravity_dom_element_get_attr_ns(const GravityDocument* doc,
+                                     GravityNodeId elem,
+                                     GravityNamespace ns,
+                                     GravityAtom name,
+                                     GravityStrSpan* out_value);
+bool gravity_dom_element_has_attr(const GravityDocument* doc, GravityNodeId elem, GravityAtom name);
+
+GravityStatus gravity_dom_character_data_substring(const GravityDocument* doc,
+                                                 GravityNodeId node,
+                                                 size_t offset,
+                                                 size_t count,
+                                                 const GravityAllocator* allocator,
+                                                 GravityOwnedBuffer* out_utf8);
+GravityStatus gravity_dom_character_data_append(GravityDocument* doc,
+                                              GravityNodeId node,
+                                              const char* data,
+                                              size_t len);
+GravityStatus gravity_dom_character_data_insert(GravityDocument* doc,
+                                              GravityNodeId node,
+                                              size_t offset,
+                                              const char* data,
+                                              size_t len);
+GravityStatus gravity_dom_character_data_delete(GravityDocument* doc,
+                                              GravityNodeId node,
+                                              size_t offset,
+                                              size_t count);
+GravityStatus gravity_dom_character_data_replace(GravityDocument* doc,
+                                               GravityNodeId node,
+                                               size_t offset,
+                                               size_t count,
+                                               const char* data,
+                                               size_t len);
 
 GravityStatus gravity_dom_set_text(GravityDocument* doc,
                                    GravityNodeId text_or_elem,
@@ -229,6 +353,13 @@ GravityStatus gravity_dom_add_event_listener(GravityDocument* doc,
                                              GravityEventListenerFn listener,
                                              void* user_ctx,
                                              bool use_capture);
+GravityStatus gravity_dom_add_event_listener_ex(GravityDocument* doc,
+                                                GravityNodeId target,
+                                                const char* type,
+                                                size_t type_len,
+                                                GravityEventListenerFn listener,
+                                                void* user_ctx,
+                                                GravityEventListenerOptions opts);
 void gravity_dom_remove_event_listener(GravityDocument* doc,
                                        GravityNodeId target,
                                        const char* type,
@@ -239,9 +370,22 @@ void gravity_dom_remove_event_listener(GravityDocument* doc,
 bool gravity_dom_dispatch_event(GravityDocument* doc,
                                 GravityNodeId target,
                                 GravityDomEvent* event);
+void gravity_dom_event_stop_propagation(GravityDomEvent* event);
+void gravity_dom_event_stop_immediate_propagation(GravityDomEvent* event);
+void gravity_dom_event_prevent_default(GravityDomEvent* event);
+
+GravityAbortController* gravity_dom_abort_controller_create(const GravityAllocator* allocator);
+void gravity_dom_abort_controller_destroy(GravityAbortController* controller);
+void gravity_dom_abort_controller_abort(GravityAbortController* controller);
+const GravityAbortSignal* gravity_dom_abort_controller_signal(const GravityAbortController* controller);
+bool gravity_dom_abort_signal_aborted(const GravityAbortSignal* signal);
 
 GravityMutationObserver* gravity_dom_mutation_observer_create(GravityDocument* doc);
+GravityMutationObserver* gravity_dom_mutation_observer_create_ex(GravityDocument* doc,
+                                                                 GravityMutationCallbackFn callback,
+                                                                 void* user_ctx);
 void gravity_dom_mutation_observer_destroy(GravityMutationObserver* observer);
+void gravity_dom_mutation_observer_disconnect(GravityMutationObserver* observer);
 GravityStatus gravity_dom_mutation_observer_observe(GravityMutationObserver* observer,
                                                     GravityNodeId target,
                                                     GravityMutationObserverInit init);
@@ -250,6 +394,36 @@ GravityStatus gravity_dom_mutation_observer_take_records(GravityMutationObserver
                                                          size_t* out_count);
 void gravity_dom_mutation_records_free(GravityMutationObserver* observer,
                                        GravityMutationRecord* records);
+void gravity_dom_flush_mutation_observers(GravityDocument* doc);
+
+GravityDomRange* gravity_dom_range_create(GravityDocument* doc);
+void gravity_dom_range_destroy(GravityDomRange* range);
+GravityStatus gravity_dom_range_set_start(GravityDomRange* range, GravityNodeId node, size_t offset);
+GravityStatus gravity_dom_range_set_end(GravityDomRange* range, GravityNodeId node, size_t offset);
+void gravity_dom_range_collapse(GravityDomRange* range, bool to_start);
+GravityStatus gravity_dom_range_select_node_contents(GravityDomRange* range, GravityNodeId node);
+GravityStatus gravity_dom_range_compare_boundary_points(const GravityDomRange* range,
+                                                        GravityRangeCompareHow how,
+                                                        const GravityDomRange* source,
+                                                        int32_t* out_cmp);
+GravityStatus gravity_dom_range_delete_contents(GravityDomRange* range);
+GravityStatus gravity_dom_range_extract_contents(GravityDomRange* range, GravityNodeId* out_fragment);
+GravityStatus gravity_dom_range_clone_contents(const GravityDomRange* range, GravityNodeId* out_fragment);
+GravityStatus gravity_dom_range_insert_node(GravityDomRange* range, GravityNodeId node);
+GravityNodeId gravity_dom_range_start_container(const GravityDomRange* range);
+size_t gravity_dom_range_start_offset(const GravityDomRange* range);
+GravityNodeId gravity_dom_range_end_container(const GravityDomRange* range);
+size_t gravity_dom_range_end_offset(const GravityDomRange* range);
+bool gravity_dom_range_collapsed(const GravityDomRange* range);
+
+GravityDomNodeList* gravity_dom_child_nodes_live(GravityDocument* doc, GravityNodeId parent);
+GravityDomNodeList* gravity_dom_get_elements_by_tag_name_live(GravityDocument* doc,
+                                                              GravityNodeId root,
+                                                              const char* tag_name,
+                                                              size_t len);
+size_t gravity_dom_node_list_length(const GravityDomNodeList* list);
+GravityNodeId gravity_dom_node_list_item(const GravityDomNodeList* list, size_t index);
+void gravity_dom_node_list_destroy(GravityDomNodeList* list);
 
 #ifdef __cplusplus
 }

@@ -20,6 +20,7 @@ struct DatTestCase {
     std::string fragment_tag;
     bool script_on = false;
     bool script_off = false;
+    size_t expected_error_count = 0U;
     std::string expected_doc;
 };
 
@@ -91,6 +92,10 @@ std::vector<DatTestCase> parse_dat_file(const std::filesystem::path& path) {
         if (section == "#data") {
             cur.data += line;
             cur.data.push_back('\n');
+        } else if (section == "#errors" || section == "#new-errors") {
+            if (!line.empty()) {
+                ++cur.expected_error_count;
+            }
         } else if (section == "#document-fragment") {
             const size_t sp = line.find(' ');
             if (sp != std::string::npos) {
@@ -265,7 +270,75 @@ int run_wpt_tree_conformance() {
     }
 
     std::printf("[wpt-tree-conformance] %zu / %zu passed\n", passed, total);
-    return (passed == total && total > 0U) ? 0 : 1;
+
+    /* Dual-mode telemetry: test cases without explicit #script-on/#script-off under script_enabled=true */
+    size_t dual_total = 0U;
+    size_t dual_passed = 0U;
+    for (const fs::path& df : dat_files) {
+        const auto cases = parse_dat_file(df);
+        for (const auto& tc : cases) {
+            if (tc.script_on || tc.script_off) continue;
+            ++dual_total;
+            GravityHtmlParseOptions dopts = gravity_html_default_options();
+            dopts.scripting_enabled = true;
+            GravityOwnedBuffer dumped{};
+            bool dok = false;
+            if (tc.has_fragment) {
+                GravityDocument* doc = gravity_document_create(nullptr, 0U);
+                GravityNamespace ns = GRAVITY_NS_HTML;
+                if (tc.fragment_ns == "svg") ns = GRAVITY_NS_SVG;
+                else if (tc.fragment_ns == "math") ns = GRAVITY_NS_MATHML;
+                const GravityAtom ctx_atom = gravity_atom_intern(
+                    gravity_document_atoms(doc), tc.fragment_tag.data(), tc.fragment_tag.size());
+                const GravityNodeId ctx_elem = gravity_dom_create_element(doc, ns, ctx_atom);
+                GravityNodeId frag = GRAVITY_NODE_INVALID;
+                if (gravity_html_parse_fragment_utf8(
+                        doc, ctx_elem, tc.data.data(), tc.data.size(), &dopts, &frag) == GRAVITY_OK &&
+                    gravity_html_dump_tree(doc, frag, nullptr, &dumped) == GRAVITY_OK) {
+                    dok = (std::string(reinterpret_cast<const char*>(dumped.data), dumped.length) ==
+                           tc.expected_doc);
+                }
+                gravity_owned_buffer_free(&dumped);
+                gravity_document_destroy(doc);
+            } else {
+                GravityDocument* doc = nullptr;
+                if (gravity_html_parse_utf8(tc.data.data(), tc.data.size(), &dopts, &doc) == GRAVITY_OK &&
+                    gravity_html_dump_tree(doc, GRAVITY_NODE_INVALID, nullptr, &dumped) == GRAVITY_OK) {
+                    dok = (std::string(reinterpret_cast<const char*>(dumped.data), dumped.length) ==
+                           tc.expected_doc);
+                }
+                gravity_owned_buffer_free(&dumped);
+                gravity_document_destroy(doc);
+            }
+            if (dok) ++dual_passed;
+        }
+    }
+    std::printf("[wpt-tree-dualmode] %zu / %zu passed (%.1f%%)\n", dual_passed, dual_total,
+                dual_total > 0U ? (100.0 * static_cast<double>(dual_passed) / static_cast<double>(dual_total))
+                                : 0.0);
+
+    /* Parse all official WPT template HTML fixtures cleanly */
+    size_t tpl_total = 0U;
+    size_t tpl_ok = 0U;
+    const fs::path tpl_dir = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt" /
+                             "html" / "syntax" / "parsing" / "template";
+    if (fs::exists(tpl_dir)) {
+        for (const auto& e : fs::recursive_directory_iterator(tpl_dir)) {
+            if (!e.is_regular_file() || e.path().extension() != ".html") continue;
+            std::ifstream tfs(e.path(), std::ios::binary);
+            const std::string tdata((std::istreambuf_iterator<char>(tfs)), std::istreambuf_iterator<char>());
+            GravityDocument* tdoc = nullptr;
+            ++tpl_total;
+            if (gravity_html_parse_utf8(tdata.data(), tdata.size(), nullptr, &tdoc) == GRAVITY_OK &&
+                tdoc != nullptr && gravity_document_root(tdoc) != GRAVITY_NODE_INVALID) {
+                ++tpl_ok;
+            }
+            gravity_document_destroy(tdoc);
+        }
+        std::printf("[wpt-html-template-parse] %zu / %zu passed\n", tpl_ok, tpl_total);
+    }
+
+    return (passed == total && total > 0U && tpl_ok == tpl_total) ? 0 : 1;
 }
 
 int run_full_encoding_parser_conformance() {

@@ -7,6 +7,7 @@
 struct QueuedScript {
     std::string source;
     std::string url;
+    bool is_module = false;
 };
 
 struct GravityScriptCoordinator {
@@ -15,8 +16,30 @@ struct GravityScriptCoordinator {
     GravityScriptHostCallbacks host{};
     void* vm = nullptr;
     std::vector<QueuedScript> deferred_queue;
+    std::vector<QueuedScript> async_queue;
     size_t executed_count = 0U;
 };
+
+namespace {
+GravityStatus execute_script_entry(GravityScriptCoordinator* coord, const QueuedScript& q) {
+    if (coord->vm == nullptr) return GRAVITY_OK;
+    if (q.is_module && coord->runtime.eval_module != nullptr) {
+        const GravityStatus st = coord->runtime.eval_module(
+            coord->vm, q.source.data(), q.source.size(),
+            q.url.empty() ? nullptr : q.url.c_str(), coord->runtime.port_ctx);
+        if (st == GRAVITY_OK) ++coord->executed_count;
+        return st;
+    }
+    if (coord->runtime.eval_script != nullptr) {
+        const GravityStatus st = coord->runtime.eval_script(
+            coord->vm, q.source.data(), q.source.size(),
+            q.url.empty() ? nullptr : q.url.c_str(), coord->runtime.port_ctx);
+        if (st == GRAVITY_OK) ++coord->executed_count;
+        return st;
+    }
+    return GRAVITY_OK;
+}
+} /* namespace */
 
 extern "C" {
 
@@ -54,44 +77,61 @@ void gravity_script_coordinator_destroy(GravityScriptCoordinator* coord) {
                          alignof(GravityScriptCoordinator));
 }
 
+GravityStatus gravity_script_execute_typed(GravityScriptCoordinator* coord,
+                                           const char* source_utf8,
+                                           size_t source_len,
+                                           const char* source_url,
+                                           bool is_defer,
+                                           bool is_async,
+                                           bool is_module) {
+    if (coord == nullptr || (source_utf8 == nullptr && source_len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    QueuedScript qs{
+        std::string(source_utf8 != nullptr ? source_utf8 : "", source_len),
+        source_url != nullptr ? std::string(source_url) : std::string{},
+        is_module};
+    if (is_async && !is_defer) {
+        coord->async_queue.push_back(std::move(qs));
+        return GRAVITY_OK;
+    }
+    if (is_defer || is_module) {
+        coord->deferred_queue.push_back(std::move(qs));
+        return GRAVITY_OK;
+    }
+    return execute_script_entry(coord, qs);
+}
+
 GravityStatus gravity_script_execute_inline_or_queue(GravityScriptCoordinator* coord,
                                                      const char* source_utf8,
                                                      size_t source_len,
                                                      const char* source_url,
                                                      bool is_defer,
                                                      bool is_async) {
-    if (coord == nullptr || (source_utf8 == nullptr && source_len > 0U)) {
-        return GRAVITY_ERR_INVALID_ARG;
+    return gravity_script_execute_typed(
+        coord, source_utf8, source_len, source_url, is_defer, is_async, false);
+}
+
+GravityStatus gravity_script_flush_async_queue(GravityScriptCoordinator* coord) {
+    if (coord == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    std::vector<QueuedScript> batch = std::move(coord->async_queue);
+    coord->async_queue.clear();
+    for (const QueuedScript& q : batch) {
+        const GravityStatus st = execute_script_entry(coord, q);
+        if (st != GRAVITY_OK) return st;
     }
-    (void)is_async;
-    if (is_defer) {
-        coord->deferred_queue.push_back(QueuedScript{
-            std::string(source_utf8 != nullptr ? source_utf8 : "", source_len),
-            source_url != nullptr ? std::string(source_url) : std::string{}});
-        return GRAVITY_OK;
-    }
-    if (coord->runtime.eval_script == nullptr || coord->vm == nullptr) {
-        return GRAVITY_OK;
-    }
-    const GravityStatus st = coord->runtime.eval_script(
-        coord->vm, source_utf8, source_len, source_url, coord->runtime.port_ctx);
-    if (st == GRAVITY_OK) ++coord->executed_count;
-    return st;
+    return GRAVITY_OK;
 }
 
 GravityStatus gravity_script_flush_deferred_and_dom_ready(GravityScriptCoordinator* coord,
                                                           GravityDocument* doc) {
     if (coord == nullptr) return GRAVITY_ERR_INVALID_ARG;
-    if (coord->runtime.eval_script != nullptr && coord->vm != nullptr) {
-        for (const QueuedScript& q : coord->deferred_queue) {
-            const GravityStatus st = coord->runtime.eval_script(
-                coord->vm, q.source.data(), q.source.size(),
-                q.url.empty() ? nullptr : q.url.c_str(), coord->runtime.port_ctx);
-            if (st != GRAVITY_OK) return st;
-            ++coord->executed_count;
-        }
-    }
+    std::vector<QueuedScript> batch = std::move(coord->deferred_queue);
     coord->deferred_queue.clear();
+    for (const QueuedScript& q : batch) {
+        const GravityStatus st = execute_script_entry(coord, q);
+        if (st != GRAVITY_OK) return st;
+    }
 
     if (coord->runtime.dispatch_event != nullptr && coord->vm != nullptr && doc != nullptr) {
         const GravityNodeId doc_elem = gravity_document_element(doc);
@@ -101,6 +141,39 @@ GravityStatus gravity_script_flush_deferred_and_dom_ready(GravityScriptCoordinat
                                              coord->runtime.port_ctx);
     }
     return GRAVITY_OK;
+}
+
+void gravity_script_invoke_callback(GravityScriptCoordinator* coord,
+                                    uint32_t callback_id,
+                                    double arg0) {
+    if (coord == nullptr || coord->vm == nullptr || coord->runtime.invoke_callback == nullptr) {
+        return;
+    }
+    coord->runtime.invoke_callback(coord->vm, callback_id, arg0, coord->runtime.port_ctx);
+}
+
+void gravity_script_resolve_fetch(GravityScriptCoordinator* coord,
+                                  uint32_t callback_id,
+                                  GravityStatus status,
+                                  uint16_t http_status,
+                                  const uint8_t* body,
+                                  size_t body_len) {
+    if (coord == nullptr || coord->vm == nullptr || coord->runtime.resolve_fetch == nullptr) {
+        return;
+    }
+    coord->runtime.resolve_fetch(
+        coord->vm, callback_id, status, http_status, body, body_len, coord->runtime.port_ctx);
+}
+
+void gravity_script_pump_microtasks(GravityScriptCoordinator* coord) {
+    if (coord == nullptr || coord->vm == nullptr || coord->runtime.pump_microtasks == nullptr) {
+        return;
+    }
+    coord->runtime.pump_microtasks(coord->vm, coord->runtime.port_ctx);
+}
+
+size_t gravity_script_pending_async_count(const GravityScriptCoordinator* coord) {
+    return coord != nullptr ? coord->async_queue.size() : 0U;
 }
 
 size_t gravity_script_executed_count(const GravityScriptCoordinator* coord) {

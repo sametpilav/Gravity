@@ -40,15 +40,35 @@ constexpr float kOpaqueAlphaThreshold = 0.999F;
 constexpr float kBitmapCols = 5.0F;
 constexpr float kBitmapRows = 7.0F;
 constexpr float kPiFloat = 3.14159265358979323846F;
+constexpr float kTwoPiFloat = 2.0F * kPiFloat;
 constexpr float kHalfCircleDegFloat = 180.0F;
+constexpr float kFullCircleDegFloat = 360.0F;
+constexpr float kSqrt2Float = 1.41421356F;
+constexpr float kPercentDivisor = 100.0F;
 constexpr float kAlphaEps = 1e-6F;
 constexpr float kDetEps = 1e-6F;
+constexpr float kPerspWMin = 1e-4F;
 constexpr float kDashPeriodMult = 4.0F;
 constexpr float kDashDutyMult = 2.5F;
 constexpr float kDotPeriodMult = 2.0F;
 constexpr float kDoubleThird = 1.0F / 3.0F;
 constexpr float kSpaceWidthScale = 0.85F;
 constexpr float kTransformMarginPx = 2.0F;
+constexpr float kBlurSigmaRadiusMult = 2.5F;
+constexpr int kBlurMaxRadiusPx = 64;
+constexpr float kLumaR = 0.2126F;
+constexpr float kLumaG = 0.7152F;
+constexpr float kLumaB = 0.0722F;
+constexpr float kSoftLightLowThresh = 0.25F;
+constexpr float kSoftLightCoeffA = 16.0F;
+constexpr float kSoftLightCoeffB = 12.0F;
+constexpr float kSoftLightCoeffC = 4.0F;
+constexpr float kSmoothstepC1 = 3.0F;
+constexpr float kSmoothstepC2 = 2.0F;
+constexpr float kTextDecMinThickPx = 1.0F;
+constexpr float kTextDecScaleDen = 12.0F;
+constexpr float kTextDecLineThroughFrac = 0.55F;
+constexpr float kTextDecUnderlineGapFrac = 0.08F;
 constexpr size_t kParallelMinTiles = 2U;
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -374,30 +394,135 @@ void compute_opaque_interior_box(const GravityRect& rect,
     }
 }
 
+struct ClipShape {
+    bool is_clip_path = false;
+    GravityRect rect{};
+    GravityCssCornerRadii radii{};
+    GravityCssClipPath clip_path{};
+};
+
+struct ClipMaskView {
+    const ClipShape* shapes = nullptr;
+    const uint32_t* indices = nullptr;
+    size_t count = 0U;
+    bool empty() const noexcept { return count == 0U || shapes == nullptr || indices == nullptr; }
+};
+
+float clip_path_aa_coverage(float fcx,
+                              float fcy,
+                              const GravityRect& r,
+                              const GravityCssClipPath& cp) noexcept {
+    if (cp.kind == GRAVITY_CLIP_PATH_NONE) return 1.0F;
+    if (r.width <= 0.0F || r.height <= 0.0F) return 0.0F;
+    auto resolve_dim = [](float v, float basis) noexcept -> float {
+        return v < 0.0F ? -v : (v * basis);
+    };
+    if (cp.kind == GRAVITY_CLIP_PATH_CIRCLE) {
+        const float cx = r.x + cp.params[0] * r.width;
+        const float cy = r.y + cp.params[1] * r.height;
+        const float diag = std::hypot(r.width, r.height) / kSqrt2Float;
+        const float rad = resolve_dim(cp.params[2], diag);
+        const float sd = std::hypot(fcx - cx, fcy - cy) - rad;
+        return std::clamp(kAaWidth - sd, 0.0F, 1.0F);
+    }
+    if (cp.kind == GRAVITY_CLIP_PATH_ELLIPSE) {
+        const float cx = r.x + cp.params[0] * r.width;
+        const float cy = r.y + cp.params[1] * r.height;
+        const float rx = std::max(kAlphaEps, resolve_dim(cp.params[2], r.width));
+        const float ry = std::max(kAlphaEps, resolve_dim(cp.params[3], r.height));
+        const float dx = fcx - cx;
+        const float dy = fcy - cy;
+        const float norm = std::hypot(dx / rx, dy / ry);
+        const float grad = std::max(kAlphaEps, std::hypot(dx / (rx * rx), dy / (ry * ry)));
+        const float sd = (norm > kAlphaEps) ? ((norm - 1.0F) * norm / grad) : -std::min(rx, ry);
+        return std::clamp(kAaWidth - sd, 0.0F, 1.0F);
+    }
+    if (cp.kind == GRAVITY_CLIP_PATH_INSET) {
+        const float top = resolve_dim(cp.params[0], r.height);
+        const float right = resolve_dim(cp.params[1], r.width);
+        const float bottom = resolve_dim(cp.params[2], r.height);
+        const float left = resolve_dim(cp.params[3], r.width);
+        const GravityRect inner{r.x + left, r.y + top, std::max(0.0F, r.width - left - right),
+                                std::max(0.0F, r.height - top - bottom)};
+        if (inner.width <= 0.0F || inner.height <= 0.0F) return 0.0F;
+        const GravityCssCornerRadii rad{cp.inset_radius, cp.inset_radius, cp.inset_radius,
+                                        cp.inset_radius};
+        return pixel_box_coverage(fcx, fcy, inner, rad, cp.inset_radius > 0.0F);
+    }
+    if (cp.kind == GRAVITY_CLIP_PATH_POLYGON && cp.point_count >= 3U) {
+        bool inside = false;
+        float min_d2 = 1e30F;
+        const size_t n = cp.point_count;
+        for (size_t i = 0U, j = n - 1U; i < n; j = i++) {
+            const float xi = r.x + resolve_dim(cp.poly_xy[i * 2U + 0U], r.width);
+            const float yi = r.y + resolve_dim(cp.poly_xy[i * 2U + 1U], r.height);
+            const float xj = r.x + resolve_dim(cp.poly_xy[j * 2U + 0U], r.width);
+            const float yj = r.y + resolve_dim(cp.poly_xy[j * 2U + 1U], r.height);
+            const bool crosses = ((yi > fcy) != (yj > fcy));
+            if (crosses) {
+                const float denom = (yi - yj);
+                const float x_int = xj + (fcy - yj) * (xi - xj) / (denom != 0.0F ? denom : kHalf);
+                if (fcx < x_int) inside = !inside;
+            }
+            const float ex = xi - xj;
+            const float ey = yi - yj;
+            const float len2 = ex * ex + ey * ey;
+            float t = (len2 > kAlphaEps) ? (((fcx - xj) * ex + (fcy - yj) * ey) / len2) : 0.0F;
+            t = std::clamp(t, 0.0F, 1.0F);
+            const float px = xj + t * ex - fcx;
+            const float py = yj + t * ey - fcy;
+            min_d2 = std::min(min_d2, px * px + py * py);
+        }
+        const float sd = inside ? -std::sqrt(min_d2) : std::sqrt(min_d2);
+        return std::clamp(kAaWidth - sd, 0.0F, 1.0F);
+    }
+    return 1.0F;
+}
+
+float eval_clip_mask(float fcx, float fcy, const ClipMaskView* mask) noexcept {
+    if (mask == nullptr || mask->empty()) return 1.0F;
+    float cov = 1.0F;
+    for (size_t i = 0U; i < mask->count; ++i) {
+        const ClipShape& cs = mask->shapes[mask->indices[i]];
+        if (cs.is_clip_path) {
+            cov *= clip_path_aa_coverage(fcx, fcy, cs.rect, cs.clip_path);
+        } else {
+            cov *= pixel_box_coverage(fcx, fcy, cs.rect, cs.radii, true);
+        }
+        if (cov <= kAlphaEps) return 0.0F;
+    }
+    return cov;
+}
+
 void fill_rect_aa(const PixelSurface& surf,
                   const GravityRect& rect,
                   const GravityCssCornerRadii& radii,
                   GravityCssColor color,
                   const GravityRect& scissor,
-                  bool use_simd) noexcept {
+                  bool use_simd,
+                  const ClipMaskView* clip_mask = nullptr) noexcept {
     if (rect.width <= 0.0F || rect.height <= 0.0F || color.a == 0U) return;
     int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
     if (!compute_clipped_bounds(surf, rect, scissor, ix0, iy0, ix1, iy1)) return;
 
     const bool has_radius = (radii.top_left > 0.0F || radii.top_right > 0.0F ||
                              radii.bottom_right > 0.0F || radii.bottom_left > 0.0F);
+    const bool has_clip_mask = (clip_mask != nullptr && !clip_mask->empty());
     int in_x0 = ix1, in_y0 = iy1, in_x1 = ix1, in_y1 = iy1;
-    compute_opaque_interior_box(rect, radii, has_radius, ix0, iy0, ix1, iy1,
-                                in_x0, in_y0, in_x1, in_y1);
+    if (!has_clip_mask) {
+        compute_opaque_interior_box(rect, radii, has_radius, ix0, iy0, ix1, iy1,
+                                    in_x0, in_y0, in_x1, in_y1);
+    }
 
     for (int py = iy0; py < iy1; ++py) {
+        const float fcy = static_cast<float>(py) + kHalf;
         const bool row_has_interior = (py >= in_y0 && py < in_y1 && in_x0 < in_x1);
         const int left_end = row_has_interior ? in_x0 : ix1;
         for (int px = ix0; px < left_end; ++px) {
-            const float cov = pixel_box_coverage(
-                static_cast<float>(px) + kHalf, static_cast<float>(py) + kHalf, rect, radii,
-                has_radius);
-            if (cov > 0.0F) {
+            const float fcx = static_cast<float>(px) + kHalf;
+            const float cov = pixel_box_coverage(fcx, fcy, rect, radii, has_radius) *
+                              eval_clip_mask(fcx, fcy, clip_mask);
+            if (cov > kAlphaEps) {
                 gravity::paint_internal::blend_pixel_scalar(
                     surface_pixel_ptr(surf, px, py), color, cov);
             }
@@ -406,10 +531,9 @@ void fill_rect_aa(const PixelSurface& surf,
             dispatch_blend_solid_span(surface_pixel_ptr(surf, in_x0, py),
                                       static_cast<size_t>(in_x1 - in_x0), color, 1.0F, use_simd);
             for (int px = in_x1; px < ix1; ++px) {
-                const float cov = pixel_box_coverage(
-                    static_cast<float>(px) + kHalf, static_cast<float>(py) + kHalf, rect, radii,
-                    has_radius);
-                if (cov > 0.0F) {
+                const float fcx = static_cast<float>(px) + kHalf;
+                const float cov = pixel_box_coverage(fcx, fcy, rect, radii, has_radius);
+                if (cov > kAlphaEps) {
                     gravity::paint_internal::blend_pixel_scalar(
                         surface_pixel_ptr(surf, px, py), color, cov);
                 }
@@ -421,10 +545,52 @@ void fill_rect_aa(const PixelSurface& surf,
 void draw_box_shadow_aa(const PixelSurface& surf,
                         const GravityPaintCommand& cmd,
                         const GravityRect& scissor,
-                        bool use_simd) noexcept {
+                        bool use_simd,
+                        const ClipMaskView* clip_mask = nullptr) noexcept {
     const GravityCssBoxShadow& sh = cmd.box_shadow;
     if (!sh.has_shadow || sh.color.a == 0U) return;
-    const float expand = sh.spread_px + sh.blur_px;
+    const bool has_clip_mask = (clip_mask != nullptr && !clip_mask->empty());
+    const float half_blur = std::max(kAaWidth, sh.blur_px * kHalf);
+
+    if (cmd.shadow_inset) {
+        if (cmd.rect.width <= 0.0F || cmd.rect.height <= 0.0F) return;
+        int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+        if (!compute_clipped_bounds(surf, cmd.rect, scissor, ix0, iy0, ix1, iy1)) return;
+        const bool has_radius = (cmd.radii.top_left > 0.0F || cmd.radii.top_right > 0.0F ||
+                                 cmd.radii.bottom_right > 0.0F || cmd.radii.bottom_left > 0.0F);
+        const float inner_w = std::max(0.0F, cmd.rect.width - 2.0F * sh.spread_px);
+        const float inner_h = std::max(0.0F, cmd.rect.height - 2.0F * sh.spread_px);
+        const float inner_cx = cmd.rect.x + sh.offset_x_px + cmd.rect.width * kHalf;
+        const float inner_cy = cmd.rect.y + sh.offset_y_px + cmd.rect.height * kHalf;
+        const GravityCssCornerRadii inner_r{
+            std::max(0.0F, cmd.radii.top_left - sh.spread_px),
+            std::max(0.0F, cmd.radii.top_right - sh.spread_px),
+            std::max(0.0F, cmd.radii.bottom_right - sh.spread_px),
+            std::max(0.0F, cmd.radii.bottom_left - sh.spread_px)};
+        for (int py = iy0; py < iy1; ++py) {
+            const float fcy = static_cast<float>(py) + kHalf;
+            for (int px = ix0; px < ix1; ++px) {
+                const float fcx = static_cast<float>(px) + kHalf;
+                const float box_cov = pixel_box_coverage(fcx, fcy, cmd.rect, cmd.radii, has_radius);
+                if (box_cov <= kAlphaEps) continue;
+                float shadow_cov = 1.0F;
+                if (inner_w > 0.0F && inner_h > 0.0F) {
+                    const float sd_in = sd_rounded_box(
+                        fcx - inner_cx, fcy - inner_cy, inner_w * kHalf, inner_h * kHalf, inner_r);
+                    const float t = std::clamp((sd_in + half_blur) / (2.0F * half_blur), 0.0F, 1.0F);
+                    shadow_cov = t * t * (kSmoothstepC1 - kSmoothstepC2 * t);
+                }
+                const float cov = box_cov * shadow_cov * eval_clip_mask(fcx, fcy, clip_mask);
+                if (cov > kAlphaEps) {
+                    gravity::paint_internal::blend_pixel_scalar(
+                        surface_pixel_ptr(surf, px, py), sh.color, cov);
+                }
+            }
+        }
+        return;
+    }
+
+    const float expand = std::max(0.0F, sh.spread_px) + sh.blur_px;
     const GravityRect shadow_rect{
         cmd.rect.x + sh.offset_x_px - sh.spread_px,
         cmd.rect.y + sh.offset_y_px - sh.spread_px,
@@ -443,34 +609,37 @@ void draw_box_shadow_aa(const PixelSurface& surf,
     const float cy = shadow_rect.y + shadow_rect.height * kHalf;
     const float hw = shadow_rect.width * kHalf;
     const float hh = shadow_rect.height * kHalf;
-    const float half_blur = std::max(kAaWidth, sh.blur_px * kHalf);
 
     int in_x0 = ix1, in_y0 = iy1, in_x1 = ix1, in_y1 = iy1;
-    const float r_max = std::min(
-        std::max({cmd.radii.top_left, cmd.radii.top_right, cmd.radii.bottom_right,
-                  cmd.radii.bottom_left}),
-        std::min(hw, hh));
-    const float core_inset = r_max + half_blur + 1.0F;
-    if (shadow_rect.width > 2.0F * core_inset && shadow_rect.height > 2.0F * core_inset) {
-        const int cx0 = std::max(ix0, static_cast<int>(std::ceil(shadow_rect.x + core_inset)));
-        const int cy0 = std::max(iy0, static_cast<int>(std::ceil(shadow_rect.y + core_inset)));
-        const int cx1 =
-            std::min(ix1, static_cast<int>(std::floor(shadow_rect.x + shadow_rect.width - core_inset)));
-        const int cy1 =
-            std::min(iy1, static_cast<int>(std::floor(shadow_rect.y + shadow_rect.height - core_inset)));
-        if (cx0 < cx1 && cy0 < cy1) {
-            in_x0 = cx0;
-            in_y0 = cy0;
-            in_x1 = cx1;
-            in_y1 = cy1;
+    if (!has_clip_mask) {
+        const float r_max = std::min(
+            std::max({cmd.radii.top_left, cmd.radii.top_right, cmd.radii.bottom_right,
+                      cmd.radii.bottom_left}),
+            std::min(hw, hh));
+        const float core_inset = r_max + half_blur + 1.0F;
+        if (shadow_rect.width > 2.0F * core_inset && shadow_rect.height > 2.0F * core_inset) {
+            const int cx0 = std::max(ix0, static_cast<int>(std::ceil(shadow_rect.x + core_inset)));
+            const int cy0 = std::max(iy0, static_cast<int>(std::ceil(shadow_rect.y + core_inset)));
+            const int cx1 =
+                std::min(ix1, static_cast<int>(std::floor(shadow_rect.x + shadow_rect.width - core_inset)));
+            const int cy1 =
+                std::min(iy1, static_cast<int>(std::floor(shadow_rect.y + shadow_rect.height - core_inset)));
+            if (cx0 < cx1 && cy0 < cy1) {
+                in_x0 = cx0;
+                in_y0 = cy0;
+                in_x1 = cx1;
+                in_y1 = cy1;
+            }
         }
     }
 
     auto shadow_edge_px = [&](int px, int py) noexcept {
-        const float sd = sd_rounded_box((static_cast<float>(px) + kHalf) - cx,
-                                        (static_cast<float>(py) + kHalf) - cy, hw, hh, cmd.radii);
+        const float fcx = static_cast<float>(px) + kHalf;
+        const float fcy = static_cast<float>(py) + kHalf;
+        const float sd = sd_rounded_box(fcx - cx, fcy - cy, hw, hh, cmd.radii);
         const float t = std::clamp((half_blur - sd) / (2.0F * half_blur), 0.0F, 1.0F);
-        const float smooth_cov = t * t * (3.0F - 2.0F * t);
+        const float smooth_cov = t * t * (kSmoothstepC1 - kSmoothstepC2 * t) *
+                                 eval_clip_mask(fcx, fcy, clip_mask);
         if (smooth_cov > kAlphaEps) {
             gravity::paint_internal::blend_pixel_scalar(
                 surface_pixel_ptr(surf, px, py), sh.color, smooth_cov);
@@ -515,10 +684,84 @@ GravityCssColor sample_gradient_stop(const GravityCssGradient& grad, float t) no
     return grad.stops[last].color;
 }
 
-void fill_linear_gradient_aa(const PixelSurface& surf,
-                             const GravityPaintCommand& cmd,
-                             const GravityRect& scissor,
-                             bool use_simd) noexcept {
+float wrap_repeating_t(const GravityCssGradient& grad, float t, bool repeating) noexcept {
+    if (!repeating || grad.stop_count < 2U) return std::clamp(t, 0.0F, 1.0F);
+    const float p0 = grad.stops[0].position;
+    const float p1 = grad.stops[grad.stop_count - 1U].position;
+    const float span = p1 - p0;
+    if (span <= kAlphaEps) return std::clamp(t, 0.0F, 1.0F);
+    const float r = std::fmod(t - p0, span);
+    return p0 + (r < 0.0F ? r + span : r);
+}
+
+GravityCssColor eval_gradient_at(const GravityCssGradient& grad,
+                                 GravityCssGradientKind kind,
+                                 bool repeating,
+                                 float cx_pct,
+                                 float cy_pct,
+                                 const GravityRect& tile,
+                                 float px,
+                                 float py) noexcept {
+    float t = 0.0F;
+    if (kind == GRAVITY_GRADIENT_LINEAR) {
+        const float rad = grad.angle_deg * (kPiFloat / kHalfCircleDegFloat);
+        const float dx = std::sin(rad);
+        const float dy = -std::cos(rad);
+        const float hw = tile.width * kHalf;
+        const float hh = tile.height * kHalf;
+        const float cx = tile.x + hw;
+        const float cy = tile.y + hh;
+        const float half_len = std::max(kAlphaEps, std::fabs(dx) * hw + std::fabs(dy) * hh);
+        t = ((px - cx) * dx + (py - cy) * dy) / (2.0F * half_len) + kHalf;
+    } else if (kind == GRAVITY_GRADIENT_RADIAL) {
+        const float fx = cx_pct / kPercentDivisor;
+        const float fy = cy_pct / kPercentDivisor;
+        const float gcx = tile.x + tile.width * fx;
+        const float gcy = tile.y + tile.height * fy;
+        const float rx = std::max(kAlphaEps, std::max(gcx - tile.x, tile.x + tile.width - gcx) * kSqrt2Float);
+        const float ry = std::max(kAlphaEps, std::max(gcy - tile.y, tile.y + tile.height - gcy) * kSqrt2Float);
+        t = std::hypot((px - gcx) / rx, (py - gcy) / ry);
+    } else {
+        const float fx = cx_pct / kPercentDivisor;
+        const float fy = cy_pct / kPercentDivisor;
+        const float gcx = tile.x + tile.width * fx;
+        const float gcy = tile.y + tile.height * fy;
+        float ang = std::atan2(px - gcx, -(py - gcy));
+        if (ang < 0.0F) ang += kTwoPiFloat;
+        float norm = ang / kTwoPiFloat - (grad.angle_deg / kFullCircleDegFloat);
+        norm -= std::floor(norm);
+        t = norm;
+    }
+    return sample_gradient_stop(grad, wrap_repeating_t(grad, t, repeating));
+}
+
+bool compute_gradient_tile_pos(const GravityPaintCommand& cmd,
+                               float fcx,
+                               float fcy,
+                               const GravityRect& base_tile,
+                               float& out_lx,
+                               float& out_ly) noexcept {
+    const float rel_x = fcx - base_tile.x;
+    const float rel_y = fcy - base_tile.y;
+    const bool rep_x = (cmd.bg_repeat == GRAVITY_BG_REPEAT || cmd.bg_repeat == GRAVITY_BG_REPEAT_X);
+    const bool rep_y = (cmd.bg_repeat == GRAVITY_BG_REPEAT || cmd.bg_repeat == GRAVITY_BG_REPEAT_Y);
+    if (!rep_x && (rel_x < 0.0F || rel_x >= base_tile.width)) return false;
+    if (!rep_y && (rel_y < 0.0F || rel_y >= base_tile.height)) return false;
+    auto wrap_axis = [](float v, float s, bool rep) noexcept -> float {
+        if (!rep || s <= kAlphaEps) return v;
+        const float m = std::fmod(v, s);
+        return m < 0.0F ? m + s : m;
+    };
+    out_lx = base_tile.x + wrap_axis(rel_x, base_tile.width, rep_x);
+    out_ly = base_tile.y + wrap_axis(rel_y, base_tile.height, rep_y);
+    return true;
+}
+
+void fill_gradient_aa(const PixelSurface& surf,
+                      const GravityPaintCommand& cmd,
+                      const GravityRect& scissor,
+                      bool use_simd,
+                      const ClipMaskView* clip_mask = nullptr) noexcept {
     if (!cmd.gradient.has_gradient || cmd.gradient.stop_count < 2U ||
         cmd.rect.width <= 0.0F || cmd.rect.height <= 0.0F) {
         return;
@@ -526,15 +769,23 @@ void fill_linear_gradient_aa(const PixelSurface& surf,
     int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
     if (!compute_clipped_bounds(surf, cmd.rect, scissor, ix0, iy0, ix1, iy1)) return;
 
-    const float rad = cmd.gradient.angle_deg * (kPiFloat / kHalfCircleDegFloat);
-    const float dx = std::sin(rad);
-    const float dy = -std::cos(rad);
-    const float hw = cmd.rect.width * kHalf;
-    const float hh = cmd.rect.height * kHalf;
-    const float cx = cmd.rect.x + hw;
-    const float cy = cmd.rect.y + hh;
-    const float half_grad_len = std::max(kAlphaEps, std::fabs(dx) * hw + std::fabs(dy) * hh);
-    const float inv_grad_span = 1.0F / (2.0F * half_grad_len);
+    const GravityCssGradientKind gkind =
+        (cmd.kind == GRAVITY_PAINT_RADIAL_GRADIENT) ? GRAVITY_GRADIENT_RADIAL
+        : (cmd.kind == GRAVITY_PAINT_CONIC_GRADIENT) ? GRAVITY_GRADIENT_CONIC
+                                                     : GRAVITY_GRADIENT_LINEAR;
+    const float tw = (cmd.bg_size_kind == GRAVITY_BG_SIZE_EXPLICIT && cmd.bg_size_w_px > 0.0F)
+                         ? cmd.bg_size_w_px
+                         : cmd.rect.width;
+    const float th = (cmd.bg_size_kind == GRAVITY_BG_SIZE_EXPLICIT && cmd.bg_size_h_px > 0.0F)
+                         ? cmd.bg_size_h_px
+                         : cmd.rect.height;
+    const GravityRect base_tile{
+        cmd.rect.x + (cmd.rect.width - tw) * (cmd.bg_pos_x_pct / kPercentDivisor),
+        cmd.rect.y + (cmd.rect.height - th) * (cmd.bg_pos_y_pct / kPercentDivisor),
+        tw, th};
+    const bool has_tiling =
+        (cmd.bg_size_kind == GRAVITY_BG_SIZE_EXPLICIT || cmd.bg_repeat != GRAVITY_BG_REPEAT);
+    const bool has_clip_mask = (clip_mask != nullptr && !clip_mask->empty());
     const bool has_radius = (cmd.radii.top_left > 0.0F || cmd.radii.top_right > 0.0F ||
                              cmd.radii.bottom_right > 0.0F || cmd.radii.bottom_left > 0.0F);
 
@@ -547,24 +798,28 @@ void fill_linear_gradient_aa(const PixelSurface& surf,
     }
 
     int in_x0 = ix1, in_y0 = iy1, in_x1 = ix1, in_y1 = iy1;
-    compute_opaque_interior_box(cmd.rect, cmd.radii, has_radius, ix0, iy0, ix1, iy1,
-                                in_x0, in_y0, in_x1, in_y1);
+    if (!has_clip_mask && !has_tiling) {
+        compute_opaque_interior_box(cmd.rect, cmd.radii, has_radius, ix0, iy0, ix1, iy1,
+                                    in_x0, in_y0, in_x1, in_y1);
+    }
 
     std::array<uint8_t, kTileStackBufferBytes> span_rgba{};
 
     for (int py = iy0; py < iy1; ++py) {
         const float fcy = static_cast<float>(py) + kHalf;
-        const float row_proj_y = (fcy - cy) * dy;
         const bool row_has_interior = (py >= in_y0 && py < in_y1 && in_x0 < in_x1);
         const int left_end = row_has_interior ? in_x0 : ix1;
 
         for (int px = ix0; px < left_end; ++px) {
             const float fcx = static_cast<float>(px) + kHalf;
-            const float cov = pixel_box_coverage(fcx, fcy, cmd.rect, cmd.radii, has_radius);
-            if (cov <= 0.0F) continue;
-            const float proj = (fcx - cx) * dx + row_proj_y;
-            const float t = std::clamp((proj * inv_grad_span) + kHalf, 0.0F, 1.0F);
-            const GravityCssColor col = sample_gradient_stop(cmd.gradient, t);
+            const float cov = pixel_box_coverage(fcx, fcy, cmd.rect, cmd.radii, has_radius) *
+                              eval_clip_mask(fcx, fcy, clip_mask);
+            if (cov <= kAlphaEps) continue;
+            float lx = fcx, ly = fcy;
+            if (has_tiling && !compute_gradient_tile_pos(cmd, fcx, fcy, base_tile, lx, ly)) continue;
+            const GravityCssColor col = eval_gradient_at(
+                cmd.gradient, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
+                cmd.gradient_cy_pct, base_tile, lx, ly);
             gravity::paint_internal::blend_pixel_scalar(
                 surface_pixel_ptr(surf, px, py), col, cov);
         }
@@ -577,21 +832,18 @@ void fill_linear_gradient_aa(const PixelSurface& surf,
                     uint8_t* dst = surface_pixel_ptr(surf, cur_x, py);
                     for (int k = 0; k < chunk_px; ++k) {
                         const float fcx = static_cast<float>(cur_x + k) + kHalf;
-                        const float proj = (fcx - cx) * dx + row_proj_y;
-                        const float t = std::clamp((proj * inv_grad_span) + kHalf, 0.0F, 1.0F);
-                        const GravityCssColor col = sample_gradient_stop(cmd.gradient, t);
+                        const GravityCssColor col = eval_gradient_at(
+                            cmd.gradient, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
+                            cmd.gradient_cy_pct, base_tile, fcx, fcy);
                         uint8_t* p = dst + static_cast<size_t>(k) * kRgbaBytesPerPixel;
-                        p[0] = col.r;
-                        p[1] = col.g;
-                        p[2] = col.b;
-                        p[3] = col.a;
+                        p[0] = col.r; p[1] = col.g; p[2] = col.b; p[3] = col.a;
                     }
                 } else {
                     for (int k = 0; k < chunk_px; ++k) {
                         const float fcx = static_cast<float>(cur_x + k) + kHalf;
-                        const float proj = (fcx - cx) * dx + row_proj_y;
-                        const float t = std::clamp((proj * inv_grad_span) + kHalf, 0.0F, 1.0F);
-                        const GravityCssColor col = sample_gradient_stop(cmd.gradient, t);
+                        const GravityCssColor col = eval_gradient_at(
+                            cmd.gradient, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
+                            cmd.gradient_cy_pct, base_tile, fcx, fcy);
                         const size_t idx = static_cast<size_t>(k) * kRgbaBytesPerPixel;
                         span_rgba[idx + 0U] = col.r;
                         span_rgba[idx + 1U] = col.g;
@@ -607,10 +859,10 @@ void fill_linear_gradient_aa(const PixelSurface& surf,
             for (int px = in_x1; px < ix1; ++px) {
                 const float fcx = static_cast<float>(px) + kHalf;
                 const float cov = pixel_box_coverage(fcx, fcy, cmd.rect, cmd.radii, has_radius);
-                if (cov <= 0.0F) continue;
-                const float proj = (fcx - cx) * dx + row_proj_y;
-                const float t = std::clamp((proj * inv_grad_span) + kHalf, 0.0F, 1.0F);
-                const GravityCssColor col = sample_gradient_stop(cmd.gradient, t);
+                if (cov <= kAlphaEps) continue;
+                const GravityCssColor col = eval_gradient_at(
+                    cmd.gradient, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
+                    cmd.gradient_cy_pct, base_tile, fcx, fcy);
                 gravity::paint_internal::blend_pixel_scalar(
                     surface_pixel_ptr(surf, px, py), col, cov);
             }
@@ -624,13 +876,14 @@ void stroke_styled_edge(const PixelSurface& surf,
                         GravityCssColor color,
                         bool horizontal,
                         const GravityRect& scissor,
-                        bool use_simd) noexcept {
+                        bool use_simd,
+                        const ClipMaskView* clip_mask = nullptr) noexcept {
     if (bstyle == GRAVITY_BORDER_NONE || edge_rect.width <= 0.0F || edge_rect.height <= 0.0F ||
         color.a == 0U) {
         return;
     }
     if (bstyle == GRAVITY_BORDER_SOLID) {
-        fill_rect_aa(surf, edge_rect, GravityCssCornerRadii{}, color, scissor, use_simd);
+        fill_rect_aa(surf, edge_rect, GravityCssCornerRadii{}, color, scissor, use_simd, clip_mask);
         return;
     }
     const float thick = horizontal ? edge_rect.height : edge_rect.width;
@@ -639,18 +892,18 @@ void stroke_styled_edge(const PixelSurface& surf,
         const float stripe = std::max(1.0F, thick * kDoubleThird);
         if (horizontal) {
             fill_rect_aa(surf, GravityRect{edge_rect.x, edge_rect.y, edge_rect.width, stripe},
-                         {}, color, scissor, use_simd);
+                         {}, color, scissor, use_simd, clip_mask);
             fill_rect_aa(surf,
                          GravityRect{edge_rect.x, edge_rect.y + edge_rect.height - stripe,
                                      edge_rect.width, stripe},
-                         {}, color, scissor, use_simd);
+                         {}, color, scissor, use_simd, clip_mask);
         } else {
             fill_rect_aa(surf, GravityRect{edge_rect.x, edge_rect.y, stripe, edge_rect.height},
-                         {}, color, scissor, use_simd);
+                         {}, color, scissor, use_simd, clip_mask);
             fill_rect_aa(surf,
                          GravityRect{edge_rect.x + edge_rect.width - stripe, edge_rect.y, stripe,
                                      edge_rect.height},
-                         {}, color, scissor, use_simd);
+                         {}, color, scissor, use_simd, clip_mask);
         }
         return;
     }
@@ -663,13 +916,103 @@ void stroke_styled_edge(const PixelSurface& surf,
         const GravityRect seg = horizontal
                                     ? GravityRect{edge_rect.x + pos, edge_rect.y, cur_len, thick}
                                     : GravityRect{edge_rect.x, edge_rect.y + pos, thick, cur_len};
-        fill_rect_aa(surf, seg, GravityCssCornerRadii{}, color, scissor, use_simd);
+        fill_rect_aa(surf, seg, GravityCssCornerRadii{}, color, scissor, use_simd, clip_mask);
+    }
+}
+
+void stroke_border_aa(const PixelSurface& surf,
+                      const GravityPaintCommand& cmd,
+                      const GravityRect& scissor,
+                      bool use_simd,
+                      const ClipMaskView* clip_mask = nullptr) noexcept {
+    const bool has_radius = (cmd.radii.top_left > 0.0F || cmd.radii.top_right > 0.0F ||
+                             cmd.radii.bottom_right > 0.0F || cmd.radii.bottom_left > 0.0F);
+    if (!has_radius) {
+        const GravityRect top_r{cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.border_widths.top};
+        const GravityRect right_r{cmd.rect.x + cmd.rect.width - cmd.border_widths.right,
+                                  cmd.rect.y, cmd.border_widths.right, cmd.rect.height};
+        const GravityRect bot_r{
+            cmd.rect.x, cmd.rect.y + cmd.rect.height - cmd.border_widths.bottom,
+            cmd.rect.width, cmd.border_widths.bottom};
+        const GravityRect left_r{cmd.rect.x, cmd.rect.y, cmd.border_widths.left, cmd.rect.height};
+        stroke_styled_edge(surf, top_r, cmd.border_styles[0], cmd.border_colors[0], true, scissor, use_simd, clip_mask);
+        stroke_styled_edge(surf, right_r, cmd.border_styles[1], cmd.border_colors[1], false, scissor, use_simd, clip_mask);
+        stroke_styled_edge(surf, bot_r, cmd.border_styles[2], cmd.border_colors[2], true, scissor, use_simd, clip_mask);
+        stroke_styled_edge(surf, left_r, cmd.border_styles[3], cmd.border_colors[3], false, scissor, use_simd, clip_mask);
+        return;
+    }
+
+    int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+    if (!compute_clipped_bounds(surf, cmd.rect, scissor, ix0, iy0, ix1, iy1)) return;
+
+    const GravityRect in_rect{
+        cmd.rect.x + cmd.border_widths.left,
+        cmd.rect.y + cmd.border_widths.top,
+        std::max(0.0F, cmd.rect.width - cmd.border_widths.left - cmd.border_widths.right),
+        std::max(0.0F, cmd.rect.height - cmd.border_widths.top - cmd.border_widths.bottom)};
+    const GravityCssCornerRadii in_radii{
+        std::max(0.0F, cmd.radii.top_left - std::max(cmd.border_widths.left, cmd.border_widths.top)),
+        std::max(0.0F, cmd.radii.top_right - std::max(cmd.border_widths.right, cmd.border_widths.top)),
+        std::max(0.0F, cmd.radii.bottom_right - std::max(cmd.border_widths.right, cmd.border_widths.bottom)),
+        std::max(0.0F, cmd.radii.bottom_left - std::max(cmd.border_widths.left, cmd.border_widths.bottom))};
+
+    const float hw = cmd.rect.width * kHalf;
+    const float hh = cmd.rect.height * kHalf;
+    const float cx = cmd.rect.x + hw;
+    const float cy = cmd.rect.y + hh;
+    const float in_hw = in_rect.width * kHalf;
+    const float in_hh = in_rect.height * kHalf;
+    const float in_cx = in_rect.x + in_hw;
+    const float in_cy = in_rect.y + in_hh;
+
+    int in_x0 = ix1, in_y0 = iy1, in_x1 = ix1, in_y1 = iy1;
+    compute_opaque_interior_box(in_rect, in_radii, true, ix0, iy0, ix1, iy1, in_x0, in_y0, in_x1, in_y1);
+
+    const float bwidths[4]{cmd.border_widths.top, cmd.border_widths.right,
+                           cmd.border_widths.bottom, cmd.border_widths.left};
+
+    for (int py = iy0; py < iy1; ++py) {
+        const float fcy = static_cast<float>(py) + kHalf;
+        const bool skip_mid = (py >= in_y0 && py < in_y1 && in_x0 < in_x1);
+        for (int px = ix0; px < ix1; ++px) {
+            if (skip_mid && px >= in_x0 && px < in_x1) {
+                px = in_x1 - 1;
+                continue;
+            }
+            const float fcx = static_cast<float>(px) + kHalf;
+            const float out_cov = std::clamp(
+                kAaWidth - sd_rounded_box(fcx - cx, fcy - cy, hw, hh, cmd.radii), 0.0F, 1.0F);
+            if (out_cov <= kAlphaEps) continue;
+            const float in_cov =
+                (in_hw > 0.0F && in_hh > 0.0F)
+                    ? std::clamp(kAaWidth - sd_rounded_box(fcx - in_cx, fcy - in_cy, in_hw, in_hh, in_radii),
+                                 0.0F, 1.0F)
+                    : 0.0F;
+            const float ring_cov = std::max(0.0F, out_cov - in_cov) * eval_clip_mask(fcx, fcy, clip_mask);
+            if (ring_cov <= kAlphaEps) continue;
+
+            const float ndx = (fcx - cx) / std::max(1.0F, hw);
+            const float ndy = (fcy - cy) / std::max(1.0F, hh);
+            size_t side = 0U;
+            if (std::fabs(ndy) >= std::fabs(ndx)) {
+                side = (ndy < 0.0F) ? 0U : 2U;
+            } else {
+                side = (ndx > 0.0F) ? 1U : 3U;
+            }
+            if (cmd.border_styles[side] == GRAVITY_BORDER_NONE || bwidths[side] <= 0.0F ||
+                cmd.border_colors[side].a == 0U) {
+                continue;
+            }
+            gravity::paint_internal::blend_pixel_scalar(
+                surface_pixel_ptr(surf, px, py), cmd.border_colors[side], ring_cov);
+        }
     }
 }
 
 void draw_image_bilinear(const PixelSurface& surf,
                          const GravityPaintCommand& cmd,
-                         const GravityRect& scissor) noexcept {
+                         const GravityRect& scissor,
+                         const ClipMaskView* clip_mask = nullptr) noexcept {
     if (cmd.image_rgba == nullptr || cmd.image_width == 0U || cmd.image_height == 0U ||
         cmd.rect.width <= 0.0F || cmd.rect.height <= 0.0F) {
         return;
@@ -683,8 +1026,9 @@ void draw_image_bilinear(const PixelSurface& surf,
         for (int px = ix0; px < ix1; ++px) {
             const float fcx = static_cast<float>(px) + kHalf;
             const float fcy = static_cast<float>(py) + kHalf;
-            const float clip_cov = pixel_box_coverage(fcx, fcy, cmd.rect, cmd.radii, has_radius);
-            if (clip_cov <= 0.0F) continue;
+            const float clip_cov = pixel_box_coverage(fcx, fcy, cmd.rect, cmd.radii, has_radius) *
+                                   eval_clip_mask(fcx, fcy, clip_mask);
+            if (clip_cov <= kAlphaEps) continue;
 
             const float u =
                 std::clamp((fcx - cmd.rect.x) / cmd.rect.width, 0.0F, 1.0F) *
@@ -842,45 +1186,64 @@ void draw_prepared_text_run(const PixelSurface& surf,
                             const PreparedTextRun& run,
                             const std::vector<uint8_t>& alpha_pool,
                             const GravityRect& scissor,
-                            bool use_simd) noexcept {
+                            bool use_simd,
+                            const ClipMaskView* clip_mask = nullptr,
+                            float offset_x = 0.0F,
+                            float offset_y = 0.0F) noexcept {
     if (run.quads.empty() || cmd.color.a == 0U) return;
     const float sx0 = static_cast<float>(surf.origin_x);
     const float sy0 = static_cast<float>(surf.origin_y);
     const float sx1 = static_cast<float>(surf.origin_x + static_cast<int32_t>(surf.width));
     const float sy1 = static_cast<float>(surf.origin_y + static_cast<int32_t>(surf.height));
+    const bool has_clip_mask = (clip_mask != nullptr && !clip_mask->empty());
+    const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
 
     for (const PreparedGlyphQuad& q : run.quads) {
+        const float qx = q.gx + offset_x;
+        const float qy = q.gy + offset_y;
         if (!q.is_bitmap_dot_glyph) {
-            const int ix0 = static_cast<int>(std::max({sx0, scissor.x, q.gx}));
-            const int iy0 = static_cast<int>(std::max({sy0, scissor.y, q.gy}));
+            const int ix0 = static_cast<int>(std::max({sx0, scissor.x, qx}));
+            const int iy0 = static_cast<int>(std::max({sy0, scissor.y, qy}));
             const int ix1 =
-                static_cast<int>(std::min({sx1, scissor.x + scissor.width, q.gx + static_cast<float>(q.w)}));
+                static_cast<int>(std::min({sx1, scissor.x + scissor.width, qx + static_cast<float>(q.w)}));
             const int iy1 =
-                static_cast<int>(std::min({sy1, scissor.y + scissor.height, q.gy + static_cast<float>(q.h)}));
+                static_cast<int>(std::min({sy1, scissor.y + scissor.height, qy + static_cast<float>(q.h)}));
             if (ix0 >= ix1 || iy0 >= iy1) continue;
-            const int gx_i = static_cast<int>(q.gx);
-            const int gy_i = static_cast<int>(q.gy);
+            const int gx_i = static_cast<int>(qx);
+            const int gy_i = static_cast<int>(qy);
             const size_t row_w = static_cast<size_t>(ix1 - ix0);
             for (int py = iy0; py < iy1; ++py) {
                 const uint32_t by = static_cast<uint32_t>(py - gy_i);
                 const uint32_t bx0 = static_cast<uint32_t>(ix0 - gx_i);
                 const uint8_t* cov_ptr =
                     alpha_pool.data() + q.alpha_offset + static_cast<size_t>(by) * q.w + bx0;
-                dispatch_blend_alpha_mask_span(
-                    surface_pixel_ptr(surf, ix0, py), cov_ptr, row_w, cmd.color, use_simd);
+                if (!has_clip_mask) {
+                    dispatch_blend_alpha_mask_span(
+                        surface_pixel_ptr(surf, ix0, py), cov_ptr, row_w, cmd.color, use_simd);
+                } else {
+                    const float fcy = static_cast<float>(py) + kHalf;
+                    for (int px = ix0; px < ix1; ++px) {
+                        const float cov = (static_cast<float>(cov_ptr[px - ix0]) / max_c) *
+                                          eval_clip_mask(static_cast<float>(px) + kHalf, fcy, clip_mask);
+                        if (cov > kAlphaEps) {
+                            gravity::paint_internal::blend_pixel_scalar(
+                                surface_pixel_ptr(surf, px, py), cmd.color, cov);
+                        }
+                    }
+                }
             }
         } else {
-            const GravityRect glyph_rect{q.gx, q.gy, kBitmapCols * q.px_w, kBitmapRows * q.px_h};
+            const GravityRect glyph_rect{qx, qy, kBitmapCols * q.px_w, kBitmapRows * q.px_h};
             const GravityRect hit = intersect_rect(glyph_rect, scissor);
             if (hit.width <= 0.0F || hit.height <= 0.0F) continue;
             const auto rows = glyph_rows_for_char(static_cast<uint8_t>(q.codepoint <= 0x7FU ? q.codepoint : '?'));
             for (int r = 0; r < 7; ++r) {
                 for (int c = 0; c < 5; ++c) {
                     if ((rows[static_cast<size_t>(r)] & (1U << (4 - c))) != 0U) {
-                        const GravityRect dot{q.gx + static_cast<float>(c) * q.px_w,
-                                              q.gy + static_cast<float>(r) * q.px_h,
+                        const GravityRect dot{qx + static_cast<float>(c) * q.px_w,
+                                              qy + static_cast<float>(r) * q.px_h,
                                               q.px_w, q.px_h};
-                        fill_rect_aa(surf, dot, GravityCssCornerRadii{}, cmd.color, scissor, use_simd);
+                        fill_rect_aa(surf, dot, GravityCssCornerRadii{}, cmd.color, scissor, use_simd, clip_mask);
                     }
                 }
             }
@@ -888,22 +1251,353 @@ void draw_prepared_text_run(const PixelSurface& surf,
     }
 }
 
+void draw_text_shadow_aa(const PixelSurface& surf,
+                         const GravityPaintCommand& cmd,
+                         const PreparedTextRun& run,
+                         const std::vector<uint8_t>& alpha_pool,
+                         const GravityRect& scissor,
+                         bool use_simd,
+                         const ClipMaskView* clip_mask) noexcept {
+    if (run.quads.empty() || cmd.text_shadow.color.a == 0U) return;
+    if (cmd.text_shadow.blur_px <= kHalf) {
+        draw_prepared_text_run(surf, cmd, run, alpha_pool, scissor, use_simd, clip_mask,
+                               cmd.text_shadow.offset_x_px, cmd.text_shadow.offset_y_px);
+        return;
+    }
+    const float blur_r = std::min(cmd.text_shadow.blur_px * kBlurSigmaRadiusMult,
+                                  static_cast<float>(kBlurMaxRadiusPx));
+    const GravityRect raw_bounds{
+        run.bounds.x + cmd.text_shadow.offset_x_px - blur_r,
+        run.bounds.y + cmd.text_shadow.offset_y_px - blur_r,
+        run.bounds.width + 2.0F * blur_r,
+        run.bounds.height + 2.0F * blur_r};
+    int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+    if (!compute_clipped_bounds(surf, raw_bounds, scissor, ix0, iy0, ix1, iy1)) return;
+
+    const int rw = ix1 - ix0;
+    const int rh = iy1 - iy0;
+    std::vector<uint8_t> tmp(static_cast<size_t>(rw) * static_cast<size_t>(rh) * kRgbaBytesPerPixel, 0U);
+    const PixelSurface tmp_surf{tmp.data(), ix0, iy0, static_cast<uint32_t>(rw), static_cast<uint32_t>(rh),
+                                static_cast<uint32_t>(rw)};
+    GravityPaintCommand mask_cmd = cmd;
+    mask_cmd.color = GravityCssColor{
+        static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX),
+        static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX),
+        static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX),
+        cmd.text_shadow.color.a};
+    draw_prepared_text_run(tmp_surf, mask_cmd, run, alpha_pool,
+                           GravityRect{static_cast<float>(ix0), static_cast<float>(iy0),
+                                       static_cast<float>(rw), static_cast<float>(rh)},
+                           use_simd, nullptr, cmd.text_shadow.offset_x_px, cmd.text_shadow.offset_y_px);
+
+    const float sigma = std::max(kHalf, cmd.text_shadow.blur_px);
+    const int rad = std::clamp(static_cast<int>(std::ceil(sigma * kBlurSigmaRadiusMult)), 1, kBlurMaxRadiusPx);
+    std::vector<float> kern(static_cast<size_t>(rad * 2 + 1));
+    float ksum = 0.0F;
+    for (int k = -rad; k <= rad; ++k) {
+        const float w = std::exp(-kHalf * static_cast<float>(k * k) / (sigma * sigma));
+        kern[static_cast<size_t>(k + rad)] = w;
+        ksum += w;
+    }
+    for (float& w : kern) w /= ksum;
+
+    std::vector<float> pass1(static_cast<size_t>(rw) * static_cast<size_t>(rh), 0.0F);
+    const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+    for (int y = 0; y < rh; ++y) {
+        for (int x = 0; x < rw; ++x) {
+            float acc = 0.0F;
+            for (int k = -rad; k <= rad; ++k) {
+                const int sx = std::clamp(x + k, 0, rw - 1);
+                acc += (static_cast<float>(tmp[(static_cast<size_t>(y) * rw + sx) * kRgbaBytesPerPixel + 3U]) / max_c) *
+                       kern[static_cast<size_t>(k + rad)];
+            }
+            pass1[static_cast<size_t>(y) * rw + x] = acc;
+        }
+    }
+    for (int y = 0; y < rh; ++y) {
+        const float fcy = static_cast<float>(iy0 + y) + kHalf;
+        for (int x = 0; x < rw; ++x) {
+            float acc = 0.0F;
+            for (int k = -rad; k <= rad; ++k) {
+                const int sy = std::clamp(y + k, 0, rh - 1);
+                acc += pass1[static_cast<size_t>(sy) * rw + x] * kern[static_cast<size_t>(k + rad)];
+            }
+            const float cov = acc * eval_clip_mask(static_cast<float>(ix0 + x) + kHalf, fcy, clip_mask);
+            if (cov > kAlphaEps) {
+                gravity::paint_internal::blend_pixel_scalar(
+                    surface_pixel_ptr(surf, ix0 + x, iy0 + y), cmd.text_shadow.color, cov);
+            }
+        }
+    }
+}
+
+void draw_text_decoration_aa(const PixelSurface& surf,
+                             const GravityPaintCommand& cmd,
+                             const GravityRect& scissor,
+                             bool use_simd,
+                             const ClipMaskView* clip_mask) noexcept {
+    if (cmd.text_decoration_line == 0U || cmd.color.a == 0U || cmd.rect.width <= 0.0F) return;
+    const float fs = cmd.font_size_px > 0.0F ? cmd.font_size_px
+                                             : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    const float glyph_h = fs * static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
+                          static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
+    const float top_y = cmd.rect.y + std::max(0.0F, (cmd.rect.height - glyph_h) * kHalf);
+    const float thick = std::max(kTextDecMinThickPx, std::floor(fs / kTextDecScaleDen + kHalf));
+    if ((cmd.text_decoration_line & GRAVITY_TEXT_DEC_UNDERLINE) != 0U) {
+        const float uy = top_y + glyph_h + std::max(kTextDecMinThickPx, fs * kTextDecUnderlineGapFrac);
+        fill_rect_aa(surf, GravityRect{cmd.rect.x, uy, cmd.rect.width, thick},
+                     {}, cmd.color, scissor, use_simd, clip_mask);
+    }
+    if ((cmd.text_decoration_line & GRAVITY_TEXT_DEC_OVERLINE) != 0U) {
+        fill_rect_aa(surf, GravityRect{cmd.rect.x, top_y, cmd.rect.width, thick},
+                     {}, cmd.color, scissor, use_simd, clip_mask);
+    }
+    if ((cmd.text_decoration_line & GRAVITY_TEXT_DEC_LINE_THROUGH) != 0U) {
+        const float ly = top_y + glyph_h * kTextDecLineThroughFrac;
+        fill_rect_aa(surf, GravityRect{cmd.rect.x, ly, cmd.rect.width, thick},
+                     {}, cmd.color, scissor, use_simd, clip_mask);
+    }
+}
+
+float eval_blend_channel(float b, float s, GravityCssBlendMode mode) noexcept {
+    auto hard_light = [](float bg, float fg) noexcept -> float {
+        return (fg <= kHalf) ? (2.0F * bg * fg) : (1.0F - 2.0F * (1.0F - bg) * (1.0F - fg));
+    };
+    switch (mode) {
+        case GRAVITY_BLEND_MULTIPLY: return b * s;
+        case GRAVITY_BLEND_SCREEN: return b + s - b * s;
+        case GRAVITY_BLEND_OVERLAY: return hard_light(s, b);
+        case GRAVITY_BLEND_DARKEN: return std::min(b, s);
+        case GRAVITY_BLEND_LIGHTEN: return std::max(b, s);
+        case GRAVITY_BLEND_COLOR_DODGE:
+            return (b <= kAlphaEps) ? 0.0F : (s >= 1.0F - kAlphaEps) ? 1.0F : std::min(1.0F, b / (1.0F - s));
+        case GRAVITY_BLEND_COLOR_BURN:
+            return (b >= 1.0F - kAlphaEps) ? 1.0F : (s <= kAlphaEps) ? 0.0F : 1.0F - std::min(1.0F, (1.0F - b) / s);
+        case GRAVITY_BLEND_HARD_LIGHT: return hard_light(b, s);
+        case GRAVITY_BLEND_SOFT_LIGHT: {
+            const float d = (b <= kSoftLightLowThresh)
+                                ? ((kSoftLightCoeffA * b - kSoftLightCoeffB) * b + kSoftLightCoeffC) * b
+                                : std::sqrt(std::max(0.0F, b));
+            return (s <= kHalf) ? (b - (1.0F - 2.0F * s) * b * (1.0F - b))
+                                : (b + (2.0F * s - 1.0F) * (d - b));
+        }
+        case GRAVITY_BLEND_DIFFERENCE: return std::fabs(b - s);
+        case GRAVITY_BLEND_EXCLUSION: return b + s - 2.0F * b * s;
+        case GRAVITY_BLEND_NORMAL:
+        default: return s;
+    }
+}
+
 void composite_opacity_surface(const PixelSurface& dst,
                                const PixelSurface& src,
                                const GravityRect& clip,
                                float opacity,
-                               bool use_simd) noexcept {
+                               bool use_simd,
+                               GravityCssBlendMode blend_mode = GRAVITY_BLEND_NORMAL) noexcept {
     if (opacity <= 0.0F) return;
     const GravityRect src_rect{
         static_cast<float>(src.origin_x), static_cast<float>(src.origin_y),
         static_cast<float>(src.width), static_cast<float>(src.height)};
     int ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
     if (!compute_clipped_bounds(dst, src_rect, clip, ix0, iy0, ix1, iy1)) return;
-    const size_t row_w = static_cast<size_t>(ix1 - ix0);
+    if (blend_mode == GRAVITY_BLEND_NORMAL) {
+        const size_t row_w = static_cast<size_t>(ix1 - ix0);
+        for (int py = iy0; py < iy1; ++py) {
+            dispatch_blend_rgba_span(surface_pixel_ptr(dst, ix0, py),
+                                     surface_pixel_ptr(src, ix0, py),
+                                     row_w, opacity, use_simd);
+        }
+        return;
+    }
+    const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+    const float op = std::clamp(opacity, 0.0F, 1.0F);
     for (int py = iy0; py < iy1; ++py) {
-        dispatch_blend_rgba_span(surface_pixel_ptr(dst, ix0, py),
-                                 surface_pixel_ptr(src, ix0, py),
-                                 row_w, opacity, use_simd);
+        for (int px = ix0; px < ix1; ++px) {
+            const uint8_t* sp = surface_pixel_ptr(src, px, py);
+            const float a_s = (static_cast<float>(sp[3]) / max_c) * op;
+            if (a_s <= kAlphaEps) continue;
+            uint8_t* dp = surface_pixel_ptr(dst, px, py);
+            const float a_b = static_cast<float>(dp[3]) / max_c;
+            const float a_o = a_s + a_b * (1.0F - a_s);
+            if (a_o <= kAlphaEps) continue;
+            for (int c = 0; c < 3; ++c) {
+                const float cs = static_cast<float>(sp[c]) / max_c;
+                const float cb = static_cast<float>(dp[c]) / max_c;
+                const float f = (1.0F - a_b) * cs + a_b * eval_blend_channel(cb, cs, blend_mode);
+                const float co = (a_s * f + (1.0F - a_s) * a_b * cb) / a_o;
+                dp[c] = static_cast<uint8_t>(std::clamp(std::lround(co * max_c),
+                                                        0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+            }
+            dp[3] = static_cast<uint8_t>(std::clamp(std::lround(a_o * max_c),
+                                                    0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+        }
+    }
+}
+
+void apply_gaussian_blur_surface(const PixelSurface& surf, float sigma_px) noexcept {
+    if (sigma_px <= kHalf || surf.width == 0U || surf.height == 0U) return;
+    const int rad = std::clamp(static_cast<int>(std::ceil(sigma_px * kBlurSigmaRadiusMult)),
+                               1, kBlurMaxRadiusPx);
+    std::vector<float> kern(static_cast<size_t>(rad * 2 + 1));
+    float ksum = 0.0F;
+    for (int k = -rad; k <= rad; ++k) {
+        const float w = std::exp(-kHalf * static_cast<float>(k * k) / (sigma_px * sigma_px));
+        kern[static_cast<size_t>(k + rad)] = w;
+        ksum += w;
+    }
+    for (float& w : kern) w /= ksum;
+
+    const uint32_t w = surf.width;
+    const uint32_t h = surf.height;
+    const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+    std::vector<float> tmp(static_cast<size_t>(w) * h * kRgbaBytesPerPixel, 0.0F);
+    for (uint32_t y = 0U; y < h; ++y) {
+        const uint8_t* row = surf.rgba + static_cast<size_t>(y) * surf.stride_px * kRgbaBytesPerPixel;
+        for (uint32_t x = 0U; x < w; ++x) {
+            float pr = 0.0F, pg = 0.0F, pb = 0.0F, pa = 0.0F;
+            for (int k = -rad; k <= rad; ++k) {
+                const uint32_t sx = static_cast<uint32_t>(std::clamp(static_cast<int>(x) + k, 0, static_cast<int>(w) - 1));
+                const uint8_t* sp = row + static_cast<size_t>(sx) * kRgbaBytesPerPixel;
+                const float sa = static_cast<float>(sp[3]) / max_c;
+                const float kw = kern[static_cast<size_t>(k + rad)];
+                pr += (static_cast<float>(sp[0]) / max_c) * sa * kw;
+                pg += (static_cast<float>(sp[1]) / max_c) * sa * kw;
+                pb += (static_cast<float>(sp[2]) / max_c) * sa * kw;
+                pa += sa * kw;
+            }
+            const size_t oi = (static_cast<size_t>(y) * w + x) * kRgbaBytesPerPixel;
+            tmp[oi + 0U] = pr; tmp[oi + 1U] = pg; tmp[oi + 2U] = pb; tmp[oi + 3U] = pa;
+        }
+    }
+    for (uint32_t y = 0U; y < h; ++y) {
+        uint8_t* row = surf.rgba + static_cast<size_t>(y) * surf.stride_px * kRgbaBytesPerPixel;
+        for (uint32_t x = 0U; x < w; ++x) {
+            float pr = 0.0F, pg = 0.0F, pb = 0.0F, pa = 0.0F;
+            for (int k = -rad; k <= rad; ++k) {
+                const uint32_t sy = static_cast<uint32_t>(std::clamp(static_cast<int>(y) + k, 0, static_cast<int>(h) - 1));
+                const size_t ii = (static_cast<size_t>(sy) * w + x) * kRgbaBytesPerPixel;
+                const float kw = kern[static_cast<size_t>(k + rad)];
+                pr += tmp[ii + 0U] * kw;
+                pg += tmp[ii + 1U] * kw;
+                pb += tmp[ii + 2U] * kw;
+                pa += tmp[ii + 3U] * kw;
+            }
+            uint8_t* dp = row + static_cast<size_t>(x) * kRgbaBytesPerPixel;
+            if (pa <= kAlphaEps) {
+                dp[0] = dp[1] = dp[2] = dp[3] = 0U;
+            } else {
+                const float inv_a = max_c / pa;
+                dp[0] = static_cast<uint8_t>(std::clamp(std::lround(pr * inv_a), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                dp[1] = static_cast<uint8_t>(std::clamp(std::lround(pg * inv_a), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                dp[2] = static_cast<uint8_t>(std::clamp(std::lround(pb * inv_a), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                dp[3] = static_cast<uint8_t>(std::clamp(std::lround(pa * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+            }
+        }
+    }
+}
+
+void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand& fx_cmd) noexcept {
+    const GravityCssFilter& f = fx_cmd.filter;
+    const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+
+    if (f.grayscale > 0.0F || std::fabs(f.brightness - 1.0F) > kAlphaEps ||
+        std::fabs(f.contrast - 1.0F) > kAlphaEps || std::fabs(f.opacity - 1.0F) > kAlphaEps) {
+        const float gs = std::clamp(f.grayscale, 0.0F, 1.0F);
+        const float br = std::max(0.0F, f.brightness);
+        const float ct = std::max(0.0F, f.contrast);
+        const float op = std::clamp(f.opacity, 0.0F, 1.0F);
+        for (uint32_t y = 0U; y < surf.height; ++y) {
+            uint8_t* row = surf.rgba + static_cast<size_t>(y) * surf.stride_px * kRgbaBytesPerPixel;
+            for (uint32_t x = 0U; x < surf.width; ++x) {
+                uint8_t* p = row + static_cast<size_t>(x) * kRgbaBytesPerPixel;
+                if (p[3] == 0U) continue;
+                float r = static_cast<float>(p[0]) / max_c;
+                float g = static_cast<float>(p[1]) / max_c;
+                float b = static_cast<float>(p[2]) / max_c;
+                if (gs > 0.0F) {
+                    const float luma = kLumaR * r + kLumaG * g + kLumaB * b;
+                    r += (luma - r) * gs;
+                    g += (luma - g) * gs;
+                    b += (luma - b) * gs;
+                }
+                if (std::fabs(br - 1.0F) > kAlphaEps) {
+                    r *= br; g *= br; b *= br;
+                }
+                if (std::fabs(ct - 1.0F) > kAlphaEps) {
+                    r = (r - kHalf) * ct + kHalf;
+                    g = (g - kHalf) * ct + kHalf;
+                    b = (b - kHalf) * ct + kHalf;
+                }
+                p[0] = static_cast<uint8_t>(std::clamp(std::lround(r * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                p[1] = static_cast<uint8_t>(std::clamp(std::lround(g * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                p[2] = static_cast<uint8_t>(std::clamp(std::lround(b * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                if (std::fabs(op - 1.0F) > kAlphaEps) {
+                    p[3] = static_cast<uint8_t>(std::clamp(std::lround(p[3] * op), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                }
+            }
+        }
+    }
+
+    if (f.blur_px > kHalf) {
+        apply_gaussian_blur_surface(surf, f.blur_px);
+    }
+
+    if (f.has_drop_shadow && f.drop_shadow.has_shadow && f.drop_shadow.color.a > 0U) {
+        std::vector<uint8_t> sh_rgba(
+            static_cast<size_t>(surf.width) * surf.height * kRgbaBytesPerPixel, 0U);
+        const PixelSurface sh_surf{sh_rgba.data(), surf.origin_x, surf.origin_y, surf.width,
+                                   surf.height, surf.width};
+        const int ox = static_cast<int>(std::lround(f.drop_shadow.offset_x_px));
+        const int oy = static_cast<int>(std::lround(f.drop_shadow.offset_y_px));
+        for (uint32_t y = 0U; y < surf.height; ++y) {
+            const int sy = static_cast<int>(y) - oy;
+            if (sy < 0 || sy >= static_cast<int>(surf.height)) continue;
+            for (uint32_t x = 0U; x < surf.width; ++x) {
+                const int sx = static_cast<int>(x) - ox;
+                if (sx < 0 || sx >= static_cast<int>(surf.width)) continue;
+                const uint8_t src_a = surf.rgba[(static_cast<size_t>(sy) * surf.stride_px + sx) * kRgbaBytesPerPixel + 3U];
+                if (src_a == 0U) continue;
+                const size_t di = (static_cast<size_t>(y) * surf.width + x) * kRgbaBytesPerPixel;
+                sh_rgba[di + 0U] = f.drop_shadow.color.r;
+                sh_rgba[di + 1U] = f.drop_shadow.color.g;
+                sh_rgba[di + 2U] = f.drop_shadow.color.b;
+                sh_rgba[di + 3U] = static_cast<uint8_t>(
+                    (static_cast<uint32_t>(src_a) * f.drop_shadow.color.a +
+                     static_cast<uint32_t>(GRAVITY_CSS_CHANNEL_MAX) / 2U) /
+                    static_cast<uint32_t>(GRAVITY_CSS_CHANNEL_MAX));
+            }
+        }
+        if (f.drop_shadow.blur_px > kHalf) {
+            apply_gaussian_blur_surface(sh_surf, f.drop_shadow.blur_px);
+        }
+        for (uint32_t y = 0U; y < surf.height; ++y) {
+            for (uint32_t x = 0U; x < surf.width; ++x) {
+                const size_t di = (static_cast<size_t>(y) * surf.stride_px + x) * kRgbaBytesPerPixel;
+                const size_t si = (static_cast<size_t>(y) * surf.width + x) * kRgbaBytesPerPixel;
+                const GravityCssColor fg{surf.rgba[di], surf.rgba[di + 1U], surf.rgba[di + 2U], surf.rgba[di + 3U]};
+                std::memcpy(surf.rgba + di, sh_rgba.data() + si, kRgbaBytesPerPixel);
+                gravity::paint_internal::blend_pixel_scalar(surf.rgba + di, fg, 1.0F);
+            }
+        }
+    }
+
+    if (fx_cmd.has_mask && fx_cmd.mask_gradient.has_gradient && fx_cmd.mask_gradient.stop_count >= 2U) {
+        for (uint32_t y = 0U; y < surf.height; ++y) {
+            const float fcy = static_cast<float>(surf.origin_y + static_cast<int32_t>(y)) + kHalf;
+            uint8_t* row = surf.rgba + static_cast<size_t>(y) * surf.stride_px * kRgbaBytesPerPixel;
+            for (uint32_t x = 0U; x < surf.width; ++x) {
+                uint8_t* p = row + static_cast<size_t>(x) * kRgbaBytesPerPixel;
+                if (p[3] == 0U) continue;
+                const float fcx = static_cast<float>(surf.origin_x + static_cast<int32_t>(x)) + kHalf;
+                const GravityCssColor mc = eval_gradient_at(
+                    fx_cmd.mask_gradient, GRAVITY_GRADIENT_LINEAR, false, kHalf * kPercentDivisor,
+                    kHalf * kPercentDivisor, fx_cmd.rect, fcx, fcy);
+                p[3] = static_cast<uint8_t>(
+                    (static_cast<uint32_t>(p[3]) * mc.a +
+                     static_cast<uint32_t>(GRAVITY_CSS_CHANNEL_MAX) / 2U) /
+                    static_cast<uint32_t>(GRAVITY_CSS_CHANNEL_MAX));
+            }
+        }
     }
 }
 
@@ -911,13 +1605,15 @@ struct PreparedCommand {
     GravityPaintCommand cmd{};
     GravityRect active_clip{};
     GravityRect bounds{};
+    std::vector<uint32_t> clip_shape_indices;
     int32_t match_idx = -1;
     uint32_t text_idx = UINT32_MAX;
-    bool subtree_has_transform = false;
+    bool subtree_has_offscreen = false;
 };
 
 struct PreparedScene {
     std::vector<PreparedCommand> cmds;
+    std::vector<ClipShape> clip_shapes;
     std::vector<PreparedTextRun> text_runs;
     std::vector<uint8_t> glyph_alpha_pool;
 };
@@ -928,7 +1624,8 @@ GravityRect command_drawable_bounds(const GravityPaintCommand& cmd,
     switch (cmd.kind) {
         case GRAVITY_PAINT_BOX_SHADOW: {
             if (!cmd.box_shadow.has_shadow || cmd.box_shadow.color.a == 0U) return GravityRect{};
-            const float expand = cmd.box_shadow.spread_px + cmd.box_shadow.blur_px;
+            if (cmd.shadow_inset) return intersect_rect(cmd.rect, active_clip);
+            const float expand = std::max(0.0F, cmd.box_shadow.spread_px) + cmd.box_shadow.blur_px;
             const GravityRect raw{
                 cmd.rect.x + cmd.box_shadow.offset_x_px - expand,
                 cmd.rect.y + cmd.box_shadow.offset_y_px - expand,
@@ -940,6 +1637,8 @@ GravityRect command_drawable_bounds(const GravityPaintCommand& cmd,
             if (cmd.color.a == 0U) return GravityRect{};
             return intersect_rect(cmd.rect, active_clip);
         case GRAVITY_PAINT_LINEAR_GRADIENT:
+        case GRAVITY_PAINT_RADIAL_GRADIENT:
+        case GRAVITY_PAINT_CONIC_GRADIENT:
             if (!cmd.gradient.has_gradient || cmd.gradient.stop_count < 2U) return GravityRect{};
             return intersect_rect(cmd.rect, active_clip);
         case GRAVITY_PAINT_DRAW_IMAGE:
@@ -968,10 +1667,35 @@ GravityRect command_drawable_bounds(const GravityPaintCommand& cmd,
         case GRAVITY_PAINT_DRAW_TEXT:
             if (text_run == nullptr) return GravityRect{};
             return intersect_rect(text_run->bounds, active_clip);
+        case GRAVITY_PAINT_TEXT_SHADOW: {
+            if (text_run == nullptr) return GravityRect{};
+            const float pad = cmd.text_shadow.blur_px * kBlurSigmaRadiusMult;
+            const GravityRect sb{
+                text_run->bounds.x + cmd.text_shadow.offset_x_px - pad,
+                text_run->bounds.y + cmd.text_shadow.offset_y_px - pad,
+                text_run->bounds.width + 2.0F * pad,
+                text_run->bounds.height + 2.0F * pad};
+            return intersect_rect(sb, active_clip);
+        }
+        case GRAVITY_PAINT_TEXT_DECORATION: {
+            if (cmd.text_decoration_line == 0U || cmd.color.a == 0U) return GravityRect{};
+            const float fs = cmd.font_size_px > 0.0F ? cmd.font_size_px
+                                                     : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+            const float thick = std::max(kTextDecMinThickPx, std::floor(fs / kTextDecScaleDen + kHalf));
+            const GravityRect expanded{
+                cmd.rect.x, cmd.rect.y, cmd.rect.width,
+                cmd.rect.height + thick + std::max(kTextDecMinThickPx, fs * kTextDecUnderlineGapFrac)};
+            return intersect_rect(expanded, active_clip);
+        }
         default:
             return GravityRect{};
     }
 }
+
+GravityRect compute_transformed_dst_bounds(const GravityRect& src_bounds,
+                                           const GravityCssTransform2D& xf,
+                                           const GravityCssTransform3D& xf3d,
+                                           const GravityRect& origin_rect) noexcept;
 
 PreparedScene prepare_scene(const GravityDisplayList* list,
                             const GravityRect& base_clip,
@@ -981,6 +1705,7 @@ PreparedScene prepare_scene(const GravityDisplayList* list,
     scene.cmds.resize(n);
 
     std::vector<GravityRect> clip_stack{base_clip};
+    std::vector<std::pair<bool, uint32_t>> shape_stack;
     struct LayerEntry {
         GravityPaintOpKind push_kind = GRAVITY_PAINT_PUSH_OPACITY;
         size_t push_idx = 0U;
@@ -993,13 +1718,46 @@ PreparedScene prepare_scene(const GravityDisplayList* list,
         PreparedCommand& pc = scene.cmds[i];
         pc.cmd = cmd;
         pc.active_clip = clip_stack.back();
+        for (const auto& sp : shape_stack) {
+            if (sp.first) pc.clip_shape_indices.push_back(sp.second);
+        }
 
         switch (cmd.kind) {
-            case GRAVITY_PAINT_PUSH_CLIP:
+            case GRAVITY_PAINT_PUSH_CLIP: {
                 clip_stack.push_back(intersect_rect(clip_stack.back(), cmd.rect));
+                const bool has_r = (cmd.radii.top_left > 0.0F || cmd.radii.top_right > 0.0F ||
+                                    cmd.radii.bottom_right > 0.0F || cmd.radii.bottom_left > 0.0F);
+                if (has_r) {
+                    const uint32_t sid = static_cast<uint32_t>(scene.clip_shapes.size());
+                    scene.clip_shapes.push_back(ClipShape{false, cmd.rect, cmd.radii, {}});
+                    shape_stack.emplace_back(true, sid);
+                } else {
+                    shape_stack.emplace_back(false, 0U);
+                }
                 break;
+            }
             case GRAVITY_PAINT_POP_CLIP:
-                if (clip_stack.size() > 1U) clip_stack.pop_back();
+                if (clip_stack.size() > 1U) {
+                    clip_stack.pop_back();
+                    if (!shape_stack.empty()) shape_stack.pop_back();
+                }
+                break;
+            case GRAVITY_PAINT_PUSH_CLIP_PATH: {
+                clip_stack.push_back(intersect_rect(clip_stack.back(), cmd.rect));
+                if (cmd.clip_path.kind != GRAVITY_CLIP_PATH_NONE) {
+                    const uint32_t sid = static_cast<uint32_t>(scene.clip_shapes.size());
+                    scene.clip_shapes.push_back(ClipShape{true, cmd.rect, {}, cmd.clip_path});
+                    shape_stack.emplace_back(true, sid);
+                } else {
+                    shape_stack.emplace_back(false, 0U);
+                }
+                break;
+            }
+            case GRAVITY_PAINT_POP_CLIP_PATH:
+                if (clip_stack.size() > 1U) {
+                    clip_stack.pop_back();
+                    if (!shape_stack.empty()) shape_stack.pop_back();
+                }
                 break;
             case GRAVITY_PAINT_PUSH_OPACITY:
                 layer_stack.push_back(LayerEntry{GRAVITY_PAINT_PUSH_OPACITY, i});
@@ -1014,15 +1772,35 @@ PreparedScene prepare_scene(const GravityDisplayList* list,
                         const size_t parent_idx = layer_stack.back().push_idx;
                         scene.cmds[parent_idx].bounds =
                             union_rect(scene.cmds[parent_idx].bounds, scene.cmds[pidx].bounds);
-                        if (scene.cmds[pidx].subtree_has_transform) {
-                            scene.cmds[parent_idx].subtree_has_transform = true;
+                        if (scene.cmds[pidx].subtree_has_offscreen) {
+                            scene.cmds[parent_idx].subtree_has_offscreen = true;
                         }
+                    }
+                }
+                break;
+            case GRAVITY_PAINT_PUSH_LAYER_FX:
+                for (const LayerEntry& le : layer_stack) {
+                    scene.cmds[le.push_idx].subtree_has_offscreen = true;
+                }
+                layer_stack.push_back(LayerEntry{GRAVITY_PAINT_PUSH_LAYER_FX, i});
+                break;
+            case GRAVITY_PAINT_POP_LAYER_FX:
+                if (!layer_stack.empty() && layer_stack.back().push_kind == GRAVITY_PAINT_PUSH_LAYER_FX) {
+                    const size_t pidx = layer_stack.back().push_idx;
+                    layer_stack.pop_back();
+                    scene.cmds[pidx].match_idx = static_cast<int32_t>(i);
+                    pc.match_idx = static_cast<int32_t>(pidx);
+                    if (!layer_stack.empty()) {
+                        scene.cmds[layer_stack.back().push_idx].bounds =
+                            union_rect(scene.cmds[layer_stack.back().push_idx].bounds,
+                                       scene.cmds[pidx].bounds);
+                        scene.cmds[layer_stack.back().push_idx].subtree_has_offscreen = true;
                     }
                 }
                 break;
             case GRAVITY_PAINT_PUSH_TRANSFORM:
                 for (const LayerEntry& le : layer_stack) {
-                    scene.cmds[le.push_idx].subtree_has_transform = true;
+                    scene.cmds[le.push_idx].subtree_has_offscreen = true;
                 }
                 layer_stack.push_back(LayerEntry{GRAVITY_PAINT_PUSH_TRANSFORM, i});
                 break;
@@ -1032,14 +1810,23 @@ PreparedScene prepare_scene(const GravityDisplayList* list,
                     layer_stack.pop_back();
                     scene.cmds[pidx].match_idx = static_cast<int32_t>(i);
                     pc.match_idx = static_cast<int32_t>(pidx);
+                    GravityRect tx_bounds = scene.cmds[pidx].bounds;
+                    if (tx_bounds.width > 0.0F && tx_bounds.height > 0.0F) {
+                        tx_bounds = intersect_rect(
+                            compute_transformed_dst_bounds(
+                                tx_bounds, scene.cmds[pidx].cmd.transform,
+                                scene.cmds[pidx].cmd.transform_3d, scene.cmds[pidx].cmd.rect),
+                            pc.active_clip);
+                    }
                     if (!layer_stack.empty()) {
                         scene.cmds[layer_stack.back().push_idx].bounds =
-                            union_rect(scene.cmds[layer_stack.back().push_idx].bounds,
-                                       scene.cmds[pidx].bounds);
+                            union_rect(scene.cmds[layer_stack.back().push_idx].bounds, tx_bounds);
+                        scene.cmds[layer_stack.back().push_idx].subtree_has_offscreen = true;
                     }
                 }
                 break;
-            case GRAVITY_PAINT_DRAW_TEXT: {
+            case GRAVITY_PAINT_DRAW_TEXT:
+            case GRAVITY_PAINT_TEXT_SHADOW: {
                 PreparedTextRun tr = prepare_text_run(cmd, opts, scene.glyph_alpha_pool);
                 const uint32_t tidx = static_cast<uint32_t>(scene.text_runs.size());
                 scene.text_runs.push_back(std::move(tr));
@@ -1068,39 +1855,44 @@ void draw_single_command(const PixelSurface& surf,
                          const PreparedScene& scene,
                          const GravityRect& scissor,
                          bool use_simd) noexcept {
+    const ClipMaskView clip_mask{
+        scene.clip_shapes.data(),
+        pc.clip_shape_indices.empty() ? nullptr : pc.clip_shape_indices.data(),
+        pc.clip_shape_indices.size()};
+    const ClipMaskView* mask_ptr = clip_mask.empty() ? nullptr : &clip_mask;
+
     switch (pc.cmd.kind) {
         case GRAVITY_PAINT_BOX_SHADOW:
-            draw_box_shadow_aa(surf, pc.cmd, scissor, use_simd);
+            draw_box_shadow_aa(surf, pc.cmd, scissor, use_simd, mask_ptr);
             break;
         case GRAVITY_PAINT_FILL_RECT:
-            fill_rect_aa(surf, pc.cmd.rect, pc.cmd.radii, pc.cmd.color, scissor, use_simd);
+            fill_rect_aa(surf, pc.cmd.rect, pc.cmd.radii, pc.cmd.color, scissor, use_simd, mask_ptr);
             break;
         case GRAVITY_PAINT_LINEAR_GRADIENT:
-            fill_linear_gradient_aa(surf, pc.cmd, scissor, use_simd);
+        case GRAVITY_PAINT_RADIAL_GRADIENT:
+        case GRAVITY_PAINT_CONIC_GRADIENT:
+            fill_gradient_aa(surf, pc.cmd, scissor, use_simd, mask_ptr);
             break;
         case GRAVITY_PAINT_DRAW_IMAGE:
-            draw_image_bilinear(surf, pc.cmd, scissor);
+            draw_image_bilinear(surf, pc.cmd, scissor, mask_ptr);
             break;
-        case GRAVITY_PAINT_STROKE_BORDER: {
-            const GravityPaintCommand& cmd = pc.cmd;
-            const GravityRect top_r{cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.border_widths.top};
-            const GravityRect right_r{cmd.rect.x + cmd.rect.width - cmd.border_widths.right,
-                                      cmd.rect.y, cmd.border_widths.right, cmd.rect.height};
-            const GravityRect bot_r{
-                cmd.rect.x, cmd.rect.y + cmd.rect.height - cmd.border_widths.bottom,
-                cmd.rect.width, cmd.border_widths.bottom};
-            const GravityRect left_r{cmd.rect.x, cmd.rect.y, cmd.border_widths.left, cmd.rect.height};
-            stroke_styled_edge(surf, top_r, cmd.border_styles[0], cmd.border_colors[0], true, scissor, use_simd);
-            stroke_styled_edge(surf, right_r, cmd.border_styles[1], cmd.border_colors[1], false, scissor, use_simd);
-            stroke_styled_edge(surf, bot_r, cmd.border_styles[2], cmd.border_colors[2], true, scissor, use_simd);
-            stroke_styled_edge(surf, left_r, cmd.border_styles[3], cmd.border_colors[3], false, scissor, use_simd);
+        case GRAVITY_PAINT_STROKE_BORDER:
+            stroke_border_aa(surf, pc.cmd, scissor, use_simd, mask_ptr);
             break;
-        }
+        case GRAVITY_PAINT_TEXT_SHADOW:
+            if (pc.text_idx < scene.text_runs.size()) {
+                draw_text_shadow_aa(
+                    surf, pc.cmd, scene.text_runs[pc.text_idx], scene.glyph_alpha_pool, scissor, use_simd, mask_ptr);
+            }
+            break;
         case GRAVITY_PAINT_DRAW_TEXT:
             if (pc.text_idx < scene.text_runs.size()) {
                 draw_prepared_text_run(
-                    surf, pc.cmd, scene.text_runs[pc.text_idx], scene.glyph_alpha_pool, scissor, use_simd);
+                    surf, pc.cmd, scene.text_runs[pc.text_idx], scene.glyph_alpha_pool, scissor, use_simd, mask_ptr);
             }
+            break;
+        case GRAVITY_PAINT_TEXT_DECORATION:
+            draw_text_decoration_aa(surf, pc.cmd, scissor, use_simd, mask_ptr);
             break;
         default:
             break;
@@ -1232,6 +2024,7 @@ void rasterize_tile_batch(const PixelSurface& dst,
 
 GravityRect compute_transformed_dst_bounds(const GravityRect& src_bounds,
                                            const GravityCssTransform2D& xf,
+                                           const GravityCssTransform3D& xf3d,
                                            const GravityRect& origin_rect) noexcept {
     if (src_bounds.width <= 0.0F || src_bounds.height <= 0.0F) return GravityRect{};
     const float ox = origin_rect.x + origin_rect.width * kHalf;
@@ -1244,8 +2037,14 @@ GravityRect compute_transformed_dst_bounds(const GravityRect& src_bounds,
         for (float x : sx) {
             const float dx = x - ox;
             const float dy = y - oy;
-            const float tx = ox + xf.tx + xf.a * dx + xf.b * dy;
-            const float ty = oy + xf.ty + xf.c * dx + xf.d * dy;
+            float tx = ox + xf.tx + xf.a * dx + xf.c * dy;
+            float ty = oy + xf.ty + xf.b * dx + xf.d * dy;
+            if (xf3d.has_3d) {
+                const float* m = xf3d.m;
+                const float w = std::max(kPerspWMin, m[12] * dx + m[13] * dy + m[15]);
+                tx = ox + (m[0] * dx + m[1] * dy + m[3]) / w;
+                ty = oy + (m[4] * dx + m[5] * dy + m[7]) / w;
+            }
             if (first) {
                 min_x = max_x = tx;
                 min_y = max_y = ty;
@@ -1266,13 +2065,37 @@ GravityRect compute_transformed_dst_bounds(const GravityRect& src_bounds,
 void composite_transform_tiled(const PixelSurface& parent,
                                const std::vector<uint8_t>& layer_rgba,
                                const GravityCssTransform2D& xf,
+                               const GravityCssTransform3D& xf3d,
                                const GravityRect& origin_rect,
                                const GravityRect& src_bounds,
                                const GravityRect& clip,
                                const GravityJobSystemPort& job_sys) {
-    const float det = xf.a * xf.d - xf.b * xf.c;
+    /* Build 3x3 planar homography H mapping (dx, dy, 1) -> (x', y', w') */
+    std::array<float, 9> h{};
+    if (xf3d.has_3d) {
+        const float* m = xf3d.m;
+        h = {m[0], m[1], m[3], m[4], m[5], m[7], m[12], m[13], m[15]};
+    } else {
+        h = {xf.a, xf.c, xf.tx, xf.b, xf.d, xf.ty, 0.0F, 0.0F, 1.0F};
+    }
+
+    const float c00 = h[4] * h[8] - h[5] * h[7];
+    const float c01 = -(h[3] * h[8] - h[5] * h[6]);
+    const float c02 = h[3] * h[7] - h[4] * h[6];
+    const float det = h[0] * c00 + h[1] * c01 + h[2] * c02;
     if (std::fabs(det) <= kDetEps) return;
     const float inv_det = 1.0F / det;
+    const std::array<float, 9> h_inv{
+        c00 * inv_det,
+        -(h[1] * h[8] - h[2] * h[7]) * inv_det,
+        (h[1] * h[5] - h[2] * h[4]) * inv_det,
+        c01 * inv_det,
+        (h[0] * h[8] - h[2] * h[6]) * inv_det,
+        -(h[0] * h[5] - h[2] * h[3]) * inv_det,
+        c02 * inv_det,
+        -(h[0] * h[7] - h[1] * h[6]) * inv_det,
+        (h[0] * h[4] - h[1] * h[3]) * inv_det};
+
     const float ox = origin_rect.x + origin_rect.width * kHalf;
     const float oy = origin_rect.y + origin_rect.height * kHalf;
     const GravityRect full{
@@ -1280,7 +2103,7 @@ void composite_transform_tiled(const PixelSurface& parent,
         static_cast<float>(parent.width), static_cast<float>(parent.height)};
     const GravityRect dst_rect =
         intersect_rect(intersect_rect(full, clip),
-                       compute_transformed_dst_bounds(src_bounds, xf, origin_rect));
+                       compute_transformed_dst_bounds(src_bounds, xf, xf3d, origin_rect));
     int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
     if (!compute_clipped_bounds(parent, dst_rect, clip, bx0, by0, bx1, by1)) return;
 
@@ -1292,14 +2115,15 @@ void composite_transform_tiled(const PixelSurface& parent,
     const size_t total_tiles =
         static_cast<size_t>(tiles_x) * static_cast<size_t>(ty1 - ty0);
     const bool pure_translate =
-        (std::fabs(xf.a - 1.0F) <= kDetEps && std::fabs(xf.d - 1.0F) <= kDetEps &&
+        (!xf3d.has_3d && std::fabs(xf.a - 1.0F) <= kDetEps && std::fabs(xf.d - 1.0F) <= kDetEps &&
          std::fabs(xf.b) <= kDetEps && std::fabs(xf.c) <= kDetEps);
 
     struct WarpCtx {
         const PixelSurface& parent;
         const std::vector<uint8_t>& layer_rgba;
-        GravityCssTransform2D xf;
-        float inv_det;
+        std::array<float, 9> h_inv;
+        float tx;
+        float ty;
         float ox;
         float oy;
         bool pure_translate;
@@ -1310,7 +2134,7 @@ void composite_transform_tiled(const PixelSurface& parent,
         int32_t tx0;
         int32_t ty0;
         int32_t tiles_x;
-    } wctx{parent, layer_rgba, xf, inv_det, ox, oy, pure_translate,
+    } wctx{parent, layer_rgba, h_inv, xf.tx, xf.ty, ox, oy, pure_translate,
            bx0, by0, bx1, by1, tx0, ty0, tiles_x};
 
     auto run_warp = [](size_t t_start, size_t t_end, uint32_t /*worker*/, void* raw) {
@@ -1327,29 +2151,57 @@ void composite_transform_tiled(const PixelSurface& parent,
                     float sx = 0.0F;
                     float sy = 0.0F;
                     if (c->pure_translate) {
-                        sx = static_cast<float>(px) - c->xf.tx;
-                        sy = static_cast<float>(py) - c->xf.ty;
+                        sx = static_cast<float>(px) - c->tx;
+                        sy = static_cast<float>(py) - c->ty;
                     } else {
-                        const float rx = (static_cast<float>(px) + kHalf) - c->ox - c->xf.tx;
-                        const float ry = (static_cast<float>(py) + kHalf) - c->oy - c->xf.ty;
-                        sx = c->ox + (c->xf.d * rx - c->xf.c * ry) * c->inv_det - kHalf;
-                        sy = c->oy + (-c->xf.b * rx + c->xf.a * ry) * c->inv_det - kHalf;
+                        const float dx = (static_cast<float>(px) + kHalf) - c->ox;
+                        const float dy = (static_cast<float>(py) + kHalf) - c->oy;
+                        const float sw = c->h_inv[6] * dx + c->h_inv[7] * dy + c->h_inv[8];
+                        if (sw <= kPerspWMin) continue;
+                        sx = c->ox + (c->h_inv[0] * dx + c->h_inv[1] * dy + c->h_inv[2]) / sw - kHalf;
+                        sy = c->oy + (c->h_inv[3] * dx + c->h_inv[4] * dy + c->h_inv[5]) / sw - kHalf;
                     }
-                    if (sx < 0.0F || sy < 0.0F ||
-                        sx > static_cast<float>(c->parent.width - 1U) ||
-                        sy > static_cast<float>(c->parent.height - 1U)) {
+                    const float lsx = sx - static_cast<float>(c->parent.origin_x);
+                    const float lsy = sy - static_cast<float>(c->parent.origin_y);
+                    if (lsx < 0.0F || lsy < 0.0F ||
+                        lsx > static_cast<float>(c->parent.width - 1U) ||
+                        lsy > static_cast<float>(c->parent.height - 1U)) {
                         continue;
                     }
-                    const int ix = static_cast<int>(std::lround(sx));
-                    const int iy = static_cast<int>(std::lround(sy));
-                    const size_t sidx =
-                        (static_cast<size_t>(iy) * c->parent.width + static_cast<size_t>(ix)) *
-                        kRgbaBytesPerPixel;
-                    const uint8_t sa = c->layer_rgba[sidx + 3U];
-                    if (sa == 0U) continue;
+                    const int sx0 = static_cast<int>(std::floor(lsx));
+                    const int sy0 = static_cast<int>(std::floor(lsy));
+                    const int sx1 = std::min(static_cast<int>(c->parent.width) - 1, sx0 + 1);
+                    const int sy1 = std::min(static_cast<int>(c->parent.height) - 1, sy0 + 1);
+                    const float fx = lsx - static_cast<float>(sx0);
+                    const float fy = lsy - static_cast<float>(sy0);
+                    auto sptr = [&](int x, int y) -> const uint8_t* {
+                        return c->layer_rgba.data() +
+                               (static_cast<size_t>(y) * c->parent.width + static_cast<size_t>(x)) *
+                                   kRgbaBytesPerPixel;
+                    };
+                    const uint8_t* p00 = sptr(sx0, sy0);
+                    const uint8_t* p10 = sptr(sx1, sy0);
+                    const uint8_t* p01 = sptr(sx0, sy1);
+                    const uint8_t* p11 = sptr(sx1, sy1);
+                    if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0U) continue;
+
+                    const float w00 = (1.0F - fx) * (1.0F - fy);
+                    const float w10 = fx * (1.0F - fy);
+                    const float w01 = (1.0F - fx) * fy;
+                    const float w11 = fx * fy;
+                    const float ba = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+                    if (ba <= kHalf) continue;
+                    const float pr = (p00[0] * p00[3] * w00 + p10[0] * p10[3] * w10 +
+                                      p01[0] * p01[3] * w01 + p11[0] * p11[3] * w11) / ba;
+                    const float pg = (p00[1] * p00[3] * w00 + p10[1] * p10[3] * w10 +
+                                      p01[1] * p01[3] * w01 + p11[1] * p11[3] * w11) / ba;
+                    const float pb = (p00[2] * p00[3] * w00 + p10[2] * p10[3] * w10 +
+                                      p01[2] * p01[3] * w01 + p11[2] * p11[3] * w11) / ba;
                     const GravityCssColor src{
-                        c->layer_rgba[sidx + 0U], c->layer_rgba[sidx + 1U],
-                        c->layer_rgba[sidx + 2U], sa};
+                        static_cast<uint8_t>(std::clamp(std::lround(pr), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX))),
+                        static_cast<uint8_t>(std::clamp(std::lround(pg), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX))),
+                        static_cast<uint8_t>(std::clamp(std::lround(pb), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX))),
+                        static_cast<uint8_t>(std::clamp(std::lround(ba), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)))};
                     gravity::paint_internal::blend_pixel_scalar(
                         surface_pixel_ptr(c->parent, px, py), src, 1.0F);
                 }
@@ -1387,7 +2239,7 @@ void rasterize_range(const PixelSurface& dst,
     for (size_t i = start_idx; i < end_idx; ++i) {
         const PreparedCommand& pc = scene.cmds[i];
         if (pc.cmd.kind == GRAVITY_PAINT_PUSH_OPACITY && op_depth == 0U) {
-            if (pc.subtree_has_transform && pc.match_idx > static_cast<int32_t>(i)) {
+            if (pc.subtree_has_offscreen && pc.match_idx > static_cast<int32_t>(i)) {
                 flush_seg(i);
                 const size_t pop_idx = static_cast<size_t>(pc.match_idx);
                 if (pc.bounds.width > 0.0F && pc.bounds.height > 0.0F) {
@@ -1395,7 +2247,8 @@ void rasterize_range(const PixelSurface& dst,
                         static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height) *
                             kRgbaBytesPerPixel,
                         0U);
-                    const PixelSurface off_surf{off.data(), 0, 0, dst.width, dst.height, dst.width};
+                    const PixelSurface off_surf{
+                        off.data(), dst.origin_x, dst.origin_y, dst.width, dst.height, dst.width};
                     rasterize_range(off_surf, scene, i + 1U, pop_idx, use_simd, job_sys);
                     composite_opacity_surface(dst, off_surf, scene.cmds[pop_idx].active_clip,
                                               std::clamp(pc.cmd.opacity, 0.0F, 1.0F), use_simd);
@@ -1417,6 +2270,38 @@ void rasterize_range(const PixelSurface& dst,
             if (op_depth > 0U) --op_depth;
             continue;
         }
+        if (pc.cmd.kind == GRAVITY_PAINT_PUSH_LAYER_FX) {
+            flush_seg(i);
+            if (pc.match_idx > static_cast<int32_t>(i)) {
+                const size_t pop_idx = static_cast<size_t>(pc.match_idx);
+                const float ds_pad = pc.cmd.filter.has_drop_shadow
+                                         ? (std::max(std::fabs(pc.cmd.filter.drop_shadow.offset_x_px),
+                                                     std::fabs(pc.cmd.filter.drop_shadow.offset_y_px)) +
+                                            pc.cmd.filter.drop_shadow.blur_px * kBlurSigmaRadiusMult)
+                                         : 0.0F;
+                const float fpad = pc.cmd.filter.blur_px * kBlurSigmaRadiusMult + ds_pad;
+                const GravityRect fx_raw{
+                    pc.bounds.x - fpad, pc.bounds.y - fpad,
+                    pc.bounds.width + 2.0F * fpad, pc.bounds.height + 2.0F * fpad};
+                int fx0 = 0, fy0 = 0, fx1 = 0, fy1 = 0;
+                if (pc.bounds.width > 0.0F && pc.bounds.height > 0.0F &&
+                    compute_clipped_bounds(dst, fx_raw, scene.cmds[pop_idx].active_clip, fx0, fy0, fx1, fy1)) {
+                    const uint32_t fw = static_cast<uint32_t>(fx1 - fx0);
+                    const uint32_t fh = static_cast<uint32_t>(fy1 - fy0);
+                    std::vector<uint8_t> off(
+                        static_cast<size_t>(fw) * static_cast<size_t>(fh) * kRgbaBytesPerPixel, 0U);
+                    const PixelSurface off_surf{off.data(), fx0, fy0, fw, fh, fw};
+                    rasterize_range(off_surf, scene, i + 1U, pop_idx, use_simd, job_sys);
+                    apply_layer_fx_surface(off_surf, pc.cmd);
+                    composite_opacity_surface(dst, off_surf, scene.cmds[pop_idx].active_clip,
+                                              1.0F, use_simd, pc.cmd.blend_mode);
+                }
+                i = pop_idx;
+                seg_start = pop_idx + 1U;
+                seg_bounds = GravityRect{};
+                continue;
+            }
+        }
         if (pc.cmd.kind == GRAVITY_PAINT_PUSH_TRANSFORM) {
             flush_seg(i);
             if (pc.match_idx > static_cast<int32_t>(i)) {
@@ -1426,10 +2311,11 @@ void rasterize_range(const PixelSurface& dst,
                         static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height) *
                             kRgbaBytesPerPixel,
                         0U);
-                    const PixelSurface off_surf{off.data(), 0, 0, dst.width, dst.height, dst.width};
+                    const PixelSurface off_surf{
+                        off.data(), dst.origin_x, dst.origin_y, dst.width, dst.height, dst.width};
                     rasterize_range(off_surf, scene, i + 1U, pop_idx, use_simd, job_sys);
                     composite_transform_tiled(
-                        dst, off, pc.cmd.transform, pc.cmd.rect, pc.bounds,
+                        dst, off, pc.cmd.transform, pc.cmd.transform_3d, pc.cmd.rect, pc.bounds,
                         scene.cmds[pop_idx].active_clip, job_sys);
                 }
                 i = pop_idx;

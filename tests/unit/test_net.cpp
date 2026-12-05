@@ -2,8 +2,11 @@
 #include "test_harness.h"
 
 #include <array>
+#include <cstdio>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -181,6 +184,427 @@ int test_redirects_cookies_cache_and_storage() {
     return 0;
 }
 
+int test_phase15_redirects_body_cors_preflight_cache() {
+    struct MockState {
+        std::vector<std::string> log;
+        std::string last_body;
+        std::string last_auth;
+        bool redirect_mode = false;
+        int put_calls = 0;
+        int opt_calls = 0;
+    } state;
+
+    GravityTransportPort port{};
+    port.user_ctx = &state;
+    port.execute = [](const GravityTransportRequest* req, GravityTransportResponse* out, void* ctx) -> GravityStatus {
+        auto* st = static_cast<MockState*>(ctx);
+        const GravityStrSpan href_sp = gravity_url_href(req->url);
+        const std::string href(href_sp.data, href_sp.length);
+        st->log.push_back(href);
+        if (req->body != nullptr && req->body_len > 0U) {
+            st->last_body.assign(reinterpret_cast<const char*>(req->body), req->body_len);
+        } else {
+            st->last_body.clear();
+        }
+        st->last_auth.clear();
+        for (size_t i = 0U; i < req->header_count; ++i) {
+            const std::string_view n(req->headers[i].name.data, req->headers[i].name.length);
+            const std::string_view v(req->headers[i].value.data, req->headers[i].value.length);
+            if (n == "Authorization") st->last_auth = std::string(v);
+        }
+
+        struct Owned {
+            std::vector<std::pair<std::string, std::string>> h;
+            std::vector<GravityHttpHeaderView> views;
+            std::string body;
+        };
+        auto* ow = new Owned();
+
+        if (req->method == GRAVITY_HTTP_OPTIONS) {
+            ++st->opt_calls;
+            ow->h.emplace_back("Access-Control-Allow-Origin", "https://app.example");
+            ow->h.emplace_back("Access-Control-Allow-Methods", "PUT, POST, GET");
+            ow->h.emplace_back("Access-Control-Allow-Headers", "x-api-key, content-type");
+            ow->h.emplace_back("Access-Control-Max-Age", "60");
+            out->status_code = GRAVITY_HTTP_STATUS_NO_CONTENT;
+        } else if (href == "https://app.example/303-start") {
+            ow->h.emplace_back("Location", "https://other.example/landed");
+            out->status_code = GRAVITY_HTTP_STATUS_SEE_OTHER;
+        } else {
+            if (req->method == GRAVITY_HTTP_PUT) ++st->put_calls;
+            ow->h.emplace_back("Content-Type", "application/json");
+            ow->h.emplace_back("Access-Control-Allow-Origin", "https://app.example");
+            ow->h.emplace_back("Access-Control-Expose-Headers", "X-Exposed");
+            ow->h.emplace_back("X-Exposed", "visible-val");
+            ow->h.emplace_back("X-Secret", "hidden-val");
+            ow->body = "{\"ok\":true}";
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        }
+        for (const auto& kv : ow->h) {
+            ow->views.push_back({{kv.first.data(), kv.first.size()}, {kv.second.data(), kv.second.size()}});
+        }
+        out->headers = ow->views.data();
+        out->header_count = ow->views.size();
+        out->body = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ow->body.data()));
+        out->body_len = ow->body.size();
+        out->release_ctx = ow;
+        out->release = [](GravityTransportResponse*, void* c) { delete static_cast<Owned*>(c); };
+        return GRAVITY_OK;
+    };
+
+    int64_t mock_now = 1700000000LL;
+    GravityClockPort clk{};
+    clk.user_ctx = &mock_now;
+    clk.monotonic_ms = [](void* c) -> uint64_t { return static_cast<uint64_t>(*static_cast<int64_t*>(c)) * 1000ULL; };
+    clk.wall_epoch_sec = [](void* c) -> int64_t { return *static_cast<int64_t*>(c); };
+
+    auto app_orig = gravity::Url::parse("https://app.example/");
+    GravityPreflightCache* pcache = gravity_net_preflight_cache_create(nullptr);
+
+    /* 1. Preflight + PreflightCache hit + Access-Control-Expose-Headers filtering */
+    for (int iter = 0; iter < 2; ++iter) {
+        GravityHttpRequest* req = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_request_create(
+            GRAVITY_HTTP_PUT, "https://api.example/item", 24U, nullptr, &req) == GRAVITY_OK);
+        gravity_net_request_set_origin(req, app_orig.handle());
+        gravity_net_request_set_mode(req, GRAVITY_FETCH_MODE_CORS, GRAVITY_CREDENTIALS_SAME_ORIGIN);
+        gravity_net_request_set_clock(req, &clk);
+        gravity_net_request_set_preflight_cache(req, pcache);
+        GRAVITY_TEST_CHECK(gravity_net_request_append_header(req, "X-Api-Key", 9U, "k1", 2U) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_net_request_append_header(req, "X-Api-Key", 9U, "k2", 2U) == GRAVITY_OK);
+        const uint8_t payload[] = {'p', 'u', 't'};
+        GRAVITY_TEST_CHECK(gravity_net_request_set_body(req, payload, sizeof(payload)) == GRAVITY_OK);
+
+        GravityHttpResponse* resp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_fetch(req, &port, nullptr, &resp) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_net_response_type(resp) == GRAVITY_RESPONSE_CORS);
+        GRAVITY_TEST_CHECK(gravity_net_response_status(resp) == GRAVITY_HTTP_STATUS_OK);
+        GRAVITY_TEST_CHECK(std::string_view(gravity_net_response_status_text(resp)) == "OK");
+        GRAVITY_TEST_CHECK(state.last_body == "put");
+
+        GravityStrSpan hs{};
+        GRAVITY_TEST_CHECK(gravity_net_response_get_header(resp, "X-Exposed", 9U, &hs) &&
+                           std::string_view(hs.data, hs.length) == "visible-val");
+        GRAVITY_TEST_CHECK(!gravity_net_response_get_header(resp, "X-Secret", 8U, &hs));
+        gravity_net_response_destroy(resp);
+        gravity_net_request_destroy(req);
+    }
+    GRAVITY_TEST_CHECK(state.opt_calls == 1 && state.put_calls == 2);
+    GRAVITY_TEST_CHECK(gravity_net_preflight_cache_count(pcache) == 1U);
+
+    /* 2. no-cors cross-origin returns OPAQUE */
+    {
+        GravityHttpRequest* req = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_request_create(
+            GRAVITY_HTTP_GET, "https://api.example/item", 24U, nullptr, &req) == GRAVITY_OK);
+        gravity_net_request_set_origin(req, app_orig.handle());
+        gravity_net_request_set_mode(req, GRAVITY_FETCH_MODE_NO_CORS, GRAVITY_CREDENTIALS_OMIT);
+        GravityHttpResponse* resp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_fetch(req, &port, nullptr, &resp) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_net_response_type(resp) == GRAVITY_RESPONSE_OPAQUE);
+        GRAVITY_TEST_CHECK(gravity_net_response_status(resp) == 0U);
+        size_t bl = 99U;
+        (void)gravity_net_response_body(resp, &bl);
+        GRAVITY_TEST_CHECK(bl == 0U);
+        GRAVITY_TEST_CHECK(gravity_net_response_header_count(resp) == 0U);
+        gravity_net_response_destroy(resp);
+        gravity_net_request_destroy(req);
+    }
+
+    /* 3. Redirect 303 rewrites POST->GET & cross-origin drops Authorization; redirect manual & error */
+    {
+        GravityHttpRequest* req = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_request_create(
+            GRAVITY_HTTP_POST, "https://app.example/303-start", 29U, nullptr, &req) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_net_request_set_header(req, "Authorization", 13U, "Bearer x", 8U) == GRAVITY_OK);
+        const uint8_t p[] = {'1', '2'};
+        GRAVITY_TEST_CHECK(gravity_net_request_set_body(req, p, sizeof(p)) == GRAVITY_OK);
+        GravityHttpResponse* resp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_fetch(req, &port, nullptr, &resp) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_net_response_redirected(resp));
+        GRAVITY_TEST_CHECK(state.last_body.empty() && state.last_auth.empty());
+        gravity_net_response_destroy(resp);
+
+        gravity_net_request_set_redirect_mode(req, GRAVITY_REDIRECT_ERROR);
+        GRAVITY_TEST_CHECK(gravity_net_fetch(req, &port, nullptr, &resp) == GRAVITY_ERR_SECURITY_BLOCKED);
+
+        gravity_net_request_set_redirect_mode(req, GRAVITY_REDIRECT_MANUAL);
+        GRAVITY_TEST_CHECK(gravity_net_fetch(req, &port, nullptr, &resp) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_net_response_type(resp) == GRAVITY_RESPONSE_OPAQUEREDIRECT);
+        gravity_net_response_destroy(resp);
+        gravity_net_request_destroy(req);
+    }
+
+    gravity_net_preflight_cache_destroy(pcache);
+    return 0;
+}
+
+int test_phase15_rfc_cache_cookies_psl_sri_hsts_and_csp() {
+    int64_t mock_now = 1700000000LL;
+    GravityClockPort clk{};
+    clk.user_ctx = &mock_now;
+    clk.monotonic_ms = [](void* c) -> uint64_t { return static_cast<uint64_t>(*static_cast<int64_t*>(c)) * 1000ULL; };
+    clk.wall_epoch_sec = [](void* c) -> int64_t { return *static_cast<int64_t*>(c); };
+
+    /* 1. CookieJar: PSL, __Host-, __Secure-, SameSite, Max-Age/Expires expiry */
+    GRAVITY_TEST_CHECK(gravity_net_is_public_suffix("com", 3U));
+    GRAVITY_TEST_CHECK(gravity_net_is_public_suffix("co.uk", 5U));
+    GRAVITY_TEST_CHECK(!gravity_net_is_public_suffix("example.com", 11U));
+
+    GravityCookieJar* jar = gravity_net_cookie_jar_create(nullptr);
+    gravity_net_cookie_jar_set_clock(jar, &clk);
+    auto u_https = gravity::Url::parse("https://app.example.com/root");
+    GRAVITY_TEST_CHECK(gravity_net_cookie_jar_set_from_header(
+        jar, u_https.handle(), "bad=1; Domain=com", 17U, true) == GRAVITY_ERR_SECURITY_BLOCKED);
+    GRAVITY_TEST_CHECK(gravity_net_cookie_jar_set_from_header(
+        jar, u_https.handle(), "__Host-k=v; Secure; Path=/", 26U, true) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_net_cookie_jar_set_from_header(
+        jar, u_https.handle(), "__Host-bad=v; Secure; Domain=app.example.com; Path=/", 50U, true) == GRAVITY_ERR_SECURITY_BLOCKED);
+    GRAVITY_TEST_CHECK(gravity_net_cookie_jar_set_from_header(
+        jar, u_https.handle(), "s1=1; SameSite=Strict; Max-Age=10", 32U, true) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_net_cookie_jar_set_from_header(
+        jar, u_https.handle(), "s2=2; SameSite=None; Secure", 27U, true) == GRAVITY_OK);
+
+    auto other_site = gravity::Url::parse("https://other.org/");
+    const GravityOrigin other_orig = other_site.origin();
+    GravityOwnedBuffer chdr{};
+    GRAVITY_TEST_CHECK(gravity_net_cookie_jar_format_header_for_context(
+        jar, u_https.handle(), &other_orig, false, nullptr, &chdr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(reinterpret_cast<const char*>(chdr.data), chdr.length) == "s2=2");
+    gravity_owned_buffer_free(&chdr);
+
+    mock_now += 20; /* s1 (Max-Age=10) expired */
+    GRAVITY_TEST_CHECK(gravity_net_cookie_jar_format_header(jar, u_https.handle(), nullptr, &chdr) == GRAVITY_OK);
+    const std::string_view remain(reinterpret_cast<const char*>(chdr.data), chdr.length);
+    GRAVITY_TEST_CHECK(remain.find("s1=") == std::string_view::npos);
+    GRAVITY_TEST_CHECK(remain.find("__Host-k=v") != std::string_view::npos);
+    gravity_owned_buffer_free(&chdr);
+    gravity_net_cookie_jar_destroy(jar);
+
+    /* 2. HTTP Cache Vary + max-age + 304 revalidation */
+    struct CacheMock {
+        int hits = 0;
+        std::string last_inm;
+    } cm{};
+    GravityTransportPort cport{};
+    cport.user_ctx = &cm;
+    cport.execute = [](const GravityTransportRequest* req, GravityTransportResponse* out, void* ctx) -> GravityStatus {
+        auto* m = static_cast<CacheMock*>(ctx);
+        ++m->hits;
+        for (size_t i = 0U; i < req->header_count; ++i) {
+            if (std::string_view(req->headers[i].name.data, req->headers[i].name.length) == "If-None-Match") {
+                m->last_inm.assign(req->headers[i].value.data, req->headers[i].value.length);
+            }
+        }
+        struct Owned {
+            std::vector<std::pair<std::string, std::string>> h;
+            std::vector<GravityHttpHeaderView> views;
+            std::string b;
+        };
+        auto* ow = new Owned();
+        if (m->hits == 1) {
+            ow->h.emplace_back("Cache-Control", "max-age=30");
+            ow->h.emplace_back("ETag", "\"v1\"");
+            ow->h.emplace_back("Vary", "Accept-Language");
+            ow->h.emplace_back("X-Content-Type-Options", "nosniff");
+            ow->b = "v1-body";
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        } else {
+            ow->h.emplace_back("Cache-Control", "max-age=60");
+            out->status_code = GRAVITY_HTTP_STATUS_NOT_MODIFIED;
+        }
+        for (const auto& kv : ow->h) {
+            ow->views.push_back({{kv.first.data(), kv.first.size()}, {kv.second.data(), kv.second.size()}});
+        }
+        out->headers = ow->views.data();
+        out->header_count = ow->views.size();
+        out->body = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ow->b.data()));
+        out->body_len = ow->b.size();
+        out->release_ctx = ow;
+        out->release = [](GravityTransportResponse*, void* c) { delete static_cast<Owned*>(c); };
+        return GRAVITY_OK;
+    };
+
+    GravityHttpCache* hcache = gravity_net_http_cache_create(nullptr);
+    gravity_net_http_cache_set_clock(hcache, &clk);
+    GravityHttpRequest* creq = nullptr;
+    GRAVITY_TEST_CHECK(gravity_net_request_create(
+        GRAVITY_HTTP_GET, "https://cdn.example/data", 24U, nullptr, &creq) == GRAVITY_OK);
+    gravity_net_request_set_session(creq, nullptr, hcache, GRAVITY_REFERRER_STRICT_ORIGIN_WHEN_CROSS_ORIGIN, 5U);
+    gravity_net_request_set_clock(creq, &clk);
+    GRAVITY_TEST_CHECK(gravity_net_request_set_header(creq, "Accept-Language", 15U, "tr", 2U) == GRAVITY_OK);
+
+    GravityHttpResponse* cresp = nullptr;
+    GRAVITY_TEST_CHECK(gravity_net_fetch(creq, &cport, nullptr, &cresp) == GRAVITY_OK);
+    gravity_net_response_destroy(cresp);
+    GRAVITY_TEST_CHECK(cm.hits == 1);
+
+    /* Fresh cache hit without transport round-trip */
+    GRAVITY_TEST_CHECK(gravity_net_fetch(creq, &cport, nullptr, &cresp) == GRAVITY_OK);
+    gravity_net_response_destroy(cresp);
+    GRAVITY_TEST_CHECK(cm.hits == 1);
+
+    /* Advance past max-age=30 -> 304 revalidation merges headers and keeps body */
+    mock_now += 40;
+    GRAVITY_TEST_CHECK(gravity_net_fetch(creq, &cport, nullptr, &cresp) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(cm.hits == 2 && cm.last_inm == "\"v1\"");
+    GRAVITY_TEST_CHECK(gravity_net_response_status(cresp) == GRAVITY_HTTP_STATUS_OK);
+    size_t cbl = 0U;
+    const uint8_t* cbb = gravity_net_response_body(cresp, &cbl);
+    GRAVITY_TEST_CHECK(std::string_view(reinterpret_cast<const char*>(cbb), cbl) == "v1-body");
+    gravity_net_response_destroy(cresp);
+    gravity_net_request_destroy(creq);
+    gravity_net_http_cache_destroy(hcache);
+
+    /* 3. SRI SHA-256 + CSP Level 3 + HSTS + Mixed Content + Referrer Policy */
+    const std::string inline_js = "alert(1)";
+    /* SHA-256("alert(1)") base64 = H7sR14M2aR81tJ3w/1kN6X2Z... compute real expected in test: sha256("abc") = ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0= */
+    const std::string abc = "abc";
+    GRAVITY_TEST_CHECK(gravity_net_verify_integrity(
+        "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=", 51U,
+        reinterpret_cast<const uint8_t*>(abc.data()), abc.size()));
+    GRAVITY_TEST_CHECK(!gravity_net_verify_integrity(
+        "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=", 51U,
+        reinterpret_cast<const uint8_t*>(inline_js.data()), inline_js.size()));
+
+    GravityCspPolicy* csp = nullptr;
+    const std::string csp_s =
+        "script-src 'unsafe-inline' 'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=' 'unsafe-eval'; upgrade-insecure-requests";
+    GRAVITY_TEST_CHECK(gravity_csp_parse(csp_s.data(), csp_s.size(), u_https.handle(), nullptr, &csp) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_csp_allows_eval(csp));
+    GRAVITY_TEST_CHECK(gravity_csp_has_upgrade_insecure_requests(csp));
+    GRAVITY_TEST_CHECK(gravity_csp_allows_inline_ex(
+        csp, GRAVITY_CSP_SCRIPT_SRC, nullptr, 0U, abc.data(), abc.size()));
+    /* Per CSP3, presence of hash invalidates 'unsafe-inline' fallback! */
+    GRAVITY_TEST_CHECK(!gravity_csp_allows_inline_ex(
+        csp, GRAVITY_CSP_SCRIPT_SRC, nullptr, 0U, inline_js.data(), inline_js.size()));
+    gravity_csp_destroy(csp);
+
+    auto http_sub = gravity::Url::parse("http://insecure.example/x.js");
+    auto http_local = gravity::Url::parse("http://localhost:8080/x.js");
+    GRAVITY_TEST_CHECK(gravity_net_is_mixed_content(u_https.handle(), http_sub.handle()));
+    GRAVITY_TEST_CHECK(!gravity_net_is_mixed_content(u_https.handle(), http_local.handle()));
+
+    GravityHstsStore* hsts = gravity_net_hsts_create(nullptr);
+    gravity_net_hsts_set_clock(hsts, &clk);
+    auto hsts_org = gravity::Url::parse("https://secure.example/");
+    GRAVITY_TEST_CHECK(gravity_net_hsts_process_header(
+        hsts, hsts_org.handle(), "max-age=3600; includeSubDomains", 31U) == GRAVITY_OK);
+    auto hsts_sub_http = gravity::Url::parse("http://sub.secure.example/login");
+    GRAVITY_TEST_CHECK(gravity_net_hsts_should_upgrade(hsts, hsts_sub_http.handle()));
+    gravity_net_hsts_destroy(hsts);
+
+    const auto rp = gravity_net_referrer_policy_from_header("unsafe-url, same-origin", 23U);
+    GRAVITY_TEST_CHECK(rp == GRAVITY_REFERRER_SAME_ORIGIN);
+    auto u_ref = gravity::Url::parse("https://app.example/dir/secret?q=1#frag");
+    auto u_same = gravity::Url::parse("https://app.example/other");
+    auto u_cross = gravity::Url::parse("https://third.example/");
+    GravityOwnedBuffer rbuf{};
+    GRAVITY_TEST_CHECK(gravity_net_format_referrer(
+        GRAVITY_REFERRER_STRICT_ORIGIN_WHEN_CROSS_ORIGIN, u_ref.handle(), u_same.handle(), nullptr, &rbuf) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(reinterpret_cast<const char*>(rbuf.data), rbuf.length) ==
+                       "https://app.example/dir/secret?q=1");
+    gravity_owned_buffer_free(&rbuf);
+    GRAVITY_TEST_CHECK(gravity_net_format_referrer(
+        GRAVITY_REFERRER_STRICT_ORIGIN_WHEN_CROSS_ORIGIN, u_ref.handle(), u_cross.handle(), nullptr, &rbuf) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(reinterpret_cast<const char*>(rbuf.data), rbuf.length) ==
+                       "https://app.example/");
+    gravity_owned_buffer_free(&rbuf);
+    return 0;
+}
+
+int test_phase15_storage_persistent_sse_and_idb() {
+    /* 1. Persistent storage + quota + change callback + clear/key/length */
+    const std::string path = "gravity_test_storage_phase15.json";
+    std::remove(path.c_str());
+
+    struct CbLog { int events = 0; std::string last_new; } cb{};
+    GravityStorageConfig cfg{};
+    cfg.quota_bytes = 32U;
+    cfg.on_change_ctx = &cb;
+    cfg.on_change = [](const GravityOrigin*, const char*, size_t, const char*, size_t,
+                       const char* nv, size_t nl, void* c) {
+        auto* l = static_cast<CbLog*>(c);
+        ++l->events;
+        if (nv != nullptr) l->last_new.assign(nv, nl);
+    };
+
+    auto u = gravity::Url::parse("https://app.example/");
+    const GravityOrigin orig = u.origin();
+    GravityStatus st = GRAVITY_OK;
+    GravityStorage* ps = gravity_storage_create_persistent(path.data(), path.size(), &cfg, &st);
+    GRAVITY_TEST_CHECK(ps != nullptr && st == GRAVITY_OK);
+    GravityStoragePort sp = gravity_storage_port(ps);
+    GRAVITY_TEST_CHECK(sp.set_item(&orig, "k1", 2U, "v1", 2U, sp.user_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(cb.events == 1 && cb.last_new == "v1");
+    GRAVITY_TEST_CHECK(sp.length(&orig, sp.user_ctx) == 1U);
+    GRAVITY_TEST_CHECK(sp.set_item(&orig, "big", 3U, "this_exceeds_32_bytes_quota_easily", 34U,
+                                   sp.user_ctx) == GRAVITY_ERR_BUDGET_EXCEEDED);
+    gravity_storage_destroy(ps);
+
+    /* Reopen from disk */
+    GravityStorage* ps2 = gravity_storage_create_persistent(path.data(), path.size(), &cfg, &st);
+    GRAVITY_TEST_CHECK(ps2 != nullptr && st == GRAVITY_OK);
+    GravityStoragePort sp2 = gravity_storage_port(ps2);
+    GravityOwnedBuffer got{};
+    bool found = false;
+    GRAVITY_TEST_CHECK(sp2.get_item(&orig, "k1", 2U, nullptr, &got, &found, sp2.user_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(found && std::string_view(reinterpret_cast<const char*>(got.data), got.length) == "v1");
+    gravity_owned_buffer_free(&got);
+    GRAVITY_TEST_CHECK(sp2.clear(&orig, sp2.user_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(sp2.length(&orig, sp2.user_ctx) == 0U);
+    gravity_storage_destroy(ps2);
+    std::remove(path.c_str());
+
+    /* 2. Incremental SSE parser */
+    struct SseCollect {
+        int count = 0;
+        std::string last_type;
+        std::string last_data;
+        std::string last_id;
+        int64_t retry = -1;
+    } sse{};
+    GravitySseParser* parser = gravity_sse_parser_create(
+        [](const GravitySseEvent* ev, void* ctx) {
+            auto* s = static_cast<SseCollect*>(ctx);
+            ++s->count;
+            s->last_type.assign(ev->event_type.data, ev->event_type.length);
+            s->last_data.assign(ev->data.data, ev->data.length);
+            s->last_id.assign(ev->last_event_id.data, ev->last_event_id.length);
+            s->retry = ev->retry_ms;
+        },
+        &sse, nullptr);
+    const std::string_view chunk1 = "\xEF\xBB\xBF:ping\r\nevent: update\rid: 42\ndata: line1\n";
+    const std::string_view chunk2 = "data: line2\nretry: 1500\n\n";
+    GRAVITY_TEST_CHECK(gravity_sse_parser_feed(
+        parser, reinterpret_cast<const uint8_t*>(chunk1.data()), chunk1.size()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(sse.count == 0);
+    GRAVITY_TEST_CHECK(gravity_sse_parser_feed(
+        parser, reinterpret_cast<const uint8_t*>(chunk2.data()), chunk2.size()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(sse.count == 1 && sse.last_type == "update" &&
+                       sse.last_data == "line1\nline2" && sse.last_id == "42" && sse.retry == 1500);
+    gravity_sse_parser_destroy(parser);
+
+    /* 3. Memory IndexedDB Port */
+    GravityMemoryIndexedDb* idb = gravity_indexeddb_create_memory(nullptr);
+    GravityIndexedDbPort ip = gravity_indexeddb_memory_port(idb);
+    void* db = nullptr;
+    GRAVITY_TEST_CHECK(ip.open(&orig, "appdb", 5U, 1U, &db, ip.port_ctx) == GRAVITY_OK && db != nullptr);
+    const uint8_t val[] = {1U, 2U, 3U, 4U};
+    GRAVITY_TEST_CHECK(ip.put(db, "items", 5U, "r1", 2U, val, sizeof(val), ip.port_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(ip.count(db, "items", 5U, ip.port_ctx) == 1U);
+    GravityOwnedBuffer idb_val{};
+    bool idb_found = false;
+    GRAVITY_TEST_CHECK(ip.get(db, "items", 5U, "r1", 2U, nullptr, &idb_val, &idb_found, ip.port_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(idb_found && idb_val.length == 4U);
+    gravity_owned_buffer_free(&idb_val);
+    GRAVITY_TEST_CHECK(ip.del(db, "items", 5U, "r1", 2U, ip.port_ctx) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(ip.count(db, "items", 5U, ip.port_ctx) == 0U);
+    ip.close(db, ip.port_ctx);
+    gravity_indexeddb_destroy(idb);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -188,5 +612,8 @@ int main() {
     GRAVITY_RUN_TEST(test_mime_sniffing_and_cors);
     GRAVITY_RUN_TEST(test_csp_and_memory_fetch);
     GRAVITY_RUN_TEST(test_redirects_cookies_cache_and_storage);
+    GRAVITY_RUN_TEST(test_phase15_redirects_body_cors_preflight_cache);
+    GRAVITY_RUN_TEST(test_phase15_rfc_cache_cookies_psl_sri_hsts_and_csp);
+    GRAVITY_RUN_TEST(test_phase15_storage_persistent_sse_and_idb);
     GRAVITY_TEST_SUMMARY();
 }

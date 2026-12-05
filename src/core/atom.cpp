@@ -157,6 +157,12 @@ constexpr BuiltinAtomDef kBuiltinAtoms[] = {
     {GRAVITY_ATOM_ATTR_CONTENT, "content"},
     {GRAVITY_ATOM_ATTR_ENCODING, "encoding"},
     {GRAVITY_ATOM_ATTR_DEFINITION_URL, "definitionURL"},
+    {GRAVITY_ATOM_OUTPUT, "output"},
+    {GRAVITY_ATOM_SLOT, "slot"},
+    {GRAVITY_ATOM_ATTR_SHADOWROOTMODE, "shadowrootmode"},
+    {GRAVITY_ATOM_PREFIX_XLINK, "xlink"},
+    {GRAVITY_ATOM_PREFIX_XML, "xml"},
+    {GRAVITY_ATOM_PREFIX_XMLNS, "xmlns"},
 };
 
 uint8_t ascii_lower_byte(uint8_t ch) noexcept {

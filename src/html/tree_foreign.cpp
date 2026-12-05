@@ -145,20 +145,27 @@ void adjust_foreign_attr(std::string_view name_in,
         const std::string_view local = std::string_view(name).substr(6U);
         if (local == "actuate" || local == "arcrole" || local == "href" ||
             local == "role" || local == "show" || local == "title" || local == "type") {
-            *out_ns = GRAVITY_NS_NONE;
+            *out_ns = GRAVITY_NS_XLINK;
             *out_prefix = "xlink";
             *out_local = std::string(local);
         }
         return;
     }
     if (name == "xml:lang" || name == "xml:space") {
+        *out_ns = GRAVITY_NS_XML;
         *out_prefix = "xml";
         *out_local = std::string(name.substr(4U));
         return;
     }
     if (name == "xmlns:xlink") {
+        *out_ns = GRAVITY_NS_XMLNS;
         *out_prefix = "xmlns";
         *out_local = "xlink";
+        return;
+    }
+    if (name == "xmlns") {
+        *out_ns = GRAVITY_NS_XMLNS;
+        *out_local = "xmlns";
     }
 }
 
@@ -283,7 +290,13 @@ bool process_foreign_content(TreeBuilder* tb, const GravityHtmlToken* tok) {
         if (end_atom == GRAVITY_ATOM_SCRIPT &&
             gravity_dom_node_namespace(tb->doc, tb->current_node()) == GRAVITY_NS_SVG &&
             gravity_dom_node_local_name(tb->doc, tb->current_node()) == GRAVITY_ATOM_SCRIPT) {
+            const GravityNodeId script_node = tb->current_node();
             tb->open_elements.pop_back();
+            if (tb->scripting_enabled && tb->opts.on_script_end != nullptr) {
+                tb->paused_for_script = true;
+                tb->pending_script_node = script_node;
+                gravity_html_tokenizer_request_pause(tb->tokenizer);
+            }
             return true;
         }
         for (size_t i = tb->open_elements.size(); i > 0U; --i) {

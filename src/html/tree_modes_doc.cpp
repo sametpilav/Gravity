@@ -320,7 +320,28 @@ bool handle_in_head(TreeBuilder* tb, const GravityHtmlToken* tok) {
             if (has_body) {
                 tb->frameset_ok = false;
             }
-            insert_html_element(tb, tok);
+            const GravityNodeId parent_host = tb->current_node();
+            const GravityNodeId tpl = insert_html_element(tb, tok);
+            if (tpl != GRAVITY_NODE_INVALID && parent_host != GRAVITY_NODE_INVALID &&
+                gravity_dom_node_kind(tb->doc, parent_host) == GRAVITY_NODE_ELEMENT &&
+                gravity_dom_node_namespace(tb->doc, parent_host) == GRAVITY_NS_HTML) {
+                GravityStrSpan sr_mode{};
+                if (gravity_dom_element_get_attr(tb->doc, tpl, GRAVITY_ATOM_ATTR_SHADOWROOTMODE, &sr_mode)) {
+                    const bool is_open =
+                        gravity_str_eq_ascii_ci(sr_mode, GravityStrSpan{"open", 4U});
+                    const bool is_closed =
+                        !is_open && gravity_str_eq_ascii_ci(sr_mode, GravityStrSpan{"closed", 6U});
+                    if (is_open || is_closed) {
+                        const GravityNodeId sr = gravity_dom_attach_shadow(
+                            tb->doc, parent_host,
+                            is_open ? GRAVITY_SHADOW_MODE_OPEN : GRAVITY_SHADOW_MODE_CLOSED);
+                        if (sr != GRAVITY_NODE_INVALID) {
+                            gravity_dom_set_template_content(tb->doc, tpl, sr);
+                            tb->declarative_shadow_templates.push_back(tpl);
+                        }
+                    }
+                }
+            }
             push_active_formatting_marker(tb);
             tb->mode = InsertionMode::InTemplate;
             tb->template_modes.push_back(InsertionMode::InTemplate);
@@ -341,15 +362,16 @@ bool handle_in_head(TreeBuilder* tb, const GravityHtmlToken* tok) {
             return true;
         }
         if (a == GRAVITY_ATOM_TEMPLATE) {
-            bool has_tpl = false;
-            for (GravityNodeId n : tb->open_elements) {
+            GravityNodeId closing_tpl = GRAVITY_NODE_INVALID;
+            for (size_t i = tb->open_elements.size(); i > 0U; --i) {
+                const GravityNodeId n = tb->open_elements[i - 1U];
                 if (gravity_dom_node_namespace(tb->doc, n) == GRAVITY_NS_HTML &&
                     gravity_dom_node_local_name(tb->doc, n) == GRAVITY_ATOM_TEMPLATE) {
-                    has_tpl = true;
+                    closing_tpl = n;
                     break;
                 }
             }
-            if (!has_tpl) {
+            if (closing_tpl == GRAVITY_NODE_INVALID) {
                 record_tree_error(tb);
                 return true;
             }
@@ -362,6 +384,14 @@ bool handle_in_head(TreeBuilder* tb, const GravityHtmlToken* tok) {
             if (!tb->template_saved_frameset_ok.empty()) {
                 tb->frameset_ok = tb->template_saved_frameset_ok.back();
                 tb->template_saved_frameset_ok.pop_back();
+            }
+            for (size_t di = 0U; di < tb->declarative_shadow_templates.size(); ++di) {
+                if (tb->declarative_shadow_templates[di] == closing_tpl) {
+                    tb->declarative_shadow_templates.erase(
+                        tb->declarative_shadow_templates.begin() + static_cast<std::ptrdiff_t>(di));
+                    gravity_dom_remove_child(tb->doc, closing_tpl);
+                    break;
+                }
             }
             reset_insertion_mode_appropriately(tb);
             return true;

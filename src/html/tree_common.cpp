@@ -191,6 +191,28 @@ GravityNodeId create_element_from_token(TreeBuilder* tb,
         gravity_dom_element_add_attr_if_missing(
             tb->doc, elem, attr_ns, pfx_atom, name_atom, raw_val.data(), raw_val.size());
     }
+
+    if (ns == GRAVITY_NS_HTML && tb->form_pointer != GRAVITY_NODE_INVALID) {
+        const bool is_form_assoc =
+            local_atom == GRAVITY_ATOM_BUTTON || local_atom == GRAVITY_ATOM_FIELDSET ||
+            local_atom == GRAVITY_ATOM_INPUT || local_atom == GRAVITY_ATOM_KEYGEN ||
+            local_atom == GRAVITY_ATOM_OBJECT || local_atom == GRAVITY_ATOM_OUTPUT ||
+            local_atom == GRAVITY_ATOM_SELECT || local_atom == GRAVITY_ATOM_TEXTAREA ||
+            local_atom == GRAVITY_ATOM_IMG;
+        if (is_form_assoc) {
+            bool has_template = false;
+            for (GravityNodeId n : tb->open_elements) {
+                if (gravity_dom_node_namespace(tb->doc, n) == GRAVITY_NS_HTML &&
+                    gravity_dom_node_local_name(tb->doc, n) == GRAVITY_ATOM_TEMPLATE) {
+                    has_template = true;
+                    break;
+                }
+            }
+            if (!has_template) {
+                gravity_dom_set_form_owner(tb->doc, elem, tb->form_pointer);
+            }
+        }
+    }
     return elem;
 }
 
@@ -617,7 +639,17 @@ void run_adoption_agency(TreeBuilder* tb, GravityAtom subject, const GravityHtml
                 tb->active_formatting.begin() + static_cast<std::ptrdiff_t>(afe_idx));
             return;
         }
-        if (!is_in_scope(tb, subject, ScopeKind::Default)) {
+        bool fmt_in_scope = true;
+        for (size_t i = tb->open_elements.size(); i > fmt_stack_idx + 1U; --i) {
+            const GravityNodeId between = tb->open_elements[i - 1U];
+            if (is_scope_boundary(gravity_dom_node_namespace(tb->doc, between),
+                                  gravity_dom_node_local_name(tb->doc, between),
+                                  ScopeKind::Default)) {
+                fmt_in_scope = false;
+                break;
+            }
+        }
+        if (!fmt_in_scope) {
             record_tree_error(tb);
             return;
         }
@@ -644,6 +676,9 @@ void run_adoption_agency(TreeBuilder* tb, GravityAtom subject, const GravityHtml
         }
 
         const GravityNodeId furthest_block = tb->open_elements[fb_stack_idx];
+        if (fmt_stack_idx == 0U) {
+            return;
+        }
         const GravityNodeId common_ancestor = tb->open_elements[fmt_stack_idx - 1U];
         size_t bookmark = afe_idx;
 

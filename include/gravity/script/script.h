@@ -5,7 +5,9 @@
 #include "gravity/core/span.h"
 #include "gravity/core/status.h"
 #include "gravity/dom/dom.h"
+#include "gravity/engine/ports.h"
 #include "gravity/html/html.h"
+#include "gravity/net/net.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -43,9 +45,21 @@ typedef struct GravityPreloadSink {
 GravityStatus gravity_html_speculative_scan(const char* utf8_html,
                                             size_t len,
                                             const GravityPreloadSink* sink);
+GravityStatus gravity_html_speculative_scan_ex(const char* utf8_html,
+                                               size_t len,
+                                               bool scripting_enabled,
+                                               const GravityPreloadSink* sink);
+GravityStatus gravity_html_speculative_scan_bytes(const uint8_t* raw_bytes,
+                                                  size_t len,
+                                                  GravityStrSpan transport_label,
+                                                  GravityEncodingId fallback_enc,
+                                                  bool scripting_enabled,
+                                                  const GravityPreloadSink* sink);
 
 typedef struct GravityScriptHostCallbacks {
+    GravityStatus (*document_open)(void* host_ctx);
     GravityStatus (*document_write)(const char* html_utf8, size_t len, void* host_ctx);
+    GravityStatus (*document_close)(void* host_ctx);
     GravityNodeId (*query_selector)(const char* selector_utf8, size_t len, void* host_ctx);
     void (*set_title)(const char* title_utf8, size_t len, void* host_ctx);
     GravityDocument* (*get_document)(void* host_ctx);
@@ -60,6 +74,46 @@ typedef struct GravityScriptHostCallbacks {
                                GravityOwnedBuffer* out_body,
                                void* host_ctx);
     GravityStatus (*invalidate_layout)(void* host_ctx);
+    uint64_t (*now_ms)(void* host_ctx);
+    uint32_t (*set_timer)(uint64_t delay_ms, bool repeat, uint32_t callback_id, void* host_ctx);
+    void (*clear_timer)(uint32_t timer_id, void* host_ctx);
+    uint32_t (*request_animation_frame)(uint32_t callback_id, void* host_ctx);
+    void (*cancel_animation_frame)(uint32_t raf_id, void* host_ctx);
+    void (*queue_microtask)(uint32_t callback_id, void* host_ctx);
+    GravityStatus (*begin_async_fetch)(const char* url_utf8,
+                                       size_t url_len,
+                                       const char* method_utf8,
+                                       size_t method_len,
+                                       const uint8_t* body,
+                                       size_t body_len,
+                                       uint32_t callback_id,
+                                       void* host_ctx);
+    bool (*get_bounding_rect)(GravityNodeId node, float out_xywh[4], void* host_ctx);
+    bool (*get_computed_style_text)(GravityNodeId node,
+                                    char* out_buf,
+                                    size_t cap,
+                                    size_t* out_len,
+                                    void* host_ctx);
+    void (*get_viewport_size)(uint32_t* out_w, uint32_t* out_h, void* host_ctx);
+    void (*get_scroll_offset)(float* out_x, float* out_y, void* host_ctx);
+    void (*scroll_to)(float x_px, float y_px, void* host_ctx);
+    GravityStrSpan (*get_page_url)(void* host_ctx);
+    void (*dispatch_form_submit)(GravityNodeId form_node, void* host_ctx);
+    void (*set_focus_node)(GravityNodeId node, void* host_ctx);
+    GravityNodeId (*get_focus_node)(void* host_ctx);
+    const GravityCanvas2DPort* (*get_canvas_2d)(GravityNodeId canvas_elem,
+                                                void** out_canvas_ctx,
+                                                void* host_ctx);
+    const GravityWasmPort* (*get_wasm_port)(void* host_ctx);
+    const GravityWebSocketPort* (*get_websocket_port)(void* host_ctx);
+    GravityStatus (*resolve_module)(const char* specifier_utf8,
+                                    size_t specifier_len,
+                                    const char* referrer_utf8,
+                                    size_t referrer_len,
+                                    const GravityAllocator* alloc,
+                                    GravityOwnedBuffer* out_source,
+                                    GravityOwnedBuffer* out_resolved_url,
+                                    void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 
@@ -76,6 +130,20 @@ typedef struct GravityScriptRuntimePort {
                                     const char* event_name,
                                     GravityNodeId target,
                                     void* port_ctx);
+    GravityStatus (*eval_module)(void* vm,
+                                 const char* source_utf8,
+                                 size_t source_len,
+                                 const char* source_url,
+                                 void* port_ctx);
+    void (*invoke_callback)(void* vm, uint32_t callback_id, double arg0, void* port_ctx);
+    void (*resolve_fetch)(void* vm,
+                          uint32_t callback_id,
+                          GravityStatus status,
+                          uint16_t http_status,
+                          const uint8_t* body,
+                          size_t body_len,
+                          void* port_ctx);
+    void (*pump_microtasks)(void* vm, void* port_ctx);
     void* port_ctx;
 } GravityScriptRuntimePort;
 
@@ -93,8 +161,27 @@ GravityStatus gravity_script_execute_inline_or_queue(GravityScriptCoordinator* c
                                                      const char* source_url,
                                                      bool is_defer,
                                                      bool is_async);
+GravityStatus gravity_script_execute_typed(GravityScriptCoordinator* coord,
+                                           const char* source_utf8,
+                                           size_t source_len,
+                                           const char* source_url,
+                                           bool is_defer,
+                                           bool is_async,
+                                           bool is_module);
+GravityStatus gravity_script_flush_async_queue(GravityScriptCoordinator* coord);
 GravityStatus gravity_script_flush_deferred_and_dom_ready(GravityScriptCoordinator* coord,
                                                           GravityDocument* doc);
+void gravity_script_invoke_callback(GravityScriptCoordinator* coord,
+                                    uint32_t callback_id,
+                                    double arg0);
+void gravity_script_resolve_fetch(GravityScriptCoordinator* coord,
+                                  uint32_t callback_id,
+                                  GravityStatus status,
+                                  uint16_t http_status,
+                                  const uint8_t* body,
+                                  size_t body_len);
+void gravity_script_pump_microtasks(GravityScriptCoordinator* coord);
+size_t gravity_script_pending_async_count(const GravityScriptCoordinator* coord);
 size_t gravity_script_executed_count(const GravityScriptCoordinator* coord);
 
 #ifdef __cplusplus

@@ -1,7 +1,11 @@
 #include "css_internal.hpp"
 #include "gravity/core/spec_constants.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 namespace gravity::css_internal {
@@ -131,16 +135,385 @@ void parse_keyframes_block(const std::vector<Token>& tokens,
     }
 }
 
+struct SheetParseSink {
+    std::vector<std::string>& layer_order;
+    std::vector<LayerOp>& layer_ops;
+    std::vector<StyleRule>& rules;
+    std::vector<KeyframeRule>& keyframes;
+    std::vector<std::string>& imports;
+    std::vector<PropertyRule>& property_rules;
+    std::vector<FontFaceEntry>& font_faces;
+    uint32_t anon_seq = 0U;
+};
+
+bool is_supported_css_property(std::string_view prop) noexcept {
+    if (prop.starts_with("--")) return true;
+    static constexpr std::array<std::string_view, 92> kProps = {{
+        "align-content", "align-items", "align-self", "all", "animation",
+        "animation-delay", "animation-duration", "animation-iteration-count",
+        "animation-name", "animation-timing-function", "aspect-ratio", "background",
+        "background-color", "background-image", "background-position",
+        "background-repeat", "background-size", "border", "border-bottom",
+        "border-bottom-color", "border-bottom-left-radius",
+        "border-bottom-right-radius", "border-bottom-style", "border-bottom-width",
+        "border-collapse", "border-color", "border-left", "border-left-color",
+        "border-left-style", "border-left-width", "border-radius", "border-right",
+        "border-right-color", "border-right-style", "border-right-width",
+        "border-spacing", "border-style", "border-top", "border-top-color",
+        "border-top-left-radius", "border-top-right-radius", "border-top-style",
+        "border-top-width", "border-width", "bottom", "box-shadow", "box-sizing",
+        "caption-side", "clear", "color", "column-gap", "content",
+        "counter-increment", "counter-reset", "direction", "display", "flex",
+        "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink",
+        "flex-wrap", "float", "font", "font-family", "font-size", "font-style",
+        "font-weight", "gap", "grid", "grid-area", "grid-auto-columns",
+        "grid-auto-flow", "grid-auto-rows", "grid-column", "grid-row",
+        "grid-template", "grid-template-areas", "grid-template-columns",
+        "grid-template-rows", "height", "inset", "justify-content", "justify-items",
+        "justify-self", "left", "letter-spacing", "line-height", "list-style",
+        "list-style-position", "list-style-type"
+    }};
+    static constexpr std::array<std::string_view, 29> kProps2 = {{
+        "margin", "margin-bottom", "margin-left", "margin-right", "margin-top",
+        "max-height", "max-width", "min-height", "min-width", "opacity", "order",
+        "outline", "outline-color", "outline-offset", "outline-style",
+        "outline-width", "overflow", "overflow-x", "overflow-y", "padding",
+        "padding-bottom", "padding-left", "padding-right", "padding-top",
+        "place-content", "place-items", "place-self", "position", "right"
+    }};
+    static constexpr std::array<std::string_view, 13> kProps3 = {{
+        "row-gap", "table-layout", "text-align", "text-decoration",
+        "text-decoration-color", "text-decoration-line", "text-overflow", "top",
+        "transform", "vertical-align", "visibility", "white-space", "word-spacing"
+    }};
+    for (std::string_view p : kProps) {
+        if (p == prop) return true;
+    }
+    for (std::string_view p : kProps2) {
+        if (p == prop) return true;
+    }
+    for (std::string_view p : kProps3) {
+        if (p == prop) return true;
+    }
+    return prop == "width" || prop == "z-index" || prop == "unicode-bidi";
+}
+
+bool validate_supports_declaration(const std::vector<Token>& toks,
+                                   size_t start,
+                                   size_t end) {
+    size_t colon = start;
+    while (colon < end && toks[colon].kind != TokenKind::Colon) ++colon;
+    if (colon == start || colon >= end) return false;
+    size_t pi = start;
+    while (pi < colon && toks[pi].kind == TokenKind::Whitespace) ++pi;
+    if (pi >= colon || toks[pi].kind != TokenKind::Ident) return false;
+    size_t after_p = pi + 1U;
+    while (after_p < colon && toks[after_p].kind == TokenKind::Whitespace) ++after_p;
+    if (after_p != colon) return false;
+
+    const std::string prop =
+        toks[pi].text.starts_with("--") ? toks[pi].text : ascii_lower(toks[pi].text);
+    if (!is_supported_css_property(prop)) return false;
+
+    size_t vs = colon + 1U;
+    while (vs < end && toks[vs].kind == TokenKind::Whitespace) ++vs;
+    size_t ve = end;
+    while (ve > vs && toks[ve - 1U].kind == TokenKind::Whitespace) --ve;
+    if (prop.starts_with("--")) return true;
+    if (vs >= ve) return false;
+
+    /* Strip trailing !important if present */
+    if (ve >= vs + 2U && toks[ve - 1U].kind == TokenKind::Ident &&
+        ascii_lower(toks[ve - 1U].text) == "important") {
+        size_t bang = ve - 2U;
+        while (bang > vs && toks[bang].kind == TokenKind::Whitespace) --bang;
+        if (toks[bang].kind == TokenKind::Delim && toks[bang].delim == '!') {
+            ve = bang;
+            while (ve > vs && toks[ve - 1U].kind == TokenKind::Whitespace) --ve;
+            if (vs >= ve) return false;
+        }
+    }
+
+    std::vector<Token> val_toks(toks.begin() + static_cast<ptrdiff_t>(vs),
+                                toks.begin() + static_cast<ptrdiff_t>(ve));
+    for (const Token& t : val_toks) {
+        if (t.kind == TokenKind::Function && ascii_lower(t.text) == "var") {
+            return true;
+        }
+    }
+    if (val_toks.size() == 1U && val_toks[0].kind == TokenKind::Ident) {
+        const std::string kw = ascii_lower(val_toks[0].text);
+        if (kw == "inherit" || kw == "initial" || kw == "unset" ||
+            kw == "revert" || kw == "revert-layer") {
+            return true;
+        }
+    }
+    if (prop == "display" && val_toks.size() == 1U && val_toks[0].kind == TokenKind::Ident) {
+        const std::string kw = ascii_lower(val_toks[0].text);
+        return kw == "none" || kw == "block" || kw == "inline" || kw == "inline-block" ||
+               kw == "flex" || kw == "inline-flex" || kw == "grid" || kw == "inline-grid" ||
+               kw == "list-item" || kw == "table" || kw == "inline-table" ||
+               kw == "table-row" || kw == "table-cell" || kw == "table-header-group" ||
+               kw == "table-row-group" || kw == "table-footer-group" ||
+               kw == "table-caption" || kw == "flow-root" || kw == "contents";
+    }
+    if (prop == "position" && val_toks.size() == 1U && val_toks[0].kind == TokenKind::Ident) {
+        const std::string kw = ascii_lower(val_toks[0].text);
+        return kw == "static" || kw == "relative" || kw == "absolute" ||
+               kw == "fixed" || kw == "sticky";
+    }
+    if (prop == "color" || prop == "background-color") {
+        GravityCssColor dummy{};
+        return parse_color_from_tokens(val_toks, GravityCssColor{0, 0, 0, 255}, dummy);
+    }
+    if (prop == "width" || prop == "height" || prop == "min-width" || prop == "max-width" ||
+        prop == "min-height" || prop == "max-height") {
+        GravityCssCalcContext ctx{};
+        ctx.viewport_width_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_WIDTH);
+        ctx.viewport_height_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT);
+        ctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+        ctx.font_px = ctx.root_font_px;
+        GravityCssLength dummy{};
+        const bool allow_auto = (prop == "width" || prop == "height");
+        return parse_length_from_tokens(val_toks, ctx, allow_auto, dummy);
+    }
+    return true;
+}
+
+bool eval_supports_expr(const std::vector<Token>& tokens,
+                        size_t start,
+                        size_t end,
+                        size_t depth) {
+    if (depth > static_cast<size_t>(GRAVITY_CSS_MAX_SUPPORTS_DEPTH)) return false;
+    while (start < end && tokens[start].kind == TokenKind::Whitespace) ++start;
+    while (end > start &&
+           (tokens[end - 1U].kind == TokenKind::Whitespace ||
+            tokens[end - 1U].kind == TokenKind::Eof)) {
+        --end;
+    }
+    if (start >= end) return false;
+
+    auto find_close_paren = [&](size_t open_idx) -> size_t {
+        size_t p_depth = 1U;
+        for (size_t k = open_idx + 1U; k < end; ++k) {
+            if (tokens[k].kind == TokenKind::Function || tokens[k].kind == TokenKind::LeftParen) {
+                ++p_depth;
+            } else if (tokens[k].kind == TokenKind::RightParen) {
+                --p_depth;
+                if (p_depth == 0U) return k;
+            }
+        }
+        return end;
+    };
+
+    auto eval_in_parens = [&](size_t& cur, bool& out_ok) -> bool {
+        while (cur < end && tokens[cur].kind == TokenKind::Whitespace) ++cur;
+        if (cur >= end) return false;
+        if (tokens[cur].kind == TokenKind::Function &&
+            ascii_lower(tokens[cur].text) == "selector") {
+            const size_t cp = find_close_paren(cur);
+            if (cp >= end) return false;
+            std::vector<Token> arg_toks(tokens.begin() + static_cast<ptrdiff_t>(cur + 1U),
+                                        tokens.begin() + static_cast<ptrdiff_t>(cp));
+            arg_toks.push_back(Token{TokenKind::Eof, {}, {}, 0.0, false, false, '\0'});
+            std::vector<ComplexSelector> sels;
+            out_ok = parse_selector_list_from_tokens(arg_toks,
+                                                     GRAVITY_DEFAULT_CSS_MAX_SELECTOR_DEPTH,
+                                                     sels) &&
+                     sels.size() == 1U;
+            cur = cp + 1U;
+            return true;
+        }
+        if (tokens[cur].kind == TokenKind::Function) {
+            /* Unknown supports function -> general-enclosed -> false */
+            const size_t cp = find_close_paren(cur);
+            if (cp >= end) return false;
+            out_ok = false;
+            cur = cp + 1U;
+            return true;
+        }
+        if (tokens[cur].kind == TokenKind::LeftParen) {
+            const size_t cp = find_close_paren(cur);
+            if (cp >= end) return false;
+            const size_t inner_s = cur + 1U;
+            const size_t inner_e = cp;
+            /* Determine whether inner is declaration (ident ':' ...) or nested condition */
+            size_t t0 = inner_s;
+            while (t0 < inner_e && tokens[t0].kind == TokenKind::Whitespace) ++t0;
+            bool is_decl = false;
+            if (t0 < inner_e && tokens[t0].kind == TokenKind::Ident) {
+                size_t t1 = t0 + 1U;
+                while (t1 < inner_e && tokens[t1].kind == TokenKind::Whitespace) ++t1;
+                if (t1 < inner_e && tokens[t1].kind == TokenKind::Colon) is_decl = true;
+            }
+            if (is_decl) {
+                out_ok = validate_supports_declaration(tokens, inner_s, inner_e);
+            } else {
+                /* Wait: also check if inner starts with 'not' or parens/selector() */
+                out_ok = eval_supports_expr(tokens, inner_s, inner_e, depth + 1U);
+            }
+            cur = cp + 1U;
+            return true;
+        }
+        return false;
+    };
+
+    size_t p = start;
+    if (tokens[p].kind == TokenKind::Ident && ascii_lower(tokens[p].text) == "not") {
+        ++p;
+        bool val = false;
+        if (!eval_in_parens(p, val)) return false;
+        while (p < end && tokens[p].kind == TokenKind::Whitespace) ++p;
+        return (p == end) ? !val : false;
+    }
+
+    bool lhs = false;
+    if (!eval_in_parens(p, lhs)) return false;
+    std::string combiner;
+    while (p < end) {
+        while (p < end && tokens[p].kind == TokenKind::Whitespace) ++p;
+        if (p >= end) break;
+        if (tokens[p].kind != TokenKind::Ident) return false;
+        const std::string op = ascii_lower(tokens[p].text);
+        if (op != "and" && op != "or") return false;
+        if (combiner.empty()) combiner = op;
+        else if (combiner != op) return false; /* CSS Conditional L3 forbids mixing and/or without parens */
+        ++p;
+        bool rhs = false;
+        if (!eval_in_parens(p, rhs)) return false;
+        if (op == "and") lhs = lhs && rhs;
+        else lhs = lhs || rhs;
+    }
+    return lhs;
+}
+
+std::vector<std::string> parse_comma_layer_names(const std::vector<Token>& tokens,
+                                                 size_t start,
+                                                 size_t end) {
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&]() {
+        if (!cur.empty()) {
+            out.push_back(cur);
+            cur.clear();
+        }
+    };
+    for (size_t i = start; i < end && tokens[i].kind != TokenKind::Eof; ++i) {
+        const Token& t = tokens[i];
+        if (t.kind == TokenKind::Ident) {
+            cur.append(t.text);
+        } else if (t.kind == TokenKind::Delim && t.delim == '.') {
+            if (!cur.empty()) cur.push_back('.');
+        } else if (t.kind == TokenKind::Comma) {
+            flush();
+        } else if (t.kind == TokenKind::Whitespace) {
+            /* tolerate around dots/commas */
+        }
+    }
+    flush();
+    return out;
+}
+
+std::string join_layer_path(std::string_view parent, std::string_view sub) {
+    if (parent.empty()) return std::string(sub);
+    if (sub.empty()) return std::string(parent);
+    std::string full(parent);
+    full.push_back('.');
+    full.append(sub);
+    return full;
+}
+
+void parse_font_face_block(const std::vector<Token>& tokens,
+                           size_t start,
+                           size_t end,
+                           std::vector<FontFaceEntry>& out_faces) {
+    std::vector<Token> sub(tokens.begin() + static_cast<ptrdiff_t>(start),
+                           tokens.begin() + static_cast<ptrdiff_t>(end));
+    sub.push_back(Token{TokenKind::Eof, {}, {}, 0.0, false, false, '\0'});
+    std::vector<Declaration> decls;
+    parse_declaration_tokens(sub, decls);
+    FontFaceEntry entry{};
+    for (const Declaration& d : decls) {
+        if (d.name_lower == "font-family") {
+            parse_font_family_tokens(d.value_tokens, entry.font_family);
+        } else if (d.name_lower == "src") {
+            for (const Token& t : d.value_tokens) {
+                if ((t.kind == TokenKind::Url || t.kind == TokenKind::String) && !t.text.empty()) {
+                    entry.src_url = t.text;
+                    entry.has_src = true;
+                    break;
+                }
+            }
+        } else if (d.name_lower == "font-weight" && !d.value_tokens.empty()) {
+            const Token& wt = d.value_tokens[0];
+            if (wt.kind == TokenKind::Ident) {
+                const std::string kw = ascii_lower(wt.text);
+                if (kw == "bold") entry.font_weight = GRAVITY_CSS_FONT_WEIGHT_BOLD;
+                else if (kw == "normal") entry.font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL;
+            } else if (wt.kind == TokenKind::Number) {
+                entry.font_weight = static_cast<uint16_t>(std::clamp<long>(
+                    static_cast<long>(std::lround(wt.number_value)), 1L, 1000L));
+            }
+        } else if (d.name_lower == "font-style" && !d.value_tokens.empty() &&
+                   d.value_tokens[0].kind == TokenKind::Ident) {
+            const std::string kw = ascii_lower(d.value_tokens[0].text);
+            if (kw == "italic" || kw == "oblique") entry.italic = true;
+        }
+    }
+    if (!entry.font_family.empty()) {
+        out_faces.push_back(std::move(entry));
+    }
+}
+
+void parse_property_rule_block(const std::vector<Token>& tokens,
+                               size_t prelude_s,
+                               size_t prelude_e,
+                               size_t body_s,
+                               size_t body_e,
+                               std::vector<PropertyRule>& out_props) {
+    std::string name;
+    for (size_t k = prelude_s; k < prelude_e; ++k) {
+        if (tokens[k].kind == TokenKind::Ident) {
+            name = tokens[k].text;
+            break;
+        }
+    }
+    if (!name.starts_with("--")) return;
+    std::vector<Token> sub(tokens.begin() + static_cast<ptrdiff_t>(body_s),
+                           tokens.begin() + static_cast<ptrdiff_t>(body_e));
+    sub.push_back(Token{TokenKind::Eof, {}, {}, 0.0, false, false, '\0'});
+    std::vector<Declaration> decls;
+    parse_declaration_tokens(sub, decls);
+    PropertyRule pr;
+    pr.name = std::move(name);
+    bool has_inherits = false;
+    bool has_syntax = false;
+    for (const Declaration& d : decls) {
+        if (d.name_lower == "syntax" && !d.value_tokens.empty() &&
+            d.value_tokens[0].kind == TokenKind::String) {
+            pr.syntax = d.value_tokens[0].text;
+            has_syntax = true;
+        } else if (d.name_lower == "inherits" && !d.value_tokens.empty() &&
+                   d.value_tokens[0].kind == TokenKind::Ident) {
+            const std::string iv = ascii_lower(d.value_tokens[0].text);
+            if (iv == "true") { pr.inherits = true; has_inherits = true; }
+            else if (iv == "false") { pr.inherits = false; has_inherits = true; }
+        } else if (d.name_lower == "initial-value") {
+            pr.initial_value = d.value_tokens;
+        }
+    }
+    if (has_syntax && has_inherits) {
+        out_props.push_back(std::move(pr));
+    }
+}
+
 void parse_stylesheet_range(const std::vector<Token>& tokens,
                             size_t start,
                             size_t end,
                             GravityCssOrigin origin,
                             std::string_view active_media,
                             std::string_view active_layer,
-                            std::vector<std::string>& layer_order,
-                            std::vector<StyleRule>& out_rules,
-                            std::vector<KeyframeRule>& out_keyframes,
-                            std::vector<std::string>& out_imports) {
+                            SheetParseSink& sink) {
     size_t i = start;
     while (i < end) {
         const Token& t = tokens[i];
@@ -169,35 +542,49 @@ void parse_stylesheet_range(const std::vector<Token>& tokens,
                 const size_t close_idx = find_matching_curly(tokens, j);
                 const std::string prelude = serialize_tokens(tokens, i + 1U, j);
                 if (kw == "media") {
-                    parse_stylesheet_range(tokens, j + 1U, close_idx, origin, prelude, active_layer,
-                                           layer_order, out_rules, out_keyframes, out_imports);
+                    const std::string combined_media =
+                        active_media.empty() ? prelude
+                                             : ("(" + std::string(active_media) + ") and (" + prelude + ")");
+                    parse_stylesheet_range(tokens, j + 1U, close_idx, origin, combined_media,
+                                           active_layer, sink);
                 } else if (kw == "layer") {
-                    const uint32_t r = find_or_register_layer(layer_order, prelude);
-                    (void)r;
+                    std::vector<std::string> names = parse_comma_layer_names(tokens, i + 1U, j);
+                    std::string seg = names.empty()
+                                          ? ("__anon_" + std::to_string(sink.anon_seq++))
+                                          : names[0];
+                    const std::string full_layer = join_layer_path(active_layer, seg);
+                    find_or_register_layer(sink.layer_order, full_layer);
+                    sink.layer_ops.push_back(LayerOp{LayerOp::Kind::EnterBlock, seg});
                     parse_stylesheet_range(tokens, j + 1U, close_idx, origin, active_media,
-                                           prelude.empty() ? "__anon" : prelude, layer_order,
-                                           out_rules, out_keyframes, out_imports);
+                                           full_layer, sink);
+                    sink.layer_ops.push_back(LayerOp{LayerOp::Kind::ExitBlock, seg});
                 } else if (kw == "supports") {
-                    parse_stylesheet_range(tokens, j + 1U, close_idx, origin, active_media, active_layer,
-                                           layer_order, out_rules, out_keyframes, out_imports);
+                    if (eval_supports_expr(tokens, i + 1U, j, 0U)) {
+                        parse_stylesheet_range(tokens, j + 1U, close_idx, origin, active_media,
+                                               active_layer, sink);
+                    }
                 } else if (kw == "keyframes" || kw == "-webkit-keyframes") {
-                    parse_keyframes_block(tokens, j + 1U, close_idx, prelude, out_keyframes);
+                    parse_keyframes_block(tokens, j + 1U, close_idx, prelude, sink.keyframes);
+                } else if (kw == "font-face") {
+                    parse_font_face_block(tokens, j + 1U, close_idx, sink.font_faces);
+                } else if (kw == "property") {
+                    parse_property_rule_block(tokens, i + 1U, j, j + 1U, close_idx,
+                                              sink.property_rules);
                 }
                 i = (close_idx < end) ? (close_idx + 1U) : end;
             } else {
                 if (kw == "layer") {
-                    std::string cur;
-                    for (size_t k = i + 1U; k < j; ++k) {
-                        if (tokens[k].kind == TokenKind::Ident) {
-                            cur = tokens[k].text;
-                            find_or_register_layer(layer_order, cur);
-                        }
+                    const auto names = parse_comma_layer_names(tokens, i + 1U, j);
+                    for (const std::string& nm : names) {
+                        const std::string full_layer = join_layer_path(active_layer, nm);
+                        find_or_register_layer(sink.layer_order, full_layer);
+                        sink.layer_ops.push_back(LayerOp{LayerOp::Kind::DeclareName, nm});
                     }
                 } else if (kw == "import") {
                     for (size_t k = i + 1U; k < j; ++k) {
                         if ((tokens[k].kind == TokenKind::String || tokens[k].kind == TokenKind::Url) &&
                             !tokens[k].text.empty()) {
-                            out_imports.push_back(tokens[k].text);
+                            sink.imports.push_back(tokens[k].text);
                             break;
                         }
                     }
@@ -236,16 +623,19 @@ void parse_stylesheet_range(const std::vector<Token>& tokens,
             rule.layer_name = std::string(active_layer);
             rule.layer_rank = active_layer.empty()
                                   ? UINT32_MAX
-                                  : find_or_register_layer(layer_order, active_layer);
-            rule.source_order = static_cast<uint32_t>(out_rules.size());
+                                  : find_or_register_layer(sink.layer_order, active_layer);
+            rule.source_order = static_cast<uint32_t>(sink.rules.size());
             rule.origin = origin;
-            out_rules.push_back(std::move(rule));
+            rule.is_anon_layer = active_layer.find("__anon_") != std::string::npos;
+            sink.rules.push_back(std::move(rule));
         }
         i = (close_idx < end) ? (close_idx + 1U) : end;
     }
 }
 
-bool parse_length_condition_px(std::string_view val, float& out_px) noexcept {
+bool parse_length_condition_px(std::string_view val,
+                               const GravityCssResolveOptions& opts,
+                               float& out_px) noexcept {
     const std::string trimmed = ascii_lower(trim_ascii_ws(val));
     if (trimmed.empty()) {
         return false;
@@ -256,15 +646,447 @@ bool parse_length_condition_px(std::string_view val, float& out_px) noexcept {
         return false;
     }
     const std::string_view unit(endptr);
-    if (unit == "px" || unit.empty()) {
+    const double root_font = opts.root_font_px > 0.0F
+                                 ? static_cast<double>(opts.root_font_px)
+                                 : static_cast<double>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    if (unit == "px" || (unit.empty() && v == 0.0)) {
         out_px = static_cast<float>(v);
         return true;
     }
     if (unit == "em" || unit == "rem") {
-        out_px = static_cast<float>(v * static_cast<double>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX));
+        out_px = static_cast<float>(v * root_font);
+        return true;
+    }
+    if (unit == "in") {
+        out_px = static_cast<float>(v * static_cast<double>(GRAVITY_CSS_DPI_BASE));
+        return true;
+    }
+    if (unit == "pt") {
+        out_px = static_cast<float>(v * static_cast<double>(GRAVITY_CSS_DPI_BASE) /
+                                    static_cast<double>(GRAVITY_CSS_POINTS_PER_INCH));
+        return true;
+    }
+    if (unit == "pc") {
+        out_px = static_cast<float>(v * static_cast<double>(GRAVITY_CSS_DPI_BASE) /
+                                    static_cast<double>(GRAVITY_CSS_PICAS_PER_INCH));
+        return true;
+    }
+    if (unit == "cm") {
+        out_px = static_cast<float>(v * static_cast<double>(GRAVITY_CSS_DPI_BASE) *
+                                    static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN) /
+                                    static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM));
+        return true;
+    }
+    if (unit == "mm") {
+        out_px = static_cast<float>(v * static_cast<double>(GRAVITY_CSS_DPI_BASE) *
+                                    static_cast<double>(GRAVITY_CSS_MM_PER_INCH_DEN) /
+                                    static_cast<double>(GRAVITY_CSS_MM_PER_INCH_NUM));
+        return true;
+    }
+    if (unit == "q") {
+        out_px = static_cast<float>(v * static_cast<double>(GRAVITY_CSS_DPI_BASE) *
+                                    static_cast<double>(GRAVITY_CSS_Q_PER_INCH_DEN) /
+                                    static_cast<double>(GRAVITY_CSS_Q_PER_INCH_NUM));
         return true;
     }
     return false;
+}
+
+enum class MediaKleene { False = 0, True = 1, Unknown = 2 };
+
+MediaKleene kleene_not(MediaKleene a) noexcept {
+    if (a == MediaKleene::True) return MediaKleene::False;
+    if (a == MediaKleene::False) return MediaKleene::True;
+    return MediaKleene::Unknown;
+}
+
+MediaKleene kleene_and(MediaKleene a, MediaKleene b) noexcept {
+    if (a == MediaKleene::False || b == MediaKleene::False) return MediaKleene::False;
+    if (a == MediaKleene::True && b == MediaKleene::True) return MediaKleene::True;
+    return MediaKleene::Unknown;
+}
+
+MediaKleene kleene_or(MediaKleene a, MediaKleene b) noexcept {
+    if (a == MediaKleene::True || b == MediaKleene::True) return MediaKleene::True;
+    if (a == MediaKleene::False && b == MediaKleene::False) return MediaKleene::False;
+    return MediaKleene::Unknown;
+}
+
+bool parse_media_ratio_val(std::string_view s, double& out_val) noexcept {
+    const std::string t = trim_ascii_ws(s);
+    const size_t slash = t.find('/');
+    if (slash == std::string::npos) {
+        char* ep = nullptr;
+        const double v = std::strtod(t.c_str(), &ep);
+        if (ep == t.c_str() || *ep != '\0') return false;
+        out_val = v;
+        return true;
+    }
+    const std::string num_s = trim_ascii_ws(std::string_view(t).substr(0U, slash));
+    const std::string den_s = trim_ascii_ws(std::string_view(t).substr(slash + 1U));
+    char* ep1 = nullptr;
+    char* ep2 = nullptr;
+    const double num = std::strtod(num_s.c_str(), &ep1);
+    const double den = std::strtod(den_s.c_str(), &ep2);
+    if (ep1 == num_s.c_str() || *ep1 != '\0' || ep2 == den_s.c_str() || *ep2 != '\0' ||
+        den == 0.0) {
+        return false;
+    }
+    out_val = num / den;
+    return true;
+}
+
+bool parse_media_resolution_dppx(std::string_view val, double& out_dppx) noexcept {
+    const std::string s = ascii_lower(trim_ascii_ws(val));
+    if (s.empty()) return false;
+    char* ep = nullptr;
+    const double v = std::strtod(s.c_str(), &ep);
+    if (ep == s.c_str()) return false;
+    const std::string_view u(ep);
+    if (u == "dppx" || u == "x") { out_dppx = v; return true; }
+    if (u == "dpi") {
+        out_dppx = v / static_cast<double>(GRAVITY_CSS_DPI_BASE);
+        return true;
+    }
+    if (u == "dpcm") {
+        out_dppx = (v * static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM) /
+                    static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN)) /
+                   static_cast<double>(GRAVITY_CSS_DPI_BASE);
+        return true;
+    }
+    return false;
+}
+
+bool media_feature_actual_numeric(std::string_view feat,
+                                  std::string_view rhs,
+                                  const GravityCssResolveOptions& opts,
+                                  double& out_actual,
+                                  double& out_target) noexcept {
+    const float vw = opts.viewport_width_px;
+    const float vh = opts.viewport_height_px;
+    float px = 0.0F;
+    if (feat == "width" && parse_length_condition_px(rhs, opts, px)) {
+        out_actual = vw;
+        out_target = px;
+        return true;
+    }
+    if (feat == "height" && parse_length_condition_px(rhs, opts, px)) {
+        out_actual = vh;
+        out_target = px;
+        return true;
+    }
+    if (feat == "aspect-ratio" || feat == "device-aspect-ratio") {
+        double tgt = 0.0;
+        if (vh > 0.0F && parse_media_ratio_val(rhs, tgt)) {
+            out_actual = static_cast<double>(vw) / static_cast<double>(vh);
+            out_target = tgt;
+            return true;
+        }
+        return false;
+    }
+    if (feat == "resolution") {
+        double dppx = 0.0;
+        if (parse_media_resolution_dppx(rhs, dppx)) {
+            out_actual = 1.0;
+            out_target = dppx;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool eval_cmp_op(double lhs, std::string_view op, double rhs) noexcept {
+    constexpr double kEps = 1e-4;
+    if (op == "<=") return lhs <= rhs + kEps;
+    if (op == ">=") return lhs >= rhs - kEps;
+    if (op == "<") return lhs < rhs - kEps;
+    if (op == ">") return lhs > rhs + kEps;
+    if (op == "=") return std::fabs(lhs - rhs) <= kEps;
+    return false;
+}
+
+std::string flip_cmp_op(std::string_view op) noexcept {
+    if (op == "<") return ">";
+    if (op == "<=") return ">=";
+    if (op == ">") return "<";
+    if (op == ">=") return "<=";
+    return "=";
+}
+
+MediaKleene eval_media_feature(std::string_view feat_in,
+                               const GravityCssResolveOptions& opts) noexcept {
+    const std::string feat = ascii_lower(trim_ascii_ws(feat_in));
+    if (feat.empty()) return MediaKleene::False;
+
+    const size_t colon = feat.find(':');
+    if (colon != std::string::npos) {
+        const std::string key = trim_ascii_ws(std::string_view(feat).substr(0U, colon));
+        const std::string val = trim_ascii_ws(std::string_view(feat).substr(colon + 1U));
+        float px = 0.0F;
+        if (key == "min-width") {
+            return parse_length_condition_px(val, opts, px)
+                       ? (opts.viewport_width_px >= px ? MediaKleene::True : MediaKleene::False)
+                       : MediaKleene::Unknown;
+        }
+        if (key == "max-width") {
+            return parse_length_condition_px(val, opts, px)
+                       ? (opts.viewport_width_px <= px ? MediaKleene::True : MediaKleene::False)
+                       : MediaKleene::Unknown;
+        }
+        if (key == "width") {
+            return parse_length_condition_px(val, opts, px)
+                       ? (std::fabs(opts.viewport_width_px - px) <= 1e-4F ? MediaKleene::True
+                                                                           : MediaKleene::False)
+                       : MediaKleene::Unknown;
+        }
+        if (key == "min-height") {
+            return parse_length_condition_px(val, opts, px)
+                       ? (opts.viewport_height_px >= px ? MediaKleene::True : MediaKleene::False)
+                       : MediaKleene::Unknown;
+        }
+        if (key == "max-height") {
+            return parse_length_condition_px(val, opts, px)
+                       ? (opts.viewport_height_px <= px ? MediaKleene::True : MediaKleene::False)
+                       : MediaKleene::Unknown;
+        }
+        if (key == "height") {
+            return parse_length_condition_px(val, opts, px)
+                       ? (std::fabs(opts.viewport_height_px - px) <= 1e-4F ? MediaKleene::True
+                                                                            : MediaKleene::False)
+                       : MediaKleene::Unknown;
+        }
+        if (key == "min-aspect-ratio" || key == "max-aspect-ratio" || key == "aspect-ratio") {
+            double r = 0.0;
+            if (opts.viewport_height_px <= 0.0F || !parse_media_ratio_val(val, r)) {
+                return MediaKleene::Unknown;
+            }
+            const double actual =
+                static_cast<double>(opts.viewport_width_px) / static_cast<double>(opts.viewport_height_px);
+            if (key == "min-aspect-ratio") return actual >= r - 1e-4 ? MediaKleene::True : MediaKleene::False;
+            if (key == "max-aspect-ratio") return actual <= r + 1e-4 ? MediaKleene::True : MediaKleene::False;
+            return std::fabs(actual - r) <= 1e-4 ? MediaKleene::True : MediaKleene::False;
+        }
+        if (key == "min-resolution" || key == "max-resolution" || key == "resolution") {
+            double dppx = 0.0;
+            if (!parse_media_resolution_dppx(val, dppx)) return MediaKleene::Unknown;
+            if (key == "min-resolution") return 1.0 >= dppx - 1e-4 ? MediaKleene::True : MediaKleene::False;
+            if (key == "max-resolution") return 1.0 <= dppx + 1e-4 ? MediaKleene::True : MediaKleene::False;
+            return std::fabs(1.0 - dppx) <= 1e-4 ? MediaKleene::True : MediaKleene::False;
+        }
+        if (key == "orientation") {
+            if (val == "portrait") {
+                return opts.viewport_height_px >= opts.viewport_width_px ? MediaKleene::True
+                                                                         : MediaKleene::False;
+            }
+            if (val == "landscape") {
+                return opts.viewport_width_px > opts.viewport_height_px ? MediaKleene::True
+                                                                        : MediaKleene::False;
+            }
+            return MediaKleene::Unknown;
+        }
+        if (key == "prefers-color-scheme") {
+            if (val == "dark") return opts.prefers_dark_color_scheme ? MediaKleene::True : MediaKleene::False;
+            if (val == "light") return !opts.prefers_dark_color_scheme ? MediaKleene::True : MediaKleene::False;
+            return MediaKleene::Unknown;
+        }
+        if (key == "prefers-reduced-motion") {
+            if (val == "reduce") return opts.prefers_reduced_motion ? MediaKleene::True : MediaKleene::False;
+            if (val == "no-preference") {
+                return !opts.prefers_reduced_motion ? MediaKleene::True : MediaKleene::False;
+            }
+            return MediaKleene::Unknown;
+        }
+        if (key == "hover" || key == "any-hover") {
+            if (val == "hover") return MediaKleene::True;
+            if (val == "none") return MediaKleene::False;
+            return MediaKleene::Unknown;
+        }
+        if (key == "pointer" || key == "any-pointer") {
+            if (val == "fine") return MediaKleene::True;
+            if (val == "coarse" || val == "none") return MediaKleene::False;
+            return MediaKleene::Unknown;
+        }
+        if (key == "color" || key == "min-color") {
+            char* ep = nullptr;
+            const long bits = std::strtol(val.c_str(), &ep, GRAVITY_RADIX_DECIMAL);
+            if (ep != val.c_str() && *ep == '\0') {
+                return (key == "color" ? (8L == bits) : (8L >= bits)) ? MediaKleene::True
+                                                                      : MediaKleene::False;
+            }
+            return MediaKleene::Unknown;
+        }
+        return MediaKleene::Unknown;
+    }
+
+    /* Check range comparisons: e.g. width >= 600px or 400px <= width <= 800px */
+    std::vector<std::string> ops;
+    std::vector<std::string> parts;
+    size_t pos = 0U;
+    size_t cur_s = 0U;
+    while (pos < feat.size()) {
+        if (feat[pos] == '<' || feat[pos] == '>' || feat[pos] == '=') {
+            parts.push_back(trim_ascii_ws(std::string_view(feat).substr(cur_s, pos - cur_s)));
+            if (pos + 1U < feat.size() && feat[pos + 1U] == '=' &&
+                (feat[pos] == '<' || feat[pos] == '>')) {
+                ops.push_back(feat.substr(pos, 2U));
+                pos += 2U;
+            } else {
+                ops.push_back(feat.substr(pos, 1U));
+                ++pos;
+            }
+            cur_s = pos;
+        } else {
+            ++pos;
+        }
+    }
+    if (!ops.empty()) {
+        parts.push_back(trim_ascii_ws(std::string_view(feat).substr(cur_s)));
+        if (ops.size() == 1U && parts.size() == 2U) {
+            double act = 0.0, tgt = 0.0;
+            if (media_feature_actual_numeric(parts[0], parts[1], opts, act, tgt)) {
+                return eval_cmp_op(act, ops[0], tgt) ? MediaKleene::True : MediaKleene::False;
+            }
+            if (media_feature_actual_numeric(parts[1], parts[0], opts, act, tgt)) {
+                return eval_cmp_op(act, flip_cmp_op(ops[0]), tgt) ? MediaKleene::True
+                                                                   : MediaKleene::False;
+            }
+            return MediaKleene::Unknown;
+        }
+        if (ops.size() == 2U && parts.size() == 3U) {
+            const bool both_lt = (ops[0] == "<" || ops[0] == "<=") && (ops[1] == "<" || ops[1] == "<=");
+            const bool both_gt = (ops[0] == ">" || ops[0] == ">=") && (ops[1] == ">" || ops[1] == ">=");
+            if (!both_lt && !both_gt) return MediaKleene::False;
+            double act1 = 0.0, tgt1 = 0.0;
+            double act2 = 0.0, tgt2 = 0.0;
+            if (media_feature_actual_numeric(parts[1], parts[0], opts, act1, tgt1) &&
+                media_feature_actual_numeric(parts[1], parts[2], opts, act2, tgt2)) {
+                const bool ok1 = eval_cmp_op(act1, flip_cmp_op(ops[0]), tgt1);
+                const bool ok2 = eval_cmp_op(act2, ops[1], tgt2);
+                return (ok1 && ok2) ? MediaKleene::True : MediaKleene::False;
+            }
+            return MediaKleene::Unknown;
+        }
+        return MediaKleene::False;
+    }
+
+    /* Boolean feature context: (color), (hover), (grid), etc. */
+    if (feat == "color" || feat == "hover" || feat == "any-hover" ||
+        feat == "pointer" || feat == "any-pointer") {
+        return MediaKleene::True;
+    }
+    return MediaKleene::Unknown;
+}
+
+MediaKleene eval_media_condition(std::string_view expr_in,
+                                 const GravityCssResolveOptions& opts,
+                                 size_t depth) noexcept {
+    if (depth > static_cast<size_t>(GRAVITY_CSS_MAX_SUPPORTS_DEPTH)) return MediaKleene::False;
+    const std::string expr = ascii_lower(trim_ascii_ws(expr_in));
+    if (expr.empty()) return MediaKleene::False;
+
+    /* Split top-level terms respecting parentheses */
+    struct Term {
+        bool is_paren = false;
+        std::string text;
+    };
+    std::vector<Term> terms;
+    size_t i = 0U;
+    while (i < expr.size()) {
+        while (i < expr.size() && (expr[i] == ' ' || expr[i] == '\t' || expr[i] == '\n')) ++i;
+        if (i >= expr.size()) break;
+        if (expr[i] == '(') {
+            size_t pd = 1U;
+            size_t j = i + 1U;
+            while (j < expr.size() && pd > 0U) {
+                if (expr[j] == '(') ++pd;
+                else if (expr[j] == ')') --pd;
+                ++j;
+            }
+            if (pd != 0U) return MediaKleene::False;
+            terms.push_back(Term{true, trim_ascii_ws(std::string_view(expr).substr(i + 1U, j - i - 2U))});
+            i = j;
+        } else {
+            const size_t s = i;
+            while (i < expr.size() && expr[i] != ' ' && expr[i] != '\t' &&
+                   expr[i] != '\n' && expr[i] != '(') {
+                ++i;
+            }
+            terms.push_back(Term{false, expr.substr(s, i - s)});
+        }
+    }
+    if (terms.empty()) return MediaKleene::False;
+
+    auto eval_paren_inner = [&](const std::string& inner) -> MediaKleene {
+        /* If inner contains nested '(' or starts with 'not ', treat as nested condition */
+        if (inner.find('(') != std::string::npos || inner.starts_with("not ")) {
+            return eval_media_condition(inner, opts, depth + 1U);
+        }
+        return eval_media_feature(inner, opts);
+    };
+
+    size_t ti = 0U;
+    bool invert_all = false;
+    bool has_type = false;
+    MediaKleene type_val = MediaKleene::True;
+
+    if (!terms[ti].is_paren) {
+        if (terms[ti].text == "not") {
+            invert_all = true;
+            ++ti;
+        } else if (terms[ti].text == "only") {
+            ++ti;
+        }
+    }
+    if (ti < terms.size() && !terms[ti].is_paren &&
+        terms[ti].text != "and" && terms[ti].text != "or") {
+        has_type = true;
+        const std::string& mtype = terms[ti].text;
+        if (mtype == "all" || mtype == "screen") type_val = MediaKleene::True;
+        else type_val = MediaKleene::False;
+        ++ti;
+        if (ti < terms.size()) {
+            if (terms[ti].is_paren || terms[ti].text != "and") return MediaKleene::False;
+            ++ti;
+        }
+    }
+    if (ti >= terms.size()) {
+        if (!has_type) return MediaKleene::False;
+        return invert_all ? kleene_not(type_val) : type_val;
+    }
+
+    auto read_unit = [&](MediaKleene& out) -> bool {
+        if (ti >= terms.size()) return false;
+        if (terms[ti].is_paren) {
+            out = eval_paren_inner(terms[ti].text);
+            ++ti;
+            return true;
+        }
+        return false;
+    };
+
+    MediaKleene cond = MediaKleene::True;
+    if (invert_all && !has_type) {
+        if (!read_unit(cond)) return MediaKleene::False;
+        if (ti != terms.size()) return MediaKleene::False;
+        return kleene_not(cond);
+    }
+
+    if (!read_unit(cond)) return MediaKleene::False;
+    std::string combiner;
+    while (ti < terms.size()) {
+        if (terms[ti].is_paren) return MediaKleene::False;
+        const std::string& op = terms[ti].text;
+        if (op != "and" && op != "or") return MediaKleene::False;
+        if (combiner.empty()) combiner = op;
+        else if (combiner != op) return MediaKleene::False;
+        ++ti;
+        MediaKleene rhs = MediaKleene::False;
+        if (!read_unit(rhs)) return MediaKleene::False;
+        cond = (op == "and") ? kleene_and(cond, rhs) : kleene_or(cond, rhs);
+    }
+    MediaKleene res = has_type ? kleene_and(type_val, cond) : cond;
+    return invert_all ? kleene_not(res) : res;
 }
 
 } /* namespace */
@@ -328,7 +1150,7 @@ void parse_declaration_tokens(const std::vector<Token>& tokens,
                         }
                     }
                 }
-                if (val_start < val_end) {
+                if (val_start < val_end || ascii_lower(prop_name).starts_with("--")) {
                     Declaration decl;
                     decl.name_lower = prop_name;
                     decl.value_tokens.assign(tokens.begin() + static_cast<ptrdiff_t>(val_start),
@@ -343,46 +1165,36 @@ void parse_declaration_tokens(const std::vector<Token>& tokens,
     }
 }
 
+bool eval_supports_tokens(const std::vector<Token>& tokens, size_t depth) {
+    return eval_supports_expr(tokens, 0U, tokens.size(), depth);
+}
+
+bool eval_media_tokens(const std::vector<Token>& tokens, const GravityCssResolveOptions& opts) noexcept {
+    return eval_media_query(serialize_tokens(tokens, 0U, tokens.size()), opts);
+}
+
 bool eval_media_query(std::string_view media, const GravityCssResolveOptions& opts) noexcept {
-    const std::string m = ascii_lower(trim_ascii_ws(media));
-    if (m.empty() || m == "all" || m == "screen") {
-        return true;
-    }
-    if (m == "print") {
-        return false;
-    }
+    const std::string trimmed = trim_ascii_ws(media);
+    if (trimmed.empty()) return true;
+    /* Split comma-separated media query list outside parentheses */
     size_t pos = 0U;
-    while (pos < m.size()) {
-        const size_t open = m.find('(', pos);
-        if (open == std::string::npos) {
-            break;
-        }
-        const size_t close = m.find(')', open + 1U);
-        if (close == std::string::npos) {
-            break;
-        }
-        const std::string_view feature = std::string_view(m).substr(open + 1U, close - open - 1U);
-        const size_t colon = feature.find(':');
-        if (colon != std::string_view::npos) {
-            const std::string key = trim_ascii_ws(feature.substr(0U, colon));
-            const std::string val = trim_ascii_ws(feature.substr(colon + 1U));
-            float px = 0.0F;
-            if (key == "min-width" && parse_length_condition_px(val, px)) {
-                if (opts.viewport_width_px < px) return false;
-            } else if (key == "max-width" && parse_length_condition_px(val, px)) {
-                if (opts.viewport_width_px > px) return false;
-            } else if (key == "min-height" && parse_length_condition_px(val, px)) {
-                if (opts.viewport_height_px < px) return false;
-            } else if (key == "max-height" && parse_length_condition_px(val, px)) {
-                if (opts.viewport_height_px > px) return false;
-            } else if (key == "prefers-color-scheme") {
-                const bool want_dark = (val == "dark");
-                if (want_dark != opts.prefers_dark_color_scheme) return false;
+    size_t start = 0U;
+    size_t pd = 0U;
+    while (pos <= trimmed.size()) {
+        if (pos == trimmed.size() || (pd == 0U && trimmed[pos] == ',')) {
+            const std::string_view item(trimmed.data() + start, pos - start);
+            if (eval_media_condition(item, opts, 0U) == MediaKleene::True) {
+                return true;
             }
+            start = pos + 1U;
+        } else if (trimmed[pos] == '(') {
+            ++pd;
+        } else if (trimmed[pos] == ')' && pd > 0U) {
+            --pd;
         }
-        pos = close + 1U;
+        ++pos;
     }
-    return true;
+    return false;
 }
 
 } /* namespace gravity::css_internal */
@@ -411,9 +1223,10 @@ GravityStatus gravity_css_parse_stylesheet(const char* css,
     if (len > 0U) {
         std::vector<gravity::css_internal::Token> tokens;
         gravity::css_internal::tokenize_css(std::string_view(css, len), tokens);
-        gravity::css_internal::parse_stylesheet_range(
-            tokens, 0U, tokens.size(), origin, "", "", sheet->layer_order, sheet->rules,
-            sheet->keyframes, sheet->imports);
+        gravity::css_internal::SheetParseSink sink{
+            sheet->layer_order, sheet->layer_ops, sheet->rules, sheet->keyframes,
+            sheet->imports, sheet->property_rules, sheet->font_faces, 0U};
+        gravity::css_internal::parse_stylesheet_range(tokens, 0U, tokens.size(), origin, "", "", sink);
     }
 
     *out_sheet = sheet;
@@ -442,6 +1255,30 @@ GravityStrSpan gravity_css_stylesheet_import_at(const GravityCssStylesheet* shee
         return GravityStrSpan{nullptr, 0U};
     }
     return GravityStrSpan{sheet->imports[index].data(), sheet->imports[index].size()};
+}
+
+size_t gravity_css_stylesheet_font_face_count(const GravityCssStylesheet* sheet) {
+    return sheet != nullptr ? sheet->font_faces.size() : 0U;
+}
+
+bool gravity_css_stylesheet_font_face_at(const GravityCssStylesheet* sheet,
+                                         size_t index,
+                                         GravityCssFontFaceRule* out_rule) {
+    if (sheet == nullptr || out_rule == nullptr || index >= sheet->font_faces.size()) {
+        return false;
+    }
+    *out_rule = GravityCssFontFaceRule{};
+    const auto& src = sheet->font_faces[index];
+    const size_t fn = std::min(src.font_family.size(), static_cast<size_t>(GRAVITY_CSS_FONT_FAMILY_MAX - 1));
+    std::memcpy(out_rule->font_family, src.font_family.data(), fn);
+    out_rule->font_family[fn] = '\0';
+    const size_t un = std::min(src.src_url.size(), static_cast<size_t>(GRAVITY_CSS_URL_MAX - 1));
+    std::memcpy(out_rule->src_url, src.src_url.data(), un);
+    out_rule->src_url[un] = '\0';
+    out_rule->font_weight = src.font_weight;
+    out_rule->italic = src.italic;
+    out_rule->has_src = src.has_src;
+    return true;
 }
 
 } /* extern "C" */

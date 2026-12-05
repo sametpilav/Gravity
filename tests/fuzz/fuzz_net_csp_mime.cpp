@@ -27,8 +27,27 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     GravityCspPolicy* csp = nullptr;
     if (gravity_csp_parse(raw, size, self_url, nullptr, &csp) == GRAVITY_OK && csp != nullptr) {
         (void)gravity_csp_allows_url(csp, GRAVITY_CSP_SCRIPT_SRC, self_url);
-        (void)gravity_csp_allows_inline(csp, GRAVITY_CSP_STYLE_SRC, raw, split);
+        (void)gravity_csp_allows_inline_ex(csp, GRAVITY_CSP_STYLE_SRC, raw, split, raw + split,
+                                           size - split);
+        (void)gravity_csp_allows_eval(csp);
+        (void)gravity_csp_has_upgrade_insecure_requests(csp);
         gravity_csp_destroy(csp);
+    }
+
+    (void)gravity_net_verify_integrity(raw, split, data + split, size - split);
+    (void)gravity_net_referrer_policy_from_header(raw, size);
+
+    GravityHstsStore* hsts = gravity_net_hsts_create(nullptr);
+    if (hsts != nullptr) {
+        (void)gravity_net_hsts_process_header(hsts, self_url, raw, size);
+        gravity_net_hsts_destroy(hsts);
+    }
+
+    GravitySseParser* sse = gravity_sse_parser_create(nullptr, nullptr, nullptr);
+    if (sse != nullptr) {
+        (void)gravity_sse_parser_feed(sse, data, size);
+        (void)gravity_sse_parser_finish(sse);
+        gravity_sse_parser_destroy(sse);
     }
 
     GravityCookieJar* jar = gravity_net_cookie_jar_create(nullptr);

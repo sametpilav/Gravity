@@ -102,7 +102,19 @@ def main() -> int:
     sync_git_sparse(
         "https://github.com/web-platform-tests/wpt.git",
         SPECS_DIR / "wpt",
-        paths=["html/syntax/parsing", "url/resources"],
+        paths=[
+            "html/syntax/parsing",
+            "url",
+            "css/selectors",
+            "css/css-cascade",
+            "css/css-values",
+            "css/css-flexbox",
+            "css/css-grid",
+            "css/css-tables",
+            "css/css-position",
+            "dom",
+            "fetch/api/cors",
+        ],
     )
     print("[fetch_specs] Sync complete.")
     return 0

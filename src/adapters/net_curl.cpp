@@ -157,10 +157,16 @@ struct CurlWriteBuf {
     std::vector<uint8_t> body;
     size_t max_bytes = GRAVITY_NET_CURL_DEFAULT_MAX_RESPONSE_BYTES;
     bool overflow = false;
+    const GravityHttpStreamCallbacks* stream_cbs = nullptr;
+    GravityStatus stream_err = GRAVITY_OK;
 };
 
 struct CurlHeaderBuf {
     std::vector<StoredHdr> headers;
+    CURL* curl = nullptr;
+    const GravityHttpStreamCallbacks* stream_cbs = nullptr;
+    bool headers_sent = false;
+    uint16_t status_code = 0U;
 };
 
 size_t on_curl_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -170,6 +176,17 @@ size_t on_curl_write(char* ptr, size_t size, size_t nmemb, void* userdata) {
     if (!gravity_checked_mul_size(size, nmemb, &total)) {
         wb->overflow = true;
         return 0U;
+    }
+    if (wb->stream_cbs != nullptr) {
+        if (wb->stream_cbs->on_chunk != nullptr && total > 0U) {
+            const GravityStatus st = wb->stream_cbs->on_chunk(
+                reinterpret_cast<const uint8_t*>(ptr), total, wb->stream_cbs->user_ctx);
+            if (st != GRAVITY_OK) {
+                wb->stream_err = st;
+                return 0U;
+            }
+        }
+        return total;
     }
     size_t next_sz = 0U;
     if (!gravity_checked_add_size(wb->body.size(), total, &next_sz) || next_sz > wb->max_bytes) {
@@ -188,6 +205,30 @@ size_t on_curl_header(char* buffer, size_t size, size_t nitems, void* userdata) 
     const std::string_view line(buffer, total);
     if (line.starts_with("HTTP/")) {
         hb->headers.clear();
+        hb->headers_sent = false;
+        hb->status_code = 0U;
+        if (hb->curl != nullptr) {
+            long code = 0L;
+            curl_easy_getinfo(hb->curl, CURLINFO_RESPONSE_CODE, &code);
+            hb->status_code = static_cast<uint16_t>(code);
+        }
+        return total;
+    }
+    const std::string_view trimmed = trim_ows(line);
+    if (trimmed.empty()) {
+        if (hb->stream_cbs != nullptr && !hb->headers_sent && hb->status_code >= 200U &&
+            hb->stream_cbs->on_headers != nullptr) {
+            hb->headers_sent = true;
+            std::vector<GravityHttpHeaderView> views;
+            views.reserve(hb->headers.size());
+            for (const StoredHdr& h : hb->headers) {
+                views.push_back(GravityHttpHeaderView{
+                    GravityStrSpan{h.name.data(), h.name.size()},
+                    GravityStrSpan{h.value.data(), h.value.size()}});
+            }
+            hb->stream_cbs->on_headers(hb->status_code, views.data(), views.size(),
+                                       hb->stream_cbs->user_ctx);
+        }
         return total;
     }
     const size_t colon = line.find(':');
@@ -201,9 +242,10 @@ size_t on_curl_header(char* buffer, size_t size, size_t nitems, void* userdata) 
     return total;
 }
 
-GravityStatus execute_backend(const GravityNetCurlTransport* tr,
-                              const GravityTransportRequest* req,
-                              GravityTransportResponse* out_resp) {
+GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
+                                 const GravityTransportRequest* req,
+                                 GravityTransportResponse* out_resp,
+                                 const GravityHttpStreamCallbacks* stream_cbs) {
     std::call_once(g_curl_init_once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
 
     const GravityStrSpan scheme_sp = gravity_url_scheme(req->url);
@@ -224,7 +266,10 @@ GravityStatus execute_backend(const GravityNetCurlTransport* tr,
     wb.max_bytes = tr->config.max_response_bytes > 0U
                        ? tr->config.max_response_bytes
                        : static_cast<size_t>(GRAVITY_NET_CURL_DEFAULT_MAX_RESPONSE_BYTES);
+    wb.stream_cbs = stream_cbs;
     CurlHeaderBuf hb{};
+    hb.curl = curl;
+    hb.stream_cbs = stream_cbs;
 
     curl_easy_setopt(curl, CURLOPT_URL, href.c_str());
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -279,11 +324,28 @@ GravityStatus execute_backend(const GravityNetCurlTransport* tr,
     }
     curl_easy_cleanup(curl);
 
+    if (wb.stream_err != GRAVITY_OK) {
+        return wb.stream_err;
+    }
     if (wb.overflow) {
         return GRAVITY_ERR_BUDGET_EXCEEDED;
     }
     if (rc != CURLE_OK) {
         return GRAVITY_ERR_IO;
+    }
+    if (stream_cbs != nullptr) {
+        if (!hb.headers_sent && stream_cbs->on_headers != nullptr) {
+            std::vector<GravityHttpHeaderView> views;
+            views.reserve(hb.headers.size());
+            for (const StoredHdr& h : hb.headers) {
+                views.push_back(GravityHttpHeaderView{
+                    GravityStrSpan{h.name.data(), h.name.size()},
+                    GravityStrSpan{h.value.data(), h.value.size()}});
+            }
+            stream_cbs->on_headers(static_cast<uint16_t>(status_code), views.data(),
+                                   views.size(), stream_cbs->user_ctx);
+        }
+        return GRAVITY_OK;
     }
 
     return finalize_response(tr->allocator, static_cast<uint16_t>(status_code),
@@ -310,9 +372,10 @@ std::string wide_to_utf8(const wchar_t* ws, size_t wlen) {
     return out;
 }
 
-GravityStatus execute_backend(const GravityNetCurlTransport* tr,
-                              const GravityTransportRequest* req,
-                              GravityTransportResponse* out_resp) {
+GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
+                                 const GravityTransportRequest* req,
+                                 GravityTransportResponse* out_resp,
+                                 const GravityHttpStreamCallbacks* stream_cbs) {
     const GravityStrSpan scheme_sp = gravity_url_scheme(req->url);
     const std::string_view scheme(scheme_sp.data != nullptr ? scheme_sp.data : "", scheme_sp.length);
     const bool is_https = (scheme == "https");
@@ -447,12 +510,26 @@ GravityStatus execute_backend(const GravityNetCurlTransport* tr,
         }
     }
 
+    if (stream_cbs != nullptr && stream_cbs->on_headers != nullptr) {
+        std::vector<GravityHttpHeaderView> views;
+        views.reserve(parsed_hdrs.size());
+        for (const StoredHdr& h : parsed_hdrs) {
+            views.push_back(GravityHttpHeaderView{
+                GravityStrSpan{h.name.data(), h.name.size()},
+                GravityStrSpan{h.value.data(), h.value.size()}});
+        }
+        stream_cbs->on_headers(static_cast<uint16_t>(status_code), views.data(), views.size(),
+                               stream_cbs->user_ctx);
+    }
+
     const size_t max_bytes = tr->config.max_response_bytes > 0U
                                  ? tr->config.max_response_bytes
                                  : static_cast<size_t>(GRAVITY_NET_CURL_DEFAULT_MAX_RESPONSE_BYTES);
     std::vector<uint8_t> body;
+    std::vector<uint8_t> chunk;
     bool overflow = false;
     bool io_err = false;
+    GravityStatus stream_err = GRAVITY_OK;
     for (;;) {
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(h_request, &avail)) {
@@ -464,36 +541,57 @@ GravityStatus execute_backend(const GravityNetCurlTransport* tr,
         }
         while (avail > 0) {
             const DWORD want = static_cast<DWORD>(std::min<size_t>(avail, kReadChunkBytes));
-            size_t next_sz = 0U;
-            if (!gravity_checked_add_size(body.size(), want, &next_sz) || next_sz > max_bytes) {
-                overflow = true;
-                break;
+            if (stream_cbs != nullptr) {
+                chunk.resize(want);
+                DWORD read_bytes = 0;
+                if (!WinHttpReadData(h_request, chunk.data(), want, &read_bytes)) {
+                    io_err = true;
+                    break;
+                }
+                if (read_bytes == 0) break;
+                if (stream_cbs->on_chunk != nullptr) {
+                    stream_err = stream_cbs->on_chunk(chunk.data(), read_bytes, stream_cbs->user_ctx);
+                    if (stream_err != GRAVITY_OK) break;
+                }
+                avail = avail >= read_bytes ? (avail - read_bytes) : 0;
+            } else {
+                size_t next_sz = 0U;
+                if (!gravity_checked_add_size(body.size(), want, &next_sz) || next_sz > max_bytes) {
+                    overflow = true;
+                    break;
+                }
+                const size_t old_sz = body.size();
+                body.resize(next_sz);
+                DWORD read_bytes = 0;
+                if (!WinHttpReadData(h_request, body.data() + old_sz, want, &read_bytes)) {
+                    io_err = true;
+                    break;
+                }
+                body.resize(old_sz + read_bytes);
+                if (read_bytes == 0) {
+                    break;
+                }
+                avail = avail >= read_bytes ? (avail - read_bytes) : 0;
             }
-            const size_t old_sz = body.size();
-            body.resize(next_sz);
-            DWORD read_bytes = 0;
-            if (!WinHttpReadData(h_request, body.data() + old_sz, want, &read_bytes)) {
-                io_err = true;
-                break;
-            }
-            body.resize(old_sz + read_bytes);
-            if (read_bytes == 0) {
-                break;
-            }
-            avail = avail >= read_bytes ? (avail - read_bytes) : 0;
         }
-        if (overflow || io_err) break;
+        if (overflow || io_err || stream_err != GRAVITY_OK) break;
     }
 
     WinHttpCloseHandle(h_request);
     WinHttpCloseHandle(h_connect);
     WinHttpCloseHandle(h_session);
 
+    if (stream_err != GRAVITY_OK) {
+        return stream_err;
+    }
     if (overflow) {
         return GRAVITY_ERR_BUDGET_EXCEEDED;
     }
     if (io_err) {
         return GRAVITY_ERR_IO;
+    }
+    if (stream_cbs != nullptr) {
+        return GRAVITY_OK;
     }
     return finalize_response(tr->allocator, static_cast<uint16_t>(status_code),
                              std::move(parsed_hdrs), body, out_resp);
@@ -501,9 +599,10 @@ GravityStatus execute_backend(const GravityNetCurlTransport* tr,
 
 #else
 
-GravityStatus execute_backend(const GravityNetCurlTransport*,
-                              const GravityTransportRequest*,
-                              GravityTransportResponse*) {
+GravityStatus execute_backend_ex(const GravityNetCurlTransport*,
+                                 const GravityTransportRequest*,
+                                 GravityTransportResponse*,
+                                 const GravityHttpStreamCallbacks*) {
     return GRAVITY_ERR_INVALID_ARG;
 }
 
@@ -517,7 +616,17 @@ GravityStatus port_execute_thunk(const GravityTransportRequest* req,
         return GRAVITY_ERR_INVALID_ARG;
     }
     std::memset(out_resp, 0, sizeof(*out_resp));
-    return execute_backend(tr, req, out_resp);
+    return execute_backend_ex(tr, req, out_resp, nullptr);
+}
+
+GravityStatus port_execute_stream_thunk(const GravityTransportRequest* req,
+                                        const GravityHttpStreamCallbacks* callbacks,
+                                        void* user_ctx) {
+    const auto* tr = static_cast<const GravityNetCurlTransport*>(user_ctx);
+    if (tr == nullptr || req == nullptr || req->url == nullptr || callbacks == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    return execute_backend_ex(tr, req, nullptr, callbacks);
 }
 
 } /* namespace */
@@ -572,6 +681,7 @@ GravityTransportPort gravity_net_curl_transport_port(GravityNetCurlTransport* tr
     GravityTransportPort port{};
     port.execute = &port_execute_thunk;
     port.user_ctx = transport;
+    port.execute_stream = &port_execute_stream_thunk;
     return port;
 }
 

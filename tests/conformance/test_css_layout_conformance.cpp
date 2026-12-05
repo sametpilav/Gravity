@@ -2,7 +2,12 @@
 #include "../unit/test_harness.h"
 
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -160,11 +165,142 @@ int test_table_colspan_calc_var_and_bidi_order() {
     return 0;
 }
 
+std::string read_file_text(const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+std::string extract_reftest_match_href(std::string_view html) {
+    size_t pos = 0U;
+    while (pos < html.size()) {
+        const size_t link_pos = html.find("<link", pos);
+        if (link_pos == std::string_view::npos) break;
+        const size_t gt = html.find('>', link_pos);
+        if (gt == std::string_view::npos) break;
+        const std::string_view tag = html.substr(link_pos, gt - link_pos + 1U);
+        if (tag.find("match") != std::string_view::npos) {
+            const size_t hp = tag.find("href=");
+            if (hp != std::string_view::npos && hp + 6U < tag.size()) {
+                const char q = tag[hp + 5U];
+                if (q == '"' || q == '\'') {
+                    const size_t endq = tag.find(q, hp + 6U);
+                    if (endq != std::string_view::npos) {
+                        return std::string(tag.substr(hp + 6U, endq - (hp + 6U)));
+                    }
+                }
+            }
+        }
+        pos = gt + 1U;
+    }
+    return {};
+}
+
+bool is_static_self_contained_wpt(std::string_view html) noexcept {
+    return html.find("<script") == std::string_view::npos &&
+           html.find("<img") == std::string_view::npos &&
+           html.find("@import") == std::string_view::npos &&
+           html.find("<iframe") == std::string_view::npos;
+}
+
+std::vector<uint8_t> render_wpt_page(std::string_view html,
+                                     const GravityTextPort& text_port,
+                                     GravityJobSystemPort jobs) {
+    constexpr uint32_t kRefW = 400U;
+    constexpr uint32_t kRefH = 300U;
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kRefW;
+    cfg.viewport_height = kRefH;
+    cfg.text_port = text_port;
+    cfg.job_system = jobs;
+    auto page = gravity::Page::create(&cfg);
+    if (!page.valid() || page.load_html(html) != GRAVITY_OK) return {};
+    size_t blen = 0U;
+    const uint8_t* px = gravity_framebuffer_pixels(gravity_page_framebuffer(page.handle()), &blen);
+    if (px == nullptr || blen == 0U) return {};
+    return std::vector<uint8_t>(px, px + blen);
+}
+
+int test_wpt_css_reftests_baseline() {
+#ifdef GRAVITY_SOURCE_DIR
+    namespace fs = std::filesystem;
+    const fs::path css_root = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt" / "css";
+    if (!fs::exists(css_root)) return 0;
+
+    GravityFixedTextPortState text_state{};
+    GRAVITY_TEST_CHECK(gravity_ref_fixed_text_port_init(&text_state, 0.55F, 0.8F, 0.2F) == GRAVITY_OK);
+    auto pool = gravity::ThreadPool::create(GRAVITY_REF_THREAD_POOL_AUTO_THREADS);
+
+    constexpr size_t kMaxTestsPerDir = 20U;
+    constexpr int kPixelTol = 2;
+    size_t discovered = 0U;
+    size_t passed = 0U;
+
+    const char* dirs[] = {
+        "selectors",
+        "css-cascade",
+        "css-values",
+        "css-flexbox",
+        "css-grid",
+        "css-tables",
+        "css-position",
+    };
+
+    for (const char* dir_name : dirs) {
+        const fs::path d = css_root / dir_name;
+        if (!fs::exists(d)) continue;
+        size_t dir_count = 0U;
+        size_t dir_pass = 0U;
+        for (const auto& e : fs::recursive_directory_iterator(d)) {
+            if (dir_count >= kMaxTestsPerDir) break;
+            if (!e.is_regular_file()) continue;
+            const std::string ext = e.path().extension().string();
+            if (ext != ".html" && ext != ".htm") continue;
+            const std::string fname = e.path().filename().string();
+            if (fname.find("-ref") != std::string::npos ||
+                e.path().string().find("support") != std::string::npos ||
+                e.path().string().find("reference") != std::string::npos) {
+                continue;
+            }
+            const std::string html = read_file_text(e.path());
+            const std::string match_href = extract_reftest_match_href(html);
+            if (match_href.empty() || !is_static_self_contained_wpt(html)) continue;
+            const fs::path ref_path = (e.path().parent_path() / match_href).lexically_normal();
+            if (!fs::exists(ref_path) || !fs::is_regular_file(ref_path)) continue;
+            const std::string ref_html = read_file_text(ref_path);
+            if (!is_static_self_contained_wpt(ref_html)) continue;
+
+            ++dir_count;
+            ++discovered;
+            const auto fb_test = render_wpt_page(html, text_state.port, pool.port());
+            const auto fb_ref = render_wpt_page(ref_html, text_state.port, pool.port());
+            if (!fb_test.empty() && fb_test.size() == fb_ref.size()) {
+                bool eq = true;
+                for (size_t i = 0U; i < fb_test.size(); ++i) {
+                    if (std::abs(static_cast<int>(fb_test[i]) - static_cast<int>(fb_ref[i])) > kPixelTol) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    ++dir_pass;
+                    ++passed;
+                }
+            }
+        }
+        std::printf("[wpt-css-reftest] %-14s %zu / %zu passed\n", dir_name, dir_pass, dir_count);
+    }
+    std::printf("[wpt-css-reftests] total static sampled: %zu / %zu passed\n", passed, discovered);
+    GRAVITY_TEST_CHECK(discovered > 0U && passed > 0U);
+#endif
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
     GRAVITY_RUN_TEST(test_css_cascade_layers_specificity_important_and_l4_selectors);
     GRAVITY_RUN_TEST(test_bfc_float_containment_flex_wrap_and_grid_align);
     GRAVITY_RUN_TEST(test_table_colspan_calc_var_and_bidi_order);
+    GRAVITY_RUN_TEST(test_wpt_css_reftests_baseline);
     GRAVITY_TEST_SUMMARY();
 }

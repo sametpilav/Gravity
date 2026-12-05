@@ -97,11 +97,54 @@ GravitySniffResult gravity_encoding_sniff_html(const uint8_t* bytes,
                                                GravityStrSpan transport_label,
                                                GravityEncodingId fallback);
 
+typedef struct GravityDecoderOptions {
+    GravityDecodeErrorMode mode;
+    bool ignore_bom;
+} GravityDecoderOptions;
+
 GravityDecoder* gravity_decoder_create(GravityEncodingId enc,
                                        GravityDecodeErrorMode mode,
                                        const GravityAllocator* allocator);
+GravityDecoder* gravity_decoder_create_ex(GravityEncodingId enc,
+                                          const GravityDecoderOptions* opts,
+                                          const GravityAllocator* allocator);
 void gravity_decoder_destroy(GravityDecoder* decoder);
 void gravity_decoder_reset(GravityDecoder* decoder, GravityEncodingId enc);
+
+/**
+ * WHATWG Encoding §7 TextEncoder: encode WTF-8/UTF-8 or scalar code points to canonical UTF-8,
+ * replacing lone surrogates or invalid units with U+FFFD.
+ */
+GravityStatus gravity_encode_utf8(const char* wtf8_or_utf8,
+                                  size_t len,
+                                  const GravityAllocator* allocator,
+                                  GravityOwnedBuffer* out_utf8);
+GravityStatus gravity_encode_codepoints_utf8(const uint32_t* cps,
+                                             size_t count,
+                                             const GravityAllocator* allocator,
+                                             GravityOwnedBuffer* out_utf8);
+
+/**
+ * WHATWG Encoding §4.3 "get an output encoding":
+ * returns UTF-8 for replacement, UTF-16LE, UTF-16BE, or unknown.
+ */
+GravityEncodingId gravity_encoding_get_output_encoding(GravityEncodingId enc);
+
+typedef struct GravityEncodeOptions {
+    bool html_error_mode;           /* Emit decimal "&#<cp>;" on unrepresentable code point */
+    bool url_query_percent_errors;  /* Emit "%26%23<cp>%3B" instead of literal "&#<cp>;" */
+} GravityEncodeOptions;
+
+/**
+ * Encodes a UTF-8 input string into the target encoding per WHATWG Encoding.
+ * Used for TextEncoder, URL query percent-encoding overrides, and form submissions.
+ */
+GravityStatus gravity_encode_string(GravityEncodingId enc,
+                                    const char* utf8,
+                                    size_t utf8_len,
+                                    GravityEncodeOptions options,
+                                    const GravityAllocator* allocator,
+                                    GravityOwnedBuffer* out_bytes);
 
 /**
  * Decode chunk into normalized UTF-8 bytes appended to a caller buffer or returned

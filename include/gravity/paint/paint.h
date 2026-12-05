@@ -29,7 +29,15 @@ typedef enum GravityPaintOpKind {
     GRAVITY_PAINT_LINEAR_GRADIENT,
     GRAVITY_PAINT_STROKE_BORDER,
     GRAVITY_PAINT_DRAW_IMAGE,
-    GRAVITY_PAINT_DRAW_TEXT
+    GRAVITY_PAINT_DRAW_TEXT,
+    GRAVITY_PAINT_RADIAL_GRADIENT,
+    GRAVITY_PAINT_CONIC_GRADIENT,
+    GRAVITY_PAINT_TEXT_DECORATION,
+    GRAVITY_PAINT_TEXT_SHADOW,
+    GRAVITY_PAINT_PUSH_LAYER_FX,
+    GRAVITY_PAINT_POP_LAYER_FX,
+    GRAVITY_PAINT_PUSH_CLIP_PATH,
+    GRAVITY_PAINT_POP_CLIP_PATH
 } GravityPaintOpKind;
 
 typedef struct GravityPaintCommand {
@@ -51,7 +59,53 @@ typedef struct GravityPaintCommand {
     uint32_t image_width;
     uint32_t image_height;
     GravityNodeId dom_node;
+
+    bool gradient_repeating;
+    float gradient_cx_pct;
+    float gradient_cy_pct;
+    bool shadow_inset;
+    GravityCssBlendMode blend_mode;
+    GravityCssFilter filter;
+    GravityCssClipPath clip_path;
+    GravityCssTransform3D transform_3d;
+    GravityCssTextShadow text_shadow;
+    uint8_t text_decoration_line;
+    bool has_mask;
+    GravityCssGradient mask_gradient;
+    GravityCssBgRepeat bg_repeat;
+    GravityCssBgSizeKind bg_size_kind;
+    float bg_pos_x_pct;
+    float bg_pos_y_pct;
+    float bg_size_w_px;
+    float bg_size_h_px;
 } GravityPaintCommand;
+
+typedef struct GravityImageFrame {
+    uint32_t width;
+    uint32_t height;
+    uint32_t delay_ms;
+    uint8_t* rgba;
+    size_t rgba_len;
+    void* codec_priv;
+} GravityImageFrame;
+
+typedef struct GravityImageCodecPort {
+    const char* name;
+    bool (*probe)(const uint8_t* bytes, size_t len, void* user_ctx);
+    uint32_t (*frame_count)(const uint8_t* bytes, size_t len, void* user_ctx);
+    GravityStatus (*decode_frame)(const uint8_t* bytes,
+                                  size_t len,
+                                  uint32_t frame_index,
+                                  GravityImageFrame* out_frame,
+                                  const GravityAllocator* allocator,
+                                  void* user_ctx);
+    void (*free_frame)(GravityImageFrame* frame,
+                       const GravityAllocator* allocator,
+                       void* user_ctx);
+    void* user_ctx;
+} GravityImageCodecPort;
+
+typedef struct GravityImageDecoderRegistry GravityImageDecoderRegistry;
 
 typedef struct GravityImageDecoderPort {
     GravityStatus (*decode_image)(const uint8_t* bytes,
@@ -64,6 +118,27 @@ typedef struct GravityImageDecoderPort {
     void (*free_image)(uint8_t* rgba, size_t rgba_len, void* user_ctx);
     void* user_ctx;
 } GravityImageDecoderPort;
+
+GravityImageDecoderRegistry* gravity_image_registry_create(const GravityAllocator* allocator);
+void gravity_image_registry_destroy(GravityImageDecoderRegistry* registry);
+GravityStatus gravity_image_registry_register(GravityImageDecoderRegistry* registry,
+                                            const GravityImageCodecPort* codec);
+size_t gravity_image_registry_codec_count(const GravityImageDecoderRegistry* registry);
+const GravityImageCodecPort* gravity_image_registry_codec_at(
+    const GravityImageDecoderRegistry* registry,
+    size_t index);
+uint32_t gravity_image_registry_frame_count(const GravityImageDecoderRegistry* registry,
+                                            const uint8_t* bytes,
+                                            size_t len);
+GravityStatus gravity_image_registry_decode_frame(const GravityImageDecoderRegistry* registry,
+                                                const uint8_t* bytes,
+                                                size_t len,
+                                                uint32_t frame_index,
+                                                GravityImageFrame* out_frame);
+void gravity_image_registry_free_frame(const GravityImageDecoderRegistry* registry,
+                                       GravityImageFrame* frame);
+GravityImageDecoderPort gravity_image_registry_as_image_port(
+    const GravityImageDecoderRegistry* registry);
 
 typedef struct GravityNodeImageBinding {
     GravityNodeId dom_node;
@@ -92,6 +167,22 @@ typedef struct GravityGlyphPort {
     void (*free_glyph)(void* glyph_token, void* user_ctx);
     void* user_ctx;
 } GravityGlyphPort;
+
+typedef struct GravityFontFaceData {
+    void* font_handle;
+    GravityGlyphPort glyph_port;
+    GravityTextPort text_port;
+    GravityTextShapingPort shaping_port;
+} GravityFontFaceData;
+
+typedef struct GravityFontLoaderPort {
+    GravityStatus (*load_font)(const uint8_t* font_bytes,
+                               size_t font_len,
+                               GravityFontFaceData* out_face,
+                               void* user_ctx);
+    void (*unload_font)(GravityFontFaceData* face, void* user_ctx);
+    void* user_ctx;
+} GravityFontLoaderPort;
 
 typedef struct GravityRasterizeOptions {
     GravityGlyphPort glyph_port;

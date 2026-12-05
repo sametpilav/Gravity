@@ -159,6 +159,61 @@ int test_url_idna_search_params_and_setters() {
     return 0;
 }
 
+int test_url_phase15_live_params_sort_and_encoding() {
+    GRAVITY_TEST_CHECK(gravity::Url::can_parse("https://example.com/a"));
+    GRAVITY_TEST_CHECK(gravity::Url::can_parse("sub/path", nullptr) == false);
+    auto base = gravity::Url::parse("https://example.com/dir/");
+    GRAVITY_TEST_CHECK(gravity::Url::can_parse("sub/path", &base));
+    GRAVITY_TEST_CHECK(gravity::Url::parse("mailto:u@example.com").has_opaque_path());
+
+    /* Live URL <-> URLSearchParams synchronization */
+    auto live = gravity::Url::parse("https://example.org/s?z=1&a=2&a=3&k=0");
+    GRAVITY_TEST_CHECK(live.valid());
+    GravityUrlSearchParams* lsp = live.search_params();
+    GRAVITY_TEST_CHECK(lsp != nullptr);
+    GRAVITY_TEST_CHECK(lsp == live.search_params()); /* [SameObject] */
+    GRAVITY_TEST_CHECK(gravity_url_search_params_has(lsp, "a", 1U));
+    GRAVITY_TEST_CHECK(gravity_url_search_params_has_value(lsp, "a", 1U, "3", 1U));
+    GRAVITY_TEST_CHECK(!gravity_url_search_params_has_value(lsp, "a", 1U, "9", 1U));
+
+    GravityStrSpan* all_a = nullptr;
+    size_t all_cnt = 0U;
+    GRAVITY_TEST_CHECK(gravity_url_search_params_get_all(lsp, "a", 1U, nullptr, &all_a, &all_cnt) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(all_cnt == 2U && sv(all_a[0]) == "2" && sv(all_a[1]) == "3");
+    gravity_url_search_params_free_values(nullptr, all_a, all_cnt);
+
+    gravity_url_search_params_delete_value(lsp, "a", 1U, "2", 1U);
+    GRAVITY_TEST_CHECK(live.search() == "?z=1&a=3&k=0");
+
+    GRAVITY_TEST_CHECK(gravity_url_search_params_sort(lsp) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(live.search() == "?a=3&k=0&z=1");
+    GRAVITY_TEST_CHECK(live.href() == "https://example.org/s?a=3&k=0&z=1");
+
+    /* Reverse sync: set_search updates attached URLSearchParams */
+    GRAVITY_TEST_CHECK(live.set_search("?b=10&m=20") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_url_search_params_count(lsp) == 2U);
+    GRAVITY_TEST_CHECK(gravity_url_search_params_has_value(lsp, "m", 1U, "20", 2U));
+
+    /* UTF-16 code-unit ordering for sort(): U+10000 (D800 DC00) < U+E000 */
+    const std::string_view u16_raw = "%EE%80%80=bmp&%F0%90%80%80=sup";
+    GravityUrlSearchParams* u16 = gravity_url_search_params_create(
+        u16_raw.data(), u16_raw.size(), nullptr);
+    GRAVITY_TEST_CHECK(gravity_url_search_params_sort(u16) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(sv(gravity_url_search_params_value_at(u16, 0U)) == "sup");
+    GRAVITY_TEST_CHECK(sv(gravity_url_search_params_value_at(u16, 1U)) == "bmp");
+    gravity_url_search_params_destroy(u16);
+
+    /* Direct C setter suite */
+    GRAVITY_TEST_CHECK(live.set_protocol("http") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(live.set_username("alice") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(live.set_password("pw") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(live.set_host("api.example.org:8080") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(live.href() == "http://alice:pw@api.example.org:8080/s?b=10&m=20");
+    GRAVITY_TEST_CHECK(live.set_port("") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(live.href() == "http://alice:pw@api.example.org/s?b=10&m=20");
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -167,5 +222,6 @@ int main() {
     GRAVITY_RUN_TEST(test_url_relative_resolution);
     GRAVITY_RUN_TEST(test_url_origins_and_errors);
     GRAVITY_RUN_TEST(test_url_idna_search_params_and_setters);
+    GRAVITY_RUN_TEST(test_url_phase15_live_params_sort_and_encoding);
     GRAVITY_TEST_SUMMARY();
 }

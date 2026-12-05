@@ -95,6 +95,7 @@ struct TreeBuilder {
 
     size_t error_count = 0U;
     bool hit_depth_limit = false;
+    std::vector<GravityNodeId> declarative_shadow_templates;
 
     GravityNodeId current_node() const noexcept {
         return open_elements.empty() ? GRAVITY_NODE_INVALID : open_elements.back();

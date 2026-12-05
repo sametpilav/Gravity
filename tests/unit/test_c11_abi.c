@@ -163,6 +163,28 @@ static int test_c11_full_page_pipeline(void) {
     gravity_framebuffer_destroy(fb2);
     gravity_display_list_destroy(dl);
 
+    /* Phase 19 C11 Event loop, interactive input, forms, ports, and accessibility ABI */
+    GravityManualClockState mclk = {0};
+    GRAVITY_TEST_CHECK(gravity_ref_manual_clock_init(&mclk, 500u, 1700000000ll) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(mclk.port.monotonic_ms(mclk.port.user_ctx) == 500u);
+    GravityCanvas2DPort c2d = gravity_ref_canvas2d_port(NULL);
+    GravityWasmPort wasm_p = gravity_ref_wasm_port(NULL);
+    GRAVITY_TEST_CHECK(c2d.create_context != NULL && wasm_p.instantiate != NULL);
+
+    GRAVITY_TEST_CHECK(gravity_page_tick(page, 16u) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_page_pending_task_count(page) == 0u);
+    GravityPointerEvent pev = {GRAVITY_POINTER_MOVE, 10.0F, 10.0F, 0u, 0u};
+    GRAVITY_TEST_CHECK(gravity_page_dispatch_pointer_event(page, &pev) == GRAVITY_OK);
+    GravityKeyEvent kev = {GRAVITY_KEY_DOWN, "Tab", "Tab", 0u, 0u};
+    GRAVITY_TEST_CHECK(gravity_page_dispatch_key_event(page, &kev) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_page_dispatch_scroll_event(page, 0.0F, 5.0F, 10.0F, 10.0F) == GRAVITY_OK);
+    (void)gravity_page_focused_node(page);
+
+    GravityAccessibilityTree* ax = NULL;
+    GRAVITY_TEST_CHECK(gravity_page_build_accessibility_tree(page, NULL, &ax) == GRAVITY_OK && ax != NULL);
+    GRAVITY_TEST_CHECK(gravity_accessibility_tree_count(ax) >= 1u);
+    gravity_accessibility_tree_destroy(ax);
+
     gravity_page_destroy(page);
     return 0;
 }

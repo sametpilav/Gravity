@@ -325,6 +325,26 @@ int test_net_curl_loopback_http_redirects_post_and_limit() {
     const size_t off = (20U * 120U + 40U) * 4U;
     GRAVITY_TEST_CHECK(px[off + 0U] == 0x12U && px[off + 1U] == 0xABU && px[off + 2U] == 0x34U);
 
+    /* 5. Streaming HTTP fetch over real loopback socket */
+    GRAVITY_TEST_CHECK(port.execute_stream != nullptr);
+    struct StreamAcc { uint16_t status = 0U; std::string data; } sa{};
+    GravityHttpStreamCallbacks scbs{};
+    scbs.user_ctx = &sa;
+    scbs.on_headers = [](uint16_t st_code, const GravityHttpHeaderView*, size_t, void* c) {
+        static_cast<StreamAcc*>(c)->status = st_code;
+    };
+    scbs.on_chunk = [](const uint8_t* b, size_t n, void* c) -> GravityStatus {
+        static_cast<StreamAcc*>(c)->data.append(reinterpret_cast<const char*>(b), n);
+        return GRAVITY_OK;
+    };
+    GRAVITY_TEST_CHECK(gravity_net_request_create(
+        GRAVITY_HTTP_GET, u_redir.data(), u_redir.size(), nullptr, &req) == GRAVITY_OK);
+    resp = nullptr;
+    GRAVITY_TEST_CHECK(gravity_net_fetch_stream(req, &port, &scbs, nullptr, &resp) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(sa.status == 200U && sa.data == "Followed cleanly");
+    gravity_net_response_destroy(resp);
+    gravity_net_request_destroy(req);
+
     gravity_net_curl_transport_destroy(curl_tr);
     return 0;
 }

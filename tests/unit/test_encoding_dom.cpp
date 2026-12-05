@@ -205,7 +205,53 @@ int test_cjk_multibyte_decoding() {
     GRAVITY_TEST_CHECK(std::string(reinterpret_cast<const char*>(out.data), out.length) ==
                        "\xE5\x95\x8A\xC2\x80");
     gravity_owned_buffer_free(&out);
+
+    /* GB18030 3-byte invalid 4th byte: reprocesses trailing ASCII without drop */
+    const uint8_t gb_err[] = {0x81U, 0x30U, 0x81U, '!'};
+    GRAVITY_TEST_CHECK(gravity_decode_all_to_utf8(
+        GRAVITY_ENC_GB18030, GRAVITY_DECODE_REPLACEMENT, gb_err, sizeof(gb_err), nullptr, &out) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string(reinterpret_cast<const char*>(out.data), out.length) ==
+                       "\xEF\xBF\xBD" "0\xEF\xBF\xBD" "!");
+    gravity_owned_buffer_free(&out);
+
+    /* ISO-2022-JP empty escape sequence emits U+FFFD, invalid escape reconsumes ASCII, 0x0E emits U+FFFD */
+    const uint8_t iso_edge[] = {0x1BU, '$', 'B', 0x1BU, '(', 'B', 0x1BU, 'X', 'A', 0x0EU};
+    GRAVITY_TEST_CHECK(gravity_decode_all_to_utf8(
+        GRAVITY_ENC_ISO_2022_JP, GRAVITY_DECODE_REPLACEMENT, iso_edge, sizeof(iso_edge), nullptr, &out) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string(reinterpret_cast<const char*>(out.data), out.length) ==
+                       "\xEF\xBF\xBD\xEF\xBF\xBDXA\xEF\xBF\xBD");
+    gravity_owned_buffer_free(&out);
 #endif
+    /* BOM handling (ignoreBOM false vs true) & TextEncoder UTF-8 */
+    const uint8_t utf8_bom[] = {0xEFU, 0xBBU, 0xBFU, 'H', 'i'};
+    GravityDecoderOptions dec_strip{GRAVITY_DECODE_REPLACEMENT, false};
+    GravityDecoder* d1 = gravity_decoder_create_ex(GRAVITY_ENC_UTF8, &dec_strip, nullptr);
+    GRAVITY_TEST_CHECK(d1 != nullptr);
+    GravityOwnedBuffer b1{};
+    GRAVITY_TEST_CHECK(gravity_decoder_feed(d1, utf8_bom, sizeof(utf8_bom), true,
+                                            &b1.data, &b1.length, &b1.capacity) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string(reinterpret_cast<const char*>(b1.data), b1.length) == "Hi");
+    gravity_owned_buffer_free(&b1);
+    gravity_decoder_destroy(d1);
+
+    GravityDecoderOptions dec_keep{GRAVITY_DECODE_REPLACEMENT, true};
+    GravityDecoder* d2 = gravity_decoder_create_ex(GRAVITY_ENC_UTF8, &dec_keep, nullptr);
+    GRAVITY_TEST_CHECK(d2 != nullptr);
+    GravityOwnedBuffer b2{};
+    GRAVITY_TEST_CHECK(gravity_decoder_feed(d2, utf8_bom, sizeof(utf8_bom), true,
+                                            &b2.data, &b2.length, &b2.capacity) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string(reinterpret_cast<const char*>(b2.data), b2.length) ==
+                       "\xEF\xBB\xBF" "Hi");
+    gravity_owned_buffer_free(&b2);
+    gravity_decoder_destroy(d2);
+
+    /* TextEncoder: lone UTF-8/WTF-8 surrogate \xED\xA0\x80 replaced by U+FFFD */
+    const char wtf8_in[] = {'a', '\xED', '\xA0', '\x80', 'b'};
+    GravityOwnedBuffer enc_out{};
+    GRAVITY_TEST_CHECK(gravity_encode_utf8(wtf8_in, sizeof(wtf8_in), nullptr, &enc_out) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string(reinterpret_cast<const char*>(enc_out.data), enc_out.length) ==
+                       "a\xEF\xBF\xBD" "b");
+    gravity_owned_buffer_free(&enc_out);
     return 0;
 }
 

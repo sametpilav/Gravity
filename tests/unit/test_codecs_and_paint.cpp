@@ -435,11 +435,730 @@ int test_compositing_gradients_shadows_transform_and_svg_page() {
     return 0;
 }
 
+uint32_t test_crc32_compute(const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0U; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1U) != 0U ? ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
+        }
+    }
+    return ~crc;
+}
+
+void push_png_chunk(std::vector<uint8_t>& out, const char tag[4], const std::vector<uint8_t>& body) {
+    push_be32(out, static_cast<uint32_t>(body.size()));
+    const size_t crc_start = out.size();
+    out.insert(out.end(), tag, tag + 4U);
+    out.insert(out.end(), body.begin(), body.end());
+    const uint32_t crc = test_crc32_compute(out.data() + crc_start, out.size() - crc_start);
+    push_be32(out, crc);
+}
+
+std::vector<uint8_t> make_stored_zlib(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> z = {0x78U, 0x01U, 0x01U};
+    const uint16_t sz = static_cast<uint16_t>(raw.size());
+    push_le16(z, sz);
+    push_le16(z, static_cast<uint16_t>(~sz));
+    z.insert(z.end(), raw.begin(), raw.end());
+    uint32_t s1 = 1U, s2 = 0U;
+    for (const uint8_t b : raw) {
+        s1 = (s1 + b) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+    }
+    push_be32(z, (s2 << 16U) | s1);
+    return z;
+}
+
+std::vector<uint8_t> build_test_2frame_apng() {
+    std::vector<uint8_t> png = {0x89U, 'P', 'N', 'G', '\r', '\n', 0x1AU, '\n'};
+    std::vector<uint8_t> ihdr;
+    push_be32(ihdr, 2U); push_be32(ihdr, 2U);
+    ihdr.push_back(8U); ihdr.push_back(6U); ihdr.push_back(0U); ihdr.push_back(0U); ihdr.push_back(0U);
+    push_png_chunk(png, "IHDR", ihdr);
+
+    std::vector<uint8_t> actl;
+    push_be32(actl, 2U); /* num_frames */
+    push_be32(actl, 0U); /* num_plays */
+    push_png_chunk(png, "acTL", actl);
+
+    auto append_fctl = [&](uint32_t seq, uint16_t dnum, uint16_t dden) {
+        std::vector<uint8_t> fc;
+        push_be32(fc, seq);
+        push_be32(fc, 2U); push_be32(fc, 2U);
+        push_be32(fc, 0U); push_be32(fc, 0U);
+        push_be16(fc, dnum); push_be16(fc, dden);
+        fc.push_back(0U); fc.push_back(0U);
+        push_png_chunk(png, "fcTL", fc);
+    };
+
+    auto make_scanlines = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> raw;
+        for (int y = 0; y < 2; ++y) {
+            raw.push_back(0U);
+            for (int x = 0; x < 2; ++x) {
+                raw.push_back(r); raw.push_back(g); raw.push_back(b); raw.push_back(a);
+            }
+        }
+        return make_stored_zlib(raw);
+    };
+
+    append_fctl(0U, 50U, 1000U); /* 50ms */
+    push_png_chunk(png, "IDAT", make_scanlines(255U, 0U, 0U, 255U));
+
+    append_fctl(1U, 80U, 1000U); /* 80ms */
+    std::vector<uint8_t> fdat;
+    push_be32(fdat, 2U); /* sequence_number */
+    const auto z2 = make_scanlines(0U, 0U, 255U, 255U);
+    fdat.insert(fdat.end(), z2.begin(), z2.end());
+    push_png_chunk(png, "fdAT", fdat);
+    push_png_chunk(png, "IEND", {});
+    return png;
+}
+
+std::vector<uint8_t> build_test_2frame_gif() {
+    std::vector<uint8_t> gif = {'G', 'I', 'F', '8', '9', 'a'};
+    push_le16(gif, 2U); push_le16(gif, 2U);
+    gif.push_back(0x81U); /* GCT 4 colors */
+    gif.push_back(0U); gif.push_back(0U);
+    const std::array<uint8_t, 12> gct = {255, 0, 0,  0, 255, 0,  0, 0, 255,  255, 255, 255};
+    gif.insert(gif.end(), gct.begin(), gct.end());
+
+    /* Frame 0: GCE delay=6 (60ms), full 2x2 red */
+    gif.push_back(0x21U); gif.push_back(0xF9U); gif.push_back(4U);
+    gif.push_back(0U); push_le16(gif, 6U); gif.push_back(0U); gif.push_back(0U);
+    gif.push_back(0x2CU);
+    push_le16(gif, 0U); push_le16(gif, 0U); push_le16(gif, 2U); push_le16(gif, 2U);
+    gif.push_back(0U);
+    gif.push_back(2U); /* LZW min size = 2 -> Clear=4, 0, 0, 0, 0, End=5 */
+    {
+        uint32_t bits = (4U) | (0U << 3U) | (0U << 6U) | (0U << 9U) | (0U << 13U) | (5U << 17U);
+        const std::vector<uint8_t> s{
+            static_cast<uint8_t>(bits & 0xFFU),
+            static_cast<uint8_t>((bits >> 8U) & 0xFFU),
+            static_cast<uint8_t>((bits >> 16U) & 0xFFU)};
+        gif.push_back(static_cast<uint8_t>(s.size()));
+        gif.insert(gif.end(), s.begin(), s.end());
+        gif.push_back(0U);
+    }
+
+    /* Frame 1: GCE delay=12 (120ms), sub-rect (1,1,1,1) blue index=2 */
+    gif.push_back(0x21U); gif.push_back(0xF9U); gif.push_back(4U);
+    gif.push_back(0U); push_le16(gif, 12U); gif.push_back(0U); gif.push_back(0U);
+    gif.push_back(0x2CU);
+    push_le16(gif, 1U); push_le16(gif, 1U); push_le16(gif, 1U); push_le16(gif, 1U);
+    gif.push_back(0U);
+    gif.push_back(2U);
+    {
+        uint32_t bits = (4U) | (2U << 3U) | (5U << 6U);
+        const std::vector<uint8_t> s{
+            static_cast<uint8_t>(bits & 0xFFU),
+            static_cast<uint8_t>((bits >> 8U) & 0xFFU)};
+        gif.push_back(static_cast<uint8_t>(s.size()));
+        gif.insert(gif.end(), s.begin(), s.end());
+        gif.push_back(0U);
+    }
+    gif.push_back(0x3BU);
+    return gif;
+}
+
+std::vector<uint8_t> build_progressive_8x8_jpeg() {
+    std::vector<uint8_t> jpg = {0xFFU, 0xD8U};
+    jpg.push_back(0xFFU); jpg.push_back(0xDBU);
+    push_be16(jpg, 67U);
+    jpg.push_back(0U);
+    jpg.insert(jpg.end(), 64U, 1U);
+
+    /* SOF2 progressive 8x8 grayscale */
+    jpg.push_back(0xFFU); jpg.push_back(0xC2U);
+    push_be16(jpg, 11U);
+    jpg.push_back(8U);
+    push_be16(jpg, 8U); push_be16(jpg, 8U);
+    jpg.push_back(1U);
+    jpg.push_back(1U); jpg.push_back(0x11U); jpg.push_back(0U);
+
+    /* DHT DC0: 1 code of len 1 -> sym 0x06 (SSSS=6) */
+    jpg.push_back(0xFFU); jpg.push_back(0xC4U);
+    push_be16(jpg, 20U);
+    jpg.push_back(0x00U);
+    jpg.push_back(1U);
+    jpg.insert(jpg.end(), 15U, 0U);
+    jpg.push_back(0x06U);
+
+    /* Scan 1: DC first pass Ss=0, Se=0, Ah=0, Al=4 -> val=+32 -> +32<<4 = +512 */
+    jpg.push_back(0xFFU); jpg.push_back(0xDAU);
+    push_be16(jpg, 8U);
+    jpg.push_back(1U); jpg.push_back(1U); jpg.push_back(0x00U);
+    jpg.push_back(0U); jpg.push_back(0U); jpg.push_back(0x04U); /* Ah=0, Al=4 */
+    /* code '0' (len 1 -> SSSS=6) + '+32' ('100000', len 6) = 01000000 = 0x40 */
+    jpg.push_back(0x40U);
+
+    /* Scan 2: DC refine pass Ss=0, Se=0, Ah=4, Al=3 -> bit 1 sets bit 3 (+8 -> +520 -> 128 + 65 = 193) */
+    jpg.push_back(0xFFU); jpg.push_back(0xDAU);
+    push_be16(jpg, 8U);
+    jpg.push_back(1U); jpg.push_back(1U); jpg.push_back(0x00U);
+    jpg.push_back(0U); jpg.push_back(0U); jpg.push_back(0x43U); /* Ah=4, Al=3 */
+    jpg.push_back(0x80U);
+
+    jpg.push_back(0xFFU); jpg.push_back(0xD9U);
+    return jpg;
+}
+
+void push_le32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+}
+
+std::vector<uint8_t> build_vp8l_chunk_payload(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    std::vector<uint8_t> p;
+    p.push_back(0x2FU);
+    /* 14b w-1=1, 14b h-1=1, 1b alpha=1, 3b ver=0 -> bits = 1 | (1<<14) | (1<<28) = 0x10004001 */
+    const uint32_t hdr = 1U | (1U << 14U) | (1U << 28U);
+    push_le32(p, hdr);
+
+    uint64_t bits = 0ULL;
+    int bc = 0;
+    auto push_bits = [&](uint32_t v, int n) {
+        bits |= (static_cast<uint64_t>(v) << bc);
+        bc += n;
+        while (bc >= 8) {
+            p.push_back(static_cast<uint8_t>(bits & 0xFFU));
+            bits >>= 8U;
+            bc -= 8;
+        }
+    };
+    push_bits(0U, 1); /* no transforms */
+    push_bits(0U, 1); /* no color cache */
+    push_bits(0U, 1); /* no meta huffman */
+    auto push_simple1 = [&](uint8_t sym) {
+        push_bits(1U, 1);
+        push_bits(0U, 1);
+        push_bits(1U, 1);
+        push_bits(sym, 8);
+    };
+    push_simple1(g);
+    push_simple1(r);
+    push_simple1(b);
+    push_simple1(a);
+    push_simple1(0U);
+    if (bc > 0) p.push_back(static_cast<uint8_t>(bits & 0xFFU));
+    return p;
+}
+
+std::vector<uint8_t> wrap_riff_webp(const std::string& chunks_bytes) {
+    std::vector<uint8_t> out = {'R', 'I', 'F', 'F'};
+    push_le32(out, static_cast<uint32_t>(4U + chunks_bytes.size()));
+    out.insert(out.end(), {'W', 'E', 'B', 'P'});
+    out.insert(out.end(), chunks_bytes.begin(), chunks_bytes.end());
+    return out;
+}
+
+std::vector<uint8_t> build_webp_vp8l_2x2(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const auto vp8l = build_vp8l_chunk_payload(r, g, b, a);
+    std::string body = "VP8L";
+    std::vector<uint8_t> sz;
+    push_le32(sz, static_cast<uint32_t>(vp8l.size()));
+    body.append(reinterpret_cast<const char*>(sz.data()), 4U);
+    body.append(reinterpret_cast<const char*>(vp8l.data()), vp8l.size());
+    if ((vp8l.size() & 1U) != 0U) body.push_back('\0');
+    return wrap_riff_webp(body);
+}
+
+std::vector<uint8_t> build_webp_anim_2frame() {
+    auto push_chunk = [](std::string& dst, const char id[4], const std::vector<uint8_t>& pl) {
+        dst.append(id, 4U);
+        std::vector<uint8_t> s;
+        push_le32(s, static_cast<uint32_t>(pl.size()));
+        dst.append(reinterpret_cast<const char*>(s.data()), 4U);
+        dst.append(reinterpret_cast<const char*>(pl.data()), pl.size());
+        if ((pl.size() & 1U) != 0U) dst.push_back('\0');
+    };
+    auto push_le24 = [](std::vector<uint8_t>& v, uint32_t val) {
+        v.push_back(static_cast<uint8_t>(val & 0xFFU));
+        v.push_back(static_cast<uint8_t>((val >> 8U) & 0xFFU));
+        v.push_back(static_cast<uint8_t>((val >> 16U) & 0xFFU));
+    };
+
+    std::string body;
+    std::vector<uint8_t> vp8x(10U, 0U);
+    vp8x[0] = 0x12U; /* animation + alpha flags */
+    vp8x[4] = 1U;    /* canvas_w - 1 = 1 (2px) */
+    vp8x[7] = 1U;    /* canvas_h - 1 = 1 (2px) */
+    push_chunk(body, "VP8X", vp8x);
+
+    std::vector<uint8_t> anim(6U, 0U);
+    push_chunk(body, "ANIM", anim);
+
+    auto add_frame = [&](uint32_t delay_ms, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> anmf;
+        push_le24(anmf, 0U); push_le24(anmf, 0U);
+        push_le24(anmf, 1U); push_le24(anmf, 1U); /* w-1=1, h-1=1 */
+        push_le24(anmf, delay_ms);
+        anmf.push_back(0x02U); /* no-blend */
+        const auto vp8l = build_vp8l_chunk_payload(r, g, b, a);
+        anmf.insert(anmf.end(), {'V', 'P', '8', 'L'});
+        push_le32(anmf, static_cast<uint32_t>(vp8l.size()));
+        anmf.insert(anmf.end(), vp8l.begin(), vp8l.end());
+        if ((vp8l.size() & 1U) != 0U) anmf.push_back(0U);
+        push_chunk(body, "ANMF", anmf);
+    };
+    add_frame(40U, 200U, 10U, 20U, 255U);
+    add_frame(90U, 10U, 200U, 50U, 255U);
+    return wrap_riff_webp(body);
+}
+
+int test_decoupled_codec_registry_apng_animgif_webp_and_prog_jpeg() {
+    const std::vector<uint8_t> expect_rgba = {255, 0, 0, 255,  0, 255, 0, 255,  0, 0, 255, 255,  10, 20, 30, 128};
+    const std::vector<uint8_t> png = build_test_rgba_png(2U, 2U, expect_rgba);
+    const std::vector<uint8_t> gif = build_test_2x2_gif();
+
+    /* 1. Registry decoupling: empty registry rejects PNG; registering only PNG accepts PNG & rejects GIF */
+    GravityImageDecoderRegistry* reg = gravity_image_registry_create(nullptr);
+    GRAVITY_TEST_CHECK(reg != nullptr);
+    GRAVITY_TEST_CHECK(gravity_image_registry_codec_count(reg) == 0U);
+    GravityImageFrame fr{};
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(reg, png.data(), png.size(), 0U, &fr) ==
+                       GRAVITY_ERR_UNSUPPORTED_ENCODING);
+
+    const GravityImageCodecPort png_port = gravity_codec_port_png();
+    GRAVITY_TEST_CHECK(gravity_image_registry_register(reg, &png_port) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_image_registry_codec_count(reg) == 1U);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(reg, png.data(), png.size(), 0U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.width == 2U && fr.height == 2U && std::memcmp(fr.rgba, expect_rgba.data(), 16U) == 0);
+    gravity_image_registry_free_frame(reg, &fr);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(reg, gif.data(), gif.size(), 0U, &fr) ==
+                       GRAVITY_ERR_UNSUPPORTED_ENCODING);
+
+    /* Custom external codec port registered into the same registry */
+    GravityImageCodecPort mock_codec{};
+    mock_codec.name = "mock";
+    mock_codec.probe = [](const uint8_t* bytes, size_t len, void*) -> bool {
+        return len >= 4U && std::memcmp(bytes, "MOCK", 4U) == 0;
+    };
+    mock_codec.frame_count = [](const uint8_t*, size_t, void*) -> uint32_t { return 1U; };
+    mock_codec.decode_frame = [](const uint8_t*, size_t, uint32_t, GravityImageFrame* out,
+                                 const GravityAllocator* alloc, void*) -> GravityStatus {
+        const GravityAllocator* a = alloc != nullptr ? alloc : gravity_default_allocator();
+        uint8_t* p = static_cast<uint8_t*>(gravity_alloc_aligned(a, 8U, alignof(uint8_t)));
+        if (p == nullptr) return GRAVITY_ERR_OOM;
+        const std::array<uint8_t, 8> mag{255, 0, 255, 255,  255, 0, 255, 255};
+        std::memcpy(p, mag.data(), 8U);
+        out->width = 2U; out->height = 1U; out->delay_ms = 0U; out->rgba = p; out->rgba_len = 8U;
+        return GRAVITY_OK;
+    };
+    mock_codec.free_frame = [](GravityImageFrame* f, const GravityAllocator* alloc, void*) {
+        const GravityAllocator* a = alloc != nullptr ? alloc : gravity_default_allocator();
+        if (f->rgba != nullptr) gravity_free_aligned(a, f->rgba, f->rgba_len, alignof(uint8_t));
+    };
+    GRAVITY_TEST_CHECK(gravity_image_registry_register(reg, &mock_codec) == GRAVITY_OK);
+    const std::array<uint8_t, 4> mock_bytes{'M', 'O', 'C', 'K'};
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(reg, mock_bytes.data(), mock_bytes.size(), 0U, &fr) ==
+                       GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.width == 2U && fr.height == 1U && fr.rgba[0] == 255U && fr.rgba[1] == 0U &&
+                       fr.rgba[2] == 255U);
+    gravity_image_registry_free_frame(reg, &fr);
+    gravity_image_registry_destroy(reg);
+
+    /* 2. All built-in decoupled codecs via BuiltinCodecs */
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+
+    /* APNG multi-frame */
+    const GravityImageDecoderRegistry* creg = codecs.registry();
+    GRAVITY_TEST_CHECK(creg != nullptr);
+    const auto apng = build_test_2frame_apng();
+    GRAVITY_TEST_CHECK(gravity_image_registry_frame_count(creg, apng.data(), apng.size()) == 2U);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, apng.data(), apng.size(), 0U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.delay_ms == 50U && fr.rgba[0] == 255U && fr.rgba[2] == 0U);
+    gravity_image_registry_free_frame(creg, &fr);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, apng.data(), apng.size(), 1U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.delay_ms == 80U && fr.rgba[0] == 0U && fr.rgba[2] == 255U);
+    gravity_image_registry_free_frame(creg, &fr);
+
+    /* Animated GIF */
+    const auto agif = build_test_2frame_gif();
+    GRAVITY_TEST_CHECK(gravity_image_registry_frame_count(creg, agif.data(), agif.size()) == 2U);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, agif.data(), agif.size(), 0U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.delay_ms == 60U && fr.rgba[0] == 255U && fr.rgba[1] == 0U);
+    gravity_image_registry_free_frame(creg, &fr);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, agif.data(), agif.size(), 1U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.delay_ms == 120U && fr.rgba[0] == 255U && fr.rgba[14] == 255U);
+    gravity_image_registry_free_frame(creg, &fr);
+
+    /* Progressive JPEG SOF2 */
+    const auto pjpg = build_progressive_8x8_jpeg();
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, pjpg.data(), pjpg.size(), 0U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.width == 8U && fr.height == 8U && fr.rgba[0] == 193U);
+    gravity_image_registry_free_frame(creg, &fr);
+
+    /* WebP VP8L lossless + WebP ANIM multi-frame */
+    const auto wstatic = build_webp_vp8l_2x2(0U, 210U, 230U, 255U);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, wstatic.data(), wstatic.size(), 0U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.width == 2U && fr.height == 2U && fr.rgba[0] == 0U && fr.rgba[1] == 210U &&
+                       fr.rgba[2] == 230U);
+    gravity_image_registry_free_frame(creg, &fr);
+
+    const auto wanim = build_webp_anim_2frame();
+    GRAVITY_TEST_CHECK(gravity_image_registry_frame_count(creg, wanim.data(), wanim.size()) == 2U);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, wanim.data(), wanim.size(), 0U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.delay_ms == 40U && fr.rgba[0] == 200U && fr.rgba[1] == 10U);
+    gravity_image_registry_free_frame(creg, &fr);
+    GRAVITY_TEST_CHECK(gravity_image_registry_decode_frame(creg, wanim.data(), wanim.size(), 1U, &fr) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fr.delay_ms == 90U && fr.rgba[0] == 10U && fr.rgba[1] == 200U);
+    gravity_image_registry_free_frame(creg, &fr);
+    return 0;
+}
+
+std::vector<uint8_t> make_uncompressed_brotli(const std::vector<uint8_t>& raw) {
+    /* RFC 7932 stream: WBITS=16 (1b '0'), meta-block (is_last=0, mnib=4 '00', mlen-1 16b, uncomp=1, byte align, data),
+       followed by is_last=1, is_empty=1 */
+    std::vector<uint8_t> out;
+    uint64_t bits = 0ULL;
+    int bc = 0;
+    auto push = [&](uint32_t v, int n) {
+        bits |= (static_cast<uint64_t>(v) << bc);
+        bc += n;
+        while (bc >= 8) {
+            out.push_back(static_cast<uint8_t>(bits & 0xFFU));
+            bits >>= 8U;
+            bc -= 8;
+        }
+    };
+    push(0U, 1); /* WBITS=16 */
+    push(0U, 1); /* ISLAST=0 */
+    push(0U, 2); /* MNIBBLES=4 */
+    push(static_cast<uint32_t>(raw.size() - 1U), 16);
+    push(1U, 1); /* ISUNCOMPRESSED=1 */
+    if (bc > 0) {
+        out.push_back(static_cast<uint8_t>(bits & 0xFFU));
+        bits = 0ULL;
+        bc = 0;
+    }
+    out.insert(out.end(), raw.begin(), raw.end());
+    push(1U, 1); /* ISLAST=1 */
+    push(1U, 1); /* ISLASTEMPTY=1 */
+    if (bc > 0) out.push_back(static_cast<uint8_t>(bits & 0xFFU));
+    return out;
+}
+
+std::vector<uint8_t> build_woff1_from_sfnt(const std::vector<uint8_t>& sfnt) {
+    const uint16_t num_tbls = static_cast<uint16_t>((sfnt[4] << 8U) | sfnt[5]);
+    std::vector<uint8_t> woff(44U + static_cast<size_t>(num_tbls) * 20U, 0U);
+    push_be32(woff, 0U); /* shrink back & fill cleanly */
+    woff.resize(44U + static_cast<size_t>(num_tbls) * 20U, 0U);
+    auto set_u32 = [&](size_t off, uint32_t v) {
+        woff[off + 0U] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+        woff[off + 1U] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+        woff[off + 2U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+        woff[off + 3U] = static_cast<uint8_t>(v & 0xFFU);
+    };
+    set_u32(0U, 0x774F4646U);
+    set_u32(4U, 0x00010000U);
+    woff[12] = sfnt[4]; woff[13] = sfnt[5];
+    uint32_t total_sfnt = static_cast<uint32_t>(sfnt.size());
+    set_u32(16U, total_sfnt);
+    woff[20] = 0U; woff[21] = 1U;
+    for (uint16_t i = 0U; i < num_tbls; ++i) {
+        const size_t src_rec = 12U + static_cast<size_t>(i) * 16U;
+        const size_t dst_rec = 44U + static_cast<size_t>(i) * 20U;
+        const uint32_t src_off = (static_cast<uint32_t>(sfnt[src_rec + 8U]) << 24U) |
+                                 (static_cast<uint32_t>(sfnt[src_rec + 9U]) << 16U) |
+                                 (static_cast<uint32_t>(sfnt[src_rec + 10U]) << 8U) |
+                                 sfnt[src_rec + 11U];
+        const uint32_t src_len = (static_cast<uint32_t>(sfnt[src_rec + 12U]) << 24U) |
+                                 (static_cast<uint32_t>(sfnt[src_rec + 13U]) << 16U) |
+                                 (static_cast<uint32_t>(sfnt[src_rec + 14U]) << 8U) |
+                                 sfnt[src_rec + 15U];
+        std::memcpy(woff.data() + dst_rec, sfnt.data() + src_rec, 4U);
+        const uint32_t cur_off = static_cast<uint32_t>(woff.size());
+        set_u32(dst_rec + 4U, cur_off);
+        set_u32(dst_rec + 8U, src_len);
+        set_u32(dst_rec + 12U, src_len);
+        woff.insert(woff.end(), sfnt.begin() + src_off, sfnt.begin() + src_off + src_len);
+        while ((woff.size() & 3U) != 0U) woff.push_back(0U);
+    }
+    set_u32(8U, static_cast<uint32_t>(woff.size()));
+    return woff;
+}
+
+std::vector<uint8_t> build_woff2_from_sfnt(const std::vector<uint8_t>& sfnt) {
+    const uint16_t num_tbls = static_cast<uint16_t>((sfnt[4] << 8U) | sfnt[5]);
+    std::vector<uint8_t> dir;
+    std::vector<uint8_t> stream;
+    auto push_u128 = [](std::vector<uint8_t>& out, uint32_t v) {
+        std::vector<uint8_t> bs;
+        do {
+            bs.push_back(static_cast<uint8_t>(v & 0x7FU));
+            v >>= 7U;
+        } while (v > 0U);
+        for (size_t i = bs.size(); i > 0U; --i) {
+            uint8_t b = bs[i - 1U];
+            if (i > 1U) b |= 0x80U;
+            out.push_back(b);
+        }
+    };
+    auto known_idx = [](const char tag[4]) -> int {
+        static constexpr std::array<const char*, 12> kKnown = {
+            "cmap", "head", "hhea", "hmtx", "maxp", "name",
+            "OS/2", "post", "cvt ", "fpgm", "glyf", "loca"};
+        for (size_t i = 0U; i < kKnown.size(); ++i) {
+            if (std::memcmp(tag, kKnown[i], 4U) == 0) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    for (uint16_t i = 0U; i < num_tbls; ++i) {
+        const size_t sr = 12U + static_cast<size_t>(i) * 16U;
+        const char* tag = reinterpret_cast<const char*>(sfnt.data() + sr);
+        const uint32_t off = (static_cast<uint32_t>(sfnt[sr + 8U]) << 24U) |
+                             (static_cast<uint32_t>(sfnt[sr + 9U]) << 16U) |
+                             (static_cast<uint32_t>(sfnt[sr + 10U]) << 8U) |
+                             sfnt[sr + 11U];
+        const uint32_t len = (static_cast<uint32_t>(sfnt[sr + 12U]) << 24U) |
+                             (static_cast<uint32_t>(sfnt[sr + 13U]) << 16U) |
+                             (static_cast<uint32_t>(sfnt[sr + 14U]) << 8U) |
+                             sfnt[sr + 15U];
+        const int ki = known_idx(tag);
+        const bool is_gl = (std::memcmp(tag, "glyf", 4U) == 0 || std::memcmp(tag, "loca", 4U) == 0);
+        const uint8_t tx_ver = is_gl ? 3U : 0U; /* non-transformed for all tables */
+        if (ki >= 0) {
+            dir.push_back(static_cast<uint8_t>((tx_ver << 6U) | static_cast<uint8_t>(ki)));
+        } else {
+            dir.push_back(static_cast<uint8_t>((tx_ver << 6U) | 63U));
+            dir.insert(dir.end(), tag, tag + 4U);
+        }
+        push_u128(dir, len);
+        stream.insert(stream.end(), sfnt.begin() + off, sfnt.begin() + off + len);
+    }
+    const auto br = make_uncompressed_brotli(stream);
+    std::vector<uint8_t> w2;
+    push_be32(w2, 0x774F4632U);
+    push_be32(w2, 0x00010000U);
+    push_be32(w2, 0U); /* filled below */
+    push_be16(w2, num_tbls);
+    push_be16(w2, 0U);
+    push_be32(w2, static_cast<uint32_t>(sfnt.size()));
+    push_be32(w2, static_cast<uint32_t>(br.size()));
+    w2.resize(48U, 0U);
+    w2.insert(w2.end(), dir.begin(), dir.end());
+    w2.insert(w2.end(), br.begin(), br.end());
+    const uint32_t tot = static_cast<uint32_t>(w2.size());
+    w2[8] = static_cast<uint8_t>((tot >> 24U) & 0xFFU);
+    w2[9] = static_cast<uint8_t>((tot >> 16U) & 0xFFU);
+    w2[10] = static_cast<uint8_t>((tot >> 8U) & 0xFFU);
+    w2[11] = static_cast<uint8_t>(tot & 0xFFU);
+    return w2;
+}
+
+std::vector<uint8_t> build_minimal_otf_cff_for_A() {
+    std::vector<uint8_t> head(54U, 0U);
+    head[18] = 0x03U; head[19] = 0xE8U; /* 1000 upem */
+    std::vector<uint8_t> maxp(6U, 0U);
+    maxp[0] = 0U; maxp[1] = 0x50U; /* 0.5 CFF maxp */
+    maxp[5] = 2U;
+    std::vector<uint8_t> hhea(36U, 0U);
+    hhea[0] = 0U; hhea[1] = 1U;
+    hhea[4] = 0x03U; hhea[5] = 0x20U; /* ascent=800 */
+    hhea[6] = 0xFFU; hhea[7] = 0x38U; /* descent=-200 */
+    hhea[35] = 2U;
+    std::vector<uint8_t> hmtx;
+    push_be16(hmtx, 500U); push_be16(hmtx, 0U);
+    push_be16(hmtx, 600U); push_be16(hmtx, 100U);
+    std::vector<uint8_t> cmap;
+    push_be16(cmap, 0U); push_be16(cmap, 1U);
+    push_be16(cmap, 0U); push_be16(cmap, 3U); push_be32(cmap, 12U);
+    push_be16(cmap, 4U); push_be16(cmap, 32U); push_be16(cmap, 0U);
+    push_be16(cmap, 4U); push_be16(cmap, 4U); push_be16(cmap, 1U); push_be16(cmap, 0U);
+    push_be16(cmap, 0x0041U); push_be16(cmap, 0xFFFFU);
+    push_be16(cmap, 0U);
+    push_be16(cmap, 0x0041U); push_be16(cmap, 0xFFFFU);
+    push_be16(cmap, static_cast<uint16_t>(static_cast<int16_t>(1 - 0x41)));
+    push_be16(cmap, 1U);
+    push_be16(cmap, 0U); push_be16(cmap, 0U);
+
+    /* Minimal CFF table with 1-byte INDEXes */
+    auto encode_cff_idx = [](const std::vector<std::vector<uint8_t>>& items) {
+        std::vector<uint8_t> idx;
+        push_be16(idx, static_cast<uint16_t>(items.size()));
+        if (items.empty()) return idx;
+        idx.push_back(1U);
+        uint8_t off = 1U;
+        idx.push_back(off);
+        for (const auto& it : items) {
+            off = static_cast<uint8_t>(off + it.size());
+            idx.push_back(off);
+        }
+        for (const auto& it : items) idx.insert(idx.end(), it.begin(), it.end());
+        return idx;
+    };
+    auto encode_cff_int = [](int v) -> std::vector<uint8_t> {
+        if (v >= -107 && v <= 107) return {static_cast<uint8_t>(v + 139)};
+        return {28U, static_cast<uint8_t>((v >> 8) & 0xFF), static_cast<uint8_t>(v & 0xFF)};
+    };
+    /* GID 0: endchar (14); GID 1: [100 0 rmoveto(21) 0 800 rlineto(5) 800 0 rlineto(5) 0 -800 rlineto(5) endchar(14)] */
+    std::vector<uint8_t> cs0 = {14U};
+    std::vector<uint8_t> cs1;
+    auto push_bytes = [&](const std::vector<uint8_t>& b) { cs1.insert(cs1.end(), b.begin(), b.end()); };
+    push_bytes(encode_cff_int(100)); push_bytes(encode_cff_int(0)); cs1.push_back(21U);
+    push_bytes(encode_cff_int(0)); push_bytes(encode_cff_int(800)); cs1.push_back(5U);
+    push_bytes(encode_cff_int(800)); push_bytes(encode_cff_int(0)); cs1.push_back(5U);
+    push_bytes(encode_cff_int(0)); push_bytes(encode_cff_int(-800)); cs1.push_back(5U);
+    cs1.push_back(14U);
+
+    const std::vector<uint8_t> hdr = {1U, 0U, 4U, 1U};
+    const std::vector<uint8_t> name_idx = encode_cff_idx({{'T', 'e', 's', 't'}});
+    const std::vector<uint8_t> str_idx = encode_cff_idx({});
+    const std::vector<uint8_t> gsubr_idx = encode_cff_idx({});
+    const std::vector<uint8_t> charstrings_idx = encode_cff_idx({cs0, cs1});
+
+    /* Calculate exact charstrings offset after top_dict_idx */
+    const size_t dict_size_est = 3U + 1U; /* 28 int + op 17 */
+    const size_t top_idx_size = 2U + 1U + 2U + dict_size_est;
+    const int cs_off = static_cast<int>(hdr.size() + name_idx.size() + top_idx_size + str_idx.size() + gsubr_idx.size());
+    std::vector<uint8_t> top_dict = {28U, static_cast<uint8_t>((cs_off >> 8) & 0xFF),
+                                     static_cast<uint8_t>(cs_off & 0xFF), 17U};
+    const std::vector<uint8_t> top_idx = encode_cff_idx({top_dict});
+
+    std::vector<uint8_t> cff;
+    cff.insert(cff.end(), hdr.begin(), hdr.end());
+    cff.insert(cff.end(), name_idx.begin(), name_idx.end());
+    cff.insert(cff.end(), top_idx.begin(), top_idx.end());
+    cff.insert(cff.end(), str_idx.begin(), str_idx.end());
+    cff.insert(cff.end(), gsubr_idx.begin(), gsubr_idx.end());
+    cff.insert(cff.end(), charstrings_idx.begin(), charstrings_idx.end());
+
+    struct Tbl { const char* tag; std::vector<uint8_t> data; };
+    std::vector<Tbl> tbls = {{"CFF ", cff}, {"cmap", cmap}, {"head", head},
+                             {"hhea", hhea}, {"hmtx", hmtx}, {"maxp", maxp}};
+    const size_t dir_end = 12U + tbls.size() * 16U;
+    std::vector<uint8_t> out(dir_end, 0U);
+    out[0] = 'O'; out[1] = 'T'; out[2] = 'T'; out[3] = 'O';
+    out[5] = static_cast<uint8_t>(tbls.size());
+    size_t cur_off = dir_end;
+    for (size_t i = 0U; i < tbls.size(); ++i) {
+        const size_t rec = 12U + i * 16U;
+        std::memcpy(out.data() + rec, tbls[i].tag, 4U);
+        const uint32_t off = static_cast<uint32_t>(cur_off);
+        const uint32_t len = static_cast<uint32_t>(tbls[i].data.size());
+        out[rec + 8U] = static_cast<uint8_t>((off >> 24U) & 0xFFU);
+        out[rec + 9U] = static_cast<uint8_t>((off >> 16U) & 0xFFU);
+        out[rec + 10U] = static_cast<uint8_t>((off >> 8U) & 0xFFU);
+        out[rec + 11U] = static_cast<uint8_t>(off & 0xFFU);
+        out[rec + 12U] = static_cast<uint8_t>((len >> 24U) & 0xFFU);
+        out[rec + 13U] = static_cast<uint8_t>((len >> 16U) & 0xFFU);
+        out[rec + 14U] = static_cast<uint8_t>((len >> 8U) & 0xFFU);
+        out[rec + 15U] = static_cast<uint8_t>(len & 0xFFU);
+        out.insert(out.end(), tbls[i].data.begin(), tbls[i].data.end());
+        while ((out.size() & 3U) != 0U) out.push_back(0U);
+        cur_off = out.size();
+    }
+    return out;
+}
+
+std::string base64_encode_test(const std::vector<uint8_t>& in) {
+    static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0U; i < in.size(); i += 3U) {
+        const uint32_t b0 = in[i];
+        const uint32_t b1 = (i + 1U < in.size()) ? in[i + 1U] : 0U;
+        const uint32_t b2 = (i + 2U < in.size()) ? in[i + 2U] : 0U;
+        const uint32_t tri = (b0 << 16U) | (b1 << 8U) | b2;
+        out.push_back(kTab[(tri >> 18U) & 63U]);
+        out.push_back(kTab[(tri >> 12U) & 63U]);
+        out.push_back((i + 1U < in.size()) ? kTab[(tri >> 6U) & 63U] : '=');
+        out.push_back((i + 2U < in.size()) ? kTab[tri & 63U] : '=');
+    }
+    return out;
+}
+
+int test_woff1_woff2_otf_cff_shaping_and_page_font_face() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    const GravityFontLoaderPort loader = codecs.font_loader_port();
+    const std::vector<uint8_t> ttf = build_minimal_ttf_for_A();
+
+    /* 1. WOFF1 unpacking & glyph raster */
+    const std::vector<uint8_t> woff1 = build_woff1_from_sfnt(ttf);
+    GravityFontFaceData face{};
+    GRAVITY_TEST_CHECK(loader.load_font(woff1.data(), woff1.size(), &face, loader.user_ctx) == GRAVITY_OK);
+    GravityGlyphBitmap bmp{};
+    void* tok = nullptr;
+    GRAVITY_TEST_CHECK(face.glyph_port.rasterize_codepoint('A', 20.0F, 400U, &bmp, &tok, face.glyph_port.user_ctx));
+    GRAVITY_TEST_CHECK(bmp.width >= 10U && bmp.height >= 10U);
+    face.glyph_port.free_glyph(tok, face.glyph_port.user_ctx);
+    loader.unload_font(&face, loader.user_ctx);
+
+    /* 2. WOFF2 RFC 7932 Brotli unpacking & glyph raster */
+    const std::vector<uint8_t> woff2 = build_woff2_from_sfnt(ttf);
+    face = GravityFontFaceData{};
+    GRAVITY_TEST_CHECK(loader.load_font(woff2.data(), woff2.size(), &face, loader.user_ctx) == GRAVITY_OK);
+    tok = nullptr;
+    bmp = GravityGlyphBitmap{};
+    GRAVITY_TEST_CHECK(face.glyph_port.rasterize_codepoint('A', 20.0F, 400U, &bmp, &tok, face.glyph_port.user_ctx));
+    GRAVITY_TEST_CHECK(bmp.width >= 10U && bmp.height >= 10U);
+    face.glyph_port.free_glyph(tok, face.glyph_port.user_ctx);
+
+    /* Shaping port test on "AA" (advance 600 + 600 = 1200 upem = 24px at 20px font-size) */
+    const std::string text_aa = "AA";
+    float shaped_adv = 0.0F;
+    face.shaping_port.shape_run(text_aa.data(), text_aa.size(), 20.0F, 400U,
+                                GRAVITY_DIRECTION_LTR, &shaped_adv, face.shaping_port.user_ctx);
+    GRAVITY_TEST_CHECK(shaped_adv > 23.0F && shaped_adv < 25.0F);
+    loader.unload_font(&face, loader.user_ctx);
+
+    /* 3. OTF CFF ('OTTO') outline rasterization */
+    const std::vector<uint8_t> otf = build_minimal_otf_cff_for_A();
+    face = GravityFontFaceData{};
+    GRAVITY_TEST_CHECK(loader.load_font(otf.data(), otf.size(), &face, loader.user_ctx) == GRAVITY_OK);
+    tok = nullptr;
+    bmp = GravityGlyphBitmap{};
+    GRAVITY_TEST_CHECK(face.glyph_port.rasterize_codepoint('A', 20.0F, 400U, &bmp, &tok, face.glyph_port.user_ctx));
+    GRAVITY_TEST_CHECK(bmp.width >= 10U && bmp.height >= 10U);
+    bool has_filled = false;
+    for (size_t i = 0U; i < static_cast<size_t>(bmp.width) * bmp.height; ++i) {
+        if (bmp.alpha_coverage[i] >= 200U) { has_filled = true; break; }
+    }
+    GRAVITY_TEST_CHECK(has_filled);
+    face.glyph_port.free_glyph(tok, face.glyph_port.user_ctx);
+    loader.unload_font(&face, loader.user_ctx);
+
+    /* 4. Page @font-face auto-loading from data URL via GravityFontLoaderPort */
+    const std::string b64 = base64_encode_test(ttf);
+    const std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "@font-face{font-family:'TestSq';src:url(data:font/ttf;base64," + b64 + ");}"
+        "body{margin:0;font-family:'TestSq';font-size:20px;color:#000000;}"
+        "</style></head><body>A</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = 80U;
+    cfg.viewport_height = 60U;
+    cfg.font_loader_port = codecs.font_loader_port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+    GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+    size_t fb_len = 0U;
+    const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+    GRAVITY_TEST_CHECK(px != nullptr);
+    /* Filled square TTF renders solid dark pixels at interior of glyph (x=8..14, y=6..14) */
+    int dark_hits = 0;
+    for (uint32_t y = 4U; y < 16U; ++y) {
+        for (uint32_t x = 4U; x < 16U; ++x) {
+            if (px[(static_cast<size_t>(y) * 80U + x) * 4U] < 32U) ++dark_hits;
+        }
+    }
+    GRAVITY_TEST_CHECK(dark_hits >= 80);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
     GRAVITY_RUN_TEST(test_png_gif_svg_decoders);
     GRAVITY_RUN_TEST(test_ttf_parser_metrics_and_glyph_raster);
     GRAVITY_RUN_TEST(test_compositing_gradients_shadows_transform_and_svg_page);
+    GRAVITY_RUN_TEST(test_decoupled_codec_registry_apng_animgif_webp_and_prog_jpeg);
+    GRAVITY_RUN_TEST(test_woff1_woff2_otf_cff_shaping_and_page_font_face);
     GRAVITY_TEST_SUMMARY();
 }

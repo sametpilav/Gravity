@@ -58,7 +58,7 @@ bool is_html_void_element(GravityAtom atom) noexcept {
     }
 }
 
-bool is_html_raw_text_element(GravityAtom atom) noexcept {
+bool is_html_raw_text_element(GravityAtom atom, bool scripting_enabled) noexcept {
     switch (atom) {
         case GRAVITY_ATOM_STYLE:
         case GRAVITY_ATOM_SCRIPT:
@@ -68,6 +68,8 @@ bool is_html_raw_text_element(GravityAtom atom) noexcept {
         case GRAVITY_ATOM_NOFRAMES:
         case GRAVITY_ATOM_PLAINTEXT:
             return true;
+        case GRAVITY_ATOM_NOSCRIPT:
+            return scripting_enabled;
         default:
             return false;
     }
@@ -376,8 +378,21 @@ GravityStatus gravity_html_serialize(const GravityDocument* doc,
                 if (ns == GRAVITY_NS_HTML && is_html_void_element(atom)) {
                     break;
                 }
+                if (ns == GRAVITY_NS_HTML &&
+                    (atom == GRAVITY_ATOM_PRE || atom == GRAVITY_ATOM_TEXTAREA ||
+                     atom == GRAVITY_ATOM_LISTING)) {
+                    const GravityNodeId first = gravity_dom_node_first_child(doc, f.node);
+                    if (first != GRAVITY_NODE_INVALID &&
+                        gravity_dom_node_kind(doc, first) == GRAVITY_NODE_TEXT) {
+                        const GravityStrSpan ft = gravity_dom_node_text(doc, first);
+                        if (ft.data != nullptr && ft.length > 0U && ft.data[0] == '\n') {
+                            out.push_back('\n');
+                        }
+                    }
+                }
                 stack.push_back(SerFrame{f.node, true, false});
-                const bool raw = (ns == GRAVITY_NS_HTML && is_html_raw_text_element(atom));
+                const bool raw = (ns == GRAVITY_NS_HTML &&
+                                  is_html_raw_text_element(atom, gravity_document_scripting_enabled(doc)));
                 GravityNodeId container = f.node;
                 if (ns == GRAVITY_NS_HTML && atom == GRAVITY_ATOM_TEMPLATE) {
                     const GravityNodeId tpl = gravity_dom_template_content(doc, f.node);
@@ -426,6 +441,89 @@ GravityStatus gravity_html_serialize(const GravityDocument* doc,
         }
     }
     return copy_string_to_owned_buf(out, allocator, out_utf8);
+}
+
+GravityStatus gravity_html_get_inner_html(const GravityDocument* doc,
+                                          GravityNodeId elem,
+                                          const GravityAllocator* allocator,
+                                          GravityOwnedBuffer* out_utf8) {
+    if (doc == nullptr || elem == GRAVITY_NODE_INVALID || out_utf8 == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const GravityNodeKind k = gravity_dom_node_kind(doc, elem);
+    if (k != GRAVITY_NODE_ELEMENT && k != GRAVITY_NODE_DOCUMENT_FRAGMENT &&
+        k != GRAVITY_NODE_SHADOW_ROOT) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    std::string acc;
+    GravityNodeId container = elem;
+    if (k == GRAVITY_NODE_ELEMENT && gravity_dom_node_namespace(doc, elem) == GRAVITY_NS_HTML &&
+        gravity_dom_node_local_name(doc, elem) == GRAVITY_ATOM_TEMPLATE) {
+        const GravityNodeId tpl = gravity_dom_template_content(doc, elem);
+        if (tpl != GRAVITY_NODE_INVALID) {
+            container = tpl;
+        }
+    }
+    for (GravityNodeId c = gravity_dom_node_first_child(doc, container);
+         c != GRAVITY_NODE_INVALID;
+         c = gravity_dom_node_next_sibling(doc, c)) {
+        GravityOwnedBuffer chunk{};
+        const GravityStatus st = gravity_html_serialize(doc, c, allocator, &chunk);
+        if (st != GRAVITY_OK) return st;
+        if (chunk.data != nullptr && chunk.length > 0U) {
+            acc.append(reinterpret_cast<const char*>(chunk.data), chunk.length);
+        }
+        gravity_owned_buffer_free(&chunk);
+    }
+    return copy_string_to_owned_buf(acc, allocator, out_utf8);
+}
+
+GravityStatus gravity_html_set_inner_html(GravityDocument* doc,
+                                          GravityNodeId elem,
+                                          const char* html_utf8,
+                                          size_t len,
+                                          const GravityHtmlParseOptions* opts) {
+    if (doc == nullptr || elem == GRAVITY_NODE_INVALID || (html_utf8 == nullptr && len > 0U)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const GravityNodeKind k = gravity_dom_node_kind(doc, elem);
+    if (k != GRAVITY_NODE_ELEMENT && k != GRAVITY_NODE_SHADOW_ROOT &&
+        k != GRAVITY_NODE_DOCUMENT_FRAGMENT) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const GravityNodeId ctx = (k == GRAVITY_NODE_SHADOW_ROOT) ? gravity_dom_shadow_host(doc, elem) : elem;
+    GravityNodeId frag = GRAVITY_NODE_INVALID;
+    const GravityStatus pst =
+        gravity_html_parse_fragment_utf8(doc, ctx, html_utf8 != nullptr ? html_utf8 : "", len, opts, &frag);
+    if (pst != GRAVITY_OK) return pst;
+
+    GravityNodeId target_container = elem;
+    if (k == GRAVITY_NODE_ELEMENT && gravity_dom_node_namespace(doc, elem) == GRAVITY_NS_HTML &&
+        gravity_dom_node_local_name(doc, elem) == GRAVITY_ATOM_TEMPLATE) {
+        const GravityNodeId tpl = gravity_dom_template_content(doc, elem);
+        if (tpl != GRAVITY_NODE_INVALID) {
+            target_container = tpl;
+        }
+    }
+    while (true) {
+        const GravityNodeId first = gravity_dom_node_first_child(doc, target_container);
+        if (first == GRAVITY_NODE_INVALID) break;
+        gravity_dom_remove_child(doc, first);
+    }
+    if (frag != GRAVITY_NODE_INVALID) {
+        return gravity_dom_append_child(doc, target_container, frag);
+    }
+    return GRAVITY_OK;
+}
+
+GravityStatus gravity_html_get_outer_html(const GravityDocument* doc,
+                                          GravityNodeId elem,
+                                          const GravityAllocator* allocator,
+                                          GravityOwnedBuffer* out_utf8) {
+    if (doc == nullptr || elem == GRAVITY_NODE_INVALID || out_utf8 == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    return gravity_html_serialize(doc, elem, allocator, out_utf8);
 }
 
 } /* extern "C" */

@@ -39,45 +39,157 @@ struct NamedColorEntry {
     GravityCssColor color;
 };
 
-/* Sorted lexicographically for O(log N) binary search */
-constexpr std::array<NamedColorEntry, 37> kNamedColors = {{
+/* Sorted lexicographically: all 148 CSS Color Module Level 4 named colors + transparent */
+constexpr std::array<NamedColorEntry, 149> kNamedColors = {{
     {"aliceblue", {240, 248, 255, 255}},
+    {"antiquewhite", {250, 235, 215, 255}},
     {"aqua", {0, 255, 255, 255}},
+    {"aquamarine", {127, 255, 212, 255}},
+    {"azure", {240, 255, 255, 255}},
+    {"beige", {245, 245, 220, 255}},
+    {"bisque", {255, 228, 196, 255}},
     {"black", {0, 0, 0, 255}},
+    {"blanchedalmond", {255, 235, 205, 255}},
     {"blue", {0, 0, 255, 255}},
+    {"blueviolet", {138, 43, 226, 255}},
     {"brown", {165, 42, 42, 255}},
+    {"burlywood", {222, 184, 135, 255}},
+    {"cadetblue", {95, 158, 160, 255}},
+    {"chartreuse", {127, 255, 0, 255}},
+    {"chocolate", {210, 105, 30, 255}},
     {"coral", {255, 127, 80, 255}},
+    {"cornflowerblue", {100, 149, 237, 255}},
+    {"cornsilk", {255, 248, 220, 255}},
     {"crimson", {220, 20, 60, 255}},
     {"cyan", {0, 255, 255, 255}},
     {"darkblue", {0, 0, 139, 255}},
+    {"darkcyan", {0, 139, 139, 255}},
+    {"darkgoldenrod", {184, 134, 11, 255}},
     {"darkgray", {169, 169, 169, 255}},
     {"darkgreen", {0, 100, 0, 255}},
+    {"darkgrey", {169, 169, 169, 255}},
+    {"darkkhaki", {189, 183, 107, 255}},
+    {"darkmagenta", {139, 0, 139, 255}},
+    {"darkolivegreen", {85, 107, 47, 255}},
+    {"darkorange", {255, 140, 0, 255}},
+    {"darkorchid", {153, 50, 204, 255}},
     {"darkred", {139, 0, 0, 255}},
+    {"darksalmon", {233, 150, 122, 255}},
+    {"darkseagreen", {143, 188, 143, 255}},
+    {"darkslateblue", {72, 61, 139, 255}},
+    {"darkslategray", {47, 79, 79, 255}},
+    {"darkslategrey", {47, 79, 79, 255}},
+    {"darkturquoise", {0, 206, 209, 255}},
+    {"darkviolet", {148, 0, 211, 255}},
+    {"deeppink", {255, 20, 147, 255}},
+    {"deepskyblue", {0, 191, 255, 255}},
+    {"dimgray", {105, 105, 105, 255}},
+    {"dimgrey", {105, 105, 105, 255}},
+    {"dodgerblue", {30, 144, 255, 255}},
+    {"firebrick", {178, 34, 34, 255}},
+    {"floralwhite", {255, 250, 240, 255}},
+    {"forestgreen", {34, 139, 34, 255}},
     {"fuchsia", {255, 0, 255, 255}},
+    {"gainsboro", {220, 220, 220, 255}},
+    {"ghostwhite", {248, 248, 255, 255}},
     {"gold", {255, 215, 0, 255}},
+    {"goldenrod", {218, 165, 32, 255}},
     {"gray", {128, 128, 128, 255}},
     {"green", {0, 128, 0, 255}},
+    {"greenyellow", {173, 255, 47, 255}},
     {"grey", {128, 128, 128, 255}},
+    {"honeydew", {240, 255, 240, 255}},
+    {"hotpink", {255, 105, 180, 255}},
+    {"indianred", {205, 92, 92, 255}},
     {"indigo", {75, 0, 130, 255}},
     {"ivory", {255, 255, 240, 255}},
     {"khaki", {240, 230, 140, 255}},
+    {"lavender", {230, 230, 250, 255}},
+    {"lavenderblush", {255, 240, 245, 255}},
+    {"lawngreen", {124, 252, 0, 255}},
+    {"lemonchiffon", {255, 250, 205, 255}},
+    {"lightblue", {173, 216, 230, 255}},
+    {"lightcoral", {240, 128, 128, 255}},
+    {"lightcyan", {224, 255, 255, 255}},
+    {"lightgoldenrodyellow", {250, 250, 210, 255}},
+    {"lightgray", {211, 211, 211, 255}},
+    {"lightgreen", {144, 238, 144, 255}},
+    {"lightgrey", {211, 211, 211, 255}},
+    {"lightpink", {255, 182, 193, 255}},
+    {"lightsalmon", {255, 160, 122, 255}},
+    {"lightseagreen", {32, 178, 170, 255}},
+    {"lightskyblue", {135, 206, 250, 255}},
+    {"lightslategray", {119, 136, 153, 255}},
+    {"lightslategrey", {119, 136, 153, 255}},
+    {"lightsteelblue", {176, 196, 222, 255}},
+    {"lightyellow", {255, 255, 224, 255}},
     {"lime", {0, 255, 0, 255}},
+    {"limegreen", {50, 205, 50, 255}},
+    {"linen", {250, 240, 230, 255}},
     {"magenta", {255, 0, 255, 255}},
     {"maroon", {128, 0, 0, 255}},
+    {"mediumaquamarine", {102, 205, 170, 255}},
+    {"mediumblue", {0, 0, 205, 255}},
+    {"mediumorchid", {186, 85, 211, 255}},
+    {"mediumpurple", {147, 112, 219, 255}},
+    {"mediumseagreen", {60, 179, 113, 255}},
+    {"mediumslateblue", {123, 104, 238, 255}},
+    {"mediumspringgreen", {0, 250, 154, 255}},
+    {"mediumturquoise", {72, 209, 204, 255}},
+    {"mediumvioletred", {199, 21, 133, 255}},
+    {"midnightblue", {25, 25, 112, 255}},
+    {"mintcream", {245, 255, 250, 255}},
+    {"mistyrose", {255, 228, 225, 255}},
+    {"moccasin", {255, 228, 181, 255}},
+    {"navajowhite", {255, 222, 173, 255}},
     {"navy", {0, 0, 128, 255}},
+    {"oldlace", {253, 245, 230, 255}},
     {"olive", {128, 128, 0, 255}},
+    {"olivedrab", {107, 142, 35, 255}},
     {"orange", {255, 165, 0, 255}},
     {"orangered", {255, 69, 0, 255}},
+    {"orchid", {218, 112, 214, 255}},
+    {"palegoldenrod", {238, 232, 170, 255}},
+    {"palegreen", {152, 251, 152, 255}},
+    {"paleturquoise", {175, 238, 238, 255}},
+    {"palevioletred", {219, 112, 147, 255}},
+    {"papayawhip", {255, 239, 213, 255}},
+    {"peachpuff", {255, 218, 185, 255}},
+    {"peru", {205, 133, 63, 255}},
     {"pink", {255, 192, 203, 255}},
+    {"plum", {221, 160, 221, 255}},
+    {"powderblue", {176, 224, 230, 255}},
     {"purple", {128, 0, 128, 255}},
     {"rebeccapurple", {102, 51, 153, 255}},
     {"red", {255, 0, 0, 255}},
+    {"rosybrown", {188, 143, 143, 255}},
+    {"royalblue", {65, 105, 225, 255}},
+    {"saddlebrown", {139, 69, 19, 255}},
+    {"salmon", {250, 128, 114, 255}},
+    {"sandybrown", {244, 164, 96, 255}},
+    {"seagreen", {46, 139, 87, 255}},
+    {"seashell", {255, 245, 238, 255}},
+    {"sienna", {160, 82, 45, 255}},
     {"silver", {192, 192, 192, 255}},
+    {"skyblue", {135, 206, 235, 255}},
+    {"slateblue", {106, 90, 205, 255}},
+    {"slategray", {112, 128, 144, 255}},
+    {"slategrey", {112, 128, 144, 255}},
+    {"snow", {255, 250, 250, 255}},
+    {"springgreen", {0, 255, 127, 255}},
+    {"steelblue", {70, 130, 180, 255}},
+    {"tan", {210, 180, 140, 255}},
     {"teal", {0, 128, 128, 255}},
+    {"thistle", {216, 191, 216, 255}},
     {"tomato", {255, 99, 71, 255}},
     {"transparent", {0, 0, 0, 0}},
+    {"turquoise", {64, 224, 208, 255}},
+    {"violet", {238, 130, 238, 255}},
+    {"wheat", {245, 222, 179, 255}},
     {"white", {255, 255, 255, 255}},
-    {"yellow", {255, 255, 0, 255}}
+    {"whitesmoke", {245, 245, 245, 255}},
+    {"yellow", {255, 255, 0, 255}},
+    {"yellowgreen", {154, 205, 50, 255}}
 }};
 
 int hex_val(char c) noexcept {
@@ -163,6 +275,12 @@ bool parse_angle_deg(const Token& t, double& out_deg) noexcept {
             out_deg = t.number_value * (kHalfCircleDeg / kPiConst);
             return true;
         }
+        if (u == "grad") {
+            out_deg = t.number_value *
+                      (static_cast<double>(GRAVITY_CSS_DEG_PER_GRAD_NUM) /
+                       static_cast<double>(GRAVITY_CSS_DEG_PER_GRAD_DEN));
+            return true;
+        }
         if (u == "turn") {
             out_deg = t.number_value * kHueCircleDeg;
             return true;
@@ -216,6 +334,120 @@ void color_to_oklab(GravityCssColor c, double& L, double& a, double& b) noexcept
     b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
 }
 
+void lab_d50_to_color(double L, double a, double b, double alpha, GravityCssColor& out) noexcept {
+    /* CSS Color 4 §17 Sample Code: CIE Lab D50 -> XYZ D50 -> Linear sRGB -> sRGB */
+    constexpr double kKappa = 24389.0 / 27.0;
+    constexpr double kEpsilon = 216.0 / 24389.0;
+    constexpr double kD50X = 0.3457 / 0.3585;
+    constexpr double kD50Y = 1.0;
+    constexpr double kD50Z = (1.0 - 0.3457 - 0.3585) / 0.3585;
+
+    const double fy = (L + 16.0) / 116.0;
+    const double fx = a / 500.0 + fy;
+    const double fz = fy - b / 200.0;
+    const double xr = (fx * fx * fx > kEpsilon) ? (fx * fx * fx) : ((116.0 * fx - 16.0) / kKappa);
+    const double yr = (L > kKappa * kEpsilon) ? std::pow((L + 16.0) / 116.0, 3.0) : (L / kKappa);
+    const double zr = (fz * fz * fz > kEpsilon) ? (fz * fz * fz) : ((116.0 * fz - 16.0) / kKappa);
+    const double X = xr * kD50X;
+    const double Y = yr * kD50Y;
+    const double Z = zr * kD50Z;
+
+    /* Bradford D50->D65 + XYZ_D65->lin_sRGB composed matrix (CSS Color 4) */
+    const double rl = 3.1338561 * X - 1.6168667 * Y - 0.4906146 * Z;
+    const double gl = -0.9787684 * X + 1.9161415 * Y + 0.0334540 * Z;
+    const double bl = 0.0719453 * X - 0.2289914 * Y + 1.4052427 * Z;
+    out = GravityCssColor{
+        linear_to_srgb_u8(rl), linear_to_srgb_u8(gl), linear_to_srgb_u8(bl),
+        clamp_u8(clamp_01(alpha) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
+}
+
+void xyz_d65_to_linear_srgb(double X, double Y, double Z,
+                            double& rl, double& gl, double& bl) noexcept {
+    rl = 3.2409699419 * X - 1.5373831776 * Y - 0.4986107603 * Z;
+    gl = -0.9692436363 * X + 1.8759675015 * Y + 0.0415550574 * Z;
+    bl = 0.0556300797 * X - 0.2039769589 * Y + 1.0569715142 * Z;
+}
+
+bool dimension_unit_to_px(std::string_view u,
+                          double val,
+                          const GravityCssCalcContext& ctx,
+                          double& out_px,
+                          bool& out_is_fr) noexcept {
+    out_is_fr = false;
+    const double root_font = ctx.root_font_px > 0.0F
+                                 ? static_cast<double>(ctx.root_font_px)
+                                 : static_cast<double>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    const double cur_font = ctx.font_px > 0.0F ? static_cast<double>(ctx.font_px) : root_font;
+    const double vw = static_cast<double>(ctx.viewport_width_px);
+    const double vh = static_cast<double>(ctx.viewport_height_px);
+    const double dpi = static_cast<double>(GRAVITY_CSS_DPI_BASE);
+
+    if (u == "px") { out_px = val; return true; }
+    if (u == "em") { out_px = val * cur_font; return true; }
+    if (u == "rem") { out_px = val * root_font; return true; }
+    if (u == "ch" || u == "ic") {
+        out_px = val * cur_font * static_cast<double>(GRAVITY_CSS_CH_WIDTH_RATIO_NUM) /
+                 static_cast<double>(GRAVITY_CSS_CH_WIDTH_RATIO_DEN);
+        return true;
+    }
+    if (u == "ex") {
+        out_px = val * cur_font * static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
+                 static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN);
+        return true;
+    }
+    if (u == "cap") {
+        out_px = val * cur_font * static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
+                 static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN);
+        return true;
+    }
+    if (u == "in") { out_px = val * dpi; return true; }
+    if (u == "pt") {
+        out_px = val * dpi / static_cast<double>(GRAVITY_CSS_POINTS_PER_INCH);
+        return true;
+    }
+    if (u == "pc") {
+        out_px = val * dpi / static_cast<double>(GRAVITY_CSS_PICAS_PER_INCH);
+        return true;
+    }
+    if (u == "cm") {
+        out_px = val * dpi * static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN) /
+                 static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM);
+        return true;
+    }
+    if (u == "mm") {
+        out_px = val * dpi * static_cast<double>(GRAVITY_CSS_MM_PER_INCH_DEN) /
+                 static_cast<double>(GRAVITY_CSS_MM_PER_INCH_NUM);
+        return true;
+    }
+    if (u == "q") {
+        out_px = val * dpi * static_cast<double>(GRAVITY_CSS_Q_PER_INCH_DEN) /
+                 static_cast<double>(GRAVITY_CSS_Q_PER_INCH_NUM);
+        return true;
+    }
+    if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw" || u == "vi") {
+        out_px = val * vw / kPercentDivisor;
+        return true;
+    }
+    if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh" || u == "vb") {
+        out_px = val * vh / kPercentDivisor;
+        return true;
+    }
+    if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin") {
+        out_px = val * std::min(vw, vh) / kPercentDivisor;
+        return true;
+    }
+    if (u == "vmax" || u == "dvmax" || u == "svmax" || u == "lvmax") {
+        out_px = val * std::max(vw, vh) / kPercentDivisor;
+        return true;
+    }
+    if (u == "fr") {
+        out_px = val;
+        out_is_fr = true;
+        return true;
+    }
+    return false;
+}
+
 std::vector<std::vector<Token>> split_fn_args_by_comma(const std::vector<Token>& tokens,
                                                        size_t fn_idx,
                                                        bool& out_closed) {
@@ -246,14 +478,31 @@ std::vector<std::vector<Token>> split_fn_args_by_comma(const std::vector<Token>&
 bool parse_color_function(const std::vector<Token>& tokens,
                           size_t idx,
                           GravityCssColor current_color,
+                          bool prefers_dark,
                           GravityCssColor& out) {
     const std::string fn = ascii_lower(tokens[idx].text);
     const bool is_rgb = (fn == "rgb" || fn == "rgba");
     const bool is_hsl = (fn == "hsl" || fn == "hsla");
+    const bool is_hwb = (fn == "hwb");
     const bool is_oklab = (fn == "oklab");
     const bool is_oklch = (fn == "oklch");
+    const bool is_lab = (fn == "lab");
+    const bool is_lch = (fn == "lch");
+    const bool is_color_fn = (fn == "color");
+    const bool is_light_dark = (fn == "light-dark");
     const bool is_mix = (fn == "color-mix");
-    if (!is_rgb && !is_hsl && !is_oklab && !is_oklch && !is_mix) return false;
+    if (!is_rgb && !is_hsl && !is_hwb && !is_oklab && !is_oklch &&
+        !is_lab && !is_lch && !is_color_fn && !is_light_dark && !is_mix) {
+        return false;
+    }
+
+    if (is_light_dark) {
+        bool closed = false;
+        const auto args = split_fn_args_by_comma(tokens, idx, closed);
+        if (!closed || args.size() != 2U) return false;
+        return gravity::css_internal::parse_color_with_scheme(
+            args[prefers_dark ? 1U : 0U], current_color, prefers_dark, out);
+    }
 
     if (is_mix) {
         bool closed = false;
@@ -281,7 +530,9 @@ bool parse_color_function(const std::vector<Token>& tokens,
                     color_toks.push_back(tok);
                 }
             }
-            return !color_toks.empty() && parse_color_from_tokens(color_toks, current_color, c_out);
+            return !color_toks.empty() &&
+                   gravity::css_internal::parse_color_with_scheme(
+                       color_toks, current_color, prefers_dark, c_out);
         };
         GravityCssColor c1{};
         GravityCssColor c2{};
@@ -334,9 +585,13 @@ bool parse_color_function(const std::vector<Token>& tokens,
         }
         ++i;
     }
-    if (depth != 0U || (args.size() != 3U && args.size() != 4U)) return false;
+    if (depth != 0U) return false;
 
     auto read_alpha = [](const Token& t, double& out_a) -> bool {
+        if (t.kind == TokenKind::Ident && ascii_lower(t.text) == "none") {
+            out_a = 0.0;
+            return true;
+        }
         if (t.kind == TokenKind::Number) {
             out_a = clamp_01(t.number_value);
             return true;
@@ -347,35 +602,205 @@ bool parse_color_function(const std::vector<Token>& tokens,
         }
         return false;
     };
+    auto is_none_tok = [](const Token& t) noexcept {
+        return t.kind == TokenKind::Ident && ascii_lower(t.text) == "none";
+    };
 
+    if (is_color_fn) {
+        if ((args.size() != 4U && args.size() != 5U) || args[0].kind != TokenKind::Ident) {
+            return false;
+        }
+        const std::string space = ascii_lower(args[0].text);
+        double alpha = 1.0;
+        if (args.size() == 5U && !read_alpha(args[4], alpha)) return false;
+        std::array<double, 3> ch{};
+        for (size_t k = 0U; k < 3U; ++k) {
+            const Token& ct = args[1U + k];
+            if (is_none_tok(ct)) ch[k] = 0.0;
+            else if (ct.kind == TokenKind::Number) ch[k] = ct.number_value;
+            else if (ct.kind == TokenKind::Percentage) ch[k] = ct.number_value / kPercentDivisor;
+            else return false;
+        }
+        auto lin_a98 = [](double v) noexcept {
+            const double sgn = (v < 0.0) ? -1.0 : 1.0;
+            return sgn * std::pow(std::fabs(v), 563.0 / 256.0);
+        };
+        auto lin_rec2020 = [](double v) noexcept {
+            constexpr double alpha_r = 1.09929682680944;
+            constexpr double beta_r = 0.018053968510807;
+            const double sgn = (v < 0.0) ? -1.0 : 1.0;
+            const double av = std::fabs(v);
+            if (av < beta_r * 4.5) return v / 4.5;
+            return sgn * std::pow((av + alpha_r - 1.0) / alpha_r, 1.0 / 0.45);
+        };
+        auto lin_prophoto = [](double v) noexcept {
+            const double sgn = (v < 0.0) ? -1.0 : 1.0;
+            const double av = std::fabs(v);
+            if (av <= 16.0 / 512.0) return v / 16.0;
+            return sgn * std::pow(av, 1.8);
+        };
+        double rl = 0.0, gl = 0.0, bl = 0.0;
+        if (space == "srgb") {
+            out = GravityCssColor{
+                clamp_u8(clamp_01(ch[0]) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)),
+                clamp_u8(clamp_01(ch[1]) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)),
+                clamp_u8(clamp_01(ch[2]) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)),
+                clamp_u8(alpha * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
+            return true;
+        } else if (space == "srgb-linear") {
+            rl = ch[0]; gl = ch[1]; bl = ch[2];
+        } else if (space == "display-p3") {
+            auto p3_lin = [](double v) noexcept {
+                const double av = std::fabs(v);
+                if (av <= 0.04045) return v / 12.92;
+                return (v < 0.0 ? -1.0 : 1.0) * std::pow((av + 0.055) / 1.055, 2.4);
+            };
+            const double lr = p3_lin(ch[0]);
+            const double lg = p3_lin(ch[1]);
+            const double lb = p3_lin(ch[2]);
+            /* Display-P3 linear -> XYZ D65 -> linear sRGB */
+            const double X = 0.4865709486 * lr + 0.2656676932 * lg + 0.1982172852 * lb;
+            const double Y = 0.2289745641 * lr + 0.6917385218 * lg + 0.0792869141 * lb;
+            const double Z = 0.0000000000 * lr + 0.0451133819 * lg + 1.0439443689 * lb;
+            xyz_d65_to_linear_srgb(X, Y, Z, rl, gl, bl);
+        } else if (space == "a98-rgb") {
+            const double lr = lin_a98(ch[0]);
+            const double lg = lin_a98(ch[1]);
+            const double lb = lin_a98(ch[2]);
+            const double X = 0.5766690429 * lr + 0.1855582379 * lg + 0.1882286462 * lb;
+            const double Y = 0.2973449753 * lr + 0.6273635663 * lg + 0.0752914585 * lb;
+            const double Z = 0.0270313614 * lr + 0.0706888525 * lg + 0.9913375368 * lb;
+            xyz_d65_to_linear_srgb(X, Y, Z, rl, gl, bl);
+        } else if (space == "rec2020") {
+            const double lr = lin_rec2020(ch[0]);
+            const double lg = lin_rec2020(ch[1]);
+            const double lb = lin_rec2020(ch[2]);
+            const double X = 0.6369580483 * lr + 0.1446169036 * lg + 0.1688809752 * lb;
+            const double Y = 0.2627002120 * lr + 0.6779980715 * lg + 0.0593017165 * lb;
+            const double Z = 0.0000000000 * lr + 0.0280726930 * lg + 1.0609850577 * lb;
+            xyz_d65_to_linear_srgb(X, Y, Z, rl, gl, bl);
+        } else if (space == "prophoto-rgb") {
+            const double lr = lin_prophoto(ch[0]);
+            const double lg = lin_prophoto(ch[1]);
+            const double lb = lin_prophoto(ch[2]);
+            const double X = 0.7977604897 * lr + 0.1351858372 * lg + 0.0313493496 * lb;
+            const double Y = 0.2880711282 * lr + 0.7118432178 * lg + 0.0000856540 * lb;
+            const double Z = 0.0000000000 * lr + 0.0000000000 * lg + 0.8251046025 * lb;
+            rl = 3.1338561 * X - 1.6168667 * Y - 0.4906146 * Z;
+            gl = -0.9787684 * X + 1.9161415 * Y + 0.0334540 * Z;
+            bl = 0.0719453 * X - 0.2289914 * Y + 1.4052427 * Z;
+        } else if (space == "xyz" || space == "xyz-d65") {
+            xyz_d65_to_linear_srgb(ch[0], ch[1], ch[2], rl, gl, bl);
+        } else if (space == "xyz-d50") {
+            rl = 3.1338561 * ch[0] - 1.6168667 * ch[1] - 0.4906146 * ch[2];
+            gl = -0.9787684 * ch[0] + 1.9161415 * ch[1] + 0.0334540 * ch[2];
+            bl = 0.0719453 * ch[0] - 0.2289914 * ch[1] + 1.4052427 * ch[2];
+        } else {
+            return false;
+        }
+        out = GravityCssColor{
+            linear_to_srgb_u8(rl), linear_to_srgb_u8(gl), linear_to_srgb_u8(bl),
+            clamp_u8(clamp_01(alpha) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
+        return true;
+    }
+
+    if (args.size() != 3U && args.size() != 4U) return false;
     double alpha = 1.0;
     if (args.size() == 4U && !read_alpha(args[3], alpha)) return false;
 
     if (is_rgb) {
         std::array<uint8_t, 3> ch{};
         for (size_t k = 0U; k < 3U; ++k) {
-            if (args[k].kind == TokenKind::Number) {
-                ch[k] = clamp_u8(args[k].number_value);
-            } else if (args[k].kind == TokenKind::Percentage) {
+            if (is_none_tok(args[k])) ch[k] = 0U;
+            else if (args[k].kind == TokenKind::Number) ch[k] = clamp_u8(args[k].number_value);
+            else if (args[k].kind == TokenKind::Percentage) {
                 ch[k] = clamp_u8(args[k].number_value * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX) /
                                  kPercentDivisor);
-            } else {
-                return false;
-            }
+            } else return false;
         }
         out = GravityCssColor{ch[0], ch[1], ch[2],
                               clamp_u8(alpha * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
         return true;
     }
 
+    if (is_hwb) {
+        double hue = 0.0;
+        if (!is_none_tok(args[0]) && !parse_angle_deg(args[0], hue)) return false;
+        auto read_pct01 = [&](const Token& t, double& v) noexcept {
+            if (is_none_tok(t)) { v = 0.0; return true; }
+            if (t.kind == TokenKind::Percentage || t.kind == TokenKind::Number) {
+                v = t.number_value / kPercentDivisor;
+                return true;
+            }
+            return false;
+        };
+        double white = 0.0;
+        double black = 0.0;
+        if (!read_pct01(args[1], white) || !read_pct01(args[2], black)) return false;
+        if (white + black >= 1.0) {
+            const uint8_t g = clamp_u8((white / (white + black)) *
+                                       static_cast<double>(GRAVITY_CSS_CHANNEL_MAX));
+            out = GravityCssColor{g, g, g,
+                                  clamp_u8(alpha * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
+            return true;
+        }
+        uint8_t r0 = 0, g0 = 0, b0 = 0;
+        hsl_to_rgb(hue, 100.0, 50.0, r0, g0, b0);
+        const double factor = 1.0 - white - black;
+        const double maxc = static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+        out = GravityCssColor{
+            clamp_u8((static_cast<double>(r0) / maxc * factor + white) * maxc),
+            clamp_u8((static_cast<double>(g0) / maxc * factor + white) * maxc),
+            clamp_u8((static_cast<double>(b0) / maxc * factor + white) * maxc),
+            clamp_u8(alpha * maxc)};
+        return true;
+    }
+
+    if (is_lab || is_lch) {
+        double L = 0.0;
+        if (is_none_tok(args[0])) L = 0.0;
+        else if (args[0].kind == TokenKind::Percentage) L = std::clamp(args[0].number_value, 0.0, 100.0);
+        else if (args[0].kind == TokenKind::Number) L = std::clamp(args[0].number_value, 0.0, 100.0);
+        else return false;
+
+        if (is_lab) {
+            auto read_ab = [&](const Token& t, double& v) noexcept {
+                if (is_none_tok(t)) { v = 0.0; return true; }
+                if (t.kind == TokenKind::Number) { v = t.number_value; return true; }
+                if (t.kind == TokenKind::Percentage) {
+                    v = (t.number_value / kPercentDivisor) * 125.0;
+                    return true;
+                }
+                return false;
+            };
+            double a_val = 0.0, b_val = 0.0;
+            if (!read_ab(args[1], a_val) || !read_ab(args[2], b_val)) return false;
+            lab_d50_to_color(L, a_val, b_val, alpha, out);
+            return true;
+        }
+        double C = 0.0;
+        if (is_none_tok(args[1])) C = 0.0;
+        else if (args[1].kind == TokenKind::Number) C = std::max(0.0, args[1].number_value);
+        else if (args[1].kind == TokenKind::Percentage) {
+            C = std::max(0.0, (args[1].number_value / kPercentDivisor) * 150.0);
+        } else return false;
+        double hue_deg = 0.0;
+        if (!is_none_tok(args[2]) && !parse_angle_deg(args[2], hue_deg)) return false;
+        const double hue_rad = hue_deg * (kPiConst / kHalfCircleDeg);
+        lab_d50_to_color(L, C * std::cos(hue_rad), C * std::sin(hue_rad), alpha, out);
+        return true;
+    }
+
     if (is_oklab || is_oklch) {
         double L = 0.0;
-        if (args[0].kind == TokenKind::Percentage) L = clamp_01(args[0].number_value / kPercentDivisor);
+        if (is_none_tok(args[0])) L = 0.0;
+        else if (args[0].kind == TokenKind::Percentage) L = clamp_01(args[0].number_value / kPercentDivisor);
         else if (args[0].kind == TokenKind::Number) L = clamp_01(args[0].number_value);
         else return false;
 
         if (is_oklab) {
-            auto read_ab = [](const Token& t, double& v) -> bool {
+            auto read_ab = [&](const Token& t, double& v) -> bool {
+                if (is_none_tok(t)) { v = 0.0; return true; }
                 if (t.kind == TokenKind::Number) { v = t.number_value; return true; }
                 if (t.kind == TokenKind::Percentage) {
                     v = (t.number_value / kPercentDivisor) * kOklabPercentChromaRef;
@@ -391,13 +816,14 @@ bool parse_color_function(const std::vector<Token>& tokens,
         }
 
         double C = 0.0;
-        if (args[1].kind == TokenKind::Number) C = std::max(0.0, args[1].number_value);
+        if (is_none_tok(args[1])) C = 0.0;
+        else if (args[1].kind == TokenKind::Number) C = std::max(0.0, args[1].number_value);
         else if (args[1].kind == TokenKind::Percentage) {
             C = std::max(0.0, (args[1].number_value / kPercentDivisor) * kOklabPercentChromaRef);
         } else return false;
 
         double hue_deg = 0.0;
-        if (!parse_angle_deg(args[2], hue_deg)) return false;
+        if (!is_none_tok(args[2]) && !parse_angle_deg(args[2], hue_deg)) return false;
         const double hue_rad = hue_deg * (kPiConst / kHalfCircleDeg);
         oklab_to_color(L, C * std::cos(hue_rad), C * std::sin(hue_rad), alpha, out);
         return true;
@@ -405,14 +831,20 @@ bool parse_color_function(const std::vector<Token>& tokens,
 
     /* HSL / HSLA */
     double hue = 0.0;
-    if (!parse_angle_deg(args[0], hue)) return false;
+    if (!is_none_tok(args[0]) && !parse_angle_deg(args[0], hue)) return false;
 
-    if ((args[1].kind != TokenKind::Percentage && args[1].kind != TokenKind::Number) ||
-        (args[2].kind != TokenKind::Percentage && args[2].kind != TokenKind::Number)) {
-        return false;
+    double s_pct = 0.0;
+    double l_pct = 0.0;
+    if (!is_none_tok(args[1])) {
+        if (args[1].kind != TokenKind::Percentage && args[1].kind != TokenKind::Number) return false;
+        s_pct = args[1].number_value;
+    }
+    if (!is_none_tok(args[2])) {
+        if (args[2].kind != TokenKind::Percentage && args[2].kind != TokenKind::Number) return false;
+        l_pct = args[2].number_value;
     }
     uint8_t r = 0, g = 0, b = 0;
-    hsl_to_rgb(hue, args[1].number_value, args[2].number_value, r, g, b);
+    hsl_to_rgb(hue, s_pct, l_pct, r, g, b);
     out = GravityCssColor{r, g, b, clamp_u8(alpha * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
     return true;
 }
@@ -422,6 +854,8 @@ struct CalcVal {
     double px = 0.0;
     double pct = 0.0;
     bool is_scalar = true;
+    bool is_angle = false;
+    bool has_deferred = false;
 };
 
 class CalcParser {
@@ -454,6 +888,8 @@ public:
                     out.pct -= rhs.pct;
                 }
                 out.is_scalar = out.is_scalar && rhs.is_scalar;
+                out.is_angle = out.is_angle || rhs.is_angle;
+                out.has_deferred = out.has_deferred || rhs.has_deferred;
             } else {
                 break;
             }
@@ -492,18 +928,32 @@ private:
                         out.px = rhs.px * s;
                         out.pct = rhs.pct * s;
                         out.is_scalar = rhs.is_scalar;
+                        out.is_angle = rhs.is_angle;
+                        out.has_deferred = out.has_deferred || rhs.has_deferred;
                     } else if (rhs.is_scalar) {
                         out.px *= rhs.px;
                         out.pct *= rhs.px;
+                        out.has_deferred = out.has_deferred || rhs.has_deferred;
                     } else {
                         return false;
                     }
                 } else {
-                    if (!rhs.is_scalar || std::fabs(rhs.px) < kZeroEpsilon) {
+                    if (rhs.is_scalar) {
+                        if (std::fabs(rhs.px) < kZeroEpsilon) return false;
+                        out.px /= rhs.px;
+                        out.pct /= rhs.px;
+                        out.has_deferred = out.has_deferred || rhs.has_deferred;
+                    } else if (out.is_angle && rhs.is_angle && std::fabs(rhs.px) >= kZeroEpsilon) {
+                        out = CalcVal{out.px / rhs.px, 0.0, true, false,
+                                      out.has_deferred || rhs.has_deferred};
+                    } else if (!out.is_scalar && !out.is_angle && !rhs.is_scalar && !rhs.is_angle &&
+                               std::fabs(out.pct) < kZeroEpsilon && std::fabs(rhs.pct) < kZeroEpsilon &&
+                               std::fabs(rhs.px) >= kZeroEpsilon) {
+                        out = CalcVal{out.px / rhs.px, 0.0, true, false,
+                                      out.has_deferred || rhs.has_deferred};
+                    } else {
                         return false;
                     }
-                    out.px /= rhs.px;
-                    out.pct /= rhs.px;
                 }
             } else {
                 break;
@@ -537,6 +987,20 @@ private:
             const std::string fn = ascii_lower(t.text);
             ++pos_;
             std::vector<CalcVal> args;
+            std::string round_mode = "nearest";
+            if (fn == "round") {
+                skip_ws();
+                if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident) {
+                    const std::string m = ascii_lower(tokens_[pos_].text);
+                    if (m == "nearest" || m == "up" || m == "down" || m == "to-zero") {
+                        round_mode = m;
+                        ++pos_;
+                        skip_ws();
+                        if (pos_ >= end_ || tokens_[pos_].kind != TokenKind::Comma) return false;
+                        ++pos_;
+                    }
+                }
+            }
             while (pos_ < end_) {
                 skip_ws();
                 CalcVal arg;
@@ -553,12 +1017,21 @@ private:
                 return false;
             }
             ++pos_;
+            auto any_deferred = [&]() noexcept {
+                for (const CalcVal& cv : args) {
+                    if (cv.has_deferred || (cv.pct != 0.0 && ctx_.percentage_basis_px <= 0.0F)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             if (fn == "calc" && args.size() == 1U) {
                 out = args[0];
                 return true;
             }
             if (fn == "min" || fn == "max") {
                 out = args[0];
+                bool has_pct_or_def = any_deferred();
                 for (size_t i = 1U; i < args.size(); ++i) {
                     const double a = to_px(out);
                     const double b = to_px(args[i]);
@@ -566,6 +1039,7 @@ private:
                         out = args[i];
                     }
                 }
+                if (args.size() > 1U && has_pct_or_def) out.has_deferred = true;
                 return true;
             }
             if (fn == "clamp" && args.size() == 3U) {
@@ -575,37 +1049,136 @@ private:
                 if (val < lo) out = args[0];
                 else if (val > hi) out = args[2];
                 else out = args[1];
+                if (any_deferred()) out.has_deferred = true;
+                return true;
+            }
+            if (fn == "abs" && args.size() == 1U) {
+                if (args[0].pct != 0.0 && ctx_.percentage_basis_px <= 0.0F) {
+                    out = CalcVal{std::fabs(to_px(args[0])), 0.0, args[0].is_scalar, args[0].is_angle, true};
+                } else {
+                    const double v = args[0].is_scalar ? args[0].px : to_px(args[0]);
+                    out = CalcVal{std::fabs(v), 0.0, args[0].is_scalar, args[0].is_angle, false};
+                }
+                return true;
+            }
+            if (fn == "sign" && args.size() == 1U) {
+                const double v = args[0].is_scalar ? args[0].px : to_px(args[0]);
+                const double s = (v > 0.0) ? 1.0 : ((v < 0.0) ? -1.0 : 0.0);
+                out = CalcVal{s, 0.0, true, false, any_deferred()};
+                return true;
+            }
+            if ((fn == "sin" || fn == "cos" || fn == "tan") && args.size() == 1U) {
+                if (!args[0].is_scalar && !args[0].is_angle) return false;
+                const double rad = args[0].px;
+                const double v = (fn == "sin") ? std::sin(rad)
+                                               : (fn == "cos" ? std::cos(rad) : std::tan(rad));
+                out = CalcVal{v, 0.0, true, false, false};
+                return true;
+            }
+            if ((fn == "asin" || fn == "acos" || fn == "atan") && args.size() == 1U) {
+                if (!args[0].is_scalar) return false;
+                const double v = (fn == "asin") ? std::asin(std::clamp(args[0].px, -1.0, 1.0))
+                                                : (fn == "acos" ? std::acos(std::clamp(args[0].px, -1.0, 1.0))
+                                                                : std::atan(args[0].px));
+                out = CalcVal{v, 0.0, false, true, false};
+                return true;
+            }
+            if (fn == "atan2" && args.size() == 2U) {
+                const double y = args[0].is_scalar ? args[0].px : to_px(args[0]);
+                const double x = args[1].is_scalar ? args[1].px : to_px(args[1]);
+                out = CalcVal{std::atan2(y, x), 0.0, false, true, any_deferred()};
+                return true;
+            }
+            if (fn == "sqrt" && args.size() == 1U && args[0].is_scalar) {
+                if (args[0].px < 0.0) return false;
+                out = CalcVal{std::sqrt(args[0].px), 0.0, true, false, false};
+                return true;
+            }
+            if (fn == "pow" && args.size() == 2U && args[0].is_scalar && args[1].is_scalar) {
+                out = CalcVal{std::pow(args[0].px, args[1].px), 0.0, true, false, false};
+                return true;
+            }
+            if (fn == "exp" && args.size() == 1U && args[0].is_scalar) {
+                out = CalcVal{std::exp(args[0].px), 0.0, true, false, false};
+                return true;
+            }
+            if (fn == "log" && (args.size() == 1U || args.size() == 2U) && args[0].is_scalar) {
+                if (args[0].px <= 0.0) return false;
+                double v = std::log(args[0].px);
+                if (args.size() == 2U) {
+                    if (!args[1].is_scalar || args[1].px <= 0.0 ||
+                        std::fabs(args[1].px - 1.0) < kZeroEpsilon) {
+                        return false;
+                    }
+                    v /= std::log(args[1].px);
+                }
+                out = CalcVal{v, 0.0, true, false, false};
+                return true;
+            }
+            if (fn == "hypot") {
+                double sum_sq = 0.0;
+                const bool all_scalar = args[0].is_scalar;
+                for (const CalcVal& a : args) {
+                    if (a.is_scalar != all_scalar) return false;
+                    const double val = all_scalar ? a.px : to_px(a);
+                    sum_sq += val * val;
+                }
+                out = CalcVal{std::sqrt(sum_sq), 0.0, all_scalar, false, any_deferred()};
+                return true;
+            }
+            if ((fn == "round" || fn == "mod" || fn == "rem") &&
+                (args.size() == 1U || args.size() == 2U)) {
+                const bool scalar = args[0].is_scalar;
+                const double a = scalar ? args[0].px : to_px(args[0]);
+                const double b = (args.size() == 2U) ? (scalar ? args[1].px : to_px(args[1])) : 1.0;
+                if (args.size() == 2U && args[1].is_scalar != scalar) return false;
+                if (std::fabs(b) < kZeroEpsilon) return false;
+                double res = 0.0;
+                if (fn == "mod") {
+                    res = a - b * std::floor(a / b);
+                } else if (fn == "rem") {
+                    res = a - b * std::trunc(a / b);
+                } else {
+                    const double q = a / b;
+                    if (round_mode == "up") res = std::ceil(q) * b;
+                    else if (round_mode == "down") res = std::floor(q) * b;
+                    else if (round_mode == "to-zero") res = std::trunc(q) * b;
+                    else res = std::floor(q + 0.5) * b;
+                }
+                out = CalcVal{res, 0.0, scalar, false, any_deferred()};
                 return true;
             }
             return false;
         }
+        if (t.kind == TokenKind::Ident) {
+            const std::string kw = ascii_lower(t.text);
+            constexpr double kEulerConst = 2.71828182845904523536;
+            if (kw == "pi") { out = CalcVal{kPiConst, 0.0, true, false, false}; ++pos_; return true; }
+            if (kw == "e") { out = CalcVal{kEulerConst, 0.0, true, false, false}; ++pos_; return true; }
+            return false;
+        }
         if (t.kind == TokenKind::Number) {
-            out = CalcVal{t.number_value, 0.0, true};
+            out = CalcVal{t.number_value, 0.0, true, false, false};
             ++pos_;
             return true;
         }
         if (t.kind == TokenKind::Percentage) {
-            out = CalcVal{0.0, t.number_value, false};
+            out = CalcVal{0.0, t.number_value, false, false, false};
             ++pos_;
             return true;
         }
         if (t.kind == TokenKind::Dimension) {
             const std::string u = ascii_lower(t.unit);
+            double deg = 0.0;
+            if (parse_angle_deg(t, deg) && (u == "deg" || u == "rad" || u == "grad" || u == "turn")) {
+                out = CalcVal{deg * (kPiConst / kHalfCircleDeg), 0.0, false, true, false};
+                ++pos_;
+                return true;
+            }
             double px = 0.0;
-            const double root_font =
-                ctx_.root_font_px > 0.0F ? ctx_.root_font_px : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-            const double cur_font = ctx_.font_px > 0.0F ? ctx_.font_px : root_font;
-            const double vw = ctx_.viewport_width_px;
-            const double vh = ctx_.viewport_height_px;
-            if (u == "px") px = t.number_value;
-            else if (u == "em") px = t.number_value * cur_font;
-            else if (u == "rem") px = t.number_value * root_font;
-            else if (u == "vw") px = t.number_value * vw / kPercentDivisor;
-            else if (u == "vh") px = t.number_value * vh / kPercentDivisor;
-            else if (u == "vmin") px = t.number_value * std::min(vw, vh) / kPercentDivisor;
-            else if (u == "vmax") px = t.number_value * std::max(vw, vh) / kPercentDivisor;
-            else return false;
-            out = CalcVal{px, 0.0, false};
+            bool is_fr = false;
+            if (!dimension_unit_to_px(u, t.number_value, ctx_, px, is_fr) || is_fr) return false;
+            out = CalcVal{px, 0.0, false, false, false};
             ++pos_;
             return true;
         }
@@ -622,17 +1195,23 @@ bool evaluate_calc_tokens(const std::vector<Token>& tokens,
                           size_t start,
                           size_t end,
                           const GravityCssCalcContext& ctx,
-                          GravityCssLength& out_len) {
+                          GravityCssLength& out_len,
+                          bool* out_is_deferred = nullptr) {
+    if (out_is_deferred != nullptr) *out_is_deferred = false;
     CalcParser parser(tokens, start, end, ctx);
     CalcVal v;
     if (!parser.parse_expr(v, 0) || !parser.at_end()) {
         return false;
     }
-    if (v.pct != 0.0 && std::fabs(v.px) < kZeroEpsilon && ctx.percentage_basis_px <= 0.0F) {
+    if (v.has_deferred && ctx.percentage_basis_px <= 0.0F) {
+        if (out_is_deferred != nullptr) *out_is_deferred = true;
+    }
+    if (v.pct != 0.0 && std::fabs(v.px) < kZeroEpsilon && ctx.percentage_basis_px <= 0.0F && !v.has_deferred) {
         out_len = GravityCssLength{GRAVITY_LEN_PERCENT, static_cast<float>(v.pct), 0.0F};
         return true;
     }
     if (v.pct != 0.0 && ctx.percentage_basis_px <= 0.0F) {
+        if (out_is_deferred != nullptr) *out_is_deferred = true;
         out_len = GravityCssLength{GRAVITY_LEN_CALC, static_cast<float>(v.px), static_cast<float>(v.pct)};
         return true;
     }
@@ -705,10 +1284,21 @@ std::vector<std::vector<Token>> split_tokens_by_comma(const std::vector<Token>& 
     return groups;
 }
 
-bool parse_length_from_tokens(const std::vector<Token>& tokens,
-                              const GravityCssCalcContext& ctx,
-                              bool allow_auto,
-                              GravityCssLength& out_len) {
+bool evaluate_calc_token_range(const std::vector<Token>& tokens,
+                               size_t start,
+                               size_t end_inclusive,
+                               const GravityCssCalcContext& ctx,
+                               GravityCssLength& out_len) {
+    const size_t end = std::min(tokens.size(), end_inclusive + 1U);
+    return evaluate_calc_tokens(tokens, start, end, ctx, out_len, nullptr);
+}
+
+bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
+                                   const GravityCssCalcContext& ctx,
+                                   bool allow_auto,
+                                   GravityCssLength& out_len,
+                                   bool& out_is_deferred_calc) {
+    out_is_deferred_calc = false;
     size_t start = 0U;
     size_t end = tokens.size();
     while (start < end && tokens[start].kind == TokenKind::Whitespace) ++start;
@@ -750,33 +1340,71 @@ bool parse_length_from_tokens(const std::vector<Token>& tokens,
         }
         if (t.kind == TokenKind::Dimension) {
             const std::string u = ascii_lower(t.unit);
-            const float root_font =
-                ctx.root_font_px > 0.0F ? ctx.root_font_px : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-            const float cur_font = ctx.font_px > 0.0F ? ctx.font_px : root_font;
-            const float v = static_cast<float>(t.number_value);
-            if (u == "px") { out_len = {GRAVITY_LEN_PX, v, 0.0F}; return true; }
-            if (u == "em") { out_len = {GRAVITY_LEN_PX, v * cur_font, 0.0F}; return true; }
-            if (u == "rem") { out_len = {GRAVITY_LEN_PX, v * root_font, 0.0F}; return true; }
-            if (u == "vw") { out_len = {GRAVITY_LEN_PX, v * ctx.viewport_width_px / 100.0F, 0.0F}; return true; }
-            if (u == "vh") { out_len = {GRAVITY_LEN_PX, v * ctx.viewport_height_px / 100.0F, 0.0F}; return true; }
-            if (u == "vmin") {
-                out_len = {GRAVITY_LEN_PX, v * std::min(ctx.viewport_width_px, ctx.viewport_height_px) / 100.0F, 0.0F};
-                return true;
-            }
-            if (u == "vmax") {
-                out_len = {GRAVITY_LEN_PX, v * std::max(ctx.viewport_width_px, ctx.viewport_height_px) / 100.0F, 0.0F};
-                return true;
-            }
-            if (u == "fr") { out_len = {GRAVITY_LEN_FR, v, 0.0F}; return true; }
-            return false;
+            double px = 0.0;
+            bool is_fr = false;
+            if (!dimension_unit_to_px(u, t.number_value, ctx, px, is_fr)) return false;
+            out_len = GravityCssLength{is_fr ? GRAVITY_LEN_FR : GRAVITY_LEN_PX,
+                                       static_cast<float>(px), 0.0F};
+            return true;
         }
     }
 
     if (tokens[start].kind == TokenKind::Function) {
         const std::string fn = ascii_lower(tokens[start].text);
-        if (fn == "calc" || fn == "min" || fn == "max" || fn == "clamp") {
-            return evaluate_calc_tokens(tokens, start, end, ctx, out_len);
+        if (fn == "calc" || fn == "min" || fn == "max" || fn == "clamp" ||
+            fn == "abs" || fn == "sign" || fn == "round" || fn == "mod" || fn == "rem" ||
+            fn == "sin" || fn == "cos" || fn == "tan" || fn == "sqrt" || fn == "pow" ||
+            fn == "hypot" || fn == "log" || fn == "exp") {
+            return evaluate_calc_tokens(tokens, start, end, ctx, out_len, &out_is_deferred_calc);
         }
+    }
+    return false;
+}
+
+bool parse_length_from_tokens(const std::vector<Token>& tokens,
+                              const GravityCssCalcContext& ctx,
+                              bool allow_auto,
+                              GravityCssLength& out_len) {
+    bool unused_def = false;
+    return parse_length_or_deferred_calc(tokens, ctx, allow_auto, out_len, unused_def);
+}
+
+bool parse_color_with_scheme(const std::vector<Token>& tokens,
+                             GravityCssColor current_color,
+                             bool prefers_dark,
+                             GravityCssColor& out_color) {
+    size_t active_count = 0U;
+    size_t first_idx = tokens.size();
+    for (size_t i = 0U; i < tokens.size(); ++i) {
+        if (tokens[i].kind != TokenKind::Whitespace && tokens[i].kind != TokenKind::Eof) {
+            if (active_count == 0U) first_idx = i;
+            ++active_count;
+        }
+    }
+    if (first_idx >= tokens.size()) return false;
+    const Token& t = tokens[first_idx];
+    if (t.kind == TokenKind::Hash && active_count == 1U) {
+        return parse_hex_color(t.text, out_color);
+    }
+    if (t.kind == TokenKind::Ident && active_count == 1U) {
+        const std::string name = ascii_lower(t.text);
+        if (name == "currentcolor") {
+            out_color = current_color;
+            return true;
+        }
+        auto it = std::lower_bound(
+            kNamedColors.begin(), kNamedColors.end(), name,
+            [](const NamedColorEntry& entry, const std::string& key) {
+                return entry.name < key;
+            });
+        if (it != kNamedColors.end() && it->name == name) {
+            out_color = it->color;
+            return true;
+        }
+        return false;
+    }
+    if (t.kind == TokenKind::Function) {
+        return parse_color_function(tokens, first_idx, current_color, prefers_dark, out_color);
     }
     return false;
 }
@@ -784,65 +1412,105 @@ bool parse_length_from_tokens(const std::vector<Token>& tokens,
 bool parse_color_from_tokens(const std::vector<Token>& tokens,
                              GravityCssColor current_color,
                              GravityCssColor& out_color) {
-    for (size_t i = 0U; i < tokens.size(); ++i) {
-        const Token& t = tokens[i];
-        if (t.kind == TokenKind::Whitespace) continue;
-        if (t.kind == TokenKind::Hash) {
-            return parse_hex_color(t.text, out_color);
+    return parse_color_with_scheme(tokens, current_color, false, out_color);
+}
+
+bool parse_aspect_ratio_tokens(const std::vector<Token>& tokens, float& out_ratio) {
+    std::vector<Token> clean;
+    for (const Token& t : tokens) {
+        if (t.kind != TokenKind::Whitespace && t.kind != TokenKind::Eof) clean.push_back(t);
+    }
+    if (clean.empty()) return false;
+    if (clean.size() == 1U && clean[0].kind == TokenKind::Ident &&
+        ascii_lower(clean[0].text) == "auto") {
+        out_ratio = 0.0F;
+        return true;
+    }
+    size_t idx = 0U;
+    if (clean[0].kind == TokenKind::Ident && ascii_lower(clean[0].text) == "auto") {
+        idx = 1U;
+    }
+    if (idx < clean.size() && clean[idx].kind == TokenKind::Number) {
+        const double num = clean[idx].number_value;
+        if (num <= 0.0) return false;
+        if (idx + 2U < clean.size() && clean[idx + 1U].kind == TokenKind::Delim &&
+            clean[idx + 1U].delim == '/' && clean[idx + 2U].kind == TokenKind::Number) {
+            const double den = clean[idx + 2U].number_value;
+            if (den <= 0.0) return false;
+            out_ratio = static_cast<float>(num / den);
+            return true;
         }
-        if (t.kind == TokenKind::Ident) {
-            const std::string name = ascii_lower(t.text);
-            if (name == "currentcolor") {
-                out_color = current_color;
-                return true;
-            }
-            auto it = std::lower_bound(
-                kNamedColors.begin(), kNamedColors.end(), name,
-                [](const NamedColorEntry& entry, const std::string& key) {
-                    return entry.name < key;
-                });
-            if (it != kNamedColors.end() && it->name == name) {
-                out_color = it->color;
-                return true;
-            }
-            return false;
+        if (idx + 1U == clean.size()) {
+            out_ratio = static_cast<float>(num);
+            return true;
         }
-        if (t.kind == TokenKind::Function) {
-            return parse_color_function(tokens, i, current_color, out_color);
-        }
-        return false;
     }
     return false;
 }
 
-bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
-                                       GravityCssColor current_color,
-                                       GravityCssGradient& out_grad) {
-    out_grad = GravityCssGradient{};
-    for (size_t i = 0U; i < tokens.size(); ++i) {
-        if (tokens[i].kind != TokenKind::Function ||
-            ascii_lower(tokens[i].text) != "linear-gradient") {
-            continue;
+bool parse_font_family_tokens(const std::vector<Token>& tokens, std::string& out_family) {
+    out_family.clear();
+    const auto groups = split_tokens_by_comma(tokens);
+    for (const auto& grp : groups) {
+        std::string name;
+        for (const Token& t : grp) {
+            if (t.kind == TokenKind::String) {
+                name = t.text;
+                break;
+            }
+            if (t.kind == TokenKind::Ident) {
+                if (!name.empty()) name.push_back(' ');
+                name.append(t.text);
+            }
         }
+        if (!name.empty()) {
+            if (!out_family.empty()) out_family.append(", ");
+            out_family.append(name);
+        }
+    }
+    return !out_family.empty();
+}
+
+bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
+                                   GravityCssColor current_color,
+                                   GravityCssGradient& out_grad,
+                                   GravityCssGradientKind& out_kind,
+                                   bool& out_repeating,
+                                   float& out_cx_pct,
+                                   float& out_cy_pct) {
+    out_grad = GravityCssGradient{};
+    out_kind = GRAVITY_GRADIENT_LINEAR;
+    out_repeating = false;
+    out_cx_pct = 50.0F;
+    out_cy_pct = 50.0F;
+
+    for (size_t i = 0U; i < tokens.size(); ++i) {
+        if (tokens[i].kind != TokenKind::Function) continue;
+        const std::string fn = ascii_lower(tokens[i].text);
+        const bool is_lin = (fn == "linear-gradient" || fn == "repeating-linear-gradient");
+        const bool is_rad = (fn == "radial-gradient" || fn == "repeating-radial-gradient");
+        const bool is_con = (fn == "conic-gradient" || fn == "repeating-conic-gradient");
+        if (!is_lin && !is_rad && !is_con) continue;
+
         bool closed = false;
         const auto args = split_fn_args_by_comma(tokens, i, closed);
         if (!closed || args.size() < 2U) return false;
 
-        double angle_deg = kDefaultGradientAngleDeg;
+        out_repeating = (fn.rfind("repeating-", 0U) == 0U);
+        out_kind = is_rad ? GRAVITY_GRADIENT_RADIAL
+                          : (is_con ? GRAVITY_GRADIENT_CONIC : GRAVITY_GRADIENT_LINEAR);
+        double angle_deg = is_con ? 0.0 : kDefaultGradientAngleDeg;
         size_t stop_start = 0U;
 
         const auto first_words = split_tokens_by_space(args[0]);
-        if (!first_words.empty() && first_words[0].size() == 1U) {
+        if (is_lin && !first_words.empty()) {
             double parsed_deg = 0.0;
-            if (parse_angle_deg(first_words[0][0], parsed_deg)) {
+            if (first_words[0].size() == 1U && parse_angle_deg(first_words[0][0], parsed_deg)) {
                 angle_deg = parsed_deg;
                 stop_start = 1U;
-            } else if (first_words[0][0].kind == TokenKind::Ident &&
+            } else if (first_words[0].size() == 1U && first_words[0][0].kind == TokenKind::Ident &&
                        ascii_lower(first_words[0][0].text) == "to") {
-                bool go_top = false;
-                bool go_bottom = false;
-                bool go_left = false;
-                bool go_right = false;
+                bool go_top = false, go_bottom = false, go_left = false, go_right = false;
                 for (size_t wi = 1U; wi < first_words.size(); ++wi) {
                     if (first_words[wi][0].kind == TokenKind::Ident) {
                         const std::string dir = ascii_lower(first_words[wi][0].text);
@@ -861,13 +1529,57 @@ bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
                 else if (go_top && go_left) angle_deg = 315.0;
                 stop_start = 1U;
             }
+        } else if ((is_rad || is_con) && !first_words.empty()) {
+            bool has_prelude = false;
+            for (size_t wi = 0U; wi < first_words.size(); ++wi) {
+                const auto& fw = first_words[wi];
+                if (fw.empty()) continue;
+                if (fw[0].kind == TokenKind::Ident) {
+                    const std::string lw = ascii_lower(fw[0].text);
+                    if (lw == "circle" || lw == "ellipse" || lw == "closest-side" ||
+                        lw == "farthest-side" || lw == "closest-corner" || lw == "farthest-corner") {
+                        has_prelude = true;
+                    } else if (lw == "from" && is_con && wi + 1U < first_words.size()) {
+                        double fd = 0.0;
+                        if (parse_angle_deg(first_words[wi + 1U][0], fd)) {
+                            angle_deg = fd;
+                            has_prelude = true;
+                        }
+                    } else if (lw == "at") {
+                        has_prelude = true;
+                        auto parse_pos_coord = [](const Token& tk, bool horiz, float& out_p) {
+                            if (tk.kind == TokenKind::Percentage) {
+                                out_p = static_cast<float>(tk.number_value);
+                            } else if (tk.kind == TokenKind::Ident) {
+                                const std::string pkw = ascii_lower(tk.text);
+                                if (horiz) {
+                                    if (pkw == "left") out_p = 0.0F;
+                                    else if (pkw == "right") out_p = 100.0F;
+                                    else if (pkw == "center") out_p = 50.0F;
+                                } else {
+                                    if (pkw == "top") out_p = 0.0F;
+                                    else if (pkw == "bottom") out_p = 100.0F;
+                                    else if (pkw == "center") out_p = 50.0F;
+                                }
+                            }
+                        };
+                        if (wi + 1U < first_words.size()) {
+                            parse_pos_coord(first_words[wi + 1U][0], true, out_cx_pct);
+                        }
+                        if (wi + 2U < first_words.size()) {
+                            parse_pos_coord(first_words[wi + 2U][0], false, out_cy_pct);
+                        }
+                    }
+                }
+            }
+            if (has_prelude) stop_start = 1U;
         }
 
         if (args.size() - stop_start < 2U) return false;
         std::vector<GravityCssGradientStop> stops;
         std::vector<bool> has_pos;
-        for (size_t si = stop_start; si < args.size() &&
-                                     stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS);
+        for (size_t si = stop_start;
+             si < args.size() && stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS);
              ++si) {
             std::vector<Token> color_toks;
             float pos = 0.0F;
@@ -876,6 +1588,14 @@ bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
                 if (tok.kind == TokenKind::Percentage) {
                     pos = static_cast<float>(clamp_01(tok.number_value / kPercentDivisor));
                     explicit_pos = true;
+                } else if (is_con && tok.kind == TokenKind::Dimension) {
+                    double deg_s = 0.0;
+                    if (parse_angle_deg(tok, deg_s)) {
+                        pos = static_cast<float>(clamp_01(deg_s / 360.0));
+                        explicit_pos = true;
+                    } else {
+                        color_toks.push_back(tok);
+                    }
                 } else if (tok.kind != TokenKind::Whitespace) {
                     color_toks.push_back(tok);
                 }
@@ -915,18 +1635,30 @@ bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
     return false;
 }
 
-bool parse_transform_from_tokens(const std::vector<Token>& tokens,
-                                 float font_px,
-                                 GravityCssTransform2D& out_xf) {
+bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
+                                       GravityCssColor current_color,
+                                       GravityCssGradient& out_grad) {
+    GravityCssGradientKind dummy_kind{};
+    bool dummy_rep = false;
+    float cx = 50.0F, cy = 50.0F;
+    return parse_gradient_ex_from_tokens(
+        tokens, current_color, out_grad, dummy_kind, dummy_rep, cx, cy);
+}
+
+bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
+                                    float font_px,
+                                    GravityCssTransform2D& out_xf,
+                                    GravityCssTransform3D& out_xf3d) {
     out_xf = GravityCssTransform2D{false, kTransformIdentity, 0.0F, 0.0F, kTransformIdentity, 0.0F, 0.0F};
+    out_xf3d = GravityCssTransform3D{};
+    out_xf3d.m[0] = 1.0F; out_xf3d.m[5] = 1.0F; out_xf3d.m[10] = 1.0F; out_xf3d.m[15] = 1.0F;
     for (size_t i = 0U; i < tokens.size(); ++i) {
         if (tokens[i].kind == TokenKind::Ident && ascii_lower(tokens[i].text) == "none") {
-            out_xf.has_transform = false;
             return true;
         }
     }
 
-    auto mul = [](const GravityCssTransform2D& m1, const GravityCssTransform2D& m2) {
+    auto mul2d = [](const GravityCssTransform2D& m1, const GravityCssTransform2D& m2) {
         GravityCssTransform2D r{};
         r.has_transform = true;
         r.a = m1.a * m2.a + m1.c * m2.b;
@@ -936,6 +1668,31 @@ bool parse_transform_from_tokens(const std::vector<Token>& tokens,
         r.tx = m1.a * m2.tx + m1.c * m2.ty + m1.tx;
         r.ty = m1.b * m2.tx + m1.d * m2.ty + m1.ty;
         return r;
+    };
+    auto mul4x4 = [](const float* a, const float* b, float* out) {
+        float r[16]{};
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < 4; ++col) {
+                float s = 0.0F;
+                for (int k = 0; k < 4; ++k) s += a[col * 4 + k] * b[k * 4 + row]; /* col-major? Wait row-major! */
+                (void)s;
+            }
+        }
+        /* Standard row-major multiplication: M = A * B */
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < 4; ++col) {
+                float s = 0.0F;
+                for (int k = 0; k < 4; ++k) s += a[row * 4 + k] * b[k * 4 + col];
+                r[row * 4 + col] = s;
+            }
+        }
+        for (int i = 0; i < 16; ++i) out[i] = r[i];
+    };
+    auto read_num = [](const std::vector<Token>& vt, float& v) -> bool {
+        for (const auto& tk : vt) {
+            if (tk.kind == TokenKind::Number) { v = static_cast<float>(tk.number_value); return true; }
+        }
+        return false;
     };
 
     GravityCssCalcContext tctx{};
@@ -951,37 +1708,56 @@ bool parse_transform_from_tokens(const std::vector<Token>& tokens,
         if (!closed) return false;
 
         GravityCssTransform2D op{true, kTransformIdentity, 0.0F, 0.0F, kTransformIdentity, 0.0F, 0.0F};
-        if (fn == "translate" || fn == "translatex" || fn == "translatey") {
-            GravityCssLength lx{};
-            GravityCssLength ly{};
-            if (args.empty() || !parse_length_from_tokens(args[0], tctx, false, lx)) return false;
-            if (fn == "translatex") op.tx = lx.value;
-            else if (fn == "translatey") op.ty = lx.value;
-            else {
-                op.tx = lx.value;
-                if (args.size() >= 2U && parse_length_from_tokens(args[1], tctx, false, ly)) {
-                    op.ty = ly.value;
+        float op4[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        bool step_3d = false;
+
+        if (fn == "translate" || fn == "translatex" || fn == "translatey" || fn == "translate3d" ||
+            fn == "translatez") {
+            GravityCssLength lx{}, ly{}, lz{};
+            if (args.empty()) return false;
+            if (fn == "translatez") {
+                if (!parse_length_from_tokens(args[0], tctx, false, lz)) return false;
+                op4[11] = lz.value;
+                step_3d = true;
+                any_fn = true;
+            } else {
+                if (!parse_length_from_tokens(args[0], tctx, false, lx)) return false;
+                if (fn == "translatex") op.tx = lx.value;
+                else if (fn == "translatey") op.ty = lx.value;
+                else {
+                    op.tx = lx.value;
+                    if (args.size() >= 2U && parse_length_from_tokens(args[1], tctx, false, ly)) {
+                        op.ty = ly.value;
+                    }
+                    if (fn == "translate3d" && args.size() >= 3U &&
+                        parse_length_from_tokens(args[2], tctx, false, lz)) {
+                        op4[11] = lz.value;
+                        step_3d = true;
+                    }
                 }
+                op4[3] = op.tx;
+                op4[7] = op.ty;
+                any_fn = true;
             }
-            any_fn = true;
-        } else if (fn == "scale" || fn == "scalex" || fn == "scaley") {
-            auto read_num = [](const std::vector<Token>& vt, float& v) -> bool {
-                for (const auto& tk : vt) {
-                    if (tk.kind == TokenKind::Number) { v = static_cast<float>(tk.number_value); return true; }
-                }
-                return false;
-            };
-            float s1 = kTransformIdentity;
-            float s2 = kTransformIdentity;
+        } else if (fn == "scale" || fn == "scalex" || fn == "scaley" || fn == "scale3d" ||
+                   fn == "scalez") {
+            float s1 = kTransformIdentity, s2 = kTransformIdentity, s3 = kTransformIdentity;
             if (args.empty() || !read_num(args[0], s1)) return false;
             if (fn == "scalex") op.a = s1;
             else if (fn == "scaley") op.d = s1;
+            else if (fn == "scalez") { op4[10] = s1; step_3d = true; }
             else {
                 op.a = s1;
                 op.d = (args.size() >= 2U && read_num(args[1], s2)) ? s2 : s1;
+                if (fn == "scale3d" && args.size() >= 3U && read_num(args[2], s3)) {
+                    op4[10] = s3;
+                    step_3d = true;
+                }
             }
+            op4[0] = op.a;
+            op4[5] = op.d;
             any_fn = true;
-        } else if (fn == "rotate") {
+        } else if (fn == "rotate" || fn == "rotatez" || fn == "rotatex" || fn == "rotatey") {
             double deg = 0.0;
             bool ok = false;
             if (!args.empty()) {
@@ -993,27 +1769,154 @@ bool parse_transform_from_tokens(const std::vector<Token>& tokens,
             const double rad = deg * (kPiConst / kHalfCircleDeg);
             const float c = static_cast<float>(std::cos(rad));
             const float s = static_cast<float>(std::sin(rad));
-            op.a = c; op.b = s; op.c = -s; op.d = c;
+            if (fn == "rotate" || fn == "rotatez") {
+                op.a = c; op.b = s; op.c = -s; op.d = c;
+                op4[0] = c; op4[1] = -s; op4[4] = s; op4[5] = c;
+            } else if (fn == "rotatex") {
+                op.d = c;
+                op4[5] = c; op4[6] = -s; op4[9] = s; op4[10] = c;
+                step_3d = true;
+            } else {
+                op.a = c;
+                op4[0] = c; op4[2] = s; op4[8] = -s; op4[10] = c;
+                step_3d = true;
+            }
+            any_fn = true;
+        } else if (fn == "skew" || fn == "skewx" || fn == "skewy") {
+            double ax = 0.0, ay = 0.0;
+            if (args.empty() || !parse_angle_deg(args[0][0], ax)) return false;
+            if (fn == "skewy") {
+                op.b = static_cast<float>(std::tan(ax * (kPiConst / kHalfCircleDeg)));
+            } else {
+                op.c = static_cast<float>(std::tan(ax * (kPiConst / kHalfCircleDeg)));
+                if (fn == "skew" && args.size() >= 2U && !args[1].empty() &&
+                    parse_angle_deg(args[1][0], ay)) {
+                    op.b = static_cast<float>(std::tan(ay * (kPiConst / kHalfCircleDeg)));
+                }
+            }
+            op4[1] = op.c; op4[4] = op.b;
+            any_fn = true;
+        } else if (fn == "perspective") {
+            GravityCssLength pl{};
+            if (!args.empty() && parse_length_from_tokens(args[0], tctx, false, pl) && pl.value > 0.0F) {
+                op4[14] = -1.0F / pl.value;
+                out_xf3d.perspective_px = pl.value;
+                step_3d = true;
+                any_fn = true;
+            }
+        } else if (fn == "matrix" && args.size() == 6U) {
+            std::array<float, 6> m{};
+            bool ok = true;
+            for (size_t k = 0U; k < 6U; ++k) if (!read_num(args[k], m[k])) ok = false;
+            if (!ok) return false;
+            op.a = m[0]; op.b = m[1]; op.c = m[2]; op.d = m[3]; op.tx = m[4]; op.ty = m[5];
+            op4[0] = m[0]; op4[4] = m[1]; op4[1] = m[2]; op4[5] = m[3]; op4[3] = m[4]; op4[7] = m[5];
+            any_fn = true;
+        } else if (fn == "matrix3d" && args.size() == 16U) {
+            bool ok = true;
+            for (size_t c = 0U; c < 4U; ++c) {
+                for (size_t r = 0U; r < 4U; ++r) {
+                    if (!read_num(args[c * 4U + r], op4[r * 4U + c])) ok = false;
+                }
+            }
+            if (!ok) return false;
+            op.a = op4[0]; op.b = op4[4]; op.c = op4[1]; op.d = op4[5]; op.tx = op4[3]; op.ty = op4[7];
+            step_3d = true;
             any_fn = true;
         }
-        if (op.has_transform && any_fn) {
-            out_xf = mul(out_xf, op);
+
+        if (any_fn) {
+            out_xf = mul2d(out_xf, op);
+            mul4x4(out_xf3d.m, op4, out_xf3d.m);
+            if (step_3d) out_xf3d.has_3d = true;
         }
     }
     return any_fn;
+}
+
+bool parse_transform_from_tokens(const std::vector<Token>& tokens,
+                                 float font_px,
+                                 GravityCssTransform2D& out_xf) {
+    GravityCssTransform3D dummy3d{};
+    return parse_transform_ex_from_tokens(tokens, font_px, out_xf, dummy3d);
+}
+
+bool parse_box_shadow_list_from_tokens(const std::vector<Token>& tokens,
+                                       GravityCssColor current_color,
+                                       const GravityCssCalcContext& ctx,
+                                       GravityCssBoxShadow& out_first,
+                                       bool& out_first_inset,
+                                       uint8_t& out_extra_count,
+                                       GravityCssBoxShadow* out_extra,
+                                       bool* out_extra_inset) {
+    out_first = GravityCssBoxShadow{};
+    out_first_inset = false;
+    out_extra_count = 0U;
+    for (const auto& t : tokens) {
+        if (t.kind == TokenKind::Ident && ascii_lower(t.text) == "none") return true;
+    }
+
+    const auto shadow_items = split_tokens_by_comma(tokens);
+    bool got_any = false;
+    for (const auto& item : shadow_items) {
+        const auto parts = split_tokens_by_space(item);
+        std::array<float, 4> dims{0.0F, 0.0F, 0.0F, 0.0F};
+        size_t dim_count = 0U;
+        GravityCssColor col = current_color;
+        bool has_col = false;
+        bool is_inset = false;
+        for (const auto& grp : parts) {
+            if (grp.empty()) continue;
+            if (grp[0].kind == TokenKind::Ident && ascii_lower(grp[0].text) == "inset") {
+                is_inset = true;
+                continue;
+            }
+            GravityCssLength l{};
+            GravityCssColor parsed_col{};
+            if (dim_count < dims.size() && parse_length_from_tokens(grp, ctx, false, l) &&
+                l.unit == GRAVITY_LEN_PX) {
+                dims[dim_count++] = l.value;
+            } else if (!has_col && parse_color_from_tokens(grp, current_color, parsed_col)) {
+                col = parsed_col;
+                has_col = true;
+            }
+        }
+        if (dim_count < 2U) continue;
+        GravityCssBoxShadow s{true, dims[0], dims[1], std::max(0.0F, dims[2]), dims[3], col};
+        if (!got_any) {
+            out_first = s;
+            out_first_inset = is_inset;
+            got_any = true;
+        } else if (out_extra != nullptr && out_extra_inset != nullptr &&
+                   out_extra_count < static_cast<uint8_t>(GRAVITY_CSS_MAX_SHADOWS)) {
+            out_extra[out_extra_count] = s;
+            out_extra_inset[out_extra_count] = is_inset;
+            ++out_extra_count;
+        }
+    }
+    return got_any;
 }
 
 bool parse_box_shadow_from_tokens(const std::vector<Token>& tokens,
                                   GravityCssColor current_color,
                                   const GravityCssCalcContext& ctx,
                                   GravityCssBoxShadow& out_shadow) {
-    out_shadow = GravityCssBoxShadow{};
+    bool dummy_in = false;
+    uint8_t dummy_ec = 0U;
+    return parse_box_shadow_list_from_tokens(
+        tokens, current_color, ctx, out_shadow, dummy_in, dummy_ec, nullptr, nullptr);
+}
+
+bool parse_text_shadow_from_tokens(const std::vector<Token>& tokens,
+                                   GravityCssColor current_color,
+                                   const GravityCssCalcContext& ctx,
+                                   GravityCssTextShadow& out_shadow) {
+    out_shadow = GravityCssTextShadow{};
     for (const auto& t : tokens) {
         if (t.kind == TokenKind::Ident && ascii_lower(t.text) == "none") return true;
     }
-
     const auto parts = split_tokens_by_space(tokens);
-    std::array<float, 4> dims{0.0F, 0.0F, 0.0F, 0.0F};
+    std::array<float, 3> dims{0.0F, 0.0F, 0.0F};
     size_t dim_count = 0U;
     GravityCssColor col = current_color;
     bool has_col = false;
@@ -1021,8 +1924,7 @@ bool parse_box_shadow_from_tokens(const std::vector<Token>& tokens,
         if (grp.empty()) continue;
         GravityCssLength l{};
         GravityCssColor parsed_col{};
-        if (dim_count < dims.size() && parse_length_from_tokens(grp, ctx, false, l) &&
-            l.unit == GRAVITY_LEN_PX) {
+        if (dim_count < 3U && parse_length_from_tokens(grp, ctx, false, l) && l.unit == GRAVITY_LEN_PX) {
             dims[dim_count++] = l.value;
         } else if (!has_col && parse_color_from_tokens(grp, current_color, parsed_col)) {
             col = parsed_col;
@@ -1034,9 +1936,178 @@ bool parse_box_shadow_from_tokens(const std::vector<Token>& tokens,
     out_shadow.offset_x_px = dims[0];
     out_shadow.offset_y_px = dims[1];
     out_shadow.blur_px = std::max(0.0F, dims[2]);
-    out_shadow.spread_px = dims[3];
     out_shadow.color = col;
     return true;
+}
+
+bool parse_clip_path_from_tokens(const std::vector<Token>& tokens,
+                                 const GravityCssCalcContext& ctx,
+                                 GravityCssClipPath& out_clip) {
+    out_clip = GravityCssClipPath{};
+    for (size_t i = 0U; i < tokens.size(); ++i) {
+        if (tokens[i].kind == TokenKind::Ident && ascii_lower(tokens[i].text) == "none") return true;
+        if (tokens[i].kind != TokenKind::Function) continue;
+        const std::string fn = ascii_lower(tokens[i].text);
+        bool closed = false;
+        const auto args = split_fn_args_by_comma(tokens, i, closed);
+        if (!closed) return false;
+
+        auto to_norm = [&](const Token& tk) -> float {
+            if (tk.kind == TokenKind::Percentage) return static_cast<float>(tk.number_value / 100.0);
+            GravityCssLength l{};
+            if (parse_length_from_tokens({tk}, ctx, false, l)) return l.value;
+            return 0.0F;
+        };
+
+        if (fn == "circle" && !args.empty()) {
+            out_clip.kind = GRAVITY_CLIP_PATH_CIRCLE;
+            out_clip.params[0] = 0.5F;
+            out_clip.params[1] = 0.5F;
+            out_clip.params[2] = 0.5F;
+            const auto ws = split_tokens_by_space(args[0]);
+            if (!ws.empty() && ws[0][0].kind != TokenKind::Ident) {
+                const Token& rk = ws[0][0];
+                out_clip.params[2] = (rk.kind == TokenKind::Percentage)
+                                         ? static_cast<float>(rk.number_value / 100.0)
+                                         : -to_norm(rk); /* negative = absolute px */
+            }
+            for (size_t wi = 0U; wi < ws.size(); ++wi) {
+                if (ws[wi][0].kind == TokenKind::Ident && ascii_lower(ws[wi][0].text) == "at") {
+                    if (wi + 1U < ws.size()) {
+                        out_clip.params[0] = (ws[wi + 1U][0].kind == TokenKind::Percentage)
+                                                 ? static_cast<float>(ws[wi + 1U][0].number_value / 100.0)
+                                                 : 0.5F;
+                    }
+                    if (wi + 2U < ws.size()) {
+                        out_clip.params[1] = (ws[wi + 2U][0].kind == TokenKind::Percentage)
+                                                 ? static_cast<float>(ws[wi + 2U][0].number_value / 100.0)
+                                                 : 0.5F;
+                    }
+                }
+            }
+            return true;
+        } else if (fn == "ellipse" && !args.empty()) {
+            out_clip.kind = GRAVITY_CLIP_PATH_ELLIPSE;
+            out_clip.params[0] = 0.5F; out_clip.params[1] = 0.5F;
+            out_clip.params[2] = 0.5F; out_clip.params[3] = 0.5F;
+            const auto ws = split_tokens_by_space(args[0]);
+            size_t ridx = 0U;
+            for (size_t wi = 0U; wi < ws.size(); ++wi) {
+                if (ws[wi][0].kind == TokenKind::Ident && ascii_lower(ws[wi][0].text) == "at") {
+                    if (wi + 1U < ws.size() && ws[wi + 1U][0].kind == TokenKind::Percentage) {
+                        out_clip.params[0] = static_cast<float>(ws[wi + 1U][0].number_value / 100.0);
+                    }
+                    if (wi + 2U < ws.size() && ws[wi + 2U][0].kind == TokenKind::Percentage) {
+                        out_clip.params[1] = static_cast<float>(ws[wi + 2U][0].number_value / 100.0);
+                    }
+                    break;
+                }
+                if (ridx < 2U) {
+                    out_clip.params[2U + ridx] = (ws[wi][0].kind == TokenKind::Percentage)
+                                                     ? static_cast<float>(ws[wi][0].number_value / 100.0)
+                                                     : -to_norm(ws[wi][0]);
+                    ++ridx;
+                }
+            }
+            return true;
+        } else if (fn == "inset" && !args.empty()) {
+            out_clip.kind = GRAVITY_CLIP_PATH_INSET;
+            const auto ws = split_tokens_by_space(args[0]);
+            std::array<float, 4> ins{};
+            size_t cnt = 0U;
+            for (size_t wi = 0U; wi < ws.size(); ++wi) {
+                if (ws[wi][0].kind == TokenKind::Ident && ascii_lower(ws[wi][0].text) == "round") {
+                    if (wi + 1U < ws.size()) out_clip.inset_radius = std::fabs(to_norm(ws[wi + 1U][0]));
+                    break;
+                }
+                if (cnt < 4U) {
+                    ins[cnt++] = (ws[wi][0].kind == TokenKind::Percentage)
+                                     ? static_cast<float>(ws[wi][0].number_value / 100.0)
+                                     : -std::fabs(to_norm(ws[wi][0]));
+                }
+            }
+            if (cnt == 1U) ins[1] = ins[2] = ins[3] = ins[0];
+            else if (cnt == 2U) { ins[2] = ins[0]; ins[3] = ins[1]; }
+            else if (cnt == 3U) ins[3] = ins[1];
+            for (size_t k = 0U; k < 4U; ++k) out_clip.params[k] = ins[k];
+            return true;
+        } else if (fn == "polygon" && !args.empty()) {
+            out_clip.kind = GRAVITY_CLIP_PATH_POLYGON;
+            out_clip.point_count = 0U;
+            for (const auto& pt_toks : args) {
+                if (out_clip.point_count >= static_cast<uint8_t>(GRAVITY_CSS_MAX_CLIP_POINTS)) break;
+                const auto ws = split_tokens_by_space(pt_toks);
+                if (ws.size() < 2U) continue;
+                const float x = (ws[0][0].kind == TokenKind::Percentage)
+                                    ? static_cast<float>(ws[0][0].number_value / 100.0)
+                                    : -to_norm(ws[0][0]);
+                const float y = (ws[1][0].kind == TokenKind::Percentage)
+                                    ? static_cast<float>(ws[1][0].number_value / 100.0)
+                                    : -to_norm(ws[1][0]);
+                out_clip.poly_xy[out_clip.point_count * 2U + 0U] = x;
+                out_clip.poly_xy[out_clip.point_count * 2U + 1U] = y;
+                ++out_clip.point_count;
+            }
+            return out_clip.point_count >= 3U;
+        }
+    }
+    return false;
+}
+
+bool parse_filter_from_tokens(const std::vector<Token>& tokens,
+                              GravityCssColor current_color,
+                              const GravityCssCalcContext& ctx,
+                              GravityCssFilter& out_filter) {
+    out_filter = GravityCssFilter{};
+    out_filter.brightness = 1.0F;
+    out_filter.contrast = 1.0F;
+    out_filter.opacity = 1.0F;
+    for (const auto& t : tokens) {
+        if (t.kind == TokenKind::Ident && ascii_lower(t.text) == "none") return true;
+    }
+
+    bool any = false;
+    for (size_t i = 0U; i < tokens.size(); ++i) {
+        if (tokens[i].kind != TokenKind::Function) continue;
+        const std::string fn = ascii_lower(tokens[i].text);
+        bool closed = false;
+        const auto args = split_fn_args_by_comma(tokens, i, closed);
+        if (!closed || args.empty()) return false;
+
+        auto read_factor = [](const std::vector<Token>& vt, float& v) -> bool {
+            for (const auto& tk : vt) {
+                if (tk.kind == TokenKind::Number) { v = static_cast<float>(tk.number_value); return true; }
+                if (tk.kind == TokenKind::Percentage) { v = static_cast<float>(tk.number_value / 100.0); return true; }
+            }
+            return false;
+        };
+
+        if (fn == "blur") {
+            GravityCssLength l{};
+            if (parse_length_from_tokens(args[0], ctx, false, l)) {
+                out_filter.blur_px = std::max(0.0F, l.value);
+                any = true;
+            }
+        } else if (fn == "brightness") {
+            float v = 1.0F;
+            if (read_factor(args[0], v)) { out_filter.brightness = std::max(0.0F, v); any = true; }
+        } else if (fn == "contrast") {
+            float v = 1.0F;
+            if (read_factor(args[0], v)) { out_filter.contrast = std::max(0.0F, v); any = true; }
+        } else if (fn == "grayscale") {
+            float v = 0.0F;
+            if (read_factor(args[0], v)) { out_filter.grayscale = std::clamp(v, 0.0F, 1.0F); any = true; }
+        } else if (fn == "opacity") {
+            float v = 1.0F;
+            if (read_factor(args[0], v)) { out_filter.opacity = std::clamp(v, 0.0F, 1.0F); any = true; }
+        } else if (fn == "drop-shadow") {
+            if (parse_box_shadow_from_tokens(args[0], current_color, ctx, out_filter.drop_shadow)) {
+                out_filter.has_drop_shadow = true;
+                any = true;
+            }
+        }
+    }
+    return any;
 }
 
 GravityCssBorderStyle parse_border_style_kw(std::string_view kw) noexcept {
@@ -1047,28 +2118,60 @@ GravityCssBorderStyle parse_border_style_kw(std::string_view kw) noexcept {
     return GRAVITY_BORDER_NONE;
 }
 
-void parse_grid_track_list(const std::vector<Token>& tokens,
-                           const GravityCssCalcContext& ctx,
-                           std::vector<GravityCssGridTrack>& out_tracks) {
+void parse_grid_track_list_ex(const std::vector<Token>& tokens,
+                              const GravityCssCalcContext& ctx,
+                              std::vector<GravityCssGridTrack>& out_tracks,
+                              uint8_t& out_auto_repeat_mode,
+                              GravityCssGridTrack& out_auto_repeat_track,
+                              bool& out_is_subgrid) {
     out_tracks.clear();
+    out_auto_repeat_mode = 0U;
+    out_auto_repeat_track = GravityCssGridTrack{};
+    out_is_subgrid = false;
+
     const auto groups = split_tokens_by_space(tokens);
     for (size_t i = 0U; i < groups.size(); ++i) {
         const auto& grp = groups[i];
         if (grp.empty()) continue;
+        if (grp.size() == 1U && grp[0].kind == TokenKind::Ident) {
+            const std::string lw = ascii_lower(grp[0].text);
+            if (lw == "subgrid") {
+                out_is_subgrid = true;
+                return;
+            }
+            if (lw == "none") return;
+        }
         if (grp[0].kind == TokenKind::Function && ascii_lower(grp[0].text) == "repeat") {
-            /* Parse repeat(<count>, <track...>) */
+            /* Parse repeat(<count | auto-fill | auto-fit>, <track...>) */
             std::vector<Token> inner;
             for (size_t k = 1U; k + 1U < grp.size(); ++k) inner.push_back(grp[k]);
             const auto comma_parts = split_tokens_by_comma(inner);
-            if (comma_parts.size() == 2U && !comma_parts[0].empty() &&
-                comma_parts[0][0].kind == TokenKind::Number) {
-                const int reps = std::clamp(static_cast<int>(comma_parts[0][0].number_value), 1,
-                                            static_cast<int>(GRAVITY_CSS_MAX_INLINE_TRACKS));
-                std::vector<GravityCssGridTrack> repeated;
-                parse_grid_track_list(comma_parts[1], ctx, repeated);
-                for (int r = 0; r < reps; ++r) {
-                    for (const auto& tr : repeated) {
-                        out_tracks.push_back(tr);
+            if (comma_parts.size() == 2U && !comma_parts[0].empty()) {
+                if (comma_parts[0][0].kind == TokenKind::Ident) {
+                    const std::string mode = ascii_lower(comma_parts[0][0].text);
+                    if (mode == "auto-fill" || mode == "auto-fit") {
+                        std::vector<GravityCssGridTrack> rep;
+                        uint8_t unused_m = 0U;
+                        GravityCssGridTrack unused_t{};
+                        bool unused_sg = false;
+                        parse_grid_track_list_ex(comma_parts[1], ctx, rep, unused_m, unused_t, unused_sg);
+                        if (!rep.empty()) {
+                            out_auto_repeat_mode = (mode == "auto-fill") ? 1U : 2U;
+                            out_auto_repeat_track = rep[0];
+                        }
+                        continue;
+                    }
+                }
+                if (comma_parts[0][0].kind == TokenKind::Number) {
+                    const int reps = std::clamp(static_cast<int>(comma_parts[0][0].number_value), 1,
+                                                static_cast<int>(GRAVITY_CSS_MAX_INLINE_TRACKS));
+                    std::vector<GravityCssGridTrack> repeated;
+                    uint8_t unused_m = 0U;
+                    GravityCssGridTrack unused_t{};
+                    bool unused_sg = false;
+                    parse_grid_track_list_ex(comma_parts[1], ctx, repeated, unused_m, unused_t, unused_sg);
+                    for (int r = 0; r < reps; ++r) {
+                        for (const auto& tr : repeated) out_tracks.push_back(tr);
                     }
                 }
             }
@@ -1093,6 +2196,15 @@ void parse_grid_track_list(const std::vector<Token>& tokens,
             out_tracks.push_back(GravityCssGridTrack{len, len, false});
         }
     }
+}
+
+void parse_grid_track_list(const std::vector<Token>& tokens,
+                           const GravityCssCalcContext& ctx,
+                           std::vector<GravityCssGridTrack>& out_tracks) {
+    uint8_t mode = 0U;
+    GravityCssGridTrack tr{};
+    bool sg = false;
+    parse_grid_track_list_ex(tokens, ctx, out_tracks, mode, tr, sg);
 }
 
 } /* namespace gravity::css_internal */

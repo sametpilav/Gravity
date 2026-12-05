@@ -23,6 +23,14 @@ struct BoxRecord {
     GravityEdgeSizes border{};
     GravityComputedStyle style{};
     std::string text;
+    float scroll_width = 0.0F;
+    float scroll_height = 0.0F;
+    float static_pos_x = 0.0F;
+    float static_pos_y = 0.0F;
+    bool has_static_pos = false;
+    bool has_intrinsic_hint = false;
+    float intrinsic_hint_w = 0.0F;
+    float intrinsic_hint_h = 0.0F;
 };
 
 struct FloatRect {
@@ -33,13 +41,79 @@ struct FloatRect {
     GravityCssFloat side = GRAVITY_FLOAT_NONE;
 };
 
+struct FloatTracker {
+    std::vector<FloatRect> floats;
+
+    float lowest_y_for_clear(GravityCssClear clr, float fallback_y) const noexcept {
+        float y = fallback_y;
+        for (const FloatRect& f : floats) {
+            if (clr == GRAVITY_CLEAR_BOTH ||
+                (clr == GRAVITY_CLEAR_LEFT && f.side == GRAVITY_FLOAT_LEFT) ||
+                (clr == GRAVITY_CLEAR_RIGHT && f.side == GRAVITY_FLOAT_RIGHT)) {
+                y = std::max(y, f.y + f.height);
+            }
+        }
+        return y;
+    }
+
+    void available_band(float y, float band_h, float container_x, float container_w,
+                        float& out_left_x, float& out_avail_w) const noexcept {
+        float left = container_x;
+        float right = container_x + container_w;
+        for (const FloatRect& f : floats) {
+            if (f.y < y + band_h && (f.y + f.height) > y) {
+                if (f.side == GRAVITY_FLOAT_LEFT) {
+                    left = std::max(left, f.x + f.width);
+                } else if (f.side == GRAVITY_FLOAT_RIGHT) {
+                    right = std::min(right, f.x);
+                }
+            }
+        }
+        out_left_x = left;
+        out_avail_w = std::max(0.0F, right - left);
+    }
+
+    float max_bottom() const noexcept {
+        float y = 0.0F;
+        for (const FloatRect& f : floats) y = std::max(y, f.y + f.height);
+        return y;
+    }
+};
+
+struct CollapsedBlockOutcome {
+    float used_height = 0.0F;
+    float top_collapsed_margin = 0.0F;
+    float bottom_collapsed_margin = 0.0F;
+    bool collapsed_top_with_first_child = false;
+    bool collapsed_bottom_with_last_child = false;
+    bool is_self_collapsing = false;
+};
+
 struct IntrinsicSizes {
     float min_content_width = 0.0F;
     float max_content_width = 0.0F;
 };
 
 float resolve_length_px(GravityCssLength len, float basis_px, float fallback_px) noexcept;
+float resolve_box_prop_px(const GravityLayoutTree* tree,
+                          GravityBoxId box,
+                          std::string_view prop_name,
+                          GravityCssLength len,
+                          float basis_px,
+                          float fallback_px) noexcept;
+const GravityComputedStyleExt* box_ext(const GravityLayoutTree* tree, GravityBoxId box) noexcept;
+bool is_inline_display(GravityCssDisplay d) noexcept;
+bool is_out_of_flow(const BoxRecord& b) noexcept;
+bool establishes_bfc(const GravityLayoutTree* tree, const BoxRecord& b) noexcept;
 float clamp_dimension(float val, GravityCssLength min_l, GravityCssLength max_l, float basis_px) noexcept;
+float clamp_dimension_box(const GravityLayoutTree* tree,
+                          GravityBoxId box,
+                          bool is_width,
+                          float val,
+                          GravityCssLength min_l,
+                          GravityCssLength max_l,
+                          float basis_px,
+                          const IntrinsicSizes* intr_opt = nullptr) noexcept;
 GravityEdgeSizes resolve_edges_px(const GravityCssEdges& edges, float basis_px) noexcept;
 void update_border_box_from_content(BoxRecord& b) noexcept;
 void shift_box_subtree(GravityLayoutTree* tree, GravityBoxId box, float dx, float dy) noexcept;
@@ -47,11 +121,16 @@ void shift_box_subtree(GravityLayoutTree* tree, GravityBoxId box, float dx, floa
 GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
                                 std::string_view text,
                                 float font_size_px,
-                                uint16_t font_weight) noexcept;
+                                uint16_t font_weight,
+                                float letter_spacing_px = 0.0F,
+                                float word_spacing_px = 0.0F) noexcept;
 
 IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                        GravityBoxId box,
                                        const GravityLayoutOptions& opts);
+IntrinsicSizes compute_grid_intrinsic_sizes(const GravityLayoutTree* tree,
+                                            GravityBoxId grid_box,
+                                            const GravityLayoutOptions& opts);
 
 void layout_box_node(GravityLayoutTree* tree,
                      const GravityStyleTree* styles,
@@ -60,7 +139,10 @@ void layout_box_node(GravityLayoutTree* tree,
                      float container_content_height,
                      bool has_definite_width,
                      const GravityLayoutOptions& opts,
-                     size_t depth);
+                     size_t depth,
+                     FloatTracker* inherited_bfc_floats = nullptr,
+                     float parent_collapsed_top_margin = 0.0F,
+                     CollapsedBlockOutcome* out_outcome = nullptr);
 
 void layout_block_children(GravityLayoutTree* tree,
                            const GravityStyleTree* styles,
@@ -69,9 +151,30 @@ void layout_block_children(GravityLayoutTree* tree,
                            float content_y,
                            float content_width,
                            float content_height,
+                           bool has_definite_height,
                            const GravityLayoutOptions& opts,
                            size_t depth,
-                           float& out_used_height);
+                           FloatTracker* bfc_floats,
+                           float& out_used_height,
+                           CollapsedBlockOutcome* out_outcome = nullptr);
+
+void layout_inline_run_boxes(GravityLayoutTree* tree,
+                             const GravityStyleTree* styles,
+                             const std::vector<GravityBoxId>& inline_boxes,
+                             const FloatTracker& floats,
+                             float content_x,
+                             float& cur_y,
+                             float content_width,
+                             GravityCssTextAlign text_align,
+                             GravityCssDirection base_dir,
+                             const GravityLayoutOptions& opts,
+                             size_t depth,
+                             GravityBoxId container_box = GRAVITY_BOX_INVALID);
+
+void position_all_out_of_flow(GravityLayoutTree* tree,
+                              const GravityStyleTree* styles,
+                              const GravityLayoutOptions& opts,
+                              size_t depth);
 
 void layout_flex_container(GravityLayoutTree* tree,
                            const GravityStyleTree* styles,
@@ -114,8 +217,10 @@ struct GravityLayoutTree {
     GravityLayoutOptions options{};
     std::vector<gravity::layout_internal::BoxRecord> boxes;
     std::vector<GravityBoxId> node_to_box;
+    std::vector<GravityBoxId> deferred_oof_boxes;
     GravityBoxId root_box = GRAVITY_BOX_INVALID;
     const GravityDocument* document = nullptr;
+    const GravityStyleTree* styles = nullptr;
 };
 
 #endif /* GRAVITY_LAYOUT_INTERNAL_HPP */
