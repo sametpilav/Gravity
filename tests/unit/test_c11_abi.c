@@ -185,14 +185,22 @@ static int test_c11_full_page_pipeline(void) {
     GRAVITY_TEST_CHECK(gravity_accessibility_tree_count(ax) >= 1u);
     gravity_accessibility_tree_destroy(ax);
 
-    /* Validate extended style/background C11 ABI struct fields & pseudo getters */
+    /* Validate extended style/background/gradient C11 ABI fields, constants & pseudo getters */
     GravityComputedStyleExt ext_init = {0};
     ext_init.caption_side_bottom = true;
     ext_init.vertical_align = 1u;
+    ext_init.justify_content_flags = GRAVITY_ALIGN_FLAG_PHYSICAL_LR;
     ext_init.bg_layers[0].pos_x_is_px = true;
     ext_init.bg_layers[0].pos_x_px = -4.0F;
+    GravityCssGradientStop gstop = {0};
+    GRAVITY_TEST_CHECK(gstop.offset_px == 0.0F);
+    gstop.offset_px = -10.0F;
     GRAVITY_TEST_CHECK(ext_init.caption_side_bottom && ext_init.vertical_align == 1u &&
-                       ext_init.bg_layers[0].pos_x_is_px);
+                       (ext_init.justify_content_flags & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) != 0u &&
+                       ext_init.bg_layers[0].pos_x_is_px && gstop.offset_px == -10.0F);
+    GRAVITY_TEST_CHECK(GRAVITY_UNICODE_NBSP == 0x00A0u);
+    GRAVITY_TEST_CHECK(GRAVITY_CSS_TIER_AUTHOR_IMPORTANT > GRAVITY_CSS_TIER_UA_NORMAL);
+    GRAVITY_TEST_CHECK(GRAVITY_BIDI_LEVEL_EMBED_LTR == 2u);
     const GravityStyleTree* st = gravity_page_styles(page);
     GRAVITY_TEST_CHECK(st != NULL);
     GRAVITY_TEST_CHECK(gravity_css_first_line_style_for_node(st, hit) == NULL);

@@ -207,14 +207,21 @@ int compare_cascade_key(const CascadeKey& a, const CascadeKey& b) noexcept {
 
 uint8_t compute_tier(GravityCssOrigin origin, bool important, bool is_inline) noexcept {
     if (is_inline) {
-        return important ? 5U : 3U;
+        return important ? static_cast<uint8_t>(GRAVITY_CSS_TIER_INLINE_IMPORTANT)
+                         : static_cast<uint8_t>(GRAVITY_CSS_TIER_INLINE_NORMAL);
     }
     switch (origin) {
-        case GRAVITY_CSS_ORIGIN_USER_AGENT: return important ? 7U : 0U;
-        case GRAVITY_CSS_ORIGIN_USER: return important ? 6U : 1U;
-        case GRAVITY_CSS_ORIGIN_AUTHOR: return important ? 4U : 2U;
+        case GRAVITY_CSS_ORIGIN_USER_AGENT:
+            return important ? static_cast<uint8_t>(GRAVITY_CSS_TIER_UA_IMPORTANT)
+                             : static_cast<uint8_t>(GRAVITY_CSS_TIER_UA_NORMAL);
+        case GRAVITY_CSS_ORIGIN_USER:
+            return important ? static_cast<uint8_t>(GRAVITY_CSS_TIER_USER_IMPORTANT)
+                             : static_cast<uint8_t>(GRAVITY_CSS_TIER_USER_NORMAL);
+        case GRAVITY_CSS_ORIGIN_AUTHOR:
+            return important ? static_cast<uint8_t>(GRAVITY_CSS_TIER_AUTHOR_IMPORTANT)
+                             : static_cast<uint8_t>(GRAVITY_CSS_TIER_AUTHOR_NORMAL);
     }
-    return 2U;
+    return static_cast<uint8_t>(GRAVITY_CSS_TIER_AUTHOR_NORMAL);
 }
 
 struct CandidateDecl {
@@ -1214,6 +1221,45 @@ void collect_expanded_declaration(PropMap& map,
     push_candidate(map, name_lower, key, resolved_tokens);
 }
 
+uint8_t cascade_origin_group(uint8_t tier) noexcept {
+    if (tier == GRAVITY_CSS_TIER_UA_NORMAL || tier == GRAVITY_CSS_TIER_UA_IMPORTANT) {
+        return 0U;
+    }
+    if (tier == GRAVITY_CSS_TIER_USER_NORMAL || tier == GRAVITY_CSS_TIER_USER_IMPORTANT) {
+        return 1U;
+    }
+    return 2U;
+}
+
+bool revert_layer_skips(const CascadeKey& src, const CascadeKey& dst) noexcept {
+    if (cascade_origin_group(src.tier) != cascade_origin_group(dst.tier)) {
+        return false;
+    }
+    if (!src.important) {
+        if (dst.important) return false;
+        if (src.is_layered) {
+            return dst.tier == src.tier && dst.is_layered &&
+                   (dst.layer_uid == src.layer_uid || dst.layer_rank == src.layer_rank);
+        }
+        return dst.tier == src.tier && !dst.is_layered;
+    }
+    /* CSS Cascade 5 §7.3.5: revert-layer !important rolls back the closed cascade interval
+     * spanning this layer's !important level, inline/unlayered declarations, inner/later
+     * layers (!important and normal), and this layer's normal level. */
+    if (src.tier == GRAVITY_CSS_TIER_INLINE_IMPORTANT) {
+        return dst.tier == GRAVITY_CSS_TIER_INLINE_IMPORTANT ||
+               dst.tier == GRAVITY_CSS_TIER_INLINE_NORMAL;
+    }
+    if (src.tier == GRAVITY_CSS_TIER_AUTHOR_IMPORTANT && dst.tier == GRAVITY_CSS_TIER_INLINE_NORMAL) {
+        return true;
+    }
+    if (dst.tier == src.tier || !dst.important) {
+        if (!src.is_layered) return !dst.is_layered;
+        return !dst.is_layered || dst.layer_rank >= src.layer_rank;
+    }
+    return false;
+}
+
 const CandidateDecl* select_winning_candidate(std::vector<CandidateDecl>& cands) {
     if (cands.empty()) return nullptr;
     std::sort(cands.begin(), cands.end(), [](const CandidateDecl& a, const CandidateDecl& b) {
@@ -1225,29 +1271,29 @@ const CandidateDecl* select_winning_candidate(std::vector<CandidateDecl>& cands)
         if (cands[idx].tokens.size() == 1U && cands[idx].tokens[0].kind == TokenKind::Ident) {
             const std::string kw = ascii_lower(cands[idx].tokens[0].text);
             if (kw == "revert-layer") {
-                const uint32_t cur_uid = cands[idx].key.layer_uid;
-                const uint8_t cur_tier = cands[idx].key.tier;
-                const bool cur_layered = cands[idx].key.is_layered;
+                const CascadeKey pivot = cands[idx].key;
                 ++idx;
-                while (idx < cands.size() &&
-                       cands[idx].key.tier == cur_tier &&
-                       cands[idx].key.is_layered == cur_layered &&
-                       cands[idx].key.layer_uid == cur_uid) {
+                while (idx < cands.size() && revert_layer_skips(pivot, cands[idx].key)) {
                     ++idx;
                 }
                 continue;
             }
             if (kw == "revert") {
-                const uint8_t cur_tier = cands[idx].key.tier;
+                const uint8_t origin_grp = cascade_origin_group(cands[idx].key.tier);
                 ++idx;
-                while (idx < cands.size() && cands[idx].key.tier == cur_tier) {
+                while (idx < cands.size() &&
+                       cascade_origin_group(cands[idx].key.tier) == origin_grp) {
                     ++idx;
                 }
                 continue;
             }
         }
-        return &cands[idx];
+        if (idx > 0U) {
+            cands.erase(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(idx));
+        }
+        return &cands[0];
     }
+    cands.clear();
     return nullptr;
 }
 
@@ -2306,7 +2352,8 @@ void apply_resolved_properties(PropMap& prop_map,
                 GravityCssGradientKind gk = GRAVITY_GRADIENT_LINEAR;
                 bool rep = false;
                 float cx = 50.0F, cy = 50.0F;
-                if (!parse_gradient_ex_from_tokens(layer_toks, style.color, g, gk, rep, cx, cy)) {
+                if (!parse_gradient_ex_from_tokens(layer_toks, style.color, g, gk, rep, cx, cy,
+                                                   &elem_ctx)) {
                     continue;
                 }
                 if (!set_primary) {
@@ -2532,7 +2579,7 @@ void apply_resolved_properties(PropMap& prop_map,
             bool mrep = false;
             float mcx = 50.0F, mcy = 50.0F;
             ext.has_mask_gradient = parse_gradient_ex_from_tokens(
-                w->tokens, style.color, ext.mask_gradient, mk, mrep, mcx, mcy);
+                w->tokens, style.color, ext.mask_gradient, mk, mrep, mcx, mcy, &elem_ctx);
         }
     }
     if (auto it = prop_map.find("transform"); it != prop_map.end()) {
@@ -2917,9 +2964,34 @@ void apply_resolved_properties(PropMap& prop_map,
     if (auto it = prop_map.find("justify-content"); it != prop_map.end()) {
         const CandidateDecl* w = select_winning_candidate(it->second);
         const int mode = eval_keyword("justify-content", false, w);
-        if (mode == 1) style.justify_content = parent_style.justify_content;
-        else if (mode == 2) style.justify_content = initial_style.justify_content;
-        else style.justify_content = parse_align_kw(ident_lower(w->tokens), GRAVITY_ALIGN_FLEX_START);
+        if (mode == 1) {
+            style.justify_content = parent_style.justify_content;
+            ext.justify_content_flags = parent_ext.justify_content_flags;
+        } else if (mode == 2 || w == nullptr) {
+            style.justify_content = initial_style.justify_content;
+            ext.justify_content_flags = GRAVITY_ALIGN_FLAG_NORMAL;
+        } else {
+            for (const CandidateDecl& cand : it->second) {
+                const int cm = eval_keyword("justify-content", false, &cand);
+                if (cm == 1) {
+                    style.justify_content = parent_style.justify_content;
+                    ext.justify_content_flags = parent_ext.justify_content_flags;
+                    break;
+                }
+                if (cm == 2) {
+                    style.justify_content = initial_style.justify_content;
+                    ext.justify_content_flags = GRAVITY_ALIGN_FLAG_NORMAL;
+                    break;
+                }
+                GravityCssAlign a{};
+                uint8_t fl{};
+                if (parse_align_value(cand.tokens, GRAVITY_ALIGN_FLEX_START, true, a, fl)) {
+                    style.justify_content = a;
+                    ext.justify_content_flags = fl;
+                    break;
+                }
+            }
+        }
     }
     if (auto it = prop_map.find("align-items"); it != prop_map.end()) {
         const CandidateDecl* w = select_winning_candidate(it->second);
@@ -2957,7 +3029,7 @@ void apply_resolved_properties(PropMap& prop_map,
         const CandidateDecl* w = select_winning_candidate(it->second);
         const int mode = eval_keyword("align-content", false, w);
         if (mode == 1) style.align_content = parent_style.align_content;
-        else if (mode == 2) style.align_content = initial_style.align_content;
+        else if (mode == 2 || w == nullptr) style.align_content = initial_style.align_content;
         else style.align_content = parse_align_kw(ident_lower(w->tokens), GRAVITY_ALIGN_STRETCH);
     }
     if (auto it = prop_map.find("justify-items"); it != prop_map.end()) {
@@ -4420,6 +4492,7 @@ GravityStatus gravity_css_resolve_styles(const GravityDocument* doc,
     tree->fallback_ext.align_self_flags = GRAVITY_ALIGN_FLAG_NORMAL;
     tree->fallback_ext.justify_items_flags = GRAVITY_ALIGN_FLAG_NORMAL;
     tree->fallback_ext.justify_self_flags = GRAVITY_ALIGN_FLAG_NORMAL;
+    tree->fallback_ext.justify_content_flags = GRAVITY_ALIGN_FLAG_NORMAL;
     tree->fallback_ext.outline_color = tree->fallback_style.color;
     tree->fallback_ext.text_decoration_color = tree->fallback_style.color;
     tree->fallback_ext.gradient_cx_pct = 50.0F;

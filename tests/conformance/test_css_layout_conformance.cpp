@@ -7,14 +7,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -151,6 +157,8 @@ int test_table_colspan_calc_var_and_bidi_order() {
         "  <tr><td id='tb' style='height:35px'>L</td><td id='tc' style='height:35px'>R</td></tr>\n"
         "</table>\n"
         "<div dir='rtl' style='width:200px'><span id='rs1'>Alpha</span><span id='rs2'>Beta</span></div>\n"
+        "<div dir='rtl' style='width:200px'><span id='hrs1'>\xD7\x90\xD7\x97\xD7\xAA</span>"
+        "<span id='hrs2'>\xD7\xA9\xD7\xAA\xD7\x99\xD7\x99\xD7\x9D</span></div>\n"
         "</body></html>";
 
     GravityDocument* doc = nullptr;
@@ -166,8 +174,12 @@ int test_table_colspan_calc_var_and_bidi_order() {
 
     const auto rs1 = box_for(doc, layout.handle(), "#rs1");
     const auto rs2 = box_for(doc, layout.handle(), "#rs2");
-    /* In dir='rtl', first inline box sits to the right of the second inline box */
-    GRAVITY_TEST_CHECK(rs1.border_box.x > rs2.border_box.x);
+    /* Per UAX #9: strong-LTR Latin runs embedded in dir='rtl' preserve LTR internal order on the right side,
+     * while strong-RTL Hebrew spans order strictly right-to-left (#hrs1 to the right of #hrs2). */
+    GRAVITY_TEST_CHECK(rs1.border_box.x < rs2.border_box.x && rs2.border_box.x > 100.0F);
+    const auto hrs1 = box_for(doc, layout.handle(), "#hrs1");
+    const auto hrs2 = box_for(doc, layout.handle(), "#hrs2");
+    GRAVITY_TEST_CHECK(hrs1.border_box.x > hrs2.border_box.x);
 
     gravity_document_destroy(doc);
     return 0;
@@ -543,14 +555,303 @@ GravityStatus wpt_fs_transport_execute(const GravityTransportRequest* req,
 constexpr uint32_t kWptViewportWidth = 800U;
 constexpr uint32_t kWptViewportHeight = 600U;
 constexpr uint32_t kWptChannelCountRgba = 4U;
+constexpr size_t kTargetTestsPerDir = 40U;
+constexpr int kDefaultChannelTol = 2;
+constexpr size_t kSampledFailureLogCap = 12U;
+constexpr size_t kFullPoolFailureLogCap = 256U;
+constexpr double kPercentScale = 100.0;
+constexpr double kMsPerSec = 1000.0;
 
-struct TraceConfig {
+struct RunnerConfig {
     std::string pattern;
+    bool full_pool = false;
+    bool strict = false;
+    std::string report_json_path;
 };
 
-TraceConfig& mutable_trace_config() noexcept {
-    static TraceConfig cfg;
+RunnerConfig& mutable_runner_config() noexcept {
+    static RunnerConfig cfg;
     return cfg;
+}
+
+bool read_env_flag(const char* name) noexcept {
+    if (name == nullptr) return false;
+#if defined(_MSC_VER)
+    char* raw = nullptr;
+    size_t len = 0U;
+    if (_dupenv_s(&raw, &len, name) != 0 || raw == nullptr) return false;
+    const bool enabled = (raw[0] != '\0' && raw[0] != '0');
+    std::free(raw);
+    return enabled;
+#else
+    const char* raw = std::getenv(name);
+    return raw != nullptr && raw[0] != '\0' && raw[0] != '0';
+#endif
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8U);
+    for (const char ch : s) {
+        switch (ch) {
+            case '"': out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+std::string html_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8U);
+    for (const char ch : s) {
+        switch (ch) {
+            case '&': out.append("&amp;"); break;
+            case '<': out.append("&lt;"); break;
+            case '>': out.append("&gt;"); break;
+            case '"': out.append("&quot;"); break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+struct TestOutcomeRecord {
+    std::string category;
+    std::string test_rel;
+    std::string ref_rel;
+    bool ok = false;
+    bool is_mismatch = false;
+    bool empty_render = false;
+    size_t diff_pixels = 0U;
+    int max_ch_diff = 0;
+    uint32_t bbox_x0 = kWptViewportWidth;
+    uint32_t bbox_y0 = kWptViewportHeight;
+    uint32_t bbox_x1 = 0U;
+    uint32_t bbox_y1 = 0U;
+    uint8_t sample_t[4]{};
+    uint8_t sample_r[4]{};
+    bool has_sample = false;
+};
+
+struct CategoryReport {
+    std::string name;
+    size_t pool = 0U;
+    size_t run = 0U;
+    size_t passed = 0U;
+    size_t failed = 0U;
+    size_t max_diff_pixels = 0U;
+    size_t sum_diff_pixels = 0U;
+    int max_channel_diff = 0;
+    double elapsed_ms = 0.0;
+};
+
+std::filesystem::path companion_report_path(const std::filesystem::path& json_path,
+                                            std::string_view new_ext) {
+    std::filesystem::path p = json_path;
+    const std::string ext = ascii_lower_str(p.extension().string());
+    if (ext == ".json") {
+        p.replace_extension(new_ext);
+    } else {
+        p += std::string(new_ext);
+    }
+    return p;
+}
+
+void write_reftest_reports(const RunnerConfig& cfg,
+                           const std::vector<CategoryReport>& cats,
+                           const std::vector<TestOutcomeRecord>& failures,
+                           size_t total_pool,
+                           size_t total_run,
+                           size_t total_passed,
+                           double total_ms) {
+    if (cfg.report_json_path.empty()) return;
+    namespace fs = std::filesystem;
+    const fs::path json_path(cfg.report_json_path);
+    std::error_code ec;
+    if (!json_path.parent_path().empty()) {
+        fs::create_directories(json_path.parent_path(), ec);
+    }
+    const double pass_pct = total_run > 0U
+                                ? (kPercentScale * static_cast<double>(total_passed) /
+                                   static_cast<double>(total_run))
+                                : 0.0;
+    const double tps = total_ms > 0.0
+                           ? (static_cast<double>(total_run) * kMsPerSec / total_ms)
+                           : 0.0;
+    const char* mode_str = cfg.full_pool ? "full-pool" : "sampled";
+
+    /* 1. JSON Report */
+    {
+        std::ofstream jf(json_path, std::ios::binary);
+        if (jf.is_open()) {
+            jf << "{\n"
+               << "  \"mode\": \"" << mode_str << "\",\n"
+               << "  \"strict\": " << ((!cfg.full_pool || cfg.strict) ? "true" : "false") << ",\n"
+               << std::fixed << std::setprecision(2)
+               << "  \"elapsed_ms\": " << total_ms << ",\n"
+               << "  \"tests_per_sec\": " << tps << ",\n"
+               << "  \"total_pool\": " << total_pool << ",\n"
+               << "  \"total_run\": " << total_run << ",\n"
+               << "  \"total_passed\": " << total_passed << ",\n"
+               << "  \"total_failed\": " << (total_run - total_passed) << ",\n"
+               << "  \"pass_rate_pct\": " << pass_pct << ",\n"
+               << "  \"categories\": [\n";
+            for (size_t i = 0U; i < cats.size(); ++i) {
+                const CategoryReport& cr = cats[i];
+                const double cpct = cr.run > 0U
+                                        ? (kPercentScale * static_cast<double>(cr.passed) /
+                                           static_cast<double>(cr.run))
+                                        : 0.0;
+                jf << "    {\"name\": \"" << json_escape(cr.name) << "\", "
+                   << "\"pool\": " << cr.pool << ", "
+                   << "\"run\": " << cr.run << ", "
+                   << "\"passed\": " << cr.passed << ", "
+                   << "\"failed\": " << cr.failed << ", "
+                   << "\"pass_rate_pct\": " << cpct << ", "
+                   << "\"elapsed_ms\": " << cr.elapsed_ms << ", "
+                   << "\"max_diff_pixels\": " << cr.max_diff_pixels << ", "
+                   << "\"sum_diff_pixels\": " << cr.sum_diff_pixels << ", "
+                   << "\"max_channel_diff\": " << cr.max_channel_diff << "}"
+                   << (i + 1U < cats.size() ? "," : "") << "\n";
+            }
+            jf << "  ],\n  \"edge_cases\": [\n";
+            for (size_t i = 0U; i < failures.size(); ++i) {
+                const TestOutcomeRecord& f = failures[i];
+                const char* fkind = f.empty_render ? "render_empty"
+                                                   : (f.is_mismatch ? "unexpected_match" : "pixel_diff");
+                jf << "    {\"category\": \"" << json_escape(f.category) << "\", "
+                   << "\"test_path\": \"" << json_escape(f.test_rel) << "\", "
+                   << "\"ref_path\": \"" << json_escape(f.ref_rel) << "\", "
+                   << "\"failure_kind\": \"" << fkind << "\", "
+                   << "\"mismatch\": " << (f.is_mismatch ? "true" : "false") << ", "
+                   << "\"diff_pixels\": " << f.diff_pixels << ", "
+                   << "\"max_channel_diff\": " << f.max_ch_diff << ", "
+                   << "\"bbox\": [" << f.bbox_x0 << ", " << f.bbox_y0 << ", "
+                   << f.bbox_x1 << ", " << f.bbox_y1 << "], "
+                   << "\"test_rgb\": [" << static_cast<unsigned>(f.sample_t[0]) << ", "
+                   << static_cast<unsigned>(f.sample_t[1]) << ", "
+                   << static_cast<unsigned>(f.sample_t[2]) << "], "
+                   << "\"ref_rgb\": [" << static_cast<unsigned>(f.sample_r[0]) << ", "
+                   << static_cast<unsigned>(f.sample_r[1]) << ", "
+                   << static_cast<unsigned>(f.sample_r[2]) << "]}"
+                   << (i + 1U < failures.size() ? "," : "") << "\n";
+            }
+            jf << "  ]\n}\n";
+        }
+    }
+
+    /* 2. Markdown Report */
+    const fs::path md_path = companion_report_path(json_path, ".md");
+    {
+        std::ofstream mf(md_path, std::ios::binary);
+        if (mf.is_open()) {
+            mf << "# WPT CSS Reftest Pixel-Diff Report (" << mode_str << ")\n\n"
+               << std::fixed << std::setprecision(2)
+               << "- **Total:** `" << total_passed << " / " << total_run << "` (`" << pass_pct
+               << "%`, pool=" << total_pool << ")\n"
+               << "- **Elapsed:** `" << total_ms << " ms` (`" << tps << " tests/s`)\n\n"
+               << "| Category | Pool | Run | Passed | Failed | Pass % | Max Diff px | Sum Diff px | Max Ch | Elapsed (ms) |\n"
+               << "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+            for (const CategoryReport& cr : cats) {
+                const double cpct = cr.run > 0U
+                                        ? (kPercentScale * static_cast<double>(cr.passed) /
+                                           static_cast<double>(cr.run))
+                                        : 0.0;
+                mf << "| `" << cr.name << "` | " << cr.pool << " | " << cr.run << " | " << cr.passed
+                   << " | " << cr.failed << " | " << cpct << "% | " << cr.max_diff_pixels << " | "
+                   << cr.sum_diff_pixels << " | " << cr.max_channel_diff << " | " << cr.elapsed_ms
+                   << " |\n";
+            }
+            mf << "\n## Remaining Edge Cases (" << failures.size() << ")\n\n";
+            if (!failures.empty()) {
+                mf << "| Category | Test | Diff px | Max Ch | BBox | Test RGB | Ref RGB |\n"
+                   << "| --- | --- | ---: | ---: | --- | --- | --- |\n";
+                for (const TestOutcomeRecord& f : failures) {
+                    mf << "| `" << f.category << "` | `" << f.test_rel << "` | " << f.diff_pixels
+                       << " | " << f.max_ch_diff << " | `" << f.bbox_x0 << ".." << f.bbox_x1 << ","
+                       << f.bbox_y0 << ".." << f.bbox_y1 << "` | `("
+                       << static_cast<unsigned>(f.sample_t[0]) << ","
+                       << static_cast<unsigned>(f.sample_t[1]) << ","
+                       << static_cast<unsigned>(f.sample_t[2]) << ")` | `("
+                       << static_cast<unsigned>(f.sample_r[0]) << ","
+                       << static_cast<unsigned>(f.sample_r[1]) << ","
+                       << static_cast<unsigned>(f.sample_r[2]) << ")` |\n";
+                }
+            }
+        }
+    }
+
+    /* 3. HTML Report */
+    const fs::path html_path = companion_report_path(json_path, ".html");
+    {
+        std::ofstream hf(html_path, std::ios::binary);
+        if (hf.is_open()) {
+            hf << "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+               << "<title>Gravity WPT CSS Reftest Report</title>"
+               << "<style>body{font-family:system-ui,sans-serif;margin:24px;background:#0f172a;color:#e2e8f0}"
+               << "h1,h2{color:#f8fafc}table{border-collapse:collapse;width:100%;margin:16px 0;background:#1e293b}"
+               << "th,td{border:1px solid #334155;padding:8px 10px;text-align:left;font-size:13px}"
+               << "th{background:#0b1324;color:#93c5fd}.bar{height:8px;background:#334155;border-radius:4px;overflow:hidden}"
+               << ".fill{height:100%;background:#22c55e}.sw{display:inline-block;width:12px;height:12px;border:1px solid #94a3b8;vertical-align:middle;margin-right:4px}"
+               << "</style></head><body>\n"
+               << std::fixed << std::setprecision(2)
+               << "<h1>Gravity WPT CSS Reftest Pixel-Diff Report (" << mode_str << ")</h1>\n"
+               << "<p><strong>Total:</strong> " << total_passed << " / " << total_run << " ("
+               << pass_pct << "%, pool=" << total_pool << ") | <strong>Elapsed:</strong> "
+               << total_ms << " ms (" << tps << " tests/s)</p>\n"
+               << "<table><thead><tr><th>Category</th><th>Pool</th><th>Run</th><th>Passed</th>"
+               << "<th>Failed</th><th>Rate</th><th>Max Diff px</th><th>Sum Diff px</th>"
+               << "<th>Max Ch</th><th>ms</th></tr></thead><tbody>\n";
+            for (const CategoryReport& cr : cats) {
+                const double cpct = cr.run > 0U
+                                        ? (kPercentScale * static_cast<double>(cr.passed) /
+                                           static_cast<double>(cr.run))
+                                        : 0.0;
+                hf << "<tr><td><code>" << html_escape(cr.name) << "</code></td><td>" << cr.pool
+                   << "</td><td>" << cr.run << "</td><td>" << cr.passed << "</td><td>" << cr.failed
+                   << "</td><td>" << cpct << "%<div class='bar'><div class='fill' style='width:"
+                   << cpct << "%'></div></div></td><td>" << cr.max_diff_pixels << "</td><td>"
+                   << cr.sum_diff_pixels << "</td><td>" << cr.max_channel_diff << "</td><td>"
+                   << cr.elapsed_ms << "</td></tr>\n";
+            }
+            hf << "</tbody></table>\n<h2>Remaining Edge Cases (" << failures.size() << ")</h2>\n";
+            if (!failures.empty()) {
+                hf << "<table><thead><tr><th>Category</th><th>Test</th><th>Kind</th><th>Diff px</th>"
+                   << "<th>Max Ch</th><th>BBox</th><th>Test vs Ref RGB</th></tr></thead><tbody>\n";
+                for (const TestOutcomeRecord& f : failures) {
+                    const char* fkind = f.empty_render ? "render_empty"
+                                                       : (f.is_mismatch ? "mismatch" : "pixel_diff");
+                    hf << "<tr><td><code>" << html_escape(f.category) << "</code></td><td><code>"
+                       << html_escape(f.test_rel) << "</code></td><td>" << fkind << "</td><td>"
+                       << f.diff_pixels << "</td><td>" << f.max_ch_diff << "</td><td>"
+                       << f.bbox_x0 << ".." << f.bbox_x1 << "," << f.bbox_y0 << ".." << f.bbox_y1
+                       << "</td><td><span class='sw' style='background:rgb("
+                       << static_cast<unsigned>(f.sample_t[0]) << ","
+                       << static_cast<unsigned>(f.sample_t[1]) << ","
+                       << static_cast<unsigned>(f.sample_t[2]) << ")'></span>("
+                       << static_cast<unsigned>(f.sample_t[0]) << ","
+                       << static_cast<unsigned>(f.sample_t[1]) << ","
+                       << static_cast<unsigned>(f.sample_t[2]) << ") vs "
+                       << "<span class='sw' style='background:rgb("
+                       << static_cast<unsigned>(f.sample_r[0]) << ","
+                       << static_cast<unsigned>(f.sample_r[1]) << ","
+                       << static_cast<unsigned>(f.sample_r[2]) << ")'></span>("
+                       << static_cast<unsigned>(f.sample_r[0]) << ","
+                       << static_cast<unsigned>(f.sample_r[1]) << ","
+                       << static_cast<unsigned>(f.sample_r[2]) << ")</td></tr>\n";
+                }
+                hf << "</tbody></table>\n";
+            }
+            hf << "</body></html>\n";
+        }
+    }
+    std::printf("[wpt-css-report] json=%s md=%s html=%s\n",
+                json_path.string().c_str(), md_path.string().c_str(), html_path.string().c_str());
 }
 
 void dump_box_tree_diag(const GravityDocument* doc,
@@ -658,7 +959,11 @@ int test_wpt_css_reftests_baseline() {
     const fs::path css_root = wpt_root / "css";
     if (!fs::exists(css_root)) return 0;
 
-    GravityFixedTextPortState text_state{};
+    using Clock = std::chrono::steady_clock;
+    const RunnerConfig& rcfg = mutable_runner_config();
+    const bool use_full_pool = rcfg.full_pool || read_env_flag("GRAVITY_WPT_FULL_POOL");
+    const std::string& trace_pat = rcfg.pattern;
+    const bool do_trace = !trace_pat.empty();
     const float kDefaultAdvRatio =
         static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
         static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN);
@@ -666,30 +971,13 @@ int test_wpt_css_reftests_baseline() {
         static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
         static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
     const float kDefaultDescRatio = 1.0F - kDefaultAscRatio;
-    GRAVITY_TEST_CHECK(gravity_ref_fixed_text_port_init(
-        &text_state, kDefaultAdvRatio, kDefaultAscRatio, kDefaultDescRatio) == GRAVITY_OK);
-    GravityAhemFontState ahem_state{};
-    GRAVITY_TEST_CHECK(gravity_ref_ahem_font_port_init(&ahem_state, nullptr) == GRAVITY_OK);
-    auto pool = gravity::ThreadPool::create(GRAVITY_REF_THREAD_POOL_AUTO_THREADS);
 
-    WptFilesystemTransportCtx transport_ctx{wpt_root, nullptr};
-    GravityTransportPort transport{};
-    transport.execute = &wpt_fs_transport_execute;
-    transport.user_ctx = &transport_ctx;
-
-    GravityImageDecoderPort img_port{};
-#ifdef GRAVITY_HAVE_BUILTIN_CODECS
-    GravityImageDecoderRegistry* img_reg = gravity_image_registry_create(nullptr);
-    GRAVITY_TEST_CHECK(img_reg != nullptr);
-    GRAVITY_TEST_CHECK(gravity_codecs_register_all(img_reg) == GRAVITY_OK);
-    img_port = gravity_image_registry_as_image_port(img_reg);
-#endif
-
-    constexpr size_t kTargetTestsPerDir = 40U;
-    constexpr int kDefaultChannelTol = 2;
-    constexpr size_t kMaxFailureLogsPerDir = 12U;
     size_t discovered = 0U;
     size_t passed = 0U;
+    size_t total_pool = 0U;
+    std::vector<CategoryReport> cat_reports;
+    std::vector<TestOutcomeRecord> all_failures;
+    const auto suite_t0 = Clock::now();
 
     const char* dirs[] = {
         "selectors",
@@ -711,6 +999,7 @@ int test_wpt_css_reftests_baseline() {
     for (const char* dir_name : dirs) {
         const fs::path d = css_root / dir_name;
         if (!fs::exists(d)) continue;
+        const auto cat_t0 = Clock::now();
         std::vector<fs::path> all_files;
         for (const auto& e : fs::recursive_directory_iterator(d)) {
             if (!e.is_regular_file()) continue;
@@ -759,117 +1048,209 @@ int test_wpt_css_reftests_baseline() {
             eligible.push_back(CandidateTest{p, ref_path, spec, is_mismatch});
         }
 
-        const size_t sample_count = std::min(kTargetTestsPerDir, eligible.size());
-        size_t dir_pass = 0U;
-        size_t failure_logs = 0U;
+        const size_t sample_count =
+            use_full_pool ? eligible.size() : std::min(kTargetTestsPerDir, eligible.size());
+        std::vector<size_t> selected_indices;
+        selected_indices.reserve(sample_count);
         for (size_t k = 0U; k < sample_count; ++k) {
             const size_t idx = (sample_count == eligible.size())
                                    ? k
                                    : (k * eligible.size()) / sample_count;
-            const CandidateTest& ct = eligible[idx];
+            const std::string test_rel =
+                eligible[idx].test_path.lexically_relative(wpt_root).generic_string();
+            if (do_trace && test_rel.find(trace_pat) == std::string::npos) {
+                continue;
+            }
+            selected_indices.push_back(idx);
+        }
+
+        std::vector<TestOutcomeRecord> outcomes(selected_indices.size());
+        auto eval_case = [&](size_t slot,
+                             const GravityFixedTextPortState& text_st,
+                             const GravityAhemFontState& ahem_st,
+                             GravityTransportPort transport,
+                             GravityImageDecoderPort img_p,
+                             GravityJobSystemPort jobs) {
+            const CandidateTest& ct = eligible[selected_indices[slot]];
             const std::string html = read_file_text(ct.test_path);
             const std::string ref_html = read_file_text(ct.ref_path);
             const bool use_ahem =
                 contains_ascii_ci(html, "ahem") || contains_ascii_ci(ref_html, "ahem");
-            const std::string test_rel =
-                ct.test_path.lexically_relative(wpt_root).generic_string();
-            const std::string& trace_pat = mutable_trace_config().pattern;
-            if (!trace_pat.empty() && test_rel.find(trace_pat) == std::string::npos) {
-                continue;
+            TestOutcomeRecord rec{};
+            rec.category = dir_name;
+            rec.test_rel = ct.test_path.lexically_relative(wpt_root).generic_string();
+            rec.ref_rel = ct.ref_path.lexically_relative(wpt_root).generic_string();
+            rec.is_mismatch = ct.is_mismatch;
+            const std::string test_url = std::string(kWptHostPrefix) + rec.test_rel;
+            const std::string ref_url = std::string(kWptHostPrefix) + rec.ref_rel;
+
+            const auto fb_test = render_wpt_page(html, test_url, use_ahem, text_st, ahem_st,
+                                                 transport, img_p, jobs, do_trace ? "TEST" : nullptr);
+            const auto fb_ref = render_wpt_page(ref_html, ref_url, use_ahem, text_st, ahem_st,
+                                                transport, img_p, jobs, do_trace ? "REF" : nullptr);
+
+            if (fb_test.empty() || fb_test.size() != fb_ref.size()) {
+                rec.empty_render = true;
+                outcomes[slot] = std::move(rec);
+                return;
             }
-            const bool do_trace = !trace_pat.empty();
-            const std::string ref_rel = ct.ref_path.lexically_relative(wpt_root).generic_string();
-            const std::string test_url = std::string(kWptHostPrefix) + test_rel;
-            const std::string ref_url = std::string(kWptHostPrefix) + ref_rel;
-
-            const auto fb_test = render_wpt_page(html, test_url, use_ahem, text_state, ahem_state,
-                                                 transport, img_port, pool.port(),
-                                                 do_trace ? "TEST" : nullptr);
-            const auto fb_ref = render_wpt_page(ref_html, ref_url, use_ahem, text_state, ahem_state,
-                                                transport, img_port, pool.port(),
-                                                do_trace ? "REF" : nullptr);
-
-            ++discovered;
-            bool ok = false;
-            size_t diff_pixels = 0U;
-            int max_ch_diff = 0;
-            uint32_t bbox_x0 = kWptViewportWidth;
-            uint32_t bbox_y0 = kWptViewportHeight;
-            uint32_t bbox_x1 = 0U;
-            uint32_t bbox_y1 = 0U;
-            uint8_t sample_t[4]{};
-            uint8_t sample_r[4]{};
-            bool has_sample = false;
-            if (!fb_test.empty() && fb_test.size() == fb_ref.size()) {
-                const int ch_tol = std::max(kDefaultChannelTol, ct.spec.max_diff_channel);
-                const size_t px_budget = ct.spec.max_diff_pixels;
-                const size_t pixel_count = fb_test.size() / kWptChannelCountRgba;
-                for (size_t p = 0U; p < pixel_count; ++p) {
-                    const size_t off = p * kWptChannelCountRgba;
-                    int p_max = 0;
-                    for (size_t c = 0U; c < kWptChannelCountRgba; ++c) {
-                        const int d_c = std::abs(static_cast<int>(fb_test[off + c]) -
-                                                 static_cast<int>(fb_ref[off + c]));
-                        if (d_c > p_max) p_max = d_c;
-                    }
-                    if (p_max > max_ch_diff) max_ch_diff = p_max;
-                    if (p_max > ch_tol) {
-                        ++diff_pixels;
-                        const uint32_t px = static_cast<uint32_t>(p % kWptViewportWidth);
-                        const uint32_t py = static_cast<uint32_t>(p / kWptViewportWidth);
-                        if (px < bbox_x0) bbox_x0 = px;
-                        if (px > bbox_x1) bbox_x1 = px;
-                        if (py < bbox_y0) bbox_y0 = py;
-                        if (py > bbox_y1) bbox_y1 = py;
-                        if (!has_sample) {
-                            has_sample = true;
-                            for (size_t c = 0U; c < kWptChannelCountRgba; ++c) {
-                                sample_t[c] = fb_test[off + c];
-                                sample_r[c] = fb_ref[off + c];
-                            }
+            const int ch_tol = std::max(kDefaultChannelTol, ct.spec.max_diff_channel);
+            const size_t px_budget = ct.spec.max_diff_pixels;
+            const size_t pixel_count = fb_test.size() / kWptChannelCountRgba;
+            for (size_t p = 0U; p < pixel_count; ++p) {
+                const size_t off = p * kWptChannelCountRgba;
+                int p_max = 0;
+                for (size_t c = 0U; c < kWptChannelCountRgba; ++c) {
+                    const int d_c = std::abs(static_cast<int>(fb_test[off + c]) -
+                                             static_cast<int>(fb_ref[off + c]));
+                    if (d_c > p_max) p_max = d_c;
+                }
+                if (p_max > rec.max_ch_diff) rec.max_ch_diff = p_max;
+                if (p_max > ch_tol) {
+                    ++rec.diff_pixels;
+                    const uint32_t px = static_cast<uint32_t>(p % kWptViewportWidth);
+                    const uint32_t py = static_cast<uint32_t>(p / kWptViewportWidth);
+                    if (px < rec.bbox_x0) rec.bbox_x0 = px;
+                    if (px > rec.bbox_x1) rec.bbox_x1 = px;
+                    if (py < rec.bbox_y0) rec.bbox_y0 = py;
+                    if (py > rec.bbox_y1) rec.bbox_y1 = py;
+                    if (!rec.has_sample) {
+                        rec.has_sample = true;
+                        for (size_t c = 0U; c < kWptChannelCountRgba; ++c) {
+                            rec.sample_t[c] = fb_test[off + c];
+                            rec.sample_r[c] = fb_ref[off + c];
                         }
                     }
                 }
-                if (ct.is_mismatch) {
-                    ok = (diff_pixels > 0U);
-                } else {
-                    ok = (diff_pixels <= px_budget);
-                }
             }
-            if (ok) {
+            rec.ok = ct.is_mismatch ? (rec.diff_pixels > 0U) : (rec.diff_pixels <= px_budget);
+            outcomes[slot] = std::move(rec);
+        };
+
+        auto make_fs_transport = [](WptFilesystemTransportCtx* ctx) {
+            GravityTransportPort tp{};
+            tp.execute = &wpt_fs_transport_execute;
+            tp.user_ctx = ctx;
+            return tp;
+        };
+
+        if (do_trace || selected_indices.size() <= 1U) {
+            GravityFixedTextPortState text_st{};
+            GRAVITY_TEST_CHECK(gravity_ref_fixed_text_port_init(
+                &text_st, kDefaultAdvRatio, kDefaultAscRatio, kDefaultDescRatio) == GRAVITY_OK);
+            GravityAhemFontState ahem_st{};
+            GRAVITY_TEST_CHECK(gravity_ref_ahem_font_port_init(&ahem_st, nullptr) == GRAVITY_OK);
+            auto pool = gravity::ThreadPool::create(GRAVITY_REF_THREAD_POOL_AUTO_THREADS);
+            WptFilesystemTransportCtx transport_ctx{wpt_root, nullptr};
+            GravityTransportPort transport = make_fs_transport(&transport_ctx);
+            GravityImageDecoderPort img_p{};
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+            GravityImageDecoderRegistry* img_reg = gravity_image_registry_create(nullptr);
+            GRAVITY_TEST_CHECK(img_reg != nullptr);
+            GRAVITY_TEST_CHECK(gravity_codecs_register_all(img_reg) == GRAVITY_OK);
+            img_p = gravity_image_registry_as_image_port(img_reg);
+#endif
+            for (size_t s = 0U; s < selected_indices.size(); ++s) {
+                eval_case(s, text_st, ahem_st, transport, img_p, pool.port());
+            }
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+            gravity_image_registry_destroy(img_reg);
+#endif
+        } else {
+            const size_t hw = std::max<size_t>(1U, static_cast<size_t>(std::thread::hardware_concurrency()));
+            const size_t worker_cnt = std::min(hw, selected_indices.size());
+            std::atomic<size_t> next_slot{0U};
+            std::vector<std::thread> workers;
+            workers.reserve(worker_cnt);
+            for (size_t wi = 0U; wi < worker_cnt; ++wi) {
+                workers.emplace_back([&]() {
+                    GravityFixedTextPortState text_st{};
+                    (void)gravity_ref_fixed_text_port_init(
+                        &text_st, kDefaultAdvRatio, kDefaultAscRatio, kDefaultDescRatio);
+                    GravityAhemFontState ahem_st{};
+                    (void)gravity_ref_ahem_font_port_init(&ahem_st, nullptr);
+                    WptFilesystemTransportCtx transport_ctx{wpt_root, nullptr};
+                    GravityTransportPort transport = make_fs_transport(&transport_ctx);
+                    GravityImageDecoderPort img_p{};
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+                    GravityImageDecoderRegistry* img_reg = gravity_image_registry_create(nullptr);
+                    if (img_reg != nullptr && gravity_codecs_register_all(img_reg) == GRAVITY_OK) {
+                        img_p = gravity_image_registry_as_image_port(img_reg);
+                    }
+#endif
+                    const GravityJobSystemPort serial_jobs{};
+                    for (;;) {
+                        const size_t slot = next_slot.fetch_add(1U, std::memory_order_relaxed);
+                        if (slot >= selected_indices.size()) break;
+                        eval_case(slot, text_st, ahem_st, transport, img_p, serial_jobs);
+                    }
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+                    gravity_image_registry_destroy(img_reg);
+#endif
+                });
+            }
+            for (std::thread& wt : workers) wt.join();
+        }
+
+        size_t dir_pass = 0U;
+        size_t failure_logs = 0U;
+        const size_t log_cap = use_full_pool ? kFullPoolFailureLogCap : kSampledFailureLogCap;
+        CategoryReport crep{};
+        crep.name = dir_name;
+        crep.pool = eligible.size();
+        crep.run = outcomes.size();
+        for (const TestOutcomeRecord& rec : outcomes) {
+            ++discovered;
+            if (rec.ok) {
                 ++dir_pass;
                 ++passed;
-            } else if (failure_logs < kMaxFailureLogsPerDir) {
-                ++failure_logs;
-                if (has_sample) {
-                    std::printf(
-                        "  [FAIL] %s (diff_px=%zu, max_ch=%d, mismatch=%d, bbox=%u..%u,%u..%u, t=%u,%u,%u r=%u,%u,%u)\n",
-                        test_rel.c_str(), diff_pixels, max_ch_diff, ct.is_mismatch ? 1 : 0,
-                        bbox_x0, bbox_x1, bbox_y0, bbox_y1,
-                        sample_t[0], sample_t[1], sample_t[2],
-                        sample_r[0], sample_r[1], sample_r[2]);
-                } else {
-                    std::printf("  [FAIL] %s (diff_px=%zu, max_ch=%d, mismatch=%d)\n",
-                                test_rel.c_str(), diff_pixels, max_ch_diff, ct.is_mismatch ? 1 : 0);
+            } else {
+                crep.sum_diff_pixels += rec.diff_pixels;
+                if (rec.diff_pixels > crep.max_diff_pixels) crep.max_diff_pixels = rec.diff_pixels;
+                if (rec.max_ch_diff > crep.max_channel_diff) crep.max_channel_diff = rec.max_ch_diff;
+                all_failures.push_back(rec);
+                if (failure_logs < log_cap) {
+                    ++failure_logs;
+                    if (rec.has_sample) {
+                        std::printf(
+                            "  [FAIL] %s (diff_px=%zu, max_ch=%d, mismatch=%d, bbox=%u..%u,%u..%u, t=%u,%u,%u r=%u,%u,%u)\n",
+                            rec.test_rel.c_str(), rec.diff_pixels, rec.max_ch_diff,
+                            rec.is_mismatch ? 1 : 0, rec.bbox_x0, rec.bbox_x1,
+                            rec.bbox_y0, rec.bbox_y1, rec.sample_t[0], rec.sample_t[1],
+                            rec.sample_t[2], rec.sample_r[0], rec.sample_r[1], rec.sample_r[2]);
+                    } else {
+                        std::printf("  [FAIL] %s (diff_px=%zu, max_ch=%d, mismatch=%d)\n",
+                                    rec.test_rel.c_str(), rec.diff_pixels, rec.max_ch_diff,
+                                    rec.is_mismatch ? 1 : 0);
+                    }
                 }
             }
         }
-        std::printf("[wpt-css-reftest] %-14s %zu / %zu passed (pool=%zu)\n", dir_name, dir_pass,
-                    sample_count, eligible.size());
-        if (mutable_trace_config().pattern.empty()) {
-            GRAVITY_TEST_CHECK(sample_count > 0U && dir_pass * 100U >= sample_count * 90U);
+        crep.passed = dir_pass;
+        crep.failed = crep.run - dir_pass;
+        crep.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - cat_t0).count();
+        total_pool += crep.pool;
+        cat_reports.push_back(crep);
+
+        std::printf("[wpt-css-reftest] %-14s %zu / %zu passed (pool=%zu, %.1f ms)\n", dir_name,
+                    dir_pass, crep.run, eligible.size(), crep.elapsed_ms);
+        if (!do_trace && (!use_full_pool || rcfg.strict)) {
+            GRAVITY_TEST_CHECK(sample_count > 0U && dir_pass == sample_count);
         }
     }
-#ifdef GRAVITY_HAVE_BUILTIN_CODECS
-    gravity_image_registry_destroy(img_reg);
-#endif
-    std::printf("[wpt-css-reftests] total static sampled: %zu / %zu passed (%.1f%%)\n", passed,
-                discovered,
-                discovered > 0U ? (100.0 * static_cast<double>(passed)) /
-                                      static_cast<double>(discovered)
-                                : 0.0);
-    if (mutable_trace_config().pattern.empty()) {
-        GRAVITY_TEST_CHECK(discovered > 0U && passed * 100U >= discovered * 90U);
+    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - suite_t0).count();
+    const double pass_pct =
+        discovered > 0U ? (kPercentScale * static_cast<double>(passed)) / static_cast<double>(discovered) : 0.0;
+    std::printf("[wpt-css-reftests] total %s: %zu / %zu passed (%.1f%%, pool=%zu, %.1f ms)\n",
+                use_full_pool ? "full-pool" : "static sampled", passed, discovered, pass_pct,
+                total_pool, total_ms);
+    if (!rcfg.report_json_path.empty()) {
+        RunnerConfig eff_cfg = rcfg;
+        eff_cfg.full_pool = use_full_pool;
+        write_reftest_reports(eff_cfg, cat_reports, all_failures, total_pool, discovered, passed, total_ms);
+    }
+    if (!do_trace && (!use_full_pool || rcfg.strict)) {
+        GRAVITY_TEST_CHECK(discovered > 0U && passed == discovered);
     }
 #endif
     return 0;
@@ -878,9 +1259,27 @@ int test_wpt_css_reftests_baseline() {
 } /* namespace */
 
 int main(int argc, char** argv) {
-    if (argc >= 3 && std::string_view(argv[1]) == "--trace") {
-        mutable_trace_config().pattern = argv[2];
+    RunnerConfig& cfg = mutable_runner_config();
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--trace" && i + 1 < argc) {
+            cfg.pattern = argv[++i];
+        } else if (arg == "--full-pool") {
+            cfg.full_pool = true;
+        } else if (arg == "--strict") {
+            cfg.strict = true;
+        } else if (arg == "--report-json" && i + 1 < argc) {
+            cfg.report_json_path = argv[++i];
+        } else if (arg.starts_with("--report-json=")) {
+            cfg.report_json_path = std::string(arg.substr(14U));
+        }
+    }
+    if (!cfg.pattern.empty()) {
         return test_wpt_css_reftests_baseline();
+    }
+    if (cfg.full_pool || !cfg.report_json_path.empty()) {
+        GRAVITY_RUN_TEST(test_wpt_css_reftests_baseline);
+        GRAVITY_TEST_SUMMARY();
     }
     GRAVITY_RUN_TEST(test_css_cascade_layers_specificity_important_and_l4_selectors);
     GRAVITY_RUN_TEST(test_bfc_float_containment_flex_wrap_and_grid_align);

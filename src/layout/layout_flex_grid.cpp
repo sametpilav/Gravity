@@ -819,12 +819,35 @@ void layout_flex_container(GravityLayoutTree* tree,
                 if (!is_row && !has_definite_main) {
                     it.target_main = tree->boxes[it.box].content_box.height;
                 }
+                const BoxRecord& fb = tree->boxes[it.box];
                 it.cross_size = is_row
-                                    ? (tree->boxes[it.box].border_box.height + tree->boxes[it.box].margin.top +
-                                       tree->boxes[it.box].margin.bottom)
-                                    : (tree->boxes[it.box].border_box.width + tree->boxes[it.box].margin.left +
-                                       tree->boxes[it.box].margin.right);
+                                    ? (fb.border_box.height + fb.margin.top + fb.margin.bottom)
+                                    : (fb.border_box.width + fb.margin.left + fb.margin.right);
                 ln.cross_size = std::max(ln.cross_size, it.cross_size);
+            }
+            if (is_row) {
+                /* CSS Flexbox §9.4: baseline-aligned row items increase line cross size to fit ascent+descent */
+                float max_over = 0.0F;
+                float max_under = 0.0F;
+                bool any_base = false;
+                for (size_t i = 0U; i < ln.count; ++i) {
+                    const FlexItem& it = items[ln.start_idx + i];
+                    if (it.is_collapsed || it.margin_cross_start_auto || it.margin_cross_end_auto) {
+                        continue;
+                    }
+                    const BoxRecord& fb = tree->boxes[it.box];
+                    const GravityCssAlign ra =
+                        fb.style.has_align_self ? fb.style.align_self : cbox.style.align_items;
+                    if (ra != GRAVITY_ALIGN_BASELINE) continue;
+                    const float b_off =
+                        fb.margin.top + compute_box_baseline_offset(tree, it.box, false, nullptr);
+                    max_over = std::max(max_over, b_off);
+                    max_under = std::max(max_under, std::max(0.0F, it.cross_size - b_off));
+                    any_base = true;
+                }
+                if (any_base) {
+                    ln.cross_size = std::max(ln.cross_size, max_over + max_under);
+                }
             }
             total_cross += ln.cross_size;
             if (li > 0U) total_cross += cross_gap;
@@ -905,9 +928,44 @@ void layout_flex_container(GravityLayoutTree* tree,
 
         float main_off = 0.0F;
         float step_gap = main_gap;
+        const GravityComputedStyleExt* cont_ext = box_ext(tree, container);
+        const bool just_phys_lr =
+            cont_ext != nullptr &&
+            ((cont_ext->justify_content_flags & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) != 0U);
         if (auto_main_margins == 0U) {
-            compute_just_offsets(mirror_align_for_reverse(cbox.style.justify_content, visual_reverse),
-                                 free_main, active_cnt, main_gap, main_off, step_gap);
+            GravityCssAlign eff_just = cbox.style.justify_content;
+            if (is_row && just_phys_lr) {
+                /* CSS Box Alignment 3 §4.1: left/right are physical and unaffected by row-reverse/rtl */
+            } else {
+                if (!is_row && just_phys_lr) eff_just = GRAVITY_ALIGN_FLEX_START;
+                eff_just = mirror_align_for_reverse(eff_just, visual_reverse);
+            }
+            compute_just_offsets(eff_just, free_main, active_cnt, main_gap, main_off, step_gap);
+        }
+
+        const bool cross_rev = (col_rtl_cross != wrap_reverse);
+        auto item_cross_baseline_from_min = [&](GravityBoxId item_id, const BoxRecord& b,
+                                                float item_cross_outer) noexcept -> float {
+            if (is_row) {
+                return b.margin.top + compute_box_baseline_offset(tree, item_id, false, nullptr);
+            }
+            /* CSS Flexbox 1 §8.3 / Box Align 3 §8.2: horizontal-tb items in column flex synthesize
+             * cross-axis baseline along their inline-start edge (margin-left LTR, margin-right RTL). */
+            return (b.style.direction == GRAVITY_DIRECTION_RTL) ? item_cross_outer : 0.0F;
+        };
+        float line_max_base_dist = 0.0F;
+        for (size_t k = 0U; k < ln.count; ++k) {
+            const FlexItem& it = items[ln.start_idx + k];
+            if (it.is_collapsed || it.margin_cross_start_auto || it.margin_cross_end_auto) continue;
+            const BoxRecord& b = tree->boxes[it.box];
+            const GravityCssAlign raw_align =
+                b.style.has_align_self ? b.style.align_self : cbox.style.align_items;
+            if (raw_align != GRAVITY_ALIGN_BASELINE) continue;
+            const float item_cross = is_row ? (b.border_box.height + b.margin.top + b.margin.bottom)
+                                            : (b.border_box.width + b.margin.left + b.margin.right);
+            const float b_from_min = item_cross_baseline_from_min(it.box, b, item_cross);
+            const float dist_start = cross_rev ? (item_cross - b_from_min) : b_from_min;
+            line_max_base_dist = std::max(line_max_base_dist, dist_start);
         }
 
         float cur_main = (is_row ? cbox.content_box.x : cbox.content_box.y) + main_off;
@@ -937,7 +995,7 @@ void layout_flex_container(GravityLayoutTree* tree,
             const GravityCssAlign align =
                 mirror_align_for_reverse(
                     b.style.has_align_self ? b.style.align_self : cbox.style.align_items,
-                    col_rtl_cross != wrap_reverse);
+                    cross_rev);
 
             if (align == GRAVITY_ALIGN_STRETCH &&
                 !it.margin_cross_start_auto && !it.margin_cross_end_auto &&
@@ -958,8 +1016,15 @@ void layout_flex_container(GravityLayoutTree* tree,
             } else if (it.margin_cross_start_auto) {
                 cross_off = free_cross;
             } else if (!it.margin_cross_end_auto) {
-                if (align == GRAVITY_ALIGN_FLEX_END) cross_off = free_cross;
-                else if (align == GRAVITY_ALIGN_CENTER) cross_off = free_cross * kHalf;
+                if (align == GRAVITY_ALIGN_FLEX_END) {
+                    cross_off = free_cross;
+                } else if (align == GRAVITY_ALIGN_CENTER) {
+                    cross_off = free_cross * kHalf;
+                } else if (align == GRAVITY_ALIGN_BASELINE) {
+                    const float b_from_min = item_cross_baseline_from_min(it.box, b, item_cross);
+                    cross_off = cross_rev ? (ln.cross_size - line_max_base_dist - b_from_min)
+                                          : (line_max_base_dist - b_from_min);
+                }
             }
 
             const float dst_bx =

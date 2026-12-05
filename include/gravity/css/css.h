@@ -241,6 +241,7 @@ typedef struct GravityCssGradientStop {
     float position; /* [0.0, 1.0] when !is_length_px; px distance when is_length_px */
     bool is_length_px;
     bool has_position;
+    float offset_px; /* additional px offset resolved with tile gradient length (CSS Images 4 calc) */
 } GravityCssGradientStop;
 
 typedef struct GravityCssGradient {
@@ -565,6 +566,7 @@ typedef struct GravityComputedStyleExt {
     uint8_t align_self_flags;
     uint8_t justify_items_flags;
     uint8_t justify_self_flags;
+    uint8_t justify_content_flags;
     bool was_inline_display;
     GravityCssLength text_indent;
     bool caption_side_bottom;

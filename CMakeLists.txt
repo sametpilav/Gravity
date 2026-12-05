@@ -16,6 +16,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(GRAVITY_ENABLE_SANITIZERS "Enable ASan and UBSan on Clang/GCC" OFF)
 option(GRAVITY_ENABLE_FUZZ "Enable libFuzzer targets on Clang" OFF)
 option(GRAVITY_BUILD_TESTS "Build Gravity unit and conformance tests" ON)
+option(GRAVITY_ENABLE_FULL_WPT_REFTEST "Enable optional full-pool WPT CSS Reftest conformance and benchmark test" OFF)
 option(GRAVITY_ENABLE_CJK_ENCODINGS "Build multi-byte WHATWG CJK encoding tables and decoders" ON)
 option(GRAVITY_ENABLE_FULL_IDNA_TABLE "Build full compact UTS #46 binary trie for WPT IDNA conformance" ON)
 option(GRAVITY_ENABLE_BUILTIN_CODECS "Build decoupled pluggable codecs library" ON)
@@ -485,6 +486,16 @@ if(GRAVITY_BUILD_TESTS)
     endif()
     gravity_apply_strict_flags(gravity_test_css_layout_conformance)
     add_test(NAME conformance_css_layout COMMAND gravity_test_css_layout_conformance)
+    if(GRAVITY_ENABLE_FULL_WPT_REFTEST)
+        add_test(NAME conformance_css_layout_full_pool
+                 COMMAND gravity_test_css_layout_conformance --full-pool
+                         --report-json "${CMAKE_CURRENT_BINARY_DIR}/wpt_css_full_pool_report.json")
+    endif()
+    add_custom_target(gravity_wpt_full_pool_bench
+        COMMAND gravity_test_css_layout_conformance --full-pool
+                --report-json "${CMAKE_CURRENT_BINARY_DIR}/wpt_css_full_pool_report.json"
+        DEPENDS gravity_test_css_layout_conformance
+        COMMENT "Running full eligible WPT CSS Reftest pool with JSON/HTML/Markdown reports")
 endif()
 
 if(GRAVITY_BUILD_BENCHMARKS)

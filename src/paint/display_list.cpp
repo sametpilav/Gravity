@@ -424,6 +424,16 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
         const std::string& stored = list->text_storage.back();
         const GravityStrSpan text_span{stored.data(), stored.size()};
 
+        /* CSS Selectors 3/4 ::first-line: paint text run background behind glyphs */
+        if (v.style.background_color.a > 0U && v.border_box.width > 0.0F && v.border_box.height > 0.0F) {
+            GravityPaintCommand bg{};
+            bg.kind = GRAVITY_PAINT_FILL_RECT;
+            bg.rect = v.border_box;
+            bg.color = v.style.background_color;
+            bg.dom_node = v.dom_node;
+            out_cmds.push_back(bg);
+        }
+
         GravityCssTextShadow resolved_ts = (ext != nullptr) ? ext->text_shadow : GravityCssTextShadow{};
         if (!resolved_ts.has_shadow && v.parent != GRAVITY_BOX_INVALID) {
             const GravityComputedStyleExt* p_ext = gravity_layout_box_style_ext(layout, v.parent);
@@ -1166,6 +1176,61 @@ GravityStatus gravity_paint_build_display_list_ex(const GravityLayoutTree* layou
     if (root != GRAVITY_BOX_INVALID) {
         emit_propagated_canvas_background(layout, root, list);
         collect_paint_tree(layout, root, list);
+    }
+    /* Coalesce horizontally adjacent solid text-run backgrounds (e.g. split BiDi ::first-line runs)
+     * before pixel snapping so shared fractional boundaries do not introduce Porter-Duff alpha seams. */
+    {
+        constexpr float kBgMergeEps = 0.05F;
+        auto is_zero_radii = [](const GravityCssCornerRadii& r) noexcept -> bool {
+            return r.top_left == 0.0F && r.top_right == 0.0F &&
+                   r.bottom_right == 0.0F && r.bottom_left == 0.0F;
+        };
+        auto same_color = [](GravityCssColor a, GravityCssColor b) noexcept -> bool {
+            return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+        };
+        auto is_inline_text_overlay_cmd = [](GravityPaintOpKind k) noexcept -> bool {
+            return k == GRAVITY_PAINT_DRAW_TEXT || k == GRAVITY_PAINT_TEXT_SHADOW ||
+                   k == GRAVITY_PAINT_TEXT_DECORATION;
+        };
+        std::vector<bool> erased(list->commands.size(), false);
+        for (size_t i = 0U; i < list->commands.size(); ++i) {
+            if (erased[i]) continue;
+            GravityPaintCommand& a = list->commands[i];
+            if (a.kind != GRAVITY_PAINT_FILL_RECT || !is_zero_radii(a.radii)) continue;
+            for (size_t j = i + 1U; j < list->commands.size(); ++j) {
+                if (erased[j]) continue;
+                const GravityPaintCommand& b = list->commands[j];
+                if (b.kind == GRAVITY_PAINT_FILL_RECT) {
+                    if (!is_zero_radii(b.radii) || !same_color(a.color, b.color) ||
+                        std::fabs(a.rect.y - b.rect.y) > kBgMergeEps ||
+                        std::fabs(a.rect.height - b.rect.height) > kBgMergeEps) {
+                        break;
+                    }
+                    const float ax0 = a.rect.x;
+                    const float ax1 = a.rect.x + a.rect.width;
+                    const float bx0 = b.rect.x;
+                    const float bx1 = b.rect.x + b.rect.width;
+                    if (bx0 <= ax1 + kBgMergeEps && ax0 <= bx1 + kBgMergeEps) {
+                        const float mx0 = std::min(ax0, bx0);
+                        const float mx1 = std::max(ax1, bx1);
+                        a.rect.x = mx0;
+                        a.rect.width = mx1 - mx0;
+                        erased[j] = true;
+                        continue;
+                    }
+                    break;
+                }
+                if (!is_inline_text_overlay_cmd(b.kind)) break;
+            }
+        }
+        size_t keep_idx = 0U;
+        for (size_t i = 0U; i < list->commands.size(); ++i) {
+            if (!erased[i]) {
+                if (keep_idx != i) list->commands[keep_idx] = list->commands[i];
+                ++keep_idx;
+            }
+        }
+        list->commands.resize(keep_idx);
     }
     if (gravity_layout_pixel_snap(layout)) {
         auto snap_thick_edge = [](float& side_bw, float outer_min, float outer_max,

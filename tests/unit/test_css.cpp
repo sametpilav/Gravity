@@ -488,6 +488,102 @@ int test_css_layout_reftest_hardening_cascade_and_values() {
     return 0;
 }
 
+int test_wpt_100_cascade_and_values_fixes() {
+    const std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "@layer base, mod, top;"
+        "@layer base {"
+        "  #rl_all { color: rgb(0, 128, 0); width: 88px; }"
+        "  #rl_imp { color: rgb(0, 128, 0); }"
+        "}"
+        "@layer mod {"
+        "  #rl_all { color: rgb(255, 0, 0); width: 22px; all: revert-layer; }"
+        "  #rl_imp { color: rgb(255, 0, 0); color: rgb(180, 0, 0) !important; }"
+        "  #rl_imp.rev { color: revert-layer !important; }"
+        "}"
+        "#rl_unmatched { color: rgb(10, 20, 30); color: revert-layer; justify-content: revert-layer; }"
+        "#jc_left { display: flex; justify-content: left; }"
+        "#jc_right { display: flex; justify-content: right; }"
+        "#jc_fend { display: flex; justify-content: flex-end; }"
+        "#grad_calc { font-size: 10px; background: linear-gradient(calc(90deg + 45deg), #ff0000 calc(100% - 10px), #0000ff calc(2em + 25%) 80%); }"
+        "</style></head><body>"
+        "<div id='rl_all'></div>"
+        "<div id='rl_imp' class='rev'></div>"
+        "<div id='rl_unmatched'></div>"
+        "<div id='jc_left'></div>"
+        "<div id='jc_right'></div>"
+        "<div id='jc_fend'></div>"
+        "<div id='grad_calc'></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    auto find_el = [&](const char* sel) -> GravityNodeId {
+        return gravity::CssSelector::parse(sel).query_first(doc);
+    };
+    auto get_st = [&](const char* sel) -> const GravityComputedStyle* {
+        return styles.style_for(find_el(sel));
+    };
+    auto get_ext = [&](const char* sel) -> const GravityComputedStyleExt* {
+        return styles.style_ext_for(find_el(sel));
+    };
+
+    /* all: revert-layer & !important revert-layer closed-interval cascade rollback */
+    const auto* rl_all = get_st("#rl_all");
+    GRAVITY_TEST_CHECK(rl_all != nullptr);
+    GRAVITY_TEST_CHECK(rl_all->color.r == 0U && rl_all->color.g == 128U && rl_all->color.b == 0U);
+    GRAVITY_TEST_CHECK(approx(rl_all->width.value, 88.0F));
+
+    const auto* rl_imp = get_st("#rl_imp");
+    GRAVITY_TEST_CHECK(rl_imp != nullptr);
+    GRAVITY_TEST_CHECK(rl_imp->color.r == 0U && rl_imp->color.g == 128U && rl_imp->color.b == 0U);
+
+    /* Unmatched revert-layer safely falls back with initial justify_content flags */
+    const auto* rl_unm_st = get_st("#rl_unmatched");
+    const auto* rl_unm_ext = get_ext("#rl_unmatched");
+    GRAVITY_TEST_CHECK(rl_unm_st != nullptr && rl_unm_ext != nullptr);
+    GRAVITY_TEST_CHECK(rl_unm_st->justify_content == GRAVITY_ALIGN_FLEX_START);
+    GRAVITY_TEST_CHECK((rl_unm_ext->justify_content_flags & GRAVITY_ALIGN_FLAG_NORMAL) != 0U);
+
+    /* justify-content: left/right preserve GRAVITY_ALIGN_FLAG_PHYSICAL_LR while flex-end does not */
+    const auto* jc_left_st = get_st("#jc_left");
+    const auto* jc_right_st = get_st("#jc_right");
+    const auto* jc_fend_st = get_st("#jc_fend");
+    const auto* jc_left_ext = get_ext("#jc_left");
+    const auto* jc_right_ext = get_ext("#jc_right");
+    const auto* jc_fend_ext = get_ext("#jc_fend");
+    GRAVITY_TEST_CHECK(jc_left_st != nullptr && jc_right_st != nullptr && jc_fend_st != nullptr);
+    GRAVITY_TEST_CHECK(jc_left_ext != nullptr && jc_right_ext != nullptr && jc_fend_ext != nullptr);
+    GRAVITY_TEST_CHECK(jc_left_st->justify_content == GRAVITY_ALIGN_FLEX_START);
+    GRAVITY_TEST_CHECK((jc_left_ext->justify_content_flags & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) != 0U);
+    GRAVITY_TEST_CHECK(jc_right_st->justify_content == GRAVITY_ALIGN_FLEX_END);
+    GRAVITY_TEST_CHECK((jc_right_ext->justify_content_flags & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) != 0U);
+    GRAVITY_TEST_CHECK(jc_fend_st->justify_content == GRAVITY_ALIGN_FLEX_END);
+    GRAVITY_TEST_CHECK((jc_fend_ext->justify_content_flags & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) == 0U);
+
+    /* linear-gradient top-level calc() angle and affine (position, offset_px) stops */
+    const auto* g_st = get_st("#grad_calc");
+    GRAVITY_TEST_CHECK(g_st != nullptr);
+    const auto& grad = g_st->background_gradient;
+    GRAVITY_TEST_CHECK(grad.has_gradient && approx(grad.angle_deg, 135.0F));
+    GRAVITY_TEST_CHECK(grad.stop_count == 3U);
+    GRAVITY_TEST_CHECK(grad.stops[0].color.r == 255U && grad.stops[0].color.b == 0U);
+    GRAVITY_TEST_CHECK(approx(grad.stops[0].position, 1.0F));
+    GRAVITY_TEST_CHECK(approx(grad.stops[0].offset_px, -10.0F));
+    GRAVITY_TEST_CHECK(grad.stops[1].color.r == 0U && grad.stops[1].color.b == 255U);
+    GRAVITY_TEST_CHECK(approx(grad.stops[1].position, 0.25F));
+    GRAVITY_TEST_CHECK(approx(grad.stops[1].offset_px, 20.0F));
+    GRAVITY_TEST_CHECK(grad.stops[2].color.r == 0U && grad.stops[2].color.b == 255U);
+    GRAVITY_TEST_CHECK(approx(grad.stops[2].position, 0.80F));
+    GRAVITY_TEST_CHECK(approx(grad.stops[2].offset_px, 0.0F));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -498,5 +594,6 @@ int main() {
     GRAVITY_RUN_TEST(test_cascade_supports_layers_property_iacvt_and_counters);
     GRAVITY_RUN_TEST(test_css_values4_colors_units_math_and_deferred_calc);
     GRAVITY_RUN_TEST(test_css_layout_reftest_hardening_cascade_and_values);
+    GRAVITY_RUN_TEST(test_wpt_100_cascade_and_values_fixes);
     GRAVITY_TEST_SUMMARY();
 }

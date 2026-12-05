@@ -703,7 +703,8 @@ GravityCssGradient resolve_gradient_stops_for_tile(const GravityCssGradient& src
     if (dst.stop_count == 0U) return dst;
     bool needs_resolve = false;
     for (uint8_t i = 0U; i < dst.stop_count; ++i) {
-        if (dst.stops[i].is_length_px || !dst.stops[i].has_position) {
+        if (dst.stops[i].is_length_px || !dst.stops[i].has_position ||
+            std::fabs(dst.stops[i].offset_px) > 0.0F) {
             needs_resolve = true;
             break;
         }
@@ -732,6 +733,10 @@ GravityCssGradient resolve_gradient_stops_for_tile(const GravityCssGradient& src
         if (dst.stops[i].is_length_px) {
             dst.stops[i].position = dst.stops[i].position / grad_len;
             dst.stops[i].is_length_px = false;
+            dst.stops[i].offset_px = 0.0F;
+        } else if (std::fabs(dst.stops[i].offset_px) > 0.0F) {
+            dst.stops[i].position += dst.stops[i].offset_px / grad_len;
+            dst.stops[i].offset_px = 0.0F;
         }
     }
     if (!dst.stops[0].has_position) {
@@ -1329,10 +1334,31 @@ void draw_prepared_text_run(const PixelSurface& surf,
                 }
             }
         } else {
+            const uint32_t cp = q.codepoint;
+            const bool invisible_cp =
+                (cp == static_cast<uint32_t>(GRAVITY_UNICODE_SPACE) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_TAB) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_LF) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_FF) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_CR) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_NBSP) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_ZWSP) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_ZWNJ) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_ZWJ) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_LRM) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_RLM) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_WORD_JOINER) ||
+                 cp == static_cast<uint32_t>(GRAVITY_UNICODE_BOM) ||
+                 (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRE) &&
+                  cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_RLO)) ||
+                 (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRI) &&
+                  cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_PDI)));
+            if (invisible_cp) continue;
             const GravityRect glyph_rect{qx, qy, kBitmapCols * q.px_w, kBitmapRows * q.px_h};
             const GravityRect hit = intersect_rect(glyph_rect, scissor);
             if (hit.width <= 0.0F || hit.height <= 0.0F) continue;
-            const auto rows = glyph_rows_for_char(static_cast<uint8_t>(q.codepoint <= 0x7FU ? q.codepoint : '?'));
+            const auto rows = glyph_rows_for_char(static_cast<uint8_t>(
+                cp <= static_cast<uint32_t>(GRAVITY_UNICODE_MAX_ASCII) ? cp : GRAVITY_UNICODE_QUESTION));
             for (int r = 0; r < 7; ++r) {
                 for (int c = 0; c < 5; ++c) {
                     if ((rows[static_cast<size_t>(r)] & (1U << (4 - c))) != 0U) {

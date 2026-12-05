@@ -300,7 +300,8 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                                    GravityCssGradientKind& out_kind,
                                    bool& out_repeating,
                                    float& out_cx_pct,
-                                   float& out_cy_pct);
+                                   float& out_cy_pct,
+                                   const GravityCssCalcContext* calc_ctx = nullptr);
 bool parse_transform_from_tokens(const std::vector<Token>& tokens,
                                  float font_px,
                                  GravityCssTransform2D& out_xf);

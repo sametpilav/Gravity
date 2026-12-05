@@ -427,6 +427,39 @@ void populate_table_cell_sizes(const GravityLayoutTree* tree,
                 }
             }
         }
+        /* CSS Tables 3: apply non-percentage min-width/max-width bounds on cells after explicit width */
+        const bool min_nonpct =
+            (cb.style.min_width.unit == GRAVITY_LEN_PX ||
+             (cb.style.min_width.unit == GRAVITY_LEN_CALC &&
+              std::fabs(cb.style.min_width.percent) <= kTableEps));
+        float cell_min_cap = chrome_w;
+        if (min_nonpct) {
+            float mw = resolve_box_prop_px(tree, entry.box, "min-width", cb.style.min_width,
+                                           basis_width, 0.0F);
+            if (mw >= 0.0F) {
+                if (cb.style.box_sizing == GRAVITY_BOX_SIZING_CONTENT_BOX) mw += chrome_w;
+                cell_min_cap = std::max(cell_min_cap, mw);
+            }
+        }
+        const bool max_nonpct =
+            (cb.style.max_width.unit == GRAVITY_LEN_PX ||
+             (cb.style.max_width.unit == GRAVITY_LEN_CALC &&
+              std::fabs(cb.style.max_width.percent) <= kTableEps));
+        float cell_max_cap = std::numeric_limits<float>::infinity();
+        if (max_nonpct) {
+            float xw = resolve_box_prop_px(tree, entry.box, "max-width", cb.style.max_width,
+                                           basis_width, std::numeric_limits<float>::infinity());
+            if (xw >= 0.0F && std::isfinite(xw)) {
+                if (cb.style.box_sizing == GRAVITY_BOX_SIZING_CONTENT_BOX) xw += chrome_w;
+                cell_max_cap = std::max(cell_min_cap, xw);
+            }
+        }
+        entry.min_w = std::max(cell_min_cap, std::min(entry.min_w, cell_max_cap));
+        entry.max_w = std::max(cell_min_cap, std::min(entry.max_w, cell_max_cap));
+        entry.unpct_max_w = std::max(cell_min_cap, std::min(entry.unpct_max_w, cell_max_cap));
+        if (entry.explicit_w >= 0.0F) {
+            entry.explicit_w = std::max(cell_min_cap, std::min(entry.explicit_w, cell_max_cap));
+        }
     }
 }
 

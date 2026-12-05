@@ -1262,7 +1262,31 @@ bool evaluate_calc_tokens(const std::vector<Token>& tokens,
     return true;
 }
 
+bool evaluate_angle_calc_deg(const std::vector<Token>& tokens,
+                             size_t start,
+                             size_t end,
+                             const GravityCssCalcContext& ctx,
+                             double& out_deg) {
+    CalcParser parser(tokens, start, end, ctx, nullptr);
+    CalcVal v;
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_angle) {
+        return false;
+    }
+    out_deg = v.px * (kHalfCircleDeg / kPiConst);
+    return true;
+}
+
 } /* namespace */
+
+bool is_css_math_function_name(std::string_view fn_lower) noexcept {
+    return fn_lower == "calc" || fn_lower == "min" || fn_lower == "max" ||
+           fn_lower == "clamp" || fn_lower == "abs" || fn_lower == "sign" ||
+           fn_lower == "round" || fn_lower == "mod" || fn_lower == "rem" ||
+           fn_lower == "sin" || fn_lower == "cos" || fn_lower == "tan" ||
+           fn_lower == "asin" || fn_lower == "acos" || fn_lower == "atan" ||
+           fn_lower == "atan2" || fn_lower == "sqrt" || fn_lower == "pow" ||
+           fn_lower == "hypot" || fn_lower == "log" || fn_lower == "exp";
+}
 
 std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start, size_t end) {
     std::string out;
@@ -1394,10 +1418,7 @@ bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
 
     if (tokens[start].kind == TokenKind::Function) {
         const std::string fn = ascii_lower(tokens[start].text);
-        if (fn == "calc" || fn == "min" || fn == "max" || fn == "clamp" ||
-            fn == "abs" || fn == "sign" || fn == "round" || fn == "mod" || fn == "rem" ||
-            fn == "sin" || fn == "cos" || fn == "tan" || fn == "sqrt" || fn == "pow" ||
-            fn == "hypot" || fn == "log" || fn == "exp") {
+        if (is_css_math_function_name(fn)) {
             bool is_scalar_res = false;
             if (!evaluate_calc_tokens(tokens, start, end, ctx, out_len, &out_is_deferred_calc,
                                       metric_hint, &is_scalar_res)) {
@@ -1526,12 +1547,24 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                                    GravityCssGradientKind& out_kind,
                                    bool& out_repeating,
                                    float& out_cx_pct,
-                                   float& out_cy_pct) {
+                                   float& out_cy_pct,
+                                   const GravityCssCalcContext* calc_ctx) {
     out_grad = GravityCssGradient{};
     out_kind = GRAVITY_GRADIENT_LINEAR;
     out_repeating = false;
     out_cx_pct = 50.0F;
     out_cy_pct = 50.0F;
+
+    GravityCssCalcContext stop_ctx =
+        (calc_ctx != nullptr)
+            ? *calc_ctx
+            : GravityCssCalcContext{static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_WIDTH),
+                                    static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT),
+                                    static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX),
+                                    static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX),
+                                    0.0F};
+    /* Gradient % stops depend on the tile's painted gradient line length, never box width */
+    stop_ctx.percentage_basis_px = 0.0F;
 
     for (size_t i = 0U; i < tokens.size(); ++i) {
         if (tokens[i].kind != TokenKind::Function) continue;
@@ -1554,7 +1587,13 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         const auto first_words = split_tokens_by_space(args[0]);
         if (is_lin && !first_words.empty()) {
             double parsed_deg = 0.0;
-            if (first_words[0].size() == 1U && parse_angle_deg(first_words[0][0], parsed_deg)) {
+            if (first_words.size() == 1U && first_words[0].size() == 1U &&
+                parse_angle_deg(first_words[0][0], parsed_deg)) {
+                angle_deg = parsed_deg;
+                stop_start = 1U;
+            } else if (!args[0].empty() && args[0][0].kind == TokenKind::Function &&
+                       is_css_math_function_name(ascii_lower(args[0][0].text)) &&
+                       evaluate_angle_calc_deg(args[0], 0U, args[0].size(), stop_ctx, parsed_deg)) {
                 angle_deg = parsed_deg;
                 stop_start = 1U;
             } else if (first_words[0].size() == 1U && first_words[0][0].kind == TokenKind::Ident &&
@@ -1627,18 +1666,65 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         if (args.size() - stop_start < 2U) return false;
         std::vector<GravityCssGradientStop> stops;
         bool any_length_stop = false;
-        const GravityCssCalcContext stop_ctx{};
         for (size_t si = stop_start;
              si < args.size() && stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS);
              ++si) {
             std::vector<Token> color_toks;
             struct ParsedStopPos {
-                float value = 0.0F;
+                float position = 0.0F;
+                float offset_px = 0.0F;
                 bool is_length_px = false;
             };
             std::vector<ParsedStopPos> stop_positions;
             size_t paren_depth = 0U;
-            for (const Token& tok : args[si]) {
+            const auto& stop_args = args[si];
+            for (size_t ti = 0U; ti < stop_args.size(); ++ti) {
+                const Token& tok = stop_args[ti];
+                if (tok.kind == TokenKind::Function && paren_depth == 0U &&
+                    is_css_math_function_name(ascii_lower(tok.text))) {
+                    size_t mdepth = 1U;
+                    size_t end_ti = ti + 1U;
+                    while (end_ti < stop_args.size() && mdepth > 0U) {
+                        if (stop_args[end_ti].kind == TokenKind::Function ||
+                            stop_args[end_ti].kind == TokenKind::LeftParen) {
+                            ++mdepth;
+                        } else if (stop_args[end_ti].kind == TokenKind::RightParen) {
+                            --mdepth;
+                            if (mdepth == 0U) break;
+                        }
+                        ++end_ti;
+                    }
+                    if (mdepth != 0U || end_ti >= stop_args.size()) return false;
+                    std::vector<Token> math_toks(
+                        stop_args.begin() + static_cast<std::ptrdiff_t>(ti),
+                        stop_args.begin() + static_cast<std::ptrdiff_t>(end_ti + 1U));
+                    double deg_s = 0.0;
+                    GravityCssLength len_m{};
+                    if (is_con && evaluate_angle_calc_deg(math_toks, 0U, math_toks.size(), stop_ctx, deg_s)) {
+                        stop_positions.push_back(ParsedStopPos{
+                            static_cast<float>(deg_s / kHueCircleDeg), 0.0F, false});
+                    } else if (!is_con &&
+                               parse_length_from_tokens(math_toks, stop_ctx, false, len_m)) {
+                        if (len_m.unit == GRAVITY_LEN_PX) {
+                            stop_positions.push_back(ParsedStopPos{len_m.value, 0.0F, true});
+                            any_length_stop = true;
+                        } else if (len_m.unit == GRAVITY_LEN_PERCENT) {
+                            stop_positions.push_back(ParsedStopPos{
+                                static_cast<float>(len_m.value / kPercentDivisor), 0.0F, false});
+                        } else if (len_m.unit == GRAVITY_LEN_CALC) {
+                            stop_positions.push_back(ParsedStopPos{
+                                static_cast<float>(len_m.percent / kPercentDivisor),
+                                len_m.value, false});
+                            any_length_stop = true;
+                        } else {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                    ti = end_ti;
+                    continue;
+                }
                 if (tok.kind == TokenKind::Function || tok.kind == TokenKind::LeftParen) {
                     ++paren_depth;
                     color_toks.push_back(tok);
@@ -1655,19 +1741,19 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                 }
                 if (tok.kind == TokenKind::Percentage) {
                     stop_positions.push_back(ParsedStopPos{
-                        static_cast<float>(tok.number_value / kPercentDivisor), false});
+                        static_cast<float>(tok.number_value / kPercentDivisor), 0.0F, false});
                 } else if (tok.kind == TokenKind::Number && tok.number_value == 0.0) {
-                    stop_positions.push_back(ParsedStopPos{0.0F, false});
+                    stop_positions.push_back(ParsedStopPos{0.0F, 0.0F, false});
                 } else if (tok.kind == TokenKind::Dimension) {
                     double deg_s = 0.0;
                     GravityCssLength len_s{};
                     if (is_con && parse_angle_deg(tok, deg_s)) {
                         stop_positions.push_back(ParsedStopPos{
-                            static_cast<float>(deg_s / kHueCircleDeg), false});
+                            static_cast<float>(deg_s / kHueCircleDeg), 0.0F, false});
                     } else if (!is_con &&
                                parse_length_from_tokens(std::vector<Token>{tok}, stop_ctx, false, len_s) &&
                                len_s.unit == GRAVITY_LEN_PX) {
-                        stop_positions.push_back(ParsedStopPos{len_s.value, true});
+                        stop_positions.push_back(ParsedStopPos{len_s.value, 0.0F, true});
                         any_length_stop = true;
                     } else {
                         color_toks.push_back(tok);
@@ -1681,14 +1767,15 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                 return false;
             }
             if (stop_positions.empty()) {
-                stops.push_back(GravityCssGradientStop{sc, 0.0F, false, false});
+                stops.push_back(GravityCssGradientStop{sc, 0.0F, false, false, 0.0F});
             } else {
                 for (size_t pi = 0U;
                      pi < stop_positions.size() &&
                      stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS);
                      ++pi) {
                     stops.push_back(GravityCssGradientStop{
-                        sc, stop_positions[pi].value, stop_positions[pi].is_length_px, true});
+                        sc, stop_positions[pi].position, stop_positions[pi].is_length_px, true,
+                        stop_positions[pi].offset_px});
                 }
             }
         }

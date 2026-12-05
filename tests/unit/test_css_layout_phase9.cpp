@@ -246,7 +246,8 @@ int test_grid_areas_dense_sticky_and_bidi_rtl() {
         "<div id='scont' style='width:200px;height:300px'>"
         "  <div id='stky' style='position:sticky;top:10px;height:40px'>S</div>"
         "</div>"
-        "<div id='rtlbox' dir='rtl' style='width:200px'><span id='r1'>First</span><span id='r2'>Second</span></div>"
+        "<div id='rtlbox' dir='rtl' style='width:200px'><span id='r1'>First</span><span id='r2'>Second</span></div>\n"
+        "<div dir='rtl' style='width:200px'><span id='hr1'>\xD7\x90\xD7\x97\xD7\xAA</span><span id='hr2'>\xD7\xA9\xD7\xAA\xD7\x99\xD7\x99\xD7\x9D</span></div>"
         "</body></html>";
 
     GravityDocument* doc = nullptr;
@@ -288,10 +289,14 @@ int test_grid_areas_dense_sticky_and_bidi_rtl() {
     GRAVITY_TEST_CHECK(approx_eq(d_bf.border_box.x, 0.0F) &&
                        approx_eq(d_bf.border_box.y, d_c2.border_box.y));
 
-    /* RTL orders #r1 strictly to the RIGHT of #r2 */
+    /* Per UAX #9: strong-LTR Latin runs embedded in dir='rtl' remain LTR on the right side,
+     * while strong-RTL Hebrew spans order strictly right-to-left (#hr1 to the right of #hr2). */
     const GravityLayoutBoxView r1 = get_box(l0, "#r1");
     const GravityLayoutBoxView r2 = get_box(l0, "#r2");
-    GRAVITY_TEST_CHECK(r1.content_box.x > r2.content_box.x);
+    GRAVITY_TEST_CHECK(r1.content_box.x < r2.content_box.x && r2.content_box.x > 100.0F);
+    const GravityLayoutBoxView hr1 = get_box(l0, "#hr1");
+    const GravityLayoutBoxView hr2 = get_box(l0, "#hr2");
+    GRAVITY_TEST_CHECK(hr1.content_box.x > hr2.content_box.x);
 
     /* Sticky positioning moves with scroll_y + inset.top and clamps to container bottom */
     const GravityLayoutBoxView scont = get_box(l0, "#scont");

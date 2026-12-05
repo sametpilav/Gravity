@@ -263,6 +263,29 @@ enum GravityPhase19Constants {
     GRAVITY_SCROLL_STEP_DEFAULT_PX = 40
 };
 
+enum GravityUnicodeExtraConstants {
+    GRAVITY_UNICODE_NBSP = 0x00A0
+};
+
+enum GravityCssCascadeTierConstants {
+    /* CSS Cascade 4/5 §6.1: precedence tiers for origin and !important */
+    GRAVITY_CSS_TIER_UA_NORMAL = 0,
+    GRAVITY_CSS_TIER_USER_NORMAL = 1,
+    GRAVITY_CSS_TIER_AUTHOR_NORMAL = 2,
+    GRAVITY_CSS_TIER_INLINE_NORMAL = 3,
+    GRAVITY_CSS_TIER_AUTHOR_IMPORTANT = 4,
+    GRAVITY_CSS_TIER_INLINE_IMPORTANT = 5,
+    GRAVITY_CSS_TIER_USER_IMPORTANT = 6,
+    GRAVITY_CSS_TIER_UA_IMPORTANT = 7
+};
+
+enum GravityBidiLevelConstants {
+    /* Unicode UAX #9 paragraph/embedding levels */
+    GRAVITY_BIDI_LEVEL_LTR = 0,
+    GRAVITY_BIDI_LEVEL_RTL = 1,
+    GRAVITY_BIDI_LEVEL_EMBED_LTR = 2
+};
+
 #ifdef __cplusplus
 }
 #endif

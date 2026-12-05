@@ -1513,11 +1513,26 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
     const GravityEdgeSizes pad = resolve_edges_px(b.style.padding, 0.0F);
     const GravityEdgeSizes brd = resolve_edges_px(b.style.border_width, 0.0F);
     const float chrome = pad.left + pad.right + brd.left + brd.right;
+    constexpr float kIntrinsicCalcEps = 1e-4F;
+    auto eval_nonpct_width_bound = [&](GravityCssLength l, float fallback_val) noexcept -> float {
+        if (l.unit == GRAVITY_LEN_PX ||
+            (l.unit == GRAVITY_LEN_CALC && std::fabs(l.percent) <= kIntrinsicCalcEps)) {
+            const float px = std::max(0.0F, l.value);
+            return (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? px : (px + chrome);
+        }
+        return fallback_val;
+    };
+    const float min_bw = eval_nonpct_width_bound(b.style.min_width, chrome);
+    const float max_bw =
+        std::max(min_bw, eval_nonpct_width_bound(b.style.max_width, std::numeric_limits<float>::infinity()));
 
-    if (!ignore_specified_width && b.style.width.unit == GRAVITY_LEN_PX) {
-        const float bw = (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
-                             ? b.style.width.value
-                             : (b.style.width.value + chrome);
+    if (!ignore_specified_width &&
+        (b.style.width.unit == GRAVITY_LEN_PX ||
+         (b.style.width.unit == GRAVITY_LEN_CALC && std::fabs(b.style.width.percent) <= kIntrinsicCalcEps))) {
+        const float raw_bw = (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                                 ? b.style.width.value
+                                 : (b.style.width.value + chrome);
+        const float bw = std::max(min_bw, std::min(raw_bw, max_bw));
         return IntrinsicSizes{bw, bw};
     }
     if (b.has_intrinsic_hint) {
@@ -1538,7 +1553,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
             if (count > 0U) res.max_content_width += gap;
             ++count;
         }
-    } else if (b.kind == GRAVITY_BOX_INLINE || b.kind == GRAVITY_BOX_INLINE_BLOCK) {
+    } else if (b.kind == GRAVITY_BOX_INLINE) {
         for (GravityBoxId ch = b.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
             if (is_out_of_flow(tree->boxes[ch])) continue;
             const IntrinsicSizes cs = compute_intrinsic_sizes(tree, ch, opts);
@@ -1612,6 +1627,10 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
     }
     res.min_content_width += chrome;
     res.max_content_width += chrome;
+    if (!ignore_specified_width && b.kind != GRAVITY_BOX_TABLE_CELL) {
+        res.min_content_width = std::max(min_bw, std::min(res.min_content_width, max_bw));
+        res.max_content_width = std::max(min_bw, std::min(res.max_content_width, max_bw));
+    }
     return res;
 }
 

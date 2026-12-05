@@ -161,6 +161,11 @@ void compute_relative_inset_offset(const GravityLayoutTree* tree,
                                    float& out_dx,
                                    float& out_dy) noexcept;
 
+float compute_box_baseline_offset(const GravityLayoutTree* tree,
+                                  GravityBoxId box,
+                                  bool use_last_line,
+                                  bool* out_has_baseline = nullptr) noexcept;
+
 void layout_box_node(GravityLayoutTree* tree,
                      const GravityStyleTree* styles,
                      GravityBoxId box,
