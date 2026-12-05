@@ -270,6 +270,49 @@ int test_phase13_shadow_form_svg_and_scanner() {
     return 0;
 }
 
+int test_phase20_tokenizer_error_positions() {
+    struct ErrPos {
+        GravityHtmlParseErrorCode code;
+        size_t line;
+        size_t col;
+    };
+    auto collect_errs = [](std::string_view input) -> std::vector<ErrPos> {
+        std::vector<ErrPos> out;
+        GravityHtmlTokenizerConfig cfg{};
+        cfg.limits = gravity_html_default_limits();
+        cfg.error_ctx = &out;
+        cfg.on_error = [](GravityHtmlParseErrorCode c, size_t l, size_t col, void* u) {
+            static_cast<std::vector<ErrPos>*>(u)->push_back(ErrPos{c, l, col});
+        };
+        GravityHtmlTokenizer* tok = gravity_html_tokenizer_create(&cfg);
+        (void)gravity_html_tokenizer_feed_utf8(
+            tok, reinterpret_cast<const uint8_t*>(input.data()), input.size(), true);
+        gravity_html_tokenizer_destroy(tok);
+        return out;
+    };
+
+    /* Delimiter-triggered duplicate attribute error position matches WPT/html5lib (col of delimiter) */
+    const auto dup1 = collect_errs("<a a A>");
+    GRAVITY_TEST_CHECK(dup1.size() == 1U &&
+                       dup1[0].code == GRAVITY_HTML_ERR_DUPLICATE_ATTRIBUTE &&
+                       dup1[0].line == 1U && dup1[0].col == 7U);
+    const auto dup2 = collect_errs("<a a=1 a=2>");
+    GRAVITY_TEST_CHECK(dup2.size() == 1U &&
+                       dup2[0].code == GRAVITY_HTML_ERR_DUPLICATE_ATTRIBUTE &&
+                       dup2[0].line == 1U && dup2[0].col == 9U);
+
+    /* Processing instruction EOF error position matches html5lib target-end column */
+    const auto pi1 = collect_errs("<?a a");
+    GRAVITY_TEST_CHECK(pi1.size() == 1U &&
+                       pi1[0].code == GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION &&
+                       pi1[0].line == 1U && pi1[0].col == 4U);
+    const auto pi2 = collect_errs("<?");
+    GRAVITY_TEST_CHECK(pi2.size() == 1U &&
+                       pi2[0].code == GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION &&
+                       pi2[0].line == 1U && pi2[0].col == 3U);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -277,5 +320,6 @@ int main() {
     GRAVITY_RUN_TEST(test_streaming_chunked_vs_single_shot);
     GRAVITY_RUN_TEST(test_depth_limit_dos_protection);
     GRAVITY_RUN_TEST(test_phase13_shadow_form_svg_and_scanner);
+    GRAVITY_RUN_TEST(test_phase20_tokenizer_error_positions);
     GRAVITY_TEST_SUMMARY();
 }

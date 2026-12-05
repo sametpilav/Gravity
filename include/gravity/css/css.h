@@ -89,7 +89,9 @@ typedef enum GravityCssFlexDirection {
 typedef enum GravityCssFlexWrap {
     GRAVITY_FLEX_NOWRAP = 0,
     GRAVITY_FLEX_WRAP,
-    GRAVITY_FLEX_WRAP_REVERSE
+    GRAVITY_FLEX_WRAP_REVERSE,
+    GRAVITY_FLEX_WRAP_BALANCE,
+    GRAVITY_FLEX_WRAP_REVERSE_BALANCE
 } GravityCssFlexWrap;
 
 typedef enum GravityCssAlign {
@@ -147,6 +149,60 @@ typedef enum GravityCssTableLayout {
     GRAVITY_TABLE_LAYOUT_FIXED
 } GravityCssTableLayout;
 
+typedef enum GravityCssWritingMode {
+    GRAVITY_WM_HORIZONTAL_TB = 0,
+    GRAVITY_WM_VERTICAL_RL,
+    GRAVITY_WM_VERTICAL_LR,
+    GRAVITY_WM_SIDEWAYS_RL,
+    GRAVITY_WM_SIDEWAYS_LR
+} GravityCssWritingMode;
+
+typedef enum GravityCssContainerType {
+    GRAVITY_CONTAINER_NONE = 0,
+    GRAVITY_CONTAINER_INLINE_SIZE = 1 << 0,
+    GRAVITY_CONTAINER_SIZE = 1 << 1,
+    GRAVITY_CONTAINER_NORMAL = 1 << 2
+} GravityCssContainerType;
+
+typedef enum GravityCssTextWrap {
+    GRAVITY_TEXT_WRAP_WRAP = 0,
+    GRAVITY_TEXT_WRAP_NOWRAP,
+    GRAVITY_TEXT_WRAP_BALANCE,
+    GRAVITY_TEXT_WRAP_PRETTY,
+    GRAVITY_TEXT_WRAP_STABLE
+} GravityCssTextWrap;
+
+typedef enum GravityCssTextOrientation {
+    GRAVITY_TEXT_ORIENT_MIXED = 0,
+    GRAVITY_TEXT_ORIENT_UPRIGHT,
+    GRAVITY_TEXT_ORIENT_SIDEWAYS
+} GravityCssTextOrientation;
+
+typedef enum GravityCssAnchorEdge {
+    GRAVITY_ANCHOR_EDGE_NONE = 0,
+    GRAVITY_ANCHOR_TOP,
+    GRAVITY_ANCHOR_RIGHT,
+    GRAVITY_ANCHOR_BOTTOM,
+    GRAVITY_ANCHOR_LEFT,
+    GRAVITY_ANCHOR_START,
+    GRAVITY_ANCHOR_END,
+    GRAVITY_ANCHOR_CENTER,
+    GRAVITY_ANCHOR_INSIDE,
+    GRAVITY_ANCHOR_OUTSIDE,
+    GRAVITY_ANCHOR_SIZE_WIDTH,
+    GRAVITY_ANCHOR_SIZE_HEIGHT,
+    GRAVITY_ANCHOR_SIZE_BLOCK,
+    GRAVITY_ANCHOR_SIZE_INLINE
+} GravityCssAnchorEdge;
+
+typedef struct GravityCssAnchorSpec {
+    bool has_anchor;
+    char target_name[GRAVITY_CSS_ANCHOR_NAME_MAX];
+    GravityCssAnchorEdge edge;
+    float fallback_px;
+    float ratio;
+} GravityCssAnchorSpec;
+
 typedef enum GravityCssBorderCollapse {
     GRAVITY_BORDER_COLLAPSE_SEPARATE = 0,
     GRAVITY_BORDER_COLLAPSE_COLLAPSE
@@ -187,6 +243,7 @@ typedef enum GravityCssLengthUnit {
     GRAVITY_LEN_FR,
     GRAVITY_LEN_MIN_CONTENT,
     GRAVITY_LEN_MAX_CONTENT,
+    GRAVITY_LEN_FIT_CONTENT,
     GRAVITY_LEN_CALC
 } GravityCssLengthUnit;
 
@@ -195,6 +252,25 @@ typedef struct GravityCssLength {
     float value;
     float percent;
 } GravityCssLength;
+
+typedef struct GravityCssPageRuleInfo {
+    bool has_page_rule;
+    bool has_size;
+    bool has_margins;
+    GravityCssLength margin_top;
+    GravityCssLength margin_right;
+    GravityCssLength margin_bottom;
+    GravityCssLength margin_left;
+    float width_px;
+    float height_px;
+} GravityCssPageRuleInfo;
+
+typedef struct GravityCssContainerSizeEntry {
+    GravityNodeId container_node;
+    float width_px;
+    float height_px;
+    bool vertical_writing_mode;
+} GravityCssContainerSizeEntry;
 
 typedef struct GravityCssEdges {
     GravityCssLength top;
@@ -441,6 +517,8 @@ typedef struct GravityCssCalcContext {
     float root_font_px;
     float font_px;
     float percentage_basis_px;
+    uint8_t vertical_writing_mode;
+    uint8_t text_orientation_upright;
 } GravityCssCalcContext;
 
 typedef float (*GravityCssMeasureChFn)(float font_size_px,
@@ -502,7 +580,9 @@ typedef enum GravityCssAlignSpecFlags {
     GRAVITY_ALIGN_FLAG_SELF_DIR = 1 << 0,
     GRAVITY_ALIGN_FLAG_PHYSICAL_LR = 1 << 1,
     GRAVITY_ALIGN_FLAG_LAST_BASELINE = 1 << 2,
-    GRAVITY_ALIGN_FLAG_NORMAL = 1 << 3
+    GRAVITY_ALIGN_FLAG_NORMAL = 1 << 3,
+    GRAVITY_ALIGN_FLAG_LOGICAL_START_END = 1 << 4,
+    GRAVITY_ALIGN_FLAG_SAFE = 1 << 5
 } GravityCssAlignSpecFlags;
 
 typedef struct GravityComputedStyleExt {
@@ -567,10 +647,35 @@ typedef struct GravityComputedStyleExt {
     uint8_t justify_items_flags;
     uint8_t justify_self_flags;
     uint8_t justify_content_flags;
+    uint8_t align_content_flags;
     bool was_inline_display;
     GravityCssLength text_indent;
     bool caption_side_bottom;
     uint8_t vertical_align; /* 0=baseline, 1=top, 2=middle, 3=bottom */
+    float line_height_number; /* > 0 when specified as unitless <number>, < 0 otherwise */
+    GravityCssColor svg_fill;
+    bool has_svg_fill;
+
+    GravityCssWritingMode writing_mode;
+    GravityCssContainerType container_type;
+    char container_name[GRAVITY_CSS_CONTAINER_NAME_MAX];
+    uint32_t column_count;
+    GravityCssLength column_width;
+    GravityCssLength column_gap;
+    GravityCssBorderStyle column_rule_style;
+    GravityCssColor column_rule_color;
+    float column_rule_width_px;
+    bool grid_rows_masonry;
+    bool grid_cols_masonry;
+    GravityCssTextWrap text_wrap;
+    GravityCssFilter backdrop_filter;
+    char anchor_name[GRAVITY_CSS_ANCHOR_NAME_MAX];
+    char position_anchor[GRAVITY_CSS_ANCHOR_NAME_MAX];
+    GravityCssAnchorSpec anchor_insets[4]; /* top, right, bottom, left */
+    GravityCssAnchorSpec anchor_sizes[2];  /* width, height */
+    bool has_starting_style;
+    GravityCssTextOrientation text_orientation;
+    uint32_t flex_line_count;
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -667,6 +772,18 @@ const GravityCssGridTrack* gravity_css_grid_auto_cols_for_node(const GravityStyl
 const GravityCssGridTrack* gravity_css_grid_auto_rows_for_node(const GravityStyleTree* tree,
                                                                 GravityNodeId node,
                                                                 size_t* out_count);
+bool gravity_css_page_rule_info(const GravityStyleTree* tree,
+                                GravityCssPageRuleInfo* out_info);
+bool gravity_css_has_container_queries(const GravityStyleTree* tree);
+GravityStatus gravity_css_resolve_styles_with_containers(
+    const GravityDocument* doc,
+    const GravityCssStylesheet* const* sheets,
+    size_t sheet_count,
+    const GravityCssResolveOptions* options,
+    const GravityCssContainerSizeEntry* container_sizes,
+    size_t container_size_count,
+    const GravityAllocator* allocator,
+    GravityStyleTree** out_styles);
 
 size_t gravity_css_stylesheet_font_face_count(const GravityCssStylesheet* sheet);
 bool gravity_css_stylesheet_font_face_at(const GravityCssStylesheet* sheet,

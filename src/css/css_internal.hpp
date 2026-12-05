@@ -119,7 +119,9 @@ enum class PseudoKind {
     FocusWithin,
     Target,
     Lang,
-    Dir
+    Dir,
+    Open,
+    Scope
 };
 
 enum class PseudoElementKind {
@@ -217,15 +219,40 @@ struct DeferredCalcEntry {
     bool allow_auto = false;
 };
 
+struct PageRule {
+    float width_px = 0.0F;
+    float height_px = 0.0F;
+    float margin_top_px = static_cast<float>(GRAVITY_CSS_PAGE_DEFAULT_MARGIN_PX);
+    float margin_right_px = static_cast<float>(GRAVITY_CSS_PAGE_DEFAULT_MARGIN_PX);
+    float margin_bottom_px = static_cast<float>(GRAVITY_CSS_PAGE_DEFAULT_MARGIN_PX);
+    float margin_left_px = static_cast<float>(GRAVITY_CSS_PAGE_DEFAULT_MARGIN_PX);
+    bool has_size = false;
+    bool has_margins = false;
+};
+
+struct ContainerConditionClause {
+    std::string name_lower;
+    std::string query_text;
+};
+
+struct ScopeRuleBound {
+    std::vector<ComplexSelector> start_selectors;
+    std::vector<ComplexSelector> limit_selectors;
+    bool implicit_parent = false;
+};
+
 struct StyleRule {
     std::vector<ComplexSelector> selectors;
     std::vector<Declaration> declarations;
     std::string media_query;
     std::string layer_name;
+    std::vector<ContainerConditionClause> container_queries;
+    std::vector<ScopeRuleBound> scopes;
     uint32_t layer_rank = 0U;
     uint32_t source_order = 0U;
     GravityCssOrigin origin = GRAVITY_CSS_ORIGIN_AUTHOR;
     bool is_anon_layer = false;
+    bool is_starting_style = false;
 };
 
 void tokenize_css(std::string_view input, std::vector<Token>& out_tokens);
@@ -234,7 +261,8 @@ std::string ascii_lower(std::string_view s);
 
 bool parse_selector_list_from_tokens(const std::vector<Token>& tokens,
                                      size_t max_depth,
-                                     std::vector<ComplexSelector>& out_selectors);
+                                     std::vector<ComplexSelector>& out_selectors,
+                                     bool allow_relative = false);
 bool selector_matches_element(const ComplexSelector& sel,
                               const GravityDocument* doc,
                               GravityNodeId element,
@@ -246,7 +274,8 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          PseudoElementKind target_pseudo,
                                          const GravityNodeInteractionState* states,
                                          size_t state_count,
-                                         std::string_view target_fragment = {});
+                                         std::string_view target_fragment = {},
+                                         GravityNodeId scope_root = GRAVITY_NODE_INVALID);
 bool complex_selector_matches_raw(const ComplexSelector& sel,
                                   const GravityDocument* doc,
                                   GravityNodeId element);
@@ -259,6 +288,11 @@ uint64_t compute_ancestor_bloom(const GravityDocument* doc, GravityNodeId elemen
 void parse_declaration_tokens(const std::vector<Token>& tokens,
                               std::vector<Declaration>& out_decls);
 bool eval_media_query(std::string_view media, const GravityCssResolveOptions& opts) noexcept;
+bool eval_container_query(std::string_view query,
+                          float width_px,
+                          float height_px,
+                          bool vertical_writing_mode,
+                          const GravityCssResolveOptions& opts) noexcept;
 bool eval_supports_tokens(const std::vector<Token>& tokens, size_t depth);
 bool eval_media_tokens(const std::vector<Token>& tokens, const GravityCssResolveOptions& opts) noexcept;
 
@@ -341,7 +375,14 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                               std::vector<GravityCssGridTrack>& out_tracks,
                               uint8_t& out_auto_repeat_mode,
                               GravityCssGridTrack& out_auto_repeat_track,
-                              bool& out_is_subgrid);
+                              bool& out_is_subgrid,
+                              bool* out_is_masonry = nullptr);
+bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
+                                  const GravityCssCalcContext& ctx,
+                                  bool is_size_fn,
+                                  GravityCssAnchorSpec& out_spec,
+                                  GravityCssLength& out_fallback,
+                                  bool& out_has_fallback);
 
 struct ImportEntry {
     std::string url;
@@ -362,6 +403,7 @@ struct GravityCssStylesheet {
     std::vector<gravity::css_internal::LayerOp> layer_ops;
     std::vector<gravity::css_internal::PropertyRule> property_rules;
     std::vector<gravity::css_internal::FontFaceEntry> font_faces;
+    std::vector<gravity::css_internal::PageRule> page_rules;
 };
 
 struct GravityCssSelectorList {
@@ -393,6 +435,10 @@ struct GravityStyleTree {
         deferred_calcs;
     GravityComputedStyle fallback_style{};
     GravityComputedStyleExt fallback_ext{};
+    GravityCssPageRuleInfo page_info{};
+    bool has_container_queries = false;
+    std::unordered_map<GravityNodeId, GravityComputedStyle> starting_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyleExt> starting_ext_styles;
 };
 
 #endif /* GRAVITY_CSS_INTERNAL_HPP */

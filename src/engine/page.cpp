@@ -222,6 +222,7 @@ void append_xml_escaped(std::string& dst, std::string_view src) {
 }
 
 bool serialize_svg_element_xml(const GravityDocument* doc,
+                               const GravityStyleTree* styles,
                                GravityNodeId svg_node,
                                std::vector<uint8_t>& out_bytes) {
     out_bytes.clear();
@@ -256,18 +257,36 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
         }
         xml.push_back('<');
         xml.append(tsp.data, tsp.length);
+        bool has_fill_attr = false;
         const size_t nattrs = gravity_dom_element_attr_count(doc, fr.node);
         for (size_t ai = 0U; ai < nattrs; ++ai) {
             GravityAttrView av{};
             if (gravity_dom_element_attr_at(doc, fr.node, ai, &av) &&
                 av.name_str.data != nullptr && av.name_str.length > 0U) {
+                const std::string_view aname(av.name_str.data, av.name_str.length);
+                if (gravity_str_eq_ascii_ci(av.name_str, {"fill", 4U})) has_fill_attr = true;
                 xml.push_back(' ');
-                xml.append(av.name_str.data, av.name_str.length);
+                xml.append(aname);
                 xml.append("=\"");
                 if (av.value.data != nullptr && av.value.length > 0U) {
                     append_xml_escaped(xml, std::string_view(av.value.data, av.value.length));
                 }
                 xml.push_back('"');
+            }
+        }
+        if (!has_fill_attr && styles != nullptr) {
+            const GravityComputedStyleExt* ex = gravity_css_style_ext_for_node(styles, fr.node);
+            if (ex != nullptr && ex->has_svg_fill) {
+                char buf[32]{};
+                if (ex->svg_fill.a == 0U) {
+                    std::snprintf(buf, sizeof(buf), " fill=\"none\"");
+                } else {
+                    std::snprintf(buf, sizeof(buf), " fill=\"#%02x%02x%02x\"",
+                                  static_cast<unsigned>(ex->svg_fill.r),
+                                  static_cast<unsigned>(ex->svg_fill.g),
+                                  static_cast<unsigned>(ex->svg_fill.b));
+                }
+                xml.append(buf);
             }
         }
         xml.push_back('>');
@@ -551,6 +570,8 @@ GravityStatus rebuild_style_and_layout(GravityPage* page) {
     }
 
     GravityStatus st = GRAVITY_OK;
+    std::vector<GravityCssStylesheet*> owned_style_sheets;
+    std::vector<const GravityCssStylesheet*> ordered_sheets;
     if (page->external_sheets.empty() && page->external_sheet_entries.empty()) {
         st = gravity_css_resolve_document_styles(page->document, nullptr, 0U, &copts, page->allocator,
                                                  &page->styles);
@@ -582,8 +603,6 @@ GravityStatus rebuild_style_and_layout(GravityPage* page) {
             out_list.push_back(sh);
         };
 
-        std::vector<GravityCssStylesheet*> owned_style_sheets;
-        std::vector<const GravityCssStylesheet*> ordered_sheets;
         std::vector<GravityNodeId> dom_stack{gravity_document_root(page->document)};
         while (!dom_stack.empty()) {
             const GravityNodeId nid = dom_stack.back();
@@ -663,13 +682,39 @@ GravityStatus rebuild_style_and_layout(GravityPage* page) {
         st = gravity_css_resolve_styles(page->document,
                                         ordered_sheets.empty() ? nullptr : ordered_sheets.data(),
                                         ordered_sheets.size(), &copts, page->allocator, &page->styles);
+    }
+    if (st != GRAVITY_OK) {
         for (GravityCssStylesheet* sh : owned_style_sheets) {
             gravity_css_stylesheet_destroy(sh);
         }
-    }
-    if (st != GRAVITY_OK) {
         gravity_layout_destroy(prev_layout);
         return st;
+    }
+
+    if (page->config.image_port.decode_image != nullptr && page->styles != nullptr) {
+        for (auto& pdi : page->decoded_images) {
+            if (gravity_dom_node_local_name(page->document, pdi.dom_node) != GRAVITY_ATOM_SVG) continue;
+            std::vector<uint8_t> encoded;
+            if (!serialize_svg_element_xml(page->document, page->styles, pdi.dom_node, encoded) ||
+                encoded.empty()) {
+                continue;
+            }
+            uint32_t iw = 0U, ih = 0U;
+            uint8_t* rgba = nullptr;
+            size_t rgba_len = 0U;
+            if (page->config.image_port.decode_image(
+                    encoded.data(), encoded.size(), &iw, &ih, &rgba, &rgba_len,
+                    page->config.image_port.user_ctx) == GRAVITY_OK &&
+                rgba != nullptr && iw > 0U && ih > 0U &&
+                rgba_len >= static_cast<size_t>(iw) * ih * kRgbaStride) {
+                pdi.width = iw;
+                pdi.height = ih;
+                pdi.rgba.assign(rgba, rgba + static_cast<size_t>(iw) * ih * kRgbaStride);
+            }
+            if (rgba != nullptr && page->config.image_port.free_image != nullptr) {
+                page->config.image_port.free_image(rgba, rgba_len, page->config.image_port.user_ctx);
+            }
+        }
     }
 
     std::vector<GravityNodeIntrinsicSize> intr_sizes;
@@ -701,6 +746,49 @@ GravityStatus rebuild_style_and_layout(GravityPage* page) {
     }
 
     st = gravity_layout_compute(page->document, page->styles, &lopts, page->allocator, &page->layout);
+    if (st == GRAVITY_OK && gravity_css_has_container_queries(page->styles)) {
+        std::vector<GravityCssContainerSizeEntry> cq_entries;
+        const size_t n_boxes = gravity_layout_box_count(page->layout);
+        for (size_t bi = 1U; bi <= n_boxes; ++bi) {
+            GravityLayoutBoxView bv{};
+            if (!gravity_layout_get_box(page->layout, static_cast<GravityBoxId>(bi), &bv) ||
+                bv.dom_node == GRAVITY_NODE_INVALID) {
+                continue;
+            }
+            const GravityComputedStyleExt* cext =
+                gravity_css_style_ext_for_node(page->styles, bv.dom_node);
+            if (cext != nullptr &&
+                (cext->container_type == GRAVITY_CONTAINER_INLINE_SIZE ||
+                 cext->container_type == GRAVITY_CONTAINER_SIZE)) {
+                GravityCssContainerSizeEntry ce{};
+                ce.container_node = bv.dom_node;
+                ce.width_px = bv.content_box.width;
+                ce.height_px = bv.content_box.height;
+                ce.vertical_writing_mode = (cext->writing_mode != GRAVITY_WM_HORIZONTAL_TB);
+                cq_entries.push_back(ce);
+            }
+        }
+        if (!cq_entries.empty()) {
+            GravityStyleTree* cq_styles = nullptr;
+            const GravityCssStylesheet* const* sh_ptr =
+                ordered_sheets.empty() ? nullptr : ordered_sheets.data();
+            const size_t sh_cnt = ordered_sheets.size();
+            if (gravity_css_resolve_styles_with_containers(
+                    page->document, sh_ptr, sh_cnt, &copts, cq_entries.data(), cq_entries.size(),
+                    page->allocator, &cq_styles) == GRAVITY_OK &&
+                cq_styles != nullptr) {
+                gravity_css_style_tree_destroy(page->styles);
+                page->styles = cq_styles;
+                gravity_layout_destroy(page->layout);
+                page->layout = nullptr;
+                st = gravity_layout_compute(
+                    page->document, page->styles, &lopts, page->allocator, &page->layout);
+            }
+        }
+    }
+    for (GravityCssStylesheet* sh : owned_style_sheets) {
+        gravity_css_stylesheet_destroy(sh);
+    }
     if (st != GRAVITY_OK) {
         gravity_layout_destroy(prev_layout);
         return st;
@@ -861,7 +949,7 @@ void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNo
     for (const GravityNodeId node : img_nodes) {
         std::vector<uint8_t> encoded;
         if (gravity_dom_node_local_name(page->document, node) == GRAVITY_ATOM_SVG) {
-            if (!serialize_svg_element_xml(page->document, node, encoded)) {
+            if (!serialize_svg_element_xml(page->document, page->styles, node, encoded)) {
                 continue;
             }
         } else {

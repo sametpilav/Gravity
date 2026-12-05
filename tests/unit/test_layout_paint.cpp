@@ -858,6 +858,386 @@ int test_wpt_100_layout_bidi_paint_fixes() {
     return 0;
 }
 
+int test_phase21a_calc_layout_fixes() {
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; font-size: 10px; line-height: 10px; }"
+        "#fl_flag::first-letter { font-size: 20px; }"
+        "</style></head><body>"
+        "<p id='fl_flag'>&#x1F1EC;&#x1F1E7; UK</p>"
+        "<div id='ti_host' style='float:left;clear:left'><div style='display:inline-block;width:10px'></div></div>"
+        "<div id='ti_calc' style='float:left;clear:left;text-indent:calc(5em - 0%)'><div style='display:inline-block;width:10px'></div></div>"
+        "<div id='ti_neg' style='float:left;clear:left;text-indent:calc(50% - 3px)'><div style='display:inline-block;width:10px'></div></div>"
+        "<div id='intr_w' style='float:left;clear:left'><div style='width:calc(5em - 0%)'><div style='width:200px;height:5px'></div></div></div>"
+        "<div id='intr_max' style='float:left;clear:left'><div style='width:400px;max-width:calc(5em - 0%)'><div style='width:200px;height:5px'></div></div></div>"
+        "<div style='width:10px'><div id='indef_maxh' style='max-height:calc(40px + 10% - 20% / 2)'><div style='height:300px'></div></div></div>"
+        "<div style='width:10px'><div id='indef_minh' style='min-height:calc(25px + 50%)'><div style='height:10px'></div></div></div>"
+        "<table id='tbl_fix' style='table-layout:fixed;width:500px;border-spacing:0'>"
+        "  <tr><td id='tf_x' style='width:calc(50% + 1px);padding:0'>x</td><td id='tf_y' style='width:100px;padding:0'>y</td></tr>"
+        "</table>"
+        "<p style='width:400px'><span id='if_parent' style='display:inline-flex'>"
+        "  <span id='if_child' style='display:inline-flex;min-width:0;max-width:calc(100% - 16px);box-sizing:border-box;padding:0 4px'>iiiiiiiiiiiii</span>"
+        "  <span style='display:inline-flex;width:16px;box-sizing:border-box;padding:0 4px'></span>"
+        "</span></p>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = 600.0F;
+    opts.viewport_height_px = 600.0F;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto layout = gravity::LayoutTree::compute(doc, styles.handle(), &opts);
+    GRAVITY_TEST_CHECK(layout.valid());
+
+    auto get_box = [&](const char* sel) -> GravityLayoutBoxView {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        GravityLayoutBoxView v{};
+        if (n != GRAVITY_NODE_INVALID) {
+            (void)gravity_layout_get_box(layout.handle(), layout.box_for(n), &v);
+        }
+        return v;
+    };
+
+    /* Flag pair ::first-letter wraps full 8-byte UTF-8 cluster (2 regional indicators) */
+    const auto fl = get_box("#fl_flag");
+    GravityLayoutBoxView fl_first{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(layout.handle(), fl.first_child, &fl_first));
+    GRAVITY_TEST_CHECK(approx(fl_first.style.font_size_px, 20.0F));
+    GRAVITY_TEST_CHECK(fl_first.border_box.width >= 39.5F);
+
+    /* Intrinsic text-indent + width/max-width calc(5em - 0%) + indefinite max-height vs min-height */
+    GRAVITY_TEST_CHECK(approx(get_box("#ti_calc").border_box.width, 60.0F));
+    GRAVITY_TEST_CHECK(approx(get_box("#ti_neg").border_box.width, 7.0F));
+    GRAVITY_TEST_CHECK(approx(get_box("#intr_w").border_box.width, 200.0F));
+    GRAVITY_TEST_CHECK(approx(get_box("#intr_max").border_box.width, 400.0F));
+    GRAVITY_TEST_CHECK(approx(get_box("#indef_maxh").border_box.height, 300.0F));
+    GRAVITY_TEST_CHECK(approx(get_box("#indef_minh").border_box.height, 25.0F));
+
+    /* Fixed table mixed calc(% + px) falls back to auto (500 - 100 = 400px) */
+    GRAVITY_TEST_CHECK(approx(get_box("#tf_x").border_box.width, 400.0F));
+
+    /* inline-flex max-width: calc(100% - 16px) resolves % against flex container content_width */
+    const auto if_child = get_box("#if_child");
+    GRAVITY_TEST_CHECK(approx(if_child.content_box.width, 130.0F));
+    GRAVITY_TEST_CHECK(approx(if_child.border_box.width, 138.0F));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_phase21b_grid_and_table_fixes() {
+    /* 1. Grid BFC isolation, negative indices + abspos, overflow clip min-size auto,
+     * indefinite % row shrinkwrap, aspect-ratio definite grid height, fit-content, unitless lh */
+    const std::string grid_html =
+        "<!doctype html><html><body style='margin:0;font-size:10px;line-height:2'>"
+        "<div id='g_bfc' style='display:grid;background:#eee'>"
+        "  <div id='g_bfc_ch' style='margin:12px 0;height:20px'></div>"
+        "</div>"
+        "<div id='g_neg' style='display:grid;position:relative;width:400px;height:80px;padding:10px'>"
+        "  <div id='gn_abs' style='position:absolute;width:100%;height:100%;grid-column:-3 / span 6;grid-row:1/2'></div>"
+        "  <div id='gn_item' style='grid-column:-5 / span 8'></div>"
+        "</div>"
+        "<div id='g_ov' style='display:grid;width:50px;height:50px'>"
+        "  <div id='gov_hid' style='overflow:hidden;font-size:100px;line-height:1'>X</div>"
+        "</div>"
+        "<div id='g_pct' style='display:grid;grid-template-rows:auto 20% auto;grid-auto-flow:column;height:auto;font:20px/1 Ahem'>"
+        "  <div id='gp_a'>X</div>"
+        "  <div id='gp_b' style='grid-row:3'>X</div>"
+        "  <div id='gp_c' style='grid-row:2'>X<br>X<br>X</div>"
+        "</div>"
+        "<div id='g_ar' style='display:grid;width:100px;aspect-ratio:2/1;grid-template-rows:50%'>"
+        "  <div id='gar_item'></div>"
+        "</div>"
+        "<div id='fit_row' style='display:flex;width:fit-content'>"
+        "  <div style='width:25px;height:10px'></div><div style='width:15px;height:10px'></div>"
+        "</div>"
+        "<div id='lh_child' style='font-size:20px'>A</div>"
+        "</body></html>";
+    GravityDocument* doc1 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(grid_html.data(), grid_html.size(), nullptr, &doc1) == GRAVITY_OK);
+    auto st1 = gravity::StyleTree::resolve_document(doc1);
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = 600.0F;
+    opts.viewport_height_px = 600.0F;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l1 = gravity::LayoutTree::compute(doc1, st1.handle(), &opts);
+    GRAVITY_TEST_CHECK(l1.valid());
+    auto box1 = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc1);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l1.handle(), l1.box_for(n), &v);
+        return v;
+    };
+    GRAVITY_TEST_CHECK(approx(box1("#g_bfc").border_box.height, 44.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#g_bfc_ch").border_box.y, 12.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#gn_item").border_box.width, 400.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#gn_abs").border_box.width, 300.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#gn_abs").border_box.x, 110.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#gov_hid").border_box.height, 50.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#g_pct").border_box.height, 100.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#gp_a").border_box.height, 40.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#gp_b").border_box.height, 40.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#g_ar").border_box.height, 50.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#gar_item").border_box.height, 25.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#fit_row").border_box.width, 40.0F));
+    GRAVITY_TEST_CHECK(approx(box1("#lh_child").style.line_height_px, 40.0F));
+    gravity_document_destroy(doc1);
+
+    /* 2. Table subpixel collapsed border floor, lattice shift, <col visibility:collapse> clip,
+     * table max-width floor, and <html display:table> single centered margin */
+    const std::string tbl_html =
+        "<!doctype html><html><body style='margin:8px'>"
+        "<table id='sub_t' style='border-collapse:collapse;border:5.95px solid red'>"
+        "  <tr><td style='width:50px;height:50px;padding:0;border:5px solid green'></td></tr>"
+        "</table>"
+        "<table id='col_t'>"
+        "  <col style='width:60px'><col style='visibility:collapse'><col style='width:120px'>"
+        "  <tr><td>a</td><td>collapsed</td><td>b</td></tr>"
+        "  <tr><td id='span_col' colspan='3'>superlongcontentclipped</td></tr>"
+        "</table>"
+        "<table id='max_t' style='max-width:40px;border-spacing:0'>"
+        "  <tr><td style='padding:0'><div style='width:90px;height:10px'></div></td></tr>"
+        "</table>"
+        "</body></html>";
+    GravityDocument* doc2 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(tbl_html.data(), tbl_html.size(), nullptr, &doc2) == GRAVITY_OK);
+    auto st2 = gravity::StyleTree::resolve_document(doc2);
+    auto l2 = gravity::LayoutTree::compute(doc2, st2.handle(), &opts);
+    GRAVITY_TEST_CHECK(l2.valid());
+    auto box2_id = [&](const char* sel) -> GravityBoxId {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc2);
+        return n != GRAVITY_NODE_INVALID ? l2.box_for(n) : GRAVITY_BOX_INVALID;
+    };
+    GravityLayoutBoxView sub_v{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(l2.handle(), box2_id("#sub_t"), &sub_v));
+    GRAVITY_TEST_CHECK(approx(sub_v.border.left, 2.5F));
+    GRAVITY_TEST_CHECK(approx(sub_v.content_box.width, 55.0F));
+    GRAVITY_TEST_CHECK(approx(sub_v.border_box.width, 60.0F));
+    GRAVITY_TEST_CHECK(gravity_layout_collapsed_border_count(l2.handle()) >= 4U);
+    GravityCollapsedBorderSeg seg0{};
+    GRAVITY_TEST_CHECK(gravity_layout_collapsed_border_at(l2.handle(), 0U, &seg0));
+    GRAVITY_TEST_CHECK(seg0.color.g == 128U && seg0.color.r == 0U);
+    GRAVITY_TEST_CHECK(approx(seg0.rect.height, 5.0F) || approx(seg0.rect.width, 5.0F));
+    const GravityBoxId span_box = box2_id("#span_col");
+    GRAVITY_TEST_CHECK(gravity_layout_box_has_synthetic_clip(l2.handle(), span_box));
+    GravityLayoutBoxView max_v{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(l2.handle(), box2_id("#max_t"), &max_v));
+    GRAVITY_TEST_CHECK(max_v.border_box.width >= 90.0F);
+    gravity_document_destroy(doc2);
+
+    const std::string html_tbl =
+        "<!doctype html><html id='root' style='display:table;border:10px solid green;margin:auto;padding:0'>"
+        "<body style='margin:0;padding:0'>"
+        "<div style='width:200px;height:40px;display:inline-block'></div>"
+        "</body></html>";
+    GravityDocument* doc3 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html_tbl.data(), html_tbl.size(), nullptr, &doc3) == GRAVITY_OK);
+    auto st3 = gravity::StyleTree::resolve_document(doc3);
+    auto l3 = gravity::LayoutTree::compute(doc3, st3.handle(), &opts);
+    GRAVITY_TEST_CHECK(l3.valid());
+    GravityLayoutBoxView root_v{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(l3.handle(), gravity_layout_root_box(l3.handle()), &root_v));
+    GRAVITY_TEST_CHECK(approx(root_v.border_box.width, 220.0F));
+    GRAVITY_TEST_CHECK(approx(root_v.border_box.x, 190.0F));
+    gravity_document_destroy(doc3);
+    return 0;
+}
+
+int test_phase21c_flexbox_and_grid_100_fixes() {
+    const std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        /* 1. flex: 0 0 / flex: 0 1 shorthand -> basis=0px */
+        "<div style='display:flex;width:120px'>"
+        "  <div id='f00' style='flex:0 0;height:20px'>wide</div>"
+        "  <div id='f01' style='flex:0 1;overflow:hidden;height:20px'>wide</div>"
+        "</div>"
+        /* 2. overflow: clip acts as non-scrolling -> automatic min-width:auto preserves min-content */
+        "<div style='display:flex;width:20px;font:10px/1 Ahem'>"
+        "  <div id='ov_clip' style='overflow:clip;height:10px'>XXXX</div>"
+        "</div>"
+        /* 3. min-width: min-content wins over smaller max-width on flex item */
+        "<div style='display:flex;width:200px'>"
+        "  <div id='min_wins' style='min-width:min-content;max-width:50px;height:20px'>"
+        "    <div style='width:100px;height:10px'></div>"
+        "  </div>"
+        "</div>"
+        /* 4. Non-replaced aspect-ratio with definite height under fit-content / inline-flex min-content */
+        "<div id='ar_fit' style='height:20px;aspect-ratio:1/1;width:fit-content;font:10px/1 Ahem'>X X X</div>"
+        "<div style='display:inline-flex'><div id='ar_if' style='height:20px;aspect-ratio:1/1;font:10px/1 Ahem'>XXX X</div></div>"
+        /* 5. Grid spanning intrinsic maximums + fit-content(100px) + stretch auto tracks */
+        "<div style='display:grid;width:100px;grid-template:20px / minmax(0px,min-content) 5% minmax(0px,max-content);font:10px/1 Ahem'>"
+        "  <div style='grid-column:1 / -1;min-width:15px'>XXXX XXXX</div>"
+        "  <div id='gm_c1' style='grid-column:1 / 2'></div>"
+        "  <div id='gm_c3' style='grid-column:3 / 4'></div>"
+        "</div>"
+        "<div style='display:grid;width:100px;grid-template:20px / fit-content(100px) 5px minmax(0px,auto);font:10px/1 Ahem'>"
+        "  <div style='grid-column:1 / -1;min-width:15px'>XXXX XXXX</div>"
+        "  <div id='gf_c1' style='grid-column:1 / 2'></div>"
+        "  <div id='gf_c3' style='grid-column:3 / 4'></div>"
+        "</div>"
+        /* 6. Indefinite fr and percentage row inner grids */
+        "<div id='g_indef_fr' style='display:grid;width:100px;grid:3fr 1fr / 1fr;font:10px/1 Ahem'><div>X<br>X</div></div>"
+        "<div id='g_indef_pct' style='display:grid;width:100px;grid:50% / 1fr;font:10px/1 Ahem'>"
+        "  <div id='g_indef_pct_ch' style='height:75%'>X<br>X</div>"
+        "</div>"
+        /* 7. Self-collapsing block containing clearing float preserves earlier float clearance */
+        "<div id='clr_host' style='overflow:hidden;width:120px'>"
+        "  <div style='float:left;width:60px;height:20px;margin:20px 0'></div>"
+        "  <div><div id='clr_tgt' style='float:left;clear:both;width:60px;height:10px;margin:8px 0'></div></div>"
+        "</div>"
+        /* 8. CSS fill inheritance */
+        "<div style='fill:#123456'><span id='svg_inh'></span></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = 600.0F;
+    opts.viewport_height_px = 600.0F;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. flex: 0 0 -> non-shrinking min_content, flex: 0 1 -> basis=0 with overflow:hidden -> 0px */
+    GRAVITY_TEST_CHECK(box("#f00").border_box.width >= 4.0F);
+    GRAVITY_TEST_CHECK(approx(box("#f01").border_box.width, 0.0F));
+    /* 2. overflow: clip preserves automatic min-width */
+    GRAVITY_TEST_CHECK(approx(box("#ov_clip").border_box.width, 40.0F));
+    /* 3. min-width: min-content beats smaller max-width */
+    GRAVITY_TEST_CHECK(approx(box("#min_wins").border_box.width, 100.0F));
+    /* 4. Non-replaced aspect-ratio fit-content uses ratio width, inline-flex floors by min-content */
+    GRAVITY_TEST_CHECK(approx(box("#ar_fit").border_box.width, 20.0F));
+    GRAVITY_TEST_CHECK(approx(box("#ar_if").border_box.width, 30.0F));
+    /* 5. Grid intrinsic spanning tracks + fit-content + stretch auto */
+    GRAVITY_TEST_CHECK(approx(box("#gm_c1").border_box.width, 17.5F));
+    GRAVITY_TEST_CHECK(approx(box("#gm_c3").border_box.width, 67.5F));
+    GRAVITY_TEST_CHECK(approx(box("#gf_c1").border_box.width, 47.5F));
+    GRAVITY_TEST_CHECK(approx(box("#gf_c3").border_box.width, 47.5F));
+    /* 6. Indefinite fr & % inner grids */
+    GRAVITY_TEST_CHECK(approx(box("#g_indef_fr").border_box.height, 26.67F));
+    GRAVITY_TEST_CHECK(approx(box("#g_indef_pct").border_box.height, 20.0F));
+    GRAVITY_TEST_CHECK(approx(box("#g_indef_pct_ch").border_box.height, 7.5F));
+    /* 7. Clearing float stops at margin-bottom of earlier float (60) + own margin-top (8) = 68 below #clr_host.y */
+    const GravityLayoutBoxView host_v = box("#clr_host");
+    const GravityLayoutBoxView tgt_v = box("#clr_tgt");
+    GRAVITY_TEST_CHECK(approx(tgt_v.border_box.y - host_v.border_box.y, 68.0F));
+    /* 8. CSS fill inheritance */
+    const GravityNodeId inh_nid = gravity::CssSelector::parse("#svg_inh").query_first(doc);
+    const GravityComputedStyleExt* inh_ext = gravity_css_style_ext_for_node(st.handle(), inh_nid);
+    GRAVITY_TEST_CHECK(inh_ext != nullptr && inh_ext->has_svg_fill &&
+                       inh_ext->svg_fill.r == 0x12U && inh_ext->svg_fill.g == 0x34U &&
+                       inh_ext->svg_fill.b == 0x56U);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_phase22_flex_writing_mode_balance_and_safe_oof() {
+    const std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        /* 1. flex-wrap: balance splits 4x30px items inside 100px row evenly as 2+2 */
+        "<div style='display:flex;flex-wrap:balance;width:100px'>"
+        "  <div id='bal1' style='width:30px;height:20px'></div>"
+        "  <div id='bal2' style='width:30px;height:20px'></div>"
+        "  <div id='bal3' style='width:30px;height:20px'></div>"
+        "  <div id='bal4' style='width:30px;height:20px'></div>"
+        "</div>"
+        /* 2. -webkit-box vertical reverse + pack:end + align:center */
+        "<div id='wk_host' style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-box-direction:reverse;"
+        "                         -webkit-box-pack:end;-webkit-box-align:center;width:100px;height:100px'>"
+        "  <div id='wk1' style='width:40px;height:20px'></div>"
+        "  <div id='wk2' style='width:40px;height:20px'></div>"
+        "</div>"
+        /* 3. Vertical-rl flex column orders children top-to-bottom */
+        "<div style='display:flex;writing-mode:vertical-rl;flex-direction:row;width:100px;height:100px'>"
+        "  <div id='vm1' style='width:20px;height:30px'></div>"
+        "  <div id='vm2' style='width:20px;height:30px'></div>"
+        "</div>"
+        /* 4. Vertical-rl block float placement (float:left top, float:right bottom) */
+        "<div id='vflt_host' style='writing-mode:vertical-rl;width:100px;height:100px'>"
+        "  <div id='vflt_l' style='float:left;width:20px;height:30px'></div>"
+        "  <div id='vflt_r' style='float:right;width:20px;height:30px'></div>"
+        "</div>"
+        /* 5. Grid outer-CB safe alignment clamps overflowing abspos item to CB origin */
+        "<div id='gs_outer' style='width:60px;height:60px;position:relative'>"
+        "  <div style='display:grid;position:static;width:40px;height:40px'>"
+        "    <div id='gs_oof' style='position:absolute;width:100px;height:20px;justify-self:safe center;align-self:safe center'></div>"
+        "  </div>"
+        "</div>"
+        /* 6. Nested %-basis flex item inside column flex preserves non-zero percentage resolution */
+        "<div style='display:flex;width:120px;height:80px'>"
+        "  <div style='display:flex;flex-direction:column;width:60px'>"
+        "    <div id='nest_pct' style='flex:0 0 50%'></div>"
+        "  </div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = 600.0F;
+    opts.viewport_height_px = 600.0F;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. Balanced 2+2 flex lines place item #3 on row 2 */
+    const auto b1 = box("#bal1");
+    const auto b3 = box("#bal3");
+    GRAVITY_TEST_CHECK(approx(b3.border_box.x - b1.border_box.x, 0.0F));
+    GRAVITY_TEST_CHECK(approx(b3.border_box.y - b1.border_box.y, 20.0F));
+
+    /* 2. -webkit-box vertical reverse + end pack + center cross align */
+    const auto wk_h = box("#wk_host");
+    const auto wk1 = box("#wk1");
+    const auto wk2 = box("#wk2");
+    GRAVITY_TEST_CHECK(approx(wk2.border_box.y - wk_h.border_box.y, 0.0F));
+    GRAVITY_TEST_CHECK(approx(wk1.border_box.y - wk_h.border_box.y, 20.0F));
+    GRAVITY_TEST_CHECK(approx(wk1.border_box.x - wk_h.border_box.x, 30.0F));
+
+    /* 3. Vertical-rl flex-direction: row flows downward along vertical axis */
+    const auto vm1 = box("#vm1");
+    const auto vm2 = box("#vm2");
+    GRAVITY_TEST_CHECK(approx(vm2.border_box.y - vm1.border_box.y, 30.0F));
+
+    /* 4. Vertical block floats anchor to top (left) and bottom (right) */
+    const auto vf_h = box("#vflt_host");
+    const auto vf_l = box("#vflt_l");
+    const auto vf_r = box("#vflt_r");
+    GRAVITY_TEST_CHECK(approx(vf_l.border_box.y - vf_h.border_box.y, 0.0F));
+    GRAVITY_TEST_CHECK(approx(vf_r.border_box.y - vf_h.border_box.y, 70.0F));
+
+    /* 5. Grid outer-CB safe alignment prevents overflowing left/top past outer CB */
+    const auto gs_o = box("#gs_outer");
+    const auto gs_c = box("#gs_oof");
+    GRAVITY_TEST_CHECK(approx(gs_c.border_box.x, gs_o.border_box.x));
+    GRAVITY_TEST_CHECK(approx(gs_c.border_box.y - gs_o.border_box.y, 10.0F));
+
+    /* 6. Nested % flex-basis resolves against stretched 80px parent height */
+    GRAVITY_TEST_CHECK(approx(box("#nest_pct").border_box.height, 40.0F));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -870,5 +1250,9 @@ int main() {
     GRAVITY_RUN_TEST(test_phase18_gradients_clip_path_shadows_filters_blend_3d_and_stacking);
     GRAVITY_RUN_TEST(test_wpt_layout_grid_flex_table_and_layer_backgrounds);
     GRAVITY_RUN_TEST(test_wpt_100_layout_bidi_paint_fixes);
+    GRAVITY_RUN_TEST(test_phase21a_calc_layout_fixes);
+    GRAVITY_RUN_TEST(test_phase21b_grid_and_table_fixes);
+    GRAVITY_RUN_TEST(test_phase21c_flexbox_and_grid_100_fixes);
+    GRAVITY_RUN_TEST(test_phase22_flex_writing_mode_balance_and_safe_oof);
     GRAVITY_TEST_SUMMARY();
 }

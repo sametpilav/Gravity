@@ -488,7 +488,7 @@ if(GRAVITY_BUILD_TESTS)
     add_test(NAME conformance_css_layout COMMAND gravity_test_css_layout_conformance)
     if(GRAVITY_ENABLE_FULL_WPT_REFTEST)
         add_test(NAME conformance_css_layout_full_pool
-                 COMMAND gravity_test_css_layout_conformance --full-pool
+                 COMMAND gravity_test_css_layout_conformance --full-pool --strict
                          --report-json "${CMAKE_CURRENT_BINARY_DIR}/wpt_css_full_pool_report.json")
     endif()
     add_custom_target(gravity_wpt_full_pool_bench

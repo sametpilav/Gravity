@@ -407,12 +407,46 @@ float attr_float(const std::vector<SvgAttr>& attrs, std::string_view key, float 
     return (endp != v.c_str()) ? r : fallback;
 }
 
+float attr_nonpct_px(const std::vector<SvgAttr>& attrs, std::string_view key, float fallback) noexcept {
+    const std::string v = find_attr(attrs, key);
+    if (v.empty() || v.find('%') != std::string::npos) return fallback;
+    char* endp = nullptr;
+    const float r = std::strtof(v.c_str(), &endp);
+    return (endp != v.c_str()) ? r : fallback;
+}
+
 void parse_paint_attr(const std::vector<SvgAttr>& attrs,
                       std::string_view key,
                       bool default_black,
                       bool& has_paint,
                       GravityCssColor& out_color) {
-    const std::string v = find_attr(attrs, key);
+    std::string v = find_attr(attrs, key);
+    if (v.empty()) {
+        const std::string st = find_attr(attrs, "style");
+        if (!st.empty()) {
+            size_t cur = 0U;
+            while (cur < st.size()) {
+                const size_t semi = st.find(';', cur);
+                const std::string_view decl =
+                    std::string_view(st).substr(cur, (semi == std::string::npos) ? st.size() - cur : semi - cur);
+                const size_t colon = decl.find(':');
+                if (colon != std::string_view::npos) {
+                    std::string_view p = decl.substr(0U, colon);
+                    std::string_view val = decl.substr(colon + 1U);
+                    while (!p.empty() && is_ws(p.front())) p.remove_prefix(1U);
+                    while (!p.empty() && is_ws(p.back())) p.remove_suffix(1U);
+                    while (!val.empty() && is_ws(val.front())) val.remove_prefix(1U);
+                    while (!val.empty() && is_ws(val.back())) val.remove_suffix(1U);
+                    if (eq_ci(p, key)) {
+                        v.assign(val);
+                        break;
+                    }
+                }
+                if (semi == std::string::npos) break;
+                cur = semi + 1U;
+            }
+        }
+    }
     if (v.empty()) {
         has_paint = default_black;
         out_color = default_black ? GravityCssColor{0, 0, 0, static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)}
@@ -433,12 +467,31 @@ bool looks_like_svg(const uint8_t* bytes, size_t len) noexcept {
     if (bytes == nullptr || len < 4U) return false;
     std::string_view sv(reinterpret_cast<const char*>(bytes), len);
     size_t pos = 0U;
-    while (pos < sv.size() && is_ws(sv[pos])) ++pos;
-    if (pos + 5U <= sv.size() && eq_ci(sv.substr(pos, 5U), "<?xml")) {
-        const size_t end_pi = sv.find("?>", pos);
-        if (end_pi == std::string_view::npos) return false;
-        pos = end_pi + 2U;
+    if (sv.size() >= 3U && static_cast<uint8_t>(sv[0]) == 0xEFU &&
+        static_cast<uint8_t>(sv[1]) == 0xBBU && static_cast<uint8_t>(sv[2]) == 0xBFU) {
+        pos = 3U;
+    }
+    for (;;) {
         while (pos < sv.size() && is_ws(sv[pos])) ++pos;
+        if (pos + 2U <= sv.size() && sv.substr(pos, 2U) == "<?") {
+            const size_t end_pi = sv.find("?>", pos + 2U);
+            if (end_pi == std::string_view::npos) return false;
+            pos = end_pi + 2U;
+            continue;
+        }
+        if (pos + 4U <= sv.size() && sv.substr(pos, 4U) == "<!--") {
+            const size_t end_cm = sv.find("-->", pos + 4U);
+            if (end_cm == std::string_view::npos) return false;
+            pos = end_cm + 3U;
+            continue;
+        }
+        if (pos + 2U <= sv.size() && sv.substr(pos, 2U) == "<!") {
+            const size_t end_dt = sv.find('>', pos + 2U);
+            if (end_dt == std::string_view::npos) return false;
+            pos = end_dt + 1U;
+            continue;
+        }
+        break;
     }
     return pos + 4U <= sv.size() && eq_ci(sv.substr(pos, 4U), "<svg");
 }
@@ -501,8 +554,8 @@ GravityStatus decode_svg_vector(const uint8_t* bytes,
 
         if (eq_ci(tag, "svg") && !canvas_sized) {
             canvas_sized = true;
-            const float ew = attr_float(attrs, "width", 0.0F);
-            const float eh = attr_float(attrs, "height", 0.0F);
+            const float ew = attr_nonpct_px(attrs, "width", 0.0F);
+            const float eh = attr_nonpct_px(attrs, "height", 0.0F);
             const std::string vb = find_attr(attrs, "viewBox");
             if (!vb.empty()) {
                 size_t vi = 0U;
@@ -519,9 +572,18 @@ GravityStatus decode_svg_vector(const uint8_t* bytes,
                 canvas_h = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(eh)), 1U,
                                                 static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM));
             } else if (has_vb) {
-                canvas_w = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(vb_w)), 1U,
+                float tw = vb_w;
+                float th = vb_h;
+                constexpr float kMaxSvgViewBoxDim =
+                    static_cast<float>(GRAVITY_SVG_VIEWBOX_MAX_DIM);
+                if (tw > kMaxSvgViewBoxDim || th > kMaxSvgViewBoxDim) {
+                    const float down = kMaxSvgViewBoxDim / std::max(tw, th);
+                    tw = std::max(1.0F, tw * down);
+                    th = std::max(1.0F, th * down);
+                }
+                canvas_w = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(tw)), 1U,
                                                 static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM));
-                canvas_h = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(vb_h)), 1U,
+                canvas_h = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(th)), 1U,
                                                 static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM));
             }
             size_t total_px = 0U;

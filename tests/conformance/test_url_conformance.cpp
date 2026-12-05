@@ -360,11 +360,25 @@ int main() {
                 const GravityStatus st =
                     gravity_url_domain_to_ascii(in_s.data(), in_s.size(), nullptr, &out_buf);
                 ++v2_total;
+                bool v2ok = false;
                 if (expect_null) {
-                    if (st != GRAVITY_OK) ++v2_passed;
+                    v2ok = (st != GRAVITY_OK);
                 } else if (st == GRAVITY_OK && std::holds_alternative<std::string>(out_it->second.v)) {
                     const std::string got(reinterpret_cast<const char*>(out_buf.data), out_buf.length);
-                    if (got == std::get<std::string>(out_it->second.v)) ++v2_passed;
+                    v2ok = (got == std::get<std::string>(out_it->second.v));
+                }
+                if (v2ok) {
+                    ++v2_passed;
+                } else {
+                    std::fprintf(stderr, "[WPT IDNAv2 FAIL] in='%s' expect_null=%d st=%d got='%s' exp='%s'\n",
+                                 in_s.c_str(), expect_null ? 1 : 0, static_cast<int>(st),
+                                 (st == GRAVITY_OK && out_buf.data != nullptr)
+                                     ? std::string(reinterpret_cast<const char*>(out_buf.data),
+                                                   out_buf.length).c_str()
+                                     : "<null>",
+                                 (!expect_null && std::holds_alternative<std::string>(out_it->second.v))
+                                     ? std::get<std::string>(out_it->second.v).c_str()
+                                     : "<null>");
                 }
                 gravity_owned_buffer_free(&out_buf);
             }
@@ -511,7 +525,8 @@ int main() {
     const bool url_ok = (total > 0U && passed == total) &&
                         (set_total > 0U && set_passed == set_total) &&
                         (pct_total > 0U && pct_passed == pct_total);
-    const bool idna_ok = (idna_total > 0U && idna_passed == idna_total);
+    const bool idna_ok = (idna_total > 0U && idna_passed == idna_total) &&
+                         (v2_total > 0U && v2_passed == v2_total);
 #else
     const bool url_ok = (total > 0U && passed * 100U >= total * 95U) &&
                         (set_total > 0U && set_passed == set_total);

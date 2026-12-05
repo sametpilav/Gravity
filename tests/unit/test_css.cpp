@@ -390,7 +390,7 @@ int test_css_values4_colors_units_math_and_deferred_calc() {
     GRAVITY_TEST_CHECK(parse_col("color(srgb 0 1 0 / 0.5)", c) && c.g == 255U && c.a >= 127U && c.a <= 128U);
     GRAVITY_TEST_CHECK(parse_col("lab(100 0 0)", c) && c.r == 255U && c.g == 255U && c.b == 255U);
 
-    GravityCssCalcContext ctx{1000.0F, 500.0F, 16.0F, 20.0F, 0.0F};
+    GravityCssCalcContext ctx{1000.0F, 500.0F, 16.0F, 20.0F, 0.0F, 0U, 0U};
     auto eval_sv = [&](std::string_view s, GravityCssLength& res) {
         return gravity_css_calc_eval(s.data(), s.size(), &ctx, &res);
     };
@@ -584,6 +584,106 @@ int test_wpt_100_cascade_and_values_fixes() {
     return 0;
 }
 
+int test_phase21a_selectors_and_nesting() {
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "body { color: red; }"
+        "[ |data-ns] { color: green; }"
+        "[ | data-ns] { color: blue; }"
+        "details { color: red; }"
+        ":open { color: green; margin-left: 5em; }"
+        ":visited { & { color: green; } & span { background-color: lime; } }"
+        "</style></head><body>"
+        "<p id='ns_ok' data-ns='1'>ok</p>"
+        "<details id='det' open='true'><summary>S</summary></details>"
+        "<details id='det_closed'><summary>S</summary></details>"
+        "<a id='vis' href=''><span id='vis_ch'>v</span></a>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    const GravityNodeId vis = gravity::CssSelector::parse("#vis").query_first(doc);
+    GRAVITY_TEST_CHECK(vis != GRAVITY_NODE_INVALID);
+    GravityNodeInteractionState states[1]{};
+    states[0].node = vis;
+    states[0].state_bits = GRAVITY_STATE_VISITED;
+    GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+    opts.interaction_states = states;
+    opts.interaction_state_count = 1U;
+    auto styles = gravity::StyleTree::resolve_document(doc, &opts);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    const auto* ns_st = styles.style_for(gravity::CssSelector::parse("#ns_ok").query_first(doc));
+    GRAVITY_TEST_CHECK(ns_st != nullptr && ns_st->color.r == 0U && ns_st->color.g == 128U);
+    const auto* det_st = styles.style_for(gravity::CssSelector::parse("#det").query_first(doc));
+    GRAVITY_TEST_CHECK(det_st != nullptr && det_st->color.r == 0U && det_st->color.g == 128U);
+    const auto* det_cl_st = styles.style_for(gravity::CssSelector::parse("#det_closed").query_first(doc));
+    GRAVITY_TEST_CHECK(det_cl_st != nullptr && det_cl_st->color.r == 255U && det_cl_st->color.g == 0U);
+    const auto* vis_st = styles.style_for(vis);
+    GRAVITY_TEST_CHECK(vis_st != nullptr && vis_st->color.r == 0U && vis_st->color.g == 128U);
+
+    GRAVITY_TEST_CHECK(gravity::CssSelector::parse("[|data-ns]").valid());
+    GRAVITY_TEST_CHECK(!gravity::CssSelector::parse("[ | data-ns]").valid());
+    GRAVITY_TEST_CHECK(gravity::CssSelector::parse(":open").valid());
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_phase22_webkit_box_and_flex_balance() {
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "#wk_col { display: -webkit-box; -webkit-box-orient: vertical; -webkit-box-direction: reverse; "
+        "          -webkit-box-pack: end; -webkit-box-align: center; }"
+        "#wk_inl { display: -webkit-inline-box; -webkit-box-orient: horizontal; "
+        "          -webkit-box-pack: justify; -webkit-box-align: stretch; }"
+        "#fl_bal { display: flex; flex-wrap: balance; flex-line-count: 3; }"
+        "#fl_rbal { display: flex; flex-wrap: wrap-reverse balance; align-self: safe center; }"
+        "</style></head><body>"
+        "<div id='wk_col'><div>A</div></div>"
+        "<div id='wk_inl'><div>B</div></div>"
+        "<div id='fl_bal'><div>C</div></div>"
+        "<div id='fl_rbal'><div>D</div></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    auto find_el = [&](const char* sel) -> GravityNodeId {
+        return gravity::CssSelector::parse(sel).query_first(doc);
+    };
+    const auto* wk_col = styles.style_for(find_el("#wk_col"));
+    const auto* wk_inl = styles.style_for(find_el("#wk_inl"));
+    const auto* fl_bal = styles.style_for(find_el("#fl_bal"));
+    const auto* fl_bal_ext = styles.style_ext_for(find_el("#fl_bal"));
+    const auto* fl_rbal = styles.style_for(find_el("#fl_rbal"));
+    const auto* fl_rbal_ext = styles.style_ext_for(find_el("#fl_rbal"));
+
+    GRAVITY_TEST_CHECK(wk_col != nullptr && wk_col->display == GRAVITY_DISPLAY_FLEX);
+    GRAVITY_TEST_CHECK(wk_col->flex_direction == GRAVITY_FLEX_COLUMN_REVERSE);
+    GRAVITY_TEST_CHECK(wk_col->justify_content == GRAVITY_ALIGN_FLEX_END);
+    GRAVITY_TEST_CHECK(wk_col->align_items == GRAVITY_ALIGN_CENTER);
+
+    GRAVITY_TEST_CHECK(wk_inl != nullptr && wk_inl->display == GRAVITY_DISPLAY_INLINE_FLEX);
+    GRAVITY_TEST_CHECK(wk_inl->flex_direction == GRAVITY_FLEX_ROW);
+    GRAVITY_TEST_CHECK(wk_inl->justify_content == GRAVITY_ALIGN_SPACE_BETWEEN);
+    GRAVITY_TEST_CHECK(wk_inl->align_items == GRAVITY_ALIGN_STRETCH);
+
+    GRAVITY_TEST_CHECK(fl_bal != nullptr && fl_bal_ext != nullptr);
+    GRAVITY_TEST_CHECK(fl_bal->flex_wrap == GRAVITY_FLEX_WRAP_BALANCE);
+    GRAVITY_TEST_CHECK(fl_bal_ext->flex_line_count == 3U);
+
+    GRAVITY_TEST_CHECK(fl_rbal != nullptr && fl_rbal_ext != nullptr);
+    GRAVITY_TEST_CHECK(fl_rbal->flex_wrap == GRAVITY_FLEX_WRAP_REVERSE_BALANCE);
+    GRAVITY_TEST_CHECK(fl_rbal->align_self == GRAVITY_ALIGN_CENTER);
+    GRAVITY_TEST_CHECK((fl_rbal_ext->align_self_flags & GRAVITY_ALIGN_FLAG_SAFE) != 0U);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -595,5 +695,7 @@ int main() {
     GRAVITY_RUN_TEST(test_css_values4_colors_units_math_and_deferred_calc);
     GRAVITY_RUN_TEST(test_css_layout_reftest_hardening_cascade_and_values);
     GRAVITY_RUN_TEST(test_wpt_100_cascade_and_values_fixes);
+    GRAVITY_RUN_TEST(test_phase21a_selectors_and_nesting);
+    GRAVITY_RUN_TEST(test_phase22_webkit_box_and_flex_balance);
     GRAVITY_TEST_SUMMARY();
 }

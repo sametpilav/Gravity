@@ -264,7 +264,14 @@ enum GravityPhase19Constants {
 };
 
 enum GravityUnicodeExtraConstants {
-    GRAVITY_UNICODE_NBSP = 0x00A0
+    GRAVITY_UNICODE_NBSP = 0x00A0,
+    GRAVITY_UNICODE_REGIONAL_IND_MIN = 0x1F1E6,
+    GRAVITY_UNICODE_REGIONAL_IND_MAX = 0x1F1FF
+};
+
+enum GravityCssNestingConstants {
+    /* CSS Nesting Level 1: recursion guard for nested style/at-rule flattening */
+    GRAVITY_CSS_MAX_NESTING_DEPTH = 32
 };
 
 enum GravityCssCascadeTierConstants {
@@ -284,6 +291,30 @@ enum GravityBidiLevelConstants {
     GRAVITY_BIDI_LEVEL_LTR = 0,
     GRAVITY_BIDI_LEVEL_RTL = 1,
     GRAVITY_BIDI_LEVEL_EMBED_LTR = 2
+};
+
+enum GravityPhase21Constants {
+    /* CSS Tables §5 / Sizing: intrinsic preferred width proxy for percentage-width fixed tables */
+    GRAVITY_LAYOUT_FIXED_PCT_TABLE_PREF_BASE_PX = 10000,
+    /* Bounded memory raster cap for intrinsic SVG viewBox-only surfaces */
+    GRAVITY_SVG_VIEWBOX_MAX_DIM = 2048
+};
+
+enum GravityPhase22Constants {
+    /* CSS Containment / Scoped / Multi-col / Anchor / Backdrop-Filter limits (Phase 22) */
+    GRAVITY_CSS_CONTAINER_NAME_MAX = 64,
+    GRAVITY_CSS_ANCHOR_NAME_MAX = 64,
+    GRAVITY_CSS_MAX_CONTAINERS_DEPTH = 32,
+    GRAVITY_CSS_MAX_SCOPES_DEPTH = 16,
+    GRAVITY_CSS_MULTICOL_GAP_DEFAULT_EM = 1,
+    GRAVITY_CSS_BACKDROP_MAX_BLUR_PX = 64,
+    GRAVITY_LAYOUT_MAX_COLUMNS = 64,
+    GRAVITY_CSS_TEXT_WRAP_BALANCE_MAX_LINES = 6,
+    GRAVITY_CSS_ANCHOR_MAX_COUNT = 256,
+    GRAVITY_CSS_PAGE_DEFAULT_MARGIN_PX = 0,
+    GRAVITY_CSS_CH_FALLBACK_RATIO_NUM = 1,
+    GRAVITY_CSS_CH_FALLBACK_RATIO_DEN = 2,
+    GRAVITY_CSS_FLEX_BALANCE_DP_MAX_ITEMS = 256
 };
 
 #ifdef __cplusplus

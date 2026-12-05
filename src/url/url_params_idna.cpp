@@ -646,7 +646,7 @@ static bool check_bidi_rfc5893_label(const std::vector<uint32_t>& label) noexcep
 
 bool domain_to_ascii_string(std::string_view utf8_domain, std::string& out_ascii) {
     out_ascii.clear();
-    if (utf8_domain.empty()) return false;
+    if (utf8_domain.empty()) return true;
 
     std::vector<uint32_t> raw_cps;
     bool has_non_ascii = false;
@@ -849,7 +849,7 @@ static bool normalize_uts46_domain(std::string_view input, std::string& out_mapp
 
 bool domain_to_ascii_string(std::string_view utf8_domain, std::string& out_ascii) {
     out_ascii.clear();
-    if (utf8_domain.empty()) return false;
+    if (utf8_domain.empty()) return true;
     std::string mapped;
     if (!normalize_uts46_domain(utf8_domain, mapped)) return false;
     size_t pos = 0U;

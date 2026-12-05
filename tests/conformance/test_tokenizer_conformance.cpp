@@ -377,6 +377,12 @@ int main() {
                                     const size_t ecol = static_cast<size_t>(col_v->as_number());
                                     if (eline == sink.errors[ei].line && ecol == sink.errors[ei].col) {
                                         ++passed_error_positions;
+                                    } else if (mismatch_printed < 30U) {
+                                        ++mismatch_printed;
+                                        std::cerr << "[FAIL POS] " << fname << " (" << st_name << ") '" << desc
+                                                  << "' code=" << ecode << " exp=(" << eline << "," << ecol
+                                                  << ") got=(" << sink.errors[ei].line << ","
+                                                  << sink.errors[ei].col << ")\n";
                                     }
                                 }
                             }
@@ -410,6 +416,7 @@ int main() {
                 streaming_passed, streaming_checked, xml_passed, xml_total);
     return (passed_tokens == total_runs &&
             passed_error_codes == total_with_errors &&
+            passed_error_positions == total_error_positions &&
             streaming_passed == streaming_checked &&
             xml_passed == xml_total) ? 0 : 1;
 }

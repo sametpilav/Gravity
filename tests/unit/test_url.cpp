@@ -214,6 +214,19 @@ int test_url_phase15_live_params_sort_and_encoding() {
     return 0;
 }
 
+int test_url_phase20_idna_empty_and_strict_checks() {
+    /* UTS #46 ToASCII(VerifyDnsLength=false): empty domain succeeds with empty ASCII string */
+    GravityOwnedBuffer empty_out{};
+    GRAVITY_TEST_CHECK(gravity_url_domain_to_ascii("", 0U, nullptr, &empty_out) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(empty_out.length == 0U);
+    gravity_owned_buffer_free(&empty_out);
+
+    /* Special scheme URL with empty host (without extra authority slashes) still fails per WHATWG URL §4.4 */
+    GRAVITY_TEST_CHECK(!gravity::Url::parse("https://").valid());
+    GRAVITY_TEST_CHECK(!gravity::Url::parse("https://user@/path").valid());
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -223,5 +236,6 @@ int main() {
     GRAVITY_RUN_TEST(test_url_origins_and_errors);
     GRAVITY_RUN_TEST(test_url_idna_search_params_and_setters);
     GRAVITY_RUN_TEST(test_url_phase15_live_params_sort_and_encoding);
+    GRAVITY_RUN_TEST(test_url_phase20_idna_empty_and_strict_checks);
     GRAVITY_TEST_SUMMARY();
 }

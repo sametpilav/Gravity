@@ -106,6 +106,7 @@ def main() -> int:
             "html/syntax/parsing",
             "url",
             "css/selectors",
+            "css/support",
             "css/css-cascade",
             "css/css-values",
             "css/css-flexbox",

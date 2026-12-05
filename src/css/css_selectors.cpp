@@ -278,6 +278,13 @@ bool parse_compound(const std::vector<Token>& tokens,
         } else if (t.kind == TokenKind::LeftSquare) {
             ++pos;
             while (pos < end && tokens[pos].kind == TokenKind::Whitespace) ++pos;
+            /* CSS Selectors L4 §6: optional namespace prefix `|*` or `|` with NO whitespace before ident */
+            if (pos + 1U < end && tokens[pos].kind == TokenKind::Delim && tokens[pos].delim == '*' &&
+                tokens[pos + 1U].kind == TokenKind::Delim && tokens[pos + 1U].delim == '|') {
+                pos += 2U;
+            } else if (pos < end && tokens[pos].kind == TokenKind::Delim && tokens[pos].delim == '|') {
+                ++pos;
+            }
             if (pos >= end || tokens[pos].kind != TokenKind::Ident) return false;
             AttrMatcher attr;
             attr.name_lower = ascii_lower(tokens[pos].text);
@@ -396,6 +403,8 @@ bool parse_compound(const std::vector<Token>& tokens,
                 else if (name == "invalid") pm.kind = PseudoKind::Invalid;
                 else if (name == "focus-within") pm.kind = PseudoKind::FocusWithin;
                 else if (name == "target") pm.kind = PseudoKind::Target;
+                else if (name == "open") pm.kind = PseudoKind::Open;
+                else if (name == "scope") pm.kind = PseudoKind::Scope;
                 else {
                     /* Unknown dynamic pseudo invalidates selector safely */
                     return false;
@@ -673,6 +682,7 @@ struct SelectorMatchCtx {
     GravityNodeId has_anchor = GRAVITY_NODE_INVALID;
     Combinator has_leading = Combinator::Descendant;
     bool in_has_eval = false;
+    GravityNodeId scope_root = GRAVITY_NODE_INVALID;
 };
 
 bool match_complex_at_ctx(const ComplexSelector& sel,
@@ -1059,6 +1069,13 @@ bool match_compound_ctx(const CompoundSelector& comp,
             case PseudoKind::Root:
                 if (gravity_document_element(doc) != element) return false;
                 break;
+            case PseudoKind::Scope: {
+                const GravityNodeId expected_scope =
+                    (mctx.scope_root != GRAVITY_NODE_INVALID) ? mctx.scope_root
+                                                              : gravity_document_element(doc);
+                if (element != expected_scope) return false;
+                break;
+            }
             case PseudoKind::Empty: {
                 for (GravityNodeId ch = gravity_dom_node_first_child(doc, element);
                      ch != GRAVITY_NODE_INVALID;
@@ -1323,6 +1340,15 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 if (pm.arg_text == "ltr" && is_rtl) return false;
                 break;
             }
+            case PseudoKind::Open: {
+                const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                std::string_view open_val;
+                if ((tag != "details" && tag != "dialog") ||
+                    !get_elem_attr_ci(doc, element, "open", open_val)) {
+                    return false;
+                }
+                break;
+            }
             case PseudoKind::Lang: {
                 std::string elem_lang;
                 bool has_lang_attr = false;
@@ -1407,6 +1433,9 @@ bool match_complex_at_ctx(const ComplexSelector& sel,
         if (mctx.has_anchor != GRAVITY_NODE_INVALID) {
             return satisfies_has_anchor(doc, mctx.has_anchor, elem, mctx.has_leading);
         }
+        if (mctx.scope_root != GRAVITY_NODE_INVALID && sel.has_leading_combinator) {
+            return satisfies_has_anchor(doc, mctx.scope_root, elem, sel.leading_combinator);
+        }
         return true;
     }
     const Combinator comb = sel.parts[part_idx].combinator;
@@ -1414,6 +1443,9 @@ bool match_complex_at_ctx(const ComplexSelector& sel,
         case Combinator::None:
             if (mctx.has_anchor != GRAVITY_NODE_INVALID) {
                 return satisfies_has_anchor(doc, mctx.has_anchor, elem, mctx.has_leading);
+            }
+            if (mctx.scope_root != GRAVITY_NODE_INVALID && sel.has_leading_combinator) {
+                return satisfies_has_anchor(doc, mctx.scope_root, elem, sel.leading_combinator);
             }
             return true;
         case Combinator::Child: {
@@ -1516,11 +1548,12 @@ uint64_t compute_ancestor_bloom(const GravityDocument* doc, GravityNodeId elemen
 
 bool parse_selector_list_from_tokens(const std::vector<Token>& tokens,
                                      size_t max_depth,
-                                     std::vector<ComplexSelector>& out_selectors) {
+                                     std::vector<ComplexSelector>& out_selectors,
+                                     bool allow_relative) {
     out_selectors.clear();
     size_t pos = 0U;
     return parse_complex_list_ex(tokens, pos, tokens.size(), 0U, max_depth,
-                                 false, false, false, out_selectors);
+                                 allow_relative, false, false, out_selectors);
 }
 
 bool complex_selector_matches_raw(const ComplexSelector& sel,
@@ -1563,14 +1596,15 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          PseudoElementKind target_pseudo,
                                          const GravityNodeInteractionState* states,
                                          size_t state_count,
-                                         std::string_view target_fragment) {
+                                         std::string_view target_fragment,
+                                         GravityNodeId scope_root) {
     if (sel.pseudo_element != target_pseudo) return false;
     if ((ancestor_bloom & sel.required_ancestor_bloom_mask) != sel.required_ancestor_bloom_mask) {
         return false;
     }
     if (sel.parts.empty()) return false;
     SelectorMatchCtx mctx{states, state_count, target_fragment, GRAVITY_NODE_INVALID,
-                           Combinator::Descendant};
+                           Combinator::Descendant, false, scope_root};
     return match_complex_at_ctx(sel, 0U, doc, element, mctx);
 }
 

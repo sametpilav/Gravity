@@ -1209,7 +1209,10 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
         static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN);
     const float glyph_h = fs * static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
                           static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
-    float cursor_x = cmd.rect.x;
+    float cursor_x = cmd.vertical_text
+                         ? (cmd.rect.x + std::max(0.0F, (cmd.rect.width - fs) * kHalf))
+                         : cmd.rect.x;
+    float cursor_y = cmd.rect.y;
     const float top_y = cmd.rect.y + std::max(0.0F, (cmd.rect.height - glyph_h) * kHalf);
     const bool has_glyph_port = (opts != nullptr && opts->glyph_port.rasterize_codepoint != nullptr);
     const float baseline_y =
@@ -1236,8 +1239,12 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                     cp, fs, cmd.font_weight, &bmp, &gtok, opts->glyph_port.user_ctx)) {
                 if (bmp.alpha_coverage != nullptr && bmp.width > 0U && bmp.height > 0U) {
                     PreparedGlyphQuad q{};
-                    q.gx = std::round(cursor_x) + static_cast<float>(bmp.bearing_x);
-                    q.gy = std::round(baseline_y) - static_cast<float>(bmp.bearing_y);
+                    q.gx = cmd.vertical_text
+                               ? (cmd.rect.x + std::max(0.0F, (cmd.rect.width - static_cast<float>(bmp.width)) * kHalf))
+                               : (std::round(cursor_x) + static_cast<float>(bmp.bearing_x));
+                    q.gy = cmd.vertical_text
+                               ? std::round(cursor_y)
+                               : (std::round(baseline_y) - static_cast<float>(bmp.bearing_y));
                     q.w = bmp.width;
                     q.h = bmp.height;
                     const size_t byte_cnt =
@@ -1253,19 +1260,27 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                 if (opts->glyph_port.free_glyph != nullptr) {
                     opts->glyph_port.free_glyph(gtok, opts->glyph_port.user_ctx);
                 }
-                cursor_x += bmp.advance_px > 0.0F ? bmp.advance_px : char_adv;
+                const float adv = bmp.advance_px > 0.0F ? bmp.advance_px : char_adv;
+                const bool glyph_upright =
+                    cmd.vertical_upright || (cp >= 0x2E80U && cp <= 0xFAFFU);
+                if (cmd.vertical_text) cursor_y += glyph_upright ? (fs > 0.0F ? fs : adv) : adv;
+                else cursor_x += adv;
                 continue;
             }
         }
 
         if (cp == ' ') {
-            cursor_x += char_adv;
+            if (cmd.vertical_text) cursor_y += (cmd.vertical_upright && fs > 0.0F) ? fs : char_adv;
+            else cursor_x += char_adv;
             continue;
         }
+        const bool dot_upright = cmd.vertical_upright || (cp >= 0x2E80U && cp <= 0xFAFFU);
         const float px_w = std::max(1.0F, (char_adv * kSpaceWidthScale) / kBitmapCols);
-        const float px_h = std::max(1.0F, glyph_h / kBitmapRows);
+        const float eff_glyph_h =
+            (cmd.vertical_text && !dot_upright) ? std::min(glyph_h, char_adv * kSpaceWidthScale) : glyph_h;
+        const float px_h = std::max(1.0F, eff_glyph_h / kBitmapRows);
         const float qx = std::round(cursor_x);
-        const float qy = std::round(top_y);
+        const float qy = std::round(cmd.vertical_text ? cursor_y : top_y);
         PreparedGlyphQuad q{};
         q.is_bitmap_dot_glyph = true;
         q.codepoint = cp;
@@ -1277,7 +1292,8 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
         run.bounds = union_rect(
             run.bounds,
             GravityRect{qx, qy, kBitmapCols * px_w, kBitmapRows * px_h});
-        cursor_x += char_adv;
+        if (cmd.vertical_text) cursor_y += dot_upright ? (fs > 0.0F ? fs : char_adv) : char_adv;
+        else cursor_x += char_adv;
     }
     return run;
 }
@@ -1812,6 +1828,8 @@ GravityRect command_drawable_bounds(const GravityPaintCommand& cmd,
                 cmd.rect.height + thick + std::max(kTextDecMinThickPx, fs * kTextDecUnderlineGapFrac)};
             return intersect_rect(expanded, active_clip);
         }
+        case GRAVITY_PAINT_PUSH_BACKDROP_FILTER:
+            return intersect_rect(cmd.rect, active_clip);
         default:
             return GravityRect{};
     }
@@ -2393,6 +2411,78 @@ void rasterize_range(const PixelSurface& dst,
         }
         if (pc.cmd.kind == GRAVITY_PAINT_POP_OPACITY) {
             if (op_depth > 0U) --op_depth;
+            continue;
+        }
+        if (pc.cmd.kind == GRAVITY_PAINT_PUSH_BACKDROP_FILTER) {
+            flush_seg(i);
+            const float bpad =
+                std::min(pc.cmd.filter.blur_px,
+                         static_cast<float>(GRAVITY_CSS_BACKDROP_MAX_BLUR_PX)) *
+                kBlurSigmaRadiusMult;
+            const GravityRect expand_r{
+                pc.cmd.rect.x - bpad, pc.cmd.rect.y - bpad,
+                pc.cmd.rect.width + 2.0F * bpad, pc.cmd.rect.height + 2.0F * bpad};
+            int sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+            int dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+            const GravityRect full_dst{
+                static_cast<float>(dst.origin_x), static_cast<float>(dst.origin_y),
+                static_cast<float>(dst.width), static_cast<float>(dst.height)};
+            if (pc.cmd.rect.width > 0.0F && pc.cmd.rect.height > 0.0F &&
+                compute_clipped_bounds(dst, expand_r, full_dst, sx0, sy0, sx1, sy1) &&
+                compute_clipped_bounds(dst, pc.cmd.rect, pc.active_clip, dx0, dy0, dx1, dy1)) {
+                const uint32_t sw = static_cast<uint32_t>(sx1 - sx0);
+                const uint32_t sh = static_cast<uint32_t>(sy1 - sy0);
+                std::vector<uint8_t> off(
+                    static_cast<size_t>(sw) * static_cast<size_t>(sh) * kRgbaBytesPerPixel, 0U);
+                for (int y = sy0; y < sy1; ++y) {
+                    const size_t dst_row =
+                        (static_cast<size_t>(y - dst.origin_y) * dst.stride_px +
+                         static_cast<size_t>(sx0 - dst.origin_x)) *
+                        kRgbaBytesPerPixel;
+                    const size_t off_row = static_cast<size_t>(y - sy0) * sw * kRgbaBytesPerPixel;
+                    std::memcpy(off.data() + off_row, dst.rgba + dst_row,
+                                static_cast<size_t>(sw) * kRgbaBytesPerPixel);
+                }
+                const PixelSurface off_surf{off.data(), sx0, sy0, sw, sh, sw};
+                apply_layer_fx_surface(off_surf, pc.cmd);
+
+                const ClipMaskView mask_v{
+                    scene.clip_shapes.data(),
+                    pc.clip_shape_indices.empty() ? nullptr : pc.clip_shape_indices.data(),
+                    pc.clip_shape_indices.size()};
+                const ClipMaskView* mp = mask_v.empty() ? nullptr : &mask_v;
+                for (int y = dy0; y < dy1; ++y) {
+                    const float fcy = static_cast<float>(y) + kHalf;
+                    for (int x = dx0; x < dx1; ++x) {
+                        const float fcx = static_cast<float>(x) + kHalf;
+                        float cov = pixel_box_coverage(fcx, fcy, pc.cmd.rect, pc.cmd.radii, true);
+                        if (mp != nullptr && cov > 0.0F) {
+                            cov *= eval_clip_mask(fcx, fcy, mp);
+                        }
+                        if (cov <= 0.0F) continue;
+                        const size_t si =
+                            (static_cast<size_t>(y - sy0) * sw + static_cast<size_t>(x - sx0)) *
+                            kRgbaBytesPerPixel;
+                        const size_t di =
+                            (static_cast<size_t>(y - dst.origin_y) * dst.stride_px +
+                             static_cast<size_t>(x - dst.origin_x)) *
+                            kRgbaBytesPerPixel;
+                        if (cov >= 1.0F - kAlphaEps) {
+                            std::memcpy(dst.rgba + di, off.data() + si, kRgbaBytesPerPixel);
+                        } else {
+                            for (size_t c_ch = 0U; c_ch < kRgbaBytesPerPixel; ++c_ch) {
+                                const float bv = static_cast<float>(dst.rgba[di + c_ch]);
+                                const float fv = static_cast<float>(off[si + c_ch]);
+                                dst.rgba[di + c_ch] = static_cast<uint8_t>(std::clamp(
+                                    std::lround(bv + (fv - bv) * cov), 0L,
+                                    static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                            }
+                        }
+                    }
+                }
+            }
+            seg_start = i + 1U;
+            seg_bounds = GravityRect{};
             continue;
         }
         if (pc.cmd.kind == GRAVITY_PAINT_PUSH_LAYER_FX) {

@@ -153,8 +153,27 @@ bool gravity_layout_viewport_size(const GravityLayoutTree* tree,
                                   float* out_width_px,
                                   float* out_height_px);
 bool gravity_layout_pixel_snap(const GravityLayoutTree* tree);
+typedef struct GravityCollapsedBorderSeg {
+    GravityBoxId table_box;
+    GravityRect rect;
+    GravityCssBorderStyle style;
+    GravityCssColor color;
+    bool is_vertical;
+} GravityCollapsedBorderSeg;
+
+bool gravity_layout_box_has_synthetic_clip(const GravityLayoutTree* tree, GravityBoxId box);
+size_t gravity_layout_collapsed_border_count(const GravityLayoutTree* tree);
+bool gravity_layout_collapsed_border_at(const GravityLayoutTree* tree,
+                                        size_t index,
+                                        GravityCollapsedBorderSeg* out_seg);
+
 const GravityComputedStyleExt* gravity_layout_box_style_ext(const GravityLayoutTree* tree,
                                                             GravityBoxId box);
+bool gravity_layout_box_multicol_geometry(const GravityLayoutTree* tree,
+                                          GravityBoxId box,
+                                          uint32_t* out_column_count,
+                                          float* out_column_width_px,
+                                          float* out_column_gap_px);
 
 #ifdef __cplusplus
 }

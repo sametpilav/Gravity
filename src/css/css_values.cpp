@@ -387,10 +387,16 @@ bool dimension_unit_to_px(std::string_view u,
     if (u == "em") { out_px = val * cur_font; return true; }
     if (u == "rem") { out_px = val * root_font; return true; }
     if (u == "ch") {
-        const double ch_r = metric_hint != nullptr
-                                ? static_cast<double>(metric_hint->ch_em_ratio)
-                                : (static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
-                                   static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN));
+        double ch_r = metric_hint != nullptr
+                          ? static_cast<double>(metric_hint->ch_em_ratio)
+                          : (static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
+                             static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN));
+        if (ctx.vertical_writing_mode != 0U && ctx.text_orientation_upright != 0U) {
+            const double up_r = metric_hint != nullptr
+                                    ? static_cast<double>(metric_hint->ic_em_ratio)
+                                    : 1.0;
+            ch_r = std::max(ch_r, up_r);
+        }
         out_px = val * cur_font * ch_r;
         return true;
     }
@@ -439,12 +445,20 @@ bool dimension_unit_to_px(std::string_view u,
                  static_cast<double>(GRAVITY_CSS_Q_PER_INCH_NUM);
         return true;
     }
-    if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw" || u == "vi") {
+    if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw") {
         out_px = val * vw / kPercentDivisor;
         return true;
     }
-    if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh" || u == "vb") {
+    if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh") {
         out_px = val * vh / kPercentDivisor;
+        return true;
+    }
+    if (u == "vi") {
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? vh : vw) / kPercentDivisor;
+        return true;
+    }
+    if (u == "vb") {
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? vw : vh) / kPercentDivisor;
         return true;
     }
     if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin") {
@@ -1395,6 +1409,10 @@ bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
                 out_len = GravityCssLength{GRAVITY_LEN_MAX_CONTENT, 0.0F, 0.0F};
                 return true;
             }
+            if (kw == "fit-content") {
+                out_len = GravityCssLength{GRAVITY_LEN_FIT_CONTENT, 0.0F, 0.0F};
+                return true;
+            }
             return false;
         }
         if (t.kind == TokenKind::Number && std::fabs(t.number_value) < kZeroEpsilon) {
@@ -1562,7 +1580,9 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                                     static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT),
                                     static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX),
                                     static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX),
-                                    0.0F};
+                                    0.0F,
+                                    0U,
+                                    0U};
     /* Gradient % stops depend on the tile's painted gradient line length, never box width */
     stop_ctx.percentage_basis_px = 0.0F;
 
@@ -2310,11 +2330,13 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                               std::vector<GravityCssGridTrack>& out_tracks,
                               uint8_t& out_auto_repeat_mode,
                               GravityCssGridTrack& out_auto_repeat_track,
-                              bool& out_is_subgrid) {
+                              bool& out_is_subgrid,
+                              bool* out_is_masonry) {
     out_tracks.clear();
     out_auto_repeat_mode = 0U;
     out_auto_repeat_track = GravityCssGridTrack{};
     out_is_subgrid = false;
+    if (out_is_masonry != nullptr) *out_is_masonry = false;
 
     const auto groups = split_tokens_by_space(tokens);
     for (size_t i = 0U; i < groups.size(); ++i) {
@@ -2324,6 +2346,10 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
             const std::string lw = ascii_lower(grp[0].text);
             if (lw == "subgrid") {
                 out_is_subgrid = true;
+                return;
+            }
+            if (lw == "masonry") {
+                if (out_is_masonry != nullptr) *out_is_masonry = true;
                 return;
             }
             if (lw == "none") return;
@@ -2364,6 +2390,16 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
             }
             continue;
         }
+        if (grp[0].kind == TokenKind::Function && ascii_lower(grp[0].text) == "fit-content") {
+            std::vector<Token> inner;
+            for (size_t k = 1U; k + 1U < grp.size(); ++k) inner.push_back(grp[k]);
+            GravityCssLength lim{};
+            if (parse_length_from_tokens(inner, ctx, false, lim)) {
+                out_tracks.push_back(GravityCssGridTrack{
+                    GravityCssLength{GRAVITY_LEN_FIT_CONTENT, 0.0F, 0.0F}, lim, false});
+            }
+            continue;
+        }
         if (grp[0].kind == TokenKind::Function && ascii_lower(grp[0].text) == "minmax") {
             std::vector<Token> inner;
             for (size_t k = 1U; k + 1U < grp.size(); ++k) inner.push_back(grp[k]);
@@ -2391,7 +2427,95 @@ void parse_grid_track_list(const std::vector<Token>& tokens,
     uint8_t mode = 0U;
     GravityCssGridTrack tr{};
     bool sg = false;
-    parse_grid_track_list_ex(tokens, ctx, out_tracks, mode, tr, sg);
+    parse_grid_track_list_ex(tokens, ctx, out_tracks, mode, tr, sg, nullptr);
+}
+
+bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
+                                  const GravityCssCalcContext& ctx,
+                                  bool is_size_fn,
+                                  GravityCssAnchorSpec& out_spec,
+                                  GravityCssLength& out_fallback,
+                                  bool& out_has_fallback) {
+    out_spec = GravityCssAnchorSpec{};
+    out_has_fallback = false;
+    size_t s = 0U;
+    size_t e = tokens.size();
+    while (s < e && tokens[s].kind == TokenKind::Whitespace) ++s;
+    while (e > s && tokens[e - 1U].kind == TokenKind::Whitespace) --e;
+    if (e < s + 3U || tokens[s].kind != TokenKind::Function) return false;
+    const std::string fn = ascii_lower(tokens[s].text);
+    const std::string_view expected = is_size_fn ? "anchor-size" : "anchor";
+    if (fn != expected || tokens[e - 1U].kind != TokenKind::RightParen) return false;
+
+    std::vector<Token> inner(tokens.begin() + static_cast<ptrdiff_t>(s + 1U),
+                             tokens.begin() + static_cast<ptrdiff_t>(e - 1U));
+    const auto comma_parts = split_tokens_by_comma(inner);
+    if (comma_parts.empty() || comma_parts.size() > 2U) return false;
+
+    const auto head_parts = split_tokens_by_space(comma_parts[0]);
+    if (head_parts.empty() || head_parts.size() > 2U) return false;
+
+    std::string name_part;
+    size_t edge_idx = 0U;
+    if (head_parts.size() == 2U && head_parts[0].size() == 1U &&
+        head_parts[0][0].kind == TokenKind::Ident &&
+        head_parts[0][0].text.starts_with("--")) {
+        name_part = head_parts[0][0].text;
+        edge_idx = 1U;
+    } else if (head_parts.size() != 1U) {
+        return false;
+    }
+    if (head_parts[edge_idx].size() != 1U) return false;
+    const Token& et = head_parts[edge_idx][0];
+    GravityCssAnchorEdge edge = GRAVITY_ANCHOR_EDGE_NONE;
+    float pct_ratio = 0.0F;
+    if (et.kind == TokenKind::Ident) {
+        const std::string kw = ascii_lower(et.text);
+        if (!is_size_fn) {
+            if (kw == "top") edge = GRAVITY_ANCHOR_TOP;
+            else if (kw == "right") edge = GRAVITY_ANCHOR_RIGHT;
+            else if (kw == "bottom") edge = GRAVITY_ANCHOR_BOTTOM;
+            else if (kw == "left") edge = GRAVITY_ANCHOR_LEFT;
+            else if (kw == "start" || kw == "self-start") edge = GRAVITY_ANCHOR_START;
+            else if (kw == "end" || kw == "self-end") edge = GRAVITY_ANCHOR_END;
+            else if (kw == "center") { edge = GRAVITY_ANCHOR_CENTER; pct_ratio = 0.5F; }
+            else if (kw == "inside") edge = GRAVITY_ANCHOR_INSIDE;
+            else if (kw == "outside") edge = GRAVITY_ANCHOR_OUTSIDE;
+        } else {
+            if (kw == "width") edge = GRAVITY_ANCHOR_SIZE_WIDTH;
+            else if (kw == "height") edge = GRAVITY_ANCHOR_SIZE_HEIGHT;
+            else if (kw == "block" || kw == "self-block") edge = GRAVITY_ANCHOR_SIZE_BLOCK;
+            else if (kw == "inline" || kw == "self-inline") edge = GRAVITY_ANCHOR_SIZE_INLINE;
+        }
+    } else if (!is_size_fn && et.kind == TokenKind::Percentage) {
+        constexpr double kMidPct = 50.0;
+        constexpr double kHundredPct = 100.0;
+        pct_ratio = static_cast<float>(et.number_value / kHundredPct);
+        if (std::fabs(et.number_value - kMidPct) < 1e-3) edge = GRAVITY_ANCHOR_CENTER;
+        else if (et.number_value < kMidPct) edge = GRAVITY_ANCHOR_START;
+        else edge = GRAVITY_ANCHOR_END;
+    }
+    if (edge == GRAVITY_ANCHOR_EDGE_NONE) return false;
+
+    if (comma_parts.size() == 2U) {
+        if (!parse_length_from_tokens(comma_parts[1], ctx, true, out_fallback)) {
+            return false;
+        }
+        out_has_fallback = true;
+    }
+    out_spec.has_anchor = true;
+    out_spec.edge = edge;
+    out_spec.ratio = pct_ratio;
+    out_spec.fallback_px = (out_has_fallback && out_fallback.unit == GRAVITY_LEN_PX)
+                               ? out_fallback.value
+                               : 0.0F;
+    if (!name_part.empty()) {
+        const size_t copy_n = std::min(name_part.size(),
+                                       static_cast<size_t>(GRAVITY_CSS_ANCHOR_NAME_MAX - 1));
+        std::copy_n(name_part.data(), copy_n, out_spec.target_name);
+        out_spec.target_name[copy_n] = '\0';
+    }
+    return true;
 }
 
 } /* namespace gravity::css_internal */

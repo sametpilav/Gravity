@@ -5,6 +5,7 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace gravity::layout_internal {
@@ -37,11 +38,36 @@ struct BoxRecord {
     bool oof_queued = false;
     bool has_static_pos = false;
     bool static_pos_from_right = false;
+    bool static_pos_from_bottom = false;
     bool has_intrinsic_hint = false;
     bool has_intrinsic_ratio = false;
+    bool is_stretched_grid_item = false;
+    bool synthetic_clip = false;
+    bool is_visual_first_flex_line = false;
+    bool is_visual_last_flex_line = false;
+    bool has_intrinsic_ratio_only = false;
     float intrinsic_hint_w = 0.0F;
     float intrinsic_hint_h = 0.0F;
+    uint32_t multicol_count = 0U;
+    float multicol_col_w = 0.0F;
+    float multicol_gap = 0.0F;
 };
+
+inline bool is_vertical_writing_mode(GravityCssWritingMode wm) noexcept {
+    return wm != GRAVITY_WM_HORIZONTAL_TB;
+}
+
+inline bool is_vertical_rl_order(GravityCssWritingMode wm) noexcept {
+    return wm == GRAVITY_WM_VERTICAL_RL || wm == GRAVITY_WM_SIDEWAYS_RL;
+}
+
+inline bool is_flex_wrap_reverse(GravityCssFlexWrap fw) noexcept {
+    return fw == GRAVITY_FLEX_WRAP_REVERSE || fw == GRAVITY_FLEX_WRAP_REVERSE_BALANCE;
+}
+
+inline bool is_flex_wrap_balance(GravityCssFlexWrap fw) noexcept {
+    return fw == GRAVITY_FLEX_WRAP_BALANCE || fw == GRAVITY_FLEX_WRAP_REVERSE_BALANCE;
+}
 
 struct FloatRect {
     float x = 0.0F;
@@ -49,14 +75,21 @@ struct FloatRect {
     float width = 0.0F;
     float height = 0.0F;
     GravityCssFloat side = GRAVITY_FLOAT_NONE;
+    GravityBoxId box_id = GRAVITY_BOX_INVALID;
+    float pre_clear_y = 0.0F;
 };
 
 struct FloatTracker {
     std::vector<FloatRect> floats;
 
-    float lowest_y_for_clear(GravityCssClear clr, float fallback_y) const noexcept {
+    float lowest_y_for_clear_range(size_t begin_idx,
+                                   size_t end_idx,
+                                   GravityCssClear clr,
+                                   float fallback_y) const noexcept {
         float y = fallback_y;
-        for (const FloatRect& f : floats) {
+        const size_t lim = std::min(end_idx, floats.size());
+        for (size_t i = begin_idx; i < lim; ++i) {
+            const FloatRect& f = floats[i];
             if (clr == GRAVITY_CLEAR_BOTH ||
                 (clr == GRAVITY_CLEAR_LEFT && f.side == GRAVITY_FLOAT_LEFT) ||
                 (clr == GRAVITY_CLEAR_RIGHT && f.side == GRAVITY_FLOAT_RIGHT)) {
@@ -64,6 +97,10 @@ struct FloatTracker {
             }
         }
         return y;
+    }
+
+    float lowest_y_for_clear(GravityCssClear clr, float fallback_y) const noexcept {
+        return lowest_y_for_clear_range(0U, floats.size(), clr, fallback_y);
     }
 
     void available_band(float y, float band_h, float container_x, float container_w,
@@ -138,17 +175,21 @@ void remove_box_from_parent(GravityLayoutTree* tree,
                             GravityBoxId parent,
                             GravityBoxId target) noexcept;
 
+bool font_is_explicit_non_ahem(const GravityComputedStyleExt* ex) noexcept;
+
 GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
                                 std::string_view text,
                                 float font_size_px,
                                 uint16_t font_weight,
                                 float letter_spacing_px = 0.0F,
-                                float word_spacing_px = 0.0F) noexcept;
+                                float word_spacing_px = 0.0F,
+                                bool force_default_metrics = false) noexcept;
 
 IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                        GravityBoxId box,
                                        const GravityLayoutOptions& opts,
-                                       bool ignore_specified_width = false);
+                                       bool ignore_specified_width = false,
+                                       bool clamp_root_min_max = true);
 IntrinsicSizes compute_grid_intrinsic_sizes(const GravityLayoutTree* tree,
                                             GravityBoxId grid_box,
                                             const GravityLayoutOptions& opts);
@@ -190,7 +231,8 @@ void layout_block_children(GravityLayoutTree* tree,
                            size_t depth,
                            FloatTracker* bfc_floats,
                            float& out_used_height,
-                           CollapsedBlockOutcome* out_outcome = nullptr);
+                           CollapsedBlockOutcome* out_outcome = nullptr,
+                           float* out_used_width = nullptr);
 
 void layout_inline_run_boxes(GravityLayoutTree* tree,
                              const GravityStyleTree* styles,
@@ -203,7 +245,10 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
                              GravityCssDirection base_dir,
                              const GravityLayoutOptions& opts,
                              size_t depth,
-                             GravityBoxId container_box = GRAVITY_BOX_INVALID);
+                             GravityBoxId container_box = GRAVITY_BOX_INVALID,
+                             float content_height = 0.0F,
+                             bool has_definite_height = false,
+                             float* out_block_used_w = nullptr);
 
 void position_all_out_of_flow(GravityLayoutTree* tree,
                               const GravityStyleTree* styles,
@@ -246,6 +291,17 @@ IntrinsicSizes compute_table_intrinsic_sizes(const GravityLayoutTree* tree,
                                              GravityBoxId table_box,
                                              const GravityLayoutOptions& opts);
 
+struct SubgridAxisOverride {
+    bool has_cols = false;
+    bool has_rows = false;
+    std::vector<float> col_widths;
+    std::vector<float> row_heights;
+    float col_gap = 0.0F;
+    float row_gap = 0.0F;
+    bool has_col_gap = false;
+    bool has_row_gap = false;
+};
+
 } /* namespace gravity::layout_internal */
 
 struct GravityLayoutTree {
@@ -254,6 +310,8 @@ struct GravityLayoutTree {
     std::vector<gravity::layout_internal::BoxRecord> boxes;
     std::vector<GravityBoxId> node_to_box;
     std::vector<GravityBoxId> deferred_oof_boxes;
+    std::vector<GravityCollapsedBorderSeg> collapsed_border_segs;
+    std::unordered_map<GravityBoxId, gravity::layout_internal::SubgridAxisOverride> subgrid_overrides;
     GravityBoxId root_box = GRAVITY_BOX_INVALID;
     const GravityDocument* document = nullptr;
     const GravityStyleTree* styles = nullptr;

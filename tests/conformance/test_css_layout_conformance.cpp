@@ -336,26 +336,6 @@ ReftestSpec extract_reftest_spec(std::string_view html) {
     return spec;
 }
 
-bool contains_writing_mode_vertical(std::string_view html) noexcept {
-    const std::string low = ascii_lower_str(html);
-    size_t pos = 0U;
-    while ((pos = low.find("writing-mode", pos)) != std::string::npos) {
-        const size_t colon = low.find(':', pos + 12U);
-        const size_t semi = low.find_first_of(";}<\"", pos + 12U);
-        if (colon != std::string::npos && (semi == std::string::npos || colon < semi)) {
-            const std::string_view val(
-                low.data() + colon + 1U,
-                (semi == std::string::npos ? low.size() : semi) - (colon + 1U));
-            if (val.find("vertical-") != std::string_view::npos ||
-                val.find("sideways-") != std::string_view::npos) {
-                return true;
-            }
-        }
-        pos += 12U;
-    }
-    return false;
-}
-
 bool contains_external_webfont_face(std::string_view html) noexcept {
     const std::string low = ascii_lower_str(html);
     if (low.find("@font-face") == std::string::npos) return false;
@@ -407,13 +387,7 @@ bool is_static_self_contained_wpt(std::string_view html) noexcept {
         contains_ascii_ci(html, "<audio") || contains_ascii_ci(html, "<canvas")) {
         return false;
     }
-    if (contains_ascii_ci(html, "@scope") || contains_writing_mode_vertical(html) ||
-        contains_external_webfont_face(html) || contains_ascii_ci(html, "subgrid") ||
-        contains_ascii_ci(html, "text-wrap: balance") ||
-        contains_ascii_ci(html, "text-wrap:balance") ||
-        contains_ascii_ci(html, "column-count:") || contains_ascii_ci(html, "column-width:") ||
-        contains_ascii_ci(html, "columns:") || contains_ascii_ci(html, "anchor-name:") ||
-        contains_ascii_ci(html, "position-anchor:")) {
+    if (contains_external_webfont_face(html)) {
         return false;
     }
     return true;
@@ -422,14 +396,10 @@ bool is_static_self_contained_wpt(std::string_view html) noexcept {
 bool is_orthogonal_wpt_path(const std::string& full_generic_lower,
                             const std::string& fname_lower) noexcept {
     return full_generic_lower.find("/grid-lanes/") != std::string::npos ||
-           full_generic_lower.find("/multicol/") != std::string::npos ||
-           full_generic_lower.find("/subgrid/") != std::string::npos ||
-           full_generic_lower.find("/balance/") != std::string::npos ||
            full_generic_lower.find("/printing/") != std::string::npos ||
            fname_lower.find("-print.") != std::string::npos ||
            fname_lower.find("-scrollbar") != std::string::npos ||
-           fname_lower.find("with-scrollbars") != std::string::npos ||
-           fname_lower.find("masonry") != std::string::npos;
+           fname_lower.find("with-scrollbars") != std::string::npos;
 }
 
 struct WptFilesystemTransportCtx {

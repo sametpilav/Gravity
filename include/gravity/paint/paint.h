@@ -37,7 +37,8 @@ typedef enum GravityPaintOpKind {
     GRAVITY_PAINT_PUSH_LAYER_FX,
     GRAVITY_PAINT_POP_LAYER_FX,
     GRAVITY_PAINT_PUSH_CLIP_PATH,
-    GRAVITY_PAINT_POP_CLIP_PATH
+    GRAVITY_PAINT_POP_CLIP_PATH,
+    GRAVITY_PAINT_PUSH_BACKDROP_FILTER
 } GravityPaintOpKind;
 
 typedef struct GravityPaintCommand {
@@ -82,6 +83,8 @@ typedef struct GravityPaintCommand {
     bool bg_pos_y_is_px;
     float bg_size_w_px;
     float bg_size_h_px;
+    bool vertical_text;
+    bool vertical_upright;
 } GravityPaintCommand;
 
 typedef struct GravityImageFrame {

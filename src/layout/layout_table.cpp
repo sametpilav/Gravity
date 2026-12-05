@@ -172,12 +172,20 @@ void collect_table_rows_bucketed(const GravityLayoutTree* tree,
     flush_loose();
 }
 
+struct TableColSpanBorder {
+    size_t col_start = 0U;
+    size_t col_span = 1U;
+    GravityBoxId box_id = GRAVITY_BOX_INVALID;
+    bool is_colgroup = false;
+};
+
 struct TableColumnHint {
     float explicit_w = -1.0F;
     float min_w = 0.0F;
     float max_w = std::numeric_limits<float>::infinity();
     float pct_w = -1.0F;
     bool has_definite_nonpct_pos = false;
+    bool collapsed = false;
 };
 
 bool len_contains_pct(const GravityCssLength& l) noexcept {
@@ -259,8 +267,10 @@ void collect_table_columns(const GravityLayoutTree* tree,
                            const GravityDocument* doc,
                            GravityBoxId table_box,
                            float basis_width,
-                           std::vector<TableColumnHint>& out_cols) {
+                           std::vector<TableColumnHint>& out_cols,
+                           std::vector<TableColSpanBorder>* out_span_borders = nullptr) {
     out_cols.clear();
+    if (out_span_borders != nullptr) out_span_borders->clear();
     if (table_box == GRAVITY_BOX_INVALID) return;
     for (GravityBoxId ch = tree->boxes[table_box].first_child;
          ch != GRAVITY_BOX_INVALID;
@@ -270,13 +280,20 @@ void collect_table_columns(const GravityLayoutTree* tree,
             const size_t span = parse_positive_attr(doc, cb.dom_node, "span");
             TableColumnHint hint{};
             extract_col_box_hint(tree, doc, ch, basis_width, hint);
+            hint.collapsed = (cb.style.visibility == GRAVITY_VISIBILITY_COLLAPSE);
+            const size_t start_col = out_cols.size();
             for (size_t k = 0U; k < span && out_cols.size() < GRAVITY_CSS_MAX_INLINE_TRACKS; ++k) {
+                if (out_span_borders != nullptr) {
+                    out_span_borders->push_back(TableColSpanBorder{start_col + k, 1U, ch, false});
+                }
                 out_cols.push_back(hint);
             }
         } else if (cb.style.display == GRAVITY_DISPLAY_TABLE_COLUMN_GROUP) {
             bool had_cols = false;
             TableColumnHint cg_hint{};
             extract_col_box_hint(tree, doc, ch, basis_width, cg_hint);
+            const bool cg_collapsed = (cb.style.visibility == GRAVITY_VISIBILITY_COLLAPSE);
+            const size_t cg_start = out_cols.size();
             for (GravityBoxId gc = cb.first_child;
                  gc != GRAVITY_BOX_INVALID;
                  gc = tree->boxes[gc].next_sibling) {
@@ -285,22 +302,37 @@ void collect_table_columns(const GravityLayoutTree* tree,
                     const size_t span = parse_positive_attr(doc, tree->boxes[gc].dom_node, "span");
                     TableColumnHint hint{};
                     extract_col_box_hint(tree, doc, gc, basis_width, hint);
+                    hint.collapsed = cg_collapsed ||
+                                     (tree->boxes[gc].style.visibility == GRAVITY_VISIBILITY_COLLAPSE);
                     if (hint.explicit_w < 0.0F && cg_hint.explicit_w >= 0.0F) {
                         hint.explicit_w = cg_hint.explicit_w;
                     }
                     if (!std::isfinite(hint.max_w) && std::isfinite(cg_hint.max_w)) {
                         hint.max_w = cg_hint.max_w;
                     }
+                    const size_t c_start = out_cols.size();
                     for (size_t k = 0U; k < span && out_cols.size() < GRAVITY_CSS_MAX_INLINE_TRACKS; ++k) {
+                        if (out_span_borders != nullptr) {
+                            out_span_borders->push_back(
+                                TableColSpanBorder{c_start + k, 1U, gc, false});
+                        }
                         out_cols.push_back(hint);
                     }
                 }
             }
             if (!had_cols) {
                 const size_t span = parse_positive_attr(doc, cb.dom_node, "span");
+                cg_hint.collapsed = cg_collapsed;
                 for (size_t k = 0U; k < span && out_cols.size() < GRAVITY_CSS_MAX_INLINE_TRACKS; ++k) {
                     out_cols.push_back(cg_hint);
                 }
+                if (out_span_borders != nullptr && out_cols.size() > cg_start) {
+                    out_span_borders->push_back(
+                        TableColSpanBorder{cg_start, out_cols.size() - cg_start, ch, true});
+                }
+            } else if (out_span_borders != nullptr && out_cols.size() > cg_start) {
+                out_span_borders->push_back(
+                    TableColSpanBorder{cg_start, out_cols.size() - cg_start, ch, true});
             }
         }
     }
@@ -405,8 +437,9 @@ void populate_table_cell_sizes(const GravityLayoutTree* tree,
             entry.min_w);
         entry.unpct_max_w = entry.max_w;
         const bool mixed_auto_calc =
-            (!fixed_layout && cb.style.width.unit == GRAVITY_LEN_CALC &&
-             std::fabs(cb.style.width.percent) > kTableEps);
+            (cb.style.width.unit == GRAVITY_LEN_CALC &&
+             std::fabs(cb.style.width.percent) > kTableEps &&
+             (!fixed_layout || std::fabs(cb.style.width.value) > kTableEps));
         if (!mixed_auto_calc &&
             (cb.style.width.unit == GRAVITY_LEN_PX || cb.style.width.unit == GRAVITY_LEN_PERCENT ||
              cb.style.width.unit == GRAVITY_LEN_CALC)) {
@@ -459,6 +492,75 @@ void populate_table_cell_sizes(const GravityLayoutTree* tree,
         entry.unpct_max_w = std::max(cell_min_cap, std::min(entry.unpct_max_w, cell_max_cap));
         if (entry.explicit_w >= 0.0F) {
             entry.explicit_w = std::max(cell_min_cap, std::min(entry.explicit_w, cell_max_cap));
+        }
+    }
+}
+
+float compute_pct_expanded_table_width(float sum_max,
+                                       const std::vector<float>& col_pct,
+                                       const std::vector<float>& col_unpct_max,
+                                       const std::vector<float>& col_max,
+                                       float cap_limit,
+                                       bool has_cap) noexcept {
+    float pct_req_w = sum_max;
+    float sum_pct = 0.0F;
+    float nonpct_max_sum = 0.0F;
+    const size_t n = col_pct.size();
+    for (size_t c = 0U; c < n; ++c) {
+        if (col_pct[c] > kTableEps) {
+            const float frac = col_pct[c] / kPercentDiv;
+            if (col_unpct_max[c] > kTableEps) {
+                pct_req_w = std::max(pct_req_w, col_unpct_max[c] / frac);
+            }
+            sum_pct += col_pct[c];
+        } else {
+            nonpct_max_sum += col_max[c];
+        }
+    }
+    if (sum_pct > kTableEps && nonpct_max_sum > kTableEps) {
+        if (sum_pct >= kPercentDiv - kTableEps) {
+            if (has_cap) pct_req_w = cap_limit;
+        } else {
+            pct_req_w = std::max(pct_req_w, nonpct_max_sum / (1.0F - sum_pct / kPercentDiv));
+        }
+    }
+    const float expanded = std::max(sum_max, pct_req_w);
+    return has_cap ? std::min(cap_limit, expanded) : expanded;
+}
+
+void distribute_colspan_intrinsic_widths(const std::vector<TableCellEntry>& cells,
+                                         const std::vector<bool>& col_sized,
+                                         size_t num_cols,
+                                         std::vector<float>& col_min,
+                                         std::vector<float>& col_max,
+                                         std::vector<float>& col_unpct_max) noexcept {
+    for (const TableCellEntry& ce : cells) {
+        if (ce.colspan <= 1U) continue;
+        float span_min = 0.0F;
+        float span_max = 0.0F;
+        size_t unsized_cnt = 0U;
+        const size_t c_end = std::min(num_cols, ce.col + ce.colspan);
+        for (size_t c = ce.col; c < c_end; ++c) {
+            span_min += col_min[c];
+            span_max += col_max[c];
+            if (!col_sized[c]) ++unsized_cnt;
+        }
+        const size_t target_cnt = (unsized_cnt > 0U) ? unsized_cnt : (c_end - ce.col);
+        if (target_cnt == 0U) continue;
+        if (ce.min_w > span_min) {
+            const float add = (ce.min_w - span_min) / static_cast<float>(target_cnt);
+            for (size_t c = ce.col; c < c_end; ++c) {
+                if (unsized_cnt == 0U || !col_sized[c]) col_min[c] += add;
+            }
+        }
+        if (ce.max_w > span_max) {
+            const float add = (ce.max_w - span_max) / static_cast<float>(target_cnt);
+            for (size_t c = ce.col; c < c_end; ++c) {
+                if (unsized_cnt == 0U || !col_sized[c]) {
+                    col_max[c] += add;
+                    col_unpct_max[c] += add;
+                }
+            }
         }
     }
 }
@@ -531,35 +633,7 @@ void solve_column_widths(const BoxRecord& tbox,
             if (ce.explicit_w >= 0.0F) col_sized[ce.col] = true;
         }
     }
-    for (const TableCellEntry& ce : cells) {
-        if (ce.colspan <= 1U) continue;
-        float span_min = 0.0F;
-        float span_max = 0.0F;
-        size_t unsized_cnt = 0U;
-        const size_t c_end = std::min(num_cols, ce.col + ce.colspan);
-        for (size_t c = ce.col; c < c_end; ++c) {
-            span_min += col_min[c];
-            span_max += col_max[c];
-            if (!col_sized[c]) ++unsized_cnt;
-        }
-        const size_t target_cnt = (unsized_cnt > 0U) ? unsized_cnt : (c_end - ce.col);
-        if (target_cnt == 0U) continue;
-        if (ce.min_w > span_min) {
-            const float add = (ce.min_w - span_min) / static_cast<float>(target_cnt);
-            for (size_t c = ce.col; c < c_end; ++c) {
-                if (unsized_cnt == 0U || !col_sized[c]) col_min[c] += add;
-            }
-        }
-        if (ce.max_w > span_max) {
-            const float add = (ce.max_w - span_max) / static_cast<float>(target_cnt);
-            for (size_t c = ce.col; c < c_end; ++c) {
-                if (unsized_cnt == 0U || !col_sized[c]) {
-                    col_max[c] += add;
-                    col_unpct_max[c] += add;
-                }
-            }
-        }
-    }
+    distribute_colspan_intrinsic_widths(cells, col_sized, num_cols, col_min, col_max, col_unpct_max);
 
     float sum_min = 0.0F;
     float sum_max = 0.0F;
@@ -574,28 +648,8 @@ void solve_column_widths(const BoxRecord& tbox,
 
     float effective_target_w = avail_table_w;
     if (shrink_to_content) {
-        float pct_req_w = sum_max;
-        float sum_pct = 0.0F;
-        float nonpct_max_sum = 0.0F;
-        for (size_t c = 0U; c < num_cols; ++c) {
-            if (col_pct[c] > kTableEps) {
-                const float frac = col_pct[c] / kPercentDiv;
-                if (col_unpct_max[c] > kTableEps) {
-                    pct_req_w = std::max(pct_req_w, col_unpct_max[c] / frac);
-                }
-                sum_pct += col_pct[c];
-            } else {
-                nonpct_max_sum += col_max[c];
-            }
-        }
-        if (sum_pct > kTableEps && nonpct_max_sum > kTableEps) {
-            if (sum_pct >= kPercentDiv - kTableEps) {
-                pct_req_w = avail_table_w;
-            } else {
-                pct_req_w = std::max(pct_req_w, nonpct_max_sum / (1.0F - sum_pct / kPercentDiv));
-            }
-        }
-        effective_target_w = std::min(avail_table_w, std::max(sum_max, pct_req_w));
+        effective_target_w = compute_pct_expanded_table_width(
+            sum_max, col_pct, col_unpct_max, col_max, avail_table_w, true);
     }
 
     if (shrink_to_content && sum_max <= avail_table_w + kTableEps &&
@@ -681,7 +735,34 @@ IntrinsicSizes compute_table_intrinsic_sizes(const GravityLayoutTree* tree,
         res.min_content_width = std::max(res.min_content_width, ci.min_content_width);
         res.max_content_width = std::max(res.max_content_width, ci.max_content_width);
     }
-    if (rows.empty()) return res;
+    const BoxRecord& tb = tree->boxes[table_box];
+    const bool tb_collapsed = (tb.style.border_collapse == GRAVITY_BORDER_COLLAPSE_COLLAPSE);
+    const bool tb_fixed = (tb.style.table_layout == GRAVITY_TABLE_LAYOUT_FIXED);
+    const GravityEdgeSizes tbl_pad = tb_collapsed ? GravityEdgeSizes{} : resolve_edges_px(tb.style.padding, kZeroPx);
+    const GravityEdgeSizes tbl_brd = resolve_edges_px(tb.style.border_width, kZeroPx);
+    const float tbl_chrome = tbl_pad.left + tbl_pad.right + tbl_brd.left + tbl_brd.right;
+    constexpr float kFixedPctTableBasePx =
+        static_cast<float>(GRAVITY_LAYOUT_FIXED_PCT_TABLE_PREF_BASE_PX);
+    auto apply_explicit_and_fixed_prefs = [&]() noexcept {
+        if (tb.style.width.unit == GRAVITY_LEN_PX && tb.style.width.value >= 0.0F) {
+            const float expl_bw = (tb.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                                      ? tb.style.width.value
+                                      : (tb.style.width.value + tbl_chrome);
+            res.min_content_width = std::max(res.min_content_width, expl_bw);
+            res.max_content_width = std::max(res.max_content_width, expl_bw);
+        }
+        if (tb_fixed && tb.style.width.unit == GRAVITY_LEN_PERCENT && tb.style.width.value > 0.0F) {
+            const float pref_w = kFixedPctTableBasePx * (tb.style.width.value / kPercentDiv);
+            res.max_content_width = std::max(res.max_content_width, pref_w);
+        }
+    };
+
+    if (rows.empty()) {
+        res.min_content_width += tbl_chrome;
+        res.max_content_width += tbl_chrome;
+        apply_explicit_and_fixed_prefs();
+        return res;
+    }
 
     std::vector<TableColumnHint> col_hints;
     collect_table_columns(tree, tree->document, table_box, kZeroPx, col_hints);
@@ -689,10 +770,6 @@ IntrinsicSizes compute_table_intrinsic_sizes(const GravityLayoutTree* tree,
     std::vector<TableCellEntry> cells;
     size_t num_cols = 0U;
     size_t num_rows = 0U;
-    const bool tb_collapsed =
-        (tree->boxes[table_box].style.border_collapse == GRAVITY_BORDER_COLLAPSE_COLLAPSE);
-    const bool tb_fixed =
-        (tree->boxes[table_box].style.table_layout == GRAVITY_TABLE_LAYOUT_FIXED);
     build_table_topology(tree, tree->document, rows, cells, num_cols, num_rows);
     populate_table_cell_sizes(tree, tree->styles, opts, tb_collapsed, tb_fixed, kZeroPx, cells);
     size_t col_hint_keep = num_cols;
@@ -710,33 +787,47 @@ IntrinsicSizes compute_table_intrinsic_sizes(const GravityLayoutTree* tree,
 
     std::vector<float> col_min(num_cols, 0.0F);
     std::vector<float> col_max(num_cols, 0.0F);
+    std::vector<float> col_unpct_max(num_cols, 0.0F);
+    std::vector<float> col_pct(num_cols, 0.0F);
+    std::vector<bool> col_sized(num_cols, false);
     for (size_t c = 0U; c < num_cols && c < col_hints.size(); ++c) {
         const TableColumnHint& ch = col_hints[c];
         if (ch.min_w > 0.0F) col_min[c] = std::max(col_min[c], ch.min_w);
+        if (ch.pct_w > 0.0F) col_pct[c] = std::max(col_pct[c], ch.pct_w);
         if (ch.explicit_w >= 0.0F) {
             col_min[c] = std::max(col_min[c], ch.explicit_w);
             col_max[c] = std::max(col_max[c], ch.explicit_w);
+            if (ch.pct_w <= 0.0F) col_unpct_max[c] = std::max(col_unpct_max[c], ch.explicit_w);
+            col_sized[c] = true;
         }
     }
     for (const TableCellEntry& ce : cells) {
         if (ce.colspan == 1U) {
             col_min[ce.col] = std::max(col_min[ce.col], ce.min_w);
             col_max[ce.col] = std::max(col_max[ce.col], ce.max_w);
+            col_unpct_max[ce.col] = std::max(col_unpct_max[ce.col], ce.unpct_max_w);
+            if (ce.pct_w > 0.0F) col_pct[ce.col] = std::max(col_pct[ce.col], ce.pct_w);
+            if (ce.explicit_w >= 0.0F) col_sized[ce.col] = true;
         }
     }
+    distribute_colspan_intrinsic_widths(cells, col_sized, num_cols, col_min, col_max, col_unpct_max);
+    float sum_max_cols = 0.0F;
     for (size_t c = 0U; c < num_cols; ++c) {
         if (c < col_hints.size() && std::isfinite(col_hints[c].max_w)) {
             col_max[c] = std::min(col_max[c], std::max(col_min[c], col_hints[c].max_w));
         }
+        col_max[c] = std::max(col_min[c], col_max[c]);
         res.min_content_width += col_min[c];
-        res.max_content_width += std::max(col_min[c], col_max[c]);
+        sum_max_cols += col_max[c];
     }
-    const BoxRecord& tb = tree->boxes[table_box];
+    res.max_content_width =
+        compute_pct_expanded_table_width(sum_max_cols, col_pct, col_unpct_max, col_max, 0.0F, false);
     const float h_spacing = (tb.style.border_collapse == GRAVITY_BORDER_COLLAPSE_COLLAPSE)
                                 ? 0.0F
                                 : tb.style.border_spacing_x_px * static_cast<float>(num_cols + 1U);
-    res.min_content_width += h_spacing;
-    res.max_content_width += h_spacing;
+    res.min_content_width += h_spacing + tbl_chrome;
+    res.max_content_width += h_spacing + tbl_chrome;
+    apply_explicit_and_fixed_prefs();
     return res;
 }
 
@@ -770,12 +861,17 @@ void layout_table_container(GravityLayoutTree* tree,
     }
 
     const bool collapsed = (tbox.style.border_collapse == GRAVITY_BORDER_COLLAPSE_COLLAPSE);
+    if (collapsed) {
+        tbox.padding = GravityEdgeSizes{};
+        tbox.style.padding = GravityCssEdges{};
+    }
     const float h_gap = collapsed ? kZeroPx : tbox.style.border_spacing_x_px;
     const float v_gap = collapsed ? kZeroPx : tbox.style.border_spacing_y_px;
 
     std::vector<TableColumnHint> col_hints;
+    std::vector<TableColSpanBorder> col_span_borders;
     collect_table_columns(tree, tree->document, container, has_definite_width ? content_width : kZeroPx,
-                          col_hints);
+                          col_hints, &col_span_borders);
 
     std::vector<TableCellEntry> cells;
     size_t num_cols = 0U;
@@ -795,12 +891,15 @@ void layout_table_container(GravityLayoutTree* tree,
         num_cols = std::max(num_cols, col_hints.size());
     }
 
-    /* CSS 2.2 §17.6.2 collapsing border resolution BEFORE column sizing so cell chrome is exact */
+    /* CSS 2.2 §17.6.2 collapsing border lattice resolution BEFORE column sizing */
     struct CollapsedEdge {
         GravityCssBorderStyle style = GRAVITY_BORDER_NONE;
         float width = 0.0F;
         GravityCssColor color{};
-        uint8_t origin_prio = 0U; /* 3=cell, 2=row, 1=rowgroup, 0=table */
+        uint8_t origin_prio = 0U; /* 5=cell, 4=row, 3=rowgroup, 2=col, 1=colgroup, 0=table */
+    };
+    auto floor_cmp_w = [](float w) noexcept -> float {
+        return (w >= 1.0F) ? std::floor(w + kTableEps) : w;
     };
     auto style_rank = [](GravityCssBorderStyle st) noexcept -> int {
         switch (st) {
@@ -816,24 +915,25 @@ void layout_table_container(GravityLayoutTree* tree,
         }
     };
     auto resolve_winning_edge = [&](CollapsedEdge a, CollapsedEdge b) noexcept -> CollapsedEdge {
-        if (a.style == GRAVITY_BORDER_HIDDEN) {
-            return CollapsedEdge{GRAVITY_BORDER_HIDDEN, 0.0F, {}, 3U};
-        }
-        if (b.style == GRAVITY_BORDER_HIDDEN) {
-            return CollapsedEdge{GRAVITY_BORDER_HIDDEN, 0.0F, {}, 3U};
+        if (a.style == GRAVITY_BORDER_HIDDEN || b.style == GRAVITY_BORDER_HIDDEN) {
+            return CollapsedEdge{GRAVITY_BORDER_HIDDEN, 0.0F, {}, 5U};
         }
         if (a.style == GRAVITY_BORDER_NONE) return b;
         if (b.style == GRAVITY_BORDER_NONE) return a;
-        if (a.width > b.width + kTableEps) return a;
-        if (b.width > a.width + kTableEps) return b;
+        const float aw = floor_cmp_w(a.width);
+        const float bw = floor_cmp_w(b.width);
+        if (aw > bw + kTableEps) return a;
+        if (bw > aw + kTableEps) return b;
         const int ra = style_rank(a.style);
         const int rb = style_rank(b.style);
         if (ra != rb) return (ra > rb) ? a : b;
         return (a.origin_prio >= b.origin_prio) ? a : b;
     };
-    auto make_edge = [](const BoxRecord& br, size_t side, const GravityEdgeSizes& ew,
-                        uint8_t prio) noexcept -> CollapsedEdge {
-        const float w = (side == 0U) ? ew.top : ((side == 1U) ? ew.right : ((side == 2U) ? ew.bottom : ew.left));
+    auto make_edge = [&](const BoxRecord& br, size_t side, const GravityEdgeSizes& ew,
+                         uint8_t prio) noexcept -> CollapsedEdge {
+        const float raw_w =
+            (side == 0U) ? ew.top : ((side == 1U) ? ew.right : ((side == 2U) ? ew.bottom : ew.left));
+        const float w = floor_cmp_w(raw_w);
         const GravityCssColor col =
             (side == 0U) ? br.style.border_top_color
                          : ((side == 1U) ? br.style.border_right_color
@@ -844,8 +944,13 @@ void layout_table_container(GravityLayoutTree* tree,
     };
 
     const bool tbl_rtl = (tree->boxes[container].style.direction == GRAVITY_DIRECTION_RTL);
-    if (collapsed && num_cols > 0U && num_rows > 0U && !cells.empty()) {
-        std::vector<CollapsedEdge> cell_edges(cells.size() * 4U);
+    std::vector<CollapsedEdge> h_lattice;
+    std::vector<CollapsedEdge> v_lattice;
+    const bool build_collapsed_lattice = (collapsed && num_cols > 0U && num_rows > 0U && !cells.empty());
+    if (build_collapsed_lattice) {
+        constexpr size_t kBT = 0U, kBR = 1U, kBB = 2U, kBL = 3U;
+        h_lattice.assign((num_rows + 1U) * num_cols, CollapsedEdge{});
+        v_lattice.assign(num_rows * (num_cols + 1U), CollapsedEdge{});
         std::vector<size_t> grid_map(num_rows * num_cols, kInvalidCellIdx);
         std::vector<GravityEdgeSizes> orig_bw(cells.size());
         for (size_t ci = 0U; ci < cells.size(); ++ci) {
@@ -859,246 +964,172 @@ void layout_table_container(GravityLayoutTree* tree,
         }
         const GravityEdgeSizes tbl_brd =
             resolve_edges_px(tree->boxes[container].style.border_width, content_width);
-        constexpr size_t kBT = 0U, kBR = 1U, kBB = 2U, kBL = 3U;
-        CollapsedEdge tbl_outer_half[4]{};
-        bool tbl_outer_set[4]{};
-        bool tbl_outer_uniform[4]{true, true, true, true};
-        auto edges_equal = [](const CollapsedEdge& a, const CollapsedEdge& b) noexcept -> bool {
-            return a.style == b.style && std::fabs(a.width - b.width) <= kTableEps &&
-                   a.color.r == b.color.r && a.color.g == b.color.g &&
-                   a.color.b == b.color.b && a.color.a == b.color.a;
-        };
-        auto record_outer = [&](size_t side, const CollapsedEdge& e) noexcept {
-            if (!tbl_outer_set[side]) {
-                tbl_outer_half[side] = e;
-                tbl_outer_set[side] = true;
-            } else {
-                if (!edges_equal(tbl_outer_half[side], e)) tbl_outer_uniform[side] = false;
-                tbl_outer_half[side] = resolve_winning_edge(tbl_outer_half[side], e);
-            }
+        auto phys_to_log_col = [&](size_t vc) noexcept -> size_t {
+            return tbl_rtl ? (num_cols - 1U - vc) : vc;
         };
 
-        for (size_t ci = 0U; ci < cells.size(); ++ci) {
-            const TableCellEntry& ce = cells[ci];
-            const BoxRecord& cb = tree->boxes[ce.box];
-            CollapsedEdge e_top = make_edge(cb, kBT, orig_bw[ci], 3U);
-            CollapsedEdge e_right = make_edge(cb, kBR, orig_bw[ci], 3U);
-            CollapsedEdge e_bot = make_edge(cb, kBB, orig_bw[ci], 3U);
-            CollapsedEdge e_left = make_edge(cb, kBL, orig_bw[ci], 3U);
-            const size_t bot_r = std::min(num_rows - 1U, ce.row + ce.rowspan - 1U);
-            const BoxRecord* rb_top =
-                rows[ce.row].row_box != GRAVITY_BOX_INVALID ? &tree->boxes[rows[ce.row].row_box] : nullptr;
-            const BoxRecord* rb_bot =
-                rows[bot_r].row_box != GRAVITY_BOX_INVALID ? &tree->boxes[rows[bot_r].row_box] : nullptr;
-            if (rb_top != nullptr) {
-                const GravityEdgeSizes r_bw = resolve_edges_px(rb_top->style.border_width, content_width);
-                e_top = resolve_winning_edge(e_top, make_edge(*rb_top, kBT, r_bw, 2U));
-                if (ce.col == 0U) {
-                    const size_t r_side = tbl_rtl ? kBR : kBL;
-                    if (tbl_rtl) e_right = resolve_winning_edge(e_right, make_edge(*rb_top, r_side, r_bw, 2U));
-                    else e_left = resolve_winning_edge(e_left, make_edge(*rb_top, r_side, r_bw, 2U));
+        /* 1. Horizontal grid edges */
+        for (size_t rb = 0U; rb <= num_rows; ++rb) {
+            for (size_t vc = 0U; vc < num_cols; ++vc) {
+                const size_t lc = phys_to_log_col(vc);
+                CollapsedEdge win{};
+                if (rb == 0U) {
+                    win = resolve_winning_edge(win, make_edge(tree->boxes[container], kBT, tbl_brd, 0U));
                 }
-                if (ce.col + ce.colspan >= num_cols) {
-                    const size_t r_side = tbl_rtl ? kBL : kBR;
-                    if (tbl_rtl) e_left = resolve_winning_edge(e_left, make_edge(*rb_top, r_side, r_bw, 2U));
-                    else e_right = resolve_winning_edge(e_right, make_edge(*rb_top, r_side, r_bw, 2U));
+                if (rb == num_rows) {
+                    win = resolve_winning_edge(win, make_edge(tree->boxes[container], kBB, tbl_brd, 0U));
                 }
-            }
-            if (rb_bot != nullptr) {
-                const GravityEdgeSizes r_bw = resolve_edges_px(rb_bot->style.border_width, content_width);
-                e_bot = resolve_winning_edge(e_bot, make_edge(*rb_bot, kBB, r_bw, 2U));
-            }
-            const BoxRecord* rgb_top =
-                rows[ce.row].rowgroup_box != GRAVITY_BOX_INVALID
-                    ? &tree->boxes[rows[ce.row].rowgroup_box]
-                    : nullptr;
-            const BoxRecord* rgb_bot =
-                rows[bot_r].rowgroup_box != GRAVITY_BOX_INVALID
-                    ? &tree->boxes[rows[bot_r].rowgroup_box]
-                    : nullptr;
-            if (rgb_top != nullptr) {
-                const GravityEdgeSizes rg_bw = resolve_edges_px(rgb_top->style.border_width, content_width);
-                if (ce.row == 0U || rows[ce.row - 1U].group_id != rows[ce.row].group_id) {
-                    e_top = resolve_winning_edge(e_top, make_edge(*rgb_top, kBT, rg_bw, 1U));
+                if (rb == 0U || rb == num_rows) {
+                    for (const TableColSpanBorder& csb : col_span_borders) {
+                        if (lc >= csb.col_start && lc < csb.col_start + csb.col_span) {
+                            const BoxRecord& cbox_b = tree->boxes[csb.box_id];
+                            const GravityEdgeSizes cbw = resolve_edges_px(cbox_b.style.border_width, content_width);
+                            win = resolve_winning_edge(
+                                win, make_edge(cbox_b, (rb == 0U) ? kBT : kBB, cbw,
+                                               csb.is_colgroup ? 1U : 2U));
+                        }
+                    }
                 }
-                if (ce.col == 0U) {
-                    const size_t rg_side = tbl_rtl ? kBR : kBL;
-                    if (tbl_rtl) e_right = resolve_winning_edge(e_right, make_edge(*rgb_top, rg_side, rg_bw, 1U));
-                    else e_left = resolve_winning_edge(e_left, make_edge(*rgb_top, rg_side, rg_bw, 1U));
+                if (rb > 0U) {
+                    const size_t ra = rb - 1U;
+                    if (ra < rows.size()) {
+                        if (rows[ra].row_box != GRAVITY_BOX_INVALID) {
+                            const BoxRecord& rbx = tree->boxes[rows[ra].row_box];
+                            win = resolve_winning_edge(
+                                win, make_edge(rbx, kBB, resolve_edges_px(rbx.style.border_width, content_width), 4U));
+                        }
+                        if (rows[ra].rowgroup_box != GRAVITY_BOX_INVALID &&
+                            (ra + 1U >= rows.size() || rows[ra + 1U].group_id != rows[ra].group_id)) {
+                            const BoxRecord& rgb = tree->boxes[rows[ra].rowgroup_box];
+                            win = resolve_winning_edge(
+                                win, make_edge(rgb, kBB, resolve_edges_px(rgb.style.border_width, content_width), 3U));
+                        }
+                    }
+                    const size_t ci_up = grid_map[ra * num_cols + lc];
+                    if (ci_up != kInvalidCellIdx && cells[ci_up].row + cells[ci_up].rowspan == rb) {
+                        win = resolve_winning_edge(win, make_edge(tree->boxes[cells[ci_up].box], kBB, orig_bw[ci_up], 5U));
+                    }
                 }
-                if (ce.col + ce.colspan >= num_cols) {
-                    const size_t rg_side = tbl_rtl ? kBL : kBR;
-                    if (tbl_rtl) e_left = resolve_winning_edge(e_left, make_edge(*rgb_top, rg_side, rg_bw, 1U));
-                    else e_right = resolve_winning_edge(e_right, make_edge(*rgb_top, rg_side, rg_bw, 1U));
+                if (rb < num_rows) {
+                    if (rb < rows.size()) {
+                        if (rows[rb].row_box != GRAVITY_BOX_INVALID) {
+                            const BoxRecord& rbx = tree->boxes[rows[rb].row_box];
+                            win = resolve_winning_edge(
+                                win, make_edge(rbx, kBT, resolve_edges_px(rbx.style.border_width, content_width), 4U));
+                        }
+                        if (rows[rb].rowgroup_box != GRAVITY_BOX_INVALID &&
+                            (rb == 0U || rows[rb - 1U].group_id != rows[rb].group_id)) {
+                            const BoxRecord& rgb = tree->boxes[rows[rb].rowgroup_box];
+                            win = resolve_winning_edge(
+                                win, make_edge(rgb, kBT, resolve_edges_px(rgb.style.border_width, content_width), 3U));
+                        }
+                    }
+                    const size_t ci_dn = grid_map[rb * num_cols + lc];
+                    if (ci_dn != kInvalidCellIdx && cells[ci_dn].row == rb) {
+                        win = resolve_winning_edge(win, make_edge(tree->boxes[cells[ci_dn].box], kBT, orig_bw[ci_dn], 5U));
+                    }
                 }
-            }
-            if (rgb_bot != nullptr &&
-                (bot_r + 1U >= num_rows || rows[bot_r + 1U].group_id != rows[bot_r].group_id)) {
-                const GravityEdgeSizes rg_bw = resolve_edges_px(rgb_bot->style.border_width, content_width);
-                e_bot = resolve_winning_edge(e_bot, make_edge(*rgb_bot, kBB, rg_bw, 1U));
-            }
-
-            if (ce.col == 0U) {
-                const CollapsedEdge te = make_edge(tree->boxes[container], tbl_rtl ? kBR : kBL, tbl_brd, 0U);
-                if (tbl_rtl) {
-                    e_right = resolve_winning_edge(e_right, te);
-                    record_outer(kBR, e_right);
-                } else {
-                    e_left = resolve_winning_edge(e_left, te);
-                    record_outer(kBL, e_left);
-                }
-            } else {
-                const size_t ni = grid_map[ce.row * num_cols + (ce.col - 1U)];
-                if (ni != kInvalidCellIdx && ni != ci) {
-                    const CollapsedEdge ne = make_edge(tree->boxes[cells[ni].box], tbl_rtl ? kBL : kBR, orig_bw[ni], 3U);
-                    if (tbl_rtl) e_right = resolve_winning_edge(ne, e_right);
-                    else e_left = resolve_winning_edge(ne, e_left);
-                }
-            }
-
-            if (ce.col + ce.colspan >= num_cols) {
-                const CollapsedEdge te = make_edge(tree->boxes[container], tbl_rtl ? kBL : kBR, tbl_brd, 0U);
-                if (tbl_rtl) {
-                    e_left = resolve_winning_edge(e_left, te);
-                    record_outer(kBL, e_left);
-                } else {
-                    e_right = resolve_winning_edge(e_right, te);
-                    record_outer(kBR, e_right);
-                }
-            } else {
-                const size_t ni = grid_map[ce.row * num_cols + (ce.col + ce.colspan)];
-                if (ni != kInvalidCellIdx && ni != ci) {
-                    const CollapsedEdge ne = make_edge(tree->boxes[cells[ni].box], tbl_rtl ? kBR : kBL, orig_bw[ni], 3U);
-                    if (tbl_rtl) e_left = resolve_winning_edge(e_left, ne);
-                    else e_right = resolve_winning_edge(e_right, ne);
-                }
-            }
-
-            if (ce.row == 0U) {
-                e_top = resolve_winning_edge(e_top, make_edge(tree->boxes[container], kBT, tbl_brd, 0U));
-                record_outer(kBT, e_top);
-            } else {
-                const BoxRecord* prev_rb =
-                    rows[ce.row - 1U].row_box != GRAVITY_BOX_INVALID
-                        ? &tree->boxes[rows[ce.row - 1U].row_box]
-                        : nullptr;
-                if (prev_rb != nullptr) {
-                    const GravityEdgeSizes pr_bw = resolve_edges_px(prev_rb->style.border_width, content_width);
-                    e_top = resolve_winning_edge(make_edge(*prev_rb, kBB, pr_bw, 2U), e_top);
-                }
-                const BoxRecord* prev_rgb =
-                    (rows[ce.row - 1U].group_id != rows[ce.row].group_id &&
-                     rows[ce.row - 1U].rowgroup_box != GRAVITY_BOX_INVALID)
-                        ? &tree->boxes[rows[ce.row - 1U].rowgroup_box]
-                        : nullptr;
-                if (prev_rgb != nullptr) {
-                    const GravityEdgeSizes prg_bw = resolve_edges_px(prev_rgb->style.border_width, content_width);
-                    e_top = resolve_winning_edge(make_edge(*prev_rgb, kBB, prg_bw, 1U), e_top);
-                }
-                const size_t ni = grid_map[(ce.row - 1U) * num_cols + ce.col];
-                if (ni != kInvalidCellIdx && ni != ci) {
-                    e_top = resolve_winning_edge(make_edge(tree->boxes[cells[ni].box], kBB, orig_bw[ni], 3U), e_top);
-                }
-            }
-
-            if (ce.row + ce.rowspan >= num_rows) {
-                e_bot = resolve_winning_edge(e_bot, make_edge(tree->boxes[container], kBB, tbl_brd, 0U));
-                record_outer(kBB, e_bot);
-            } else {
-                const size_t next_r = ce.row + ce.rowspan;
-                const BoxRecord* next_rb =
-                    rows[next_r].row_box != GRAVITY_BOX_INVALID
-                        ? &tree->boxes[rows[next_r].row_box]
-                        : nullptr;
-                if (next_rb != nullptr) {
-                    const GravityEdgeSizes nr_bw = resolve_edges_px(next_rb->style.border_width, content_width);
-                    e_bot = resolve_winning_edge(e_bot, make_edge(*next_rb, kBT, nr_bw, 2U));
-                }
-                const BoxRecord* next_rgb =
-                    (rows[next_r].group_id != rows[bot_r].group_id &&
-                     rows[next_r].rowgroup_box != GRAVITY_BOX_INVALID)
-                        ? &tree->boxes[rows[next_r].rowgroup_box]
-                        : nullptr;
-                if (next_rgb != nullptr) {
-                    const GravityEdgeSizes nrg_bw = resolve_edges_px(next_rgb->style.border_width, content_width);
-                    e_bot = resolve_winning_edge(e_bot, make_edge(*next_rgb, kBT, nrg_bw, 1U));
-                }
-                const size_t ni = grid_map[next_r * num_cols + ce.col];
-                if (ni != kInvalidCellIdx && ni != ci) {
-                    e_bot = resolve_winning_edge(e_bot, make_edge(tree->boxes[cells[ni].box], kBT, orig_bw[ni], 3U));
-                }
-            }
-
-            auto half_edge = [](CollapsedEdge e) noexcept -> CollapsedEdge {
-                if (e.style == GRAVITY_BORDER_HIDDEN || e.style == GRAVITY_BORDER_NONE) {
-                    e.style = GRAVITY_BORDER_NONE;
-                    e.width = 0.0F;
-                } else {
-                    e.width *= kHalfBorder;
-                }
-                return e;
-            };
-            cell_edges[ci * 4U + kBT] = half_edge(e_top);
-            cell_edges[ci * 4U + kBR] = half_edge(e_right);
-            cell_edges[ci * 4U + kBB] = half_edge(e_bot);
-            cell_edges[ci * 4U + kBL] = half_edge(e_left);
-        }
-
-        auto outer_owned_by_table = [&](size_t side) noexcept -> bool {
-            return tbl_outer_set[side] && tbl_outer_uniform[side] &&
-                   tbl_outer_half[side].origin_prio == 0U &&
-                   tbl_outer_half[side].style != GRAVITY_BORDER_NONE &&
-                   tbl_outer_half[side].style != GRAVITY_BORDER_HIDDEN &&
-                   tbl_outer_half[side].width > kTableEps;
-        };
-        for (size_t ci = 0U; ci < cells.size(); ++ci) {
-            const TableCellEntry& ce = cells[ci];
-            if (ce.row == 0U && outer_owned_by_table(kBT)) {
-                cell_edges[ci * 4U + kBT] = CollapsedEdge{GRAVITY_BORDER_NONE, 0.0F, {}, 0U};
-            }
-            if (ce.row + ce.rowspan >= num_rows && outer_owned_by_table(kBB)) {
-                cell_edges[ci * 4U + kBB] = CollapsedEdge{GRAVITY_BORDER_NONE, 0.0F, {}, 0U};
-            }
-            const bool touches_left = tbl_rtl ? (ce.col + ce.colspan >= num_cols) : (ce.col == 0U);
-            const bool touches_right = tbl_rtl ? (ce.col == 0U) : (ce.col + ce.colspan >= num_cols);
-            if (touches_left && outer_owned_by_table(kBL)) {
-                cell_edges[ci * 4U + kBL] = CollapsedEdge{GRAVITY_BORDER_NONE, 0.0F, {}, 0U};
-            }
-            if (touches_right && outer_owned_by_table(kBR)) {
-                cell_edges[ci * 4U + kBR] = CollapsedEdge{GRAVITY_BORDER_NONE, 0.0F, {}, 0U};
+                h_lattice[rb * num_cols + vc] = win;
             }
         }
 
+        /* 2. Vertical grid edges */
+        for (size_t r = 0U; r < num_rows; ++r) {
+            for (size_t bc = 0U; bc <= num_cols; ++bc) {
+                CollapsedEdge win{};
+                if (bc == 0U || bc == num_cols) {
+                    const size_t side = (bc == 0U) ? kBL : kBR;
+                    win = resolve_winning_edge(win, make_edge(tree->boxes[container], side, tbl_brd, 0U));
+                    if (r < rows.size()) {
+                        if (rows[r].row_box != GRAVITY_BOX_INVALID) {
+                            const BoxRecord& rbx = tree->boxes[rows[r].row_box];
+                            win = resolve_winning_edge(
+                                win, make_edge(rbx, side, resolve_edges_px(rbx.style.border_width, content_width), 4U));
+                        }
+                        if (rows[r].rowgroup_box != GRAVITY_BOX_INVALID) {
+                            const BoxRecord& rgb = tree->boxes[rows[r].rowgroup_box];
+                            win = resolve_winning_edge(
+                                win, make_edge(rgb, side, resolve_edges_px(rgb.style.border_width, content_width), 3U));
+                        }
+                    }
+                }
+                for (const TableColSpanBorder& csb : col_span_borders) {
+                    const size_t c0 = csb.col_start;
+                    const size_t c1 = csb.col_start + csb.col_span;
+                    const size_t phys_left_b = tbl_rtl ? (num_cols - c1) : c0;
+                    const size_t phys_right_b = tbl_rtl ? (num_cols - c0) : c1;
+                    const BoxRecord& cbx = tree->boxes[csb.box_id];
+                    const GravityEdgeSizes cbw = resolve_edges_px(cbx.style.border_width, content_width);
+                    const uint8_t pr = csb.is_colgroup ? 1U : 2U;
+                    if (bc == phys_left_b) {
+                        win = resolve_winning_edge(win, make_edge(cbx, kBL, cbw, pr));
+                    }
+                    if (bc == phys_right_b) {
+                        win = resolve_winning_edge(win, make_edge(cbx, kBR, cbw, pr));
+                    }
+                }
+                auto check_left_neighbor = [&]() {
+                    if (bc > 0U) {
+                        const size_t lc_l = phys_to_log_col(bc - 1U);
+                        const size_t ci_l = grid_map[r * num_cols + lc_l];
+                        if (ci_l != kInvalidCellIdx) {
+                            const size_t end_phys_b =
+                                tbl_rtl ? (num_cols - cells[ci_l].col) : (cells[ci_l].col + cells[ci_l].colspan);
+                            if (end_phys_b == bc) {
+                                win = resolve_winning_edge(
+                                    win, make_edge(tree->boxes[cells[ci_l].box], kBR, orig_bw[ci_l], 5U));
+                            }
+                        }
+                    }
+                };
+                auto check_right_neighbor = [&]() {
+                    if (bc < num_cols) {
+                        const size_t lc_r = phys_to_log_col(bc);
+                        const size_t ci_r = grid_map[r * num_cols + lc_r];
+                        if (ci_r != kInvalidCellIdx) {
+                            const size_t start_phys_b =
+                                tbl_rtl ? (num_cols - (cells[ci_r].col + cells[ci_r].colspan)) : cells[ci_r].col;
+                            if (start_phys_b == bc) {
+                                win = resolve_winning_edge(
+                                    win, make_edge(tree->boxes[cells[ci_r].box], kBL, orig_bw[ci_r], 5U));
+                            }
+                        }
+                    }
+                };
+                /* CSS 2.2 §17.6.2.1: ties between cell borders resolve to left (LTR) / right (RTL). */
+                if (tbl_rtl) {
+                    check_right_neighbor();
+                    check_left_neighbor();
+                } else {
+                    check_left_neighbor();
+                    check_right_neighbor();
+                }
+                v_lattice[r * (num_cols + 1U) + bc] = win;
+            }
+        }
+
+        float outer_max[4]{};
+        for (size_t vc = 0U; vc < num_cols; ++vc) {
+            outer_max[kBT] = std::max(outer_max[kBT], h_lattice[0U * num_cols + vc].width);
+            outer_max[kBB] = std::max(outer_max[kBB], h_lattice[num_rows * num_cols + vc].width);
+        }
+        for (size_t r = 0U; r < num_rows; ++r) {
+            outer_max[kBL] = std::max(outer_max[kBL], v_lattice[r * (num_cols + 1U) + 0U].width);
+            outer_max[kBR] = std::max(outer_max[kBR], v_lattice[r * (num_cols + 1U) + num_cols].width);
+        }
         BoxRecord& mut_t = tree->boxes[container];
         const GravityEdgeSizes old_tbl_b = mut_t.border;
-        auto apply_tbl_edge = [&](CollapsedEdge e, bool is_set, bool keep_full, GravityCssLength& lw,
-                                  GravityCssBorderStyle& ls, GravityCssColor& lc, float& out_b) {
-            if (!is_set) {
-                out_b = 0.0F;
-                ls = GRAVITY_BORDER_NONE;
-                lw = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
-                return;
-            }
-            const float bw = (e.style == GRAVITY_BORDER_NONE || e.style == GRAVITY_BORDER_HIDDEN)
-                                 ? 0.0F
-                                 : (keep_full ? e.width : (e.width * kHalfBorder));
-            out_b = bw;
-            ls = (bw > 0.0F) ? e.style : GRAVITY_BORDER_NONE;
-            lc = e.color;
-            lw = GravityCssLength{GRAVITY_LEN_PX, bw, 0.0F};
+        auto set_half_tbl_b = [&](float full_w, GravityCssLength& lw,
+                                  GravityCssBorderStyle& ls, float& out_b) {
+            const float hb = full_w * kHalfBorder;
+            out_b = hb;
+            lw = GravityCssLength{GRAVITY_LEN_PX, hb, 0.0F};
+            ls = (hb > kTableEps) ? GRAVITY_BORDER_SOLID : GRAVITY_BORDER_NONE;
         };
-        apply_tbl_edge(tbl_outer_half[kBT], tbl_outer_set[kBT], outer_owned_by_table(kBT),
-                       mut_t.style.border_width.top, mut_t.style.border_style[kBT],
-                       mut_t.style.border_top_color, mut_t.border.top);
-        apply_tbl_edge(tbl_outer_half[kBR], tbl_outer_set[kBR], outer_owned_by_table(kBR),
-                       mut_t.style.border_width.right, mut_t.style.border_style[kBR],
-                       mut_t.style.border_right_color, mut_t.border.right);
-        apply_tbl_edge(tbl_outer_half[kBB], tbl_outer_set[kBB], outer_owned_by_table(kBB),
-                       mut_t.style.border_width.bottom, mut_t.style.border_style[kBB],
-                       mut_t.style.border_bottom_color, mut_t.border.bottom);
-        apply_tbl_edge(tbl_outer_half[kBL], tbl_outer_set[kBL], outer_owned_by_table(kBL),
-                       mut_t.style.border_width.left, mut_t.style.border_style[kBL],
-                       mut_t.style.border_left_color, mut_t.border.left);
+        set_half_tbl_b(outer_max[kBT], mut_t.style.border_width.top, mut_t.style.border_style[kBT], mut_t.border.top);
+        set_half_tbl_b(outer_max[kBR], mut_t.style.border_width.right, mut_t.style.border_style[kBR], mut_t.border.right);
+        set_half_tbl_b(outer_max[kBB], mut_t.style.border_width.bottom, mut_t.style.border_style[kBB], mut_t.border.bottom);
+        set_half_tbl_b(outer_max[kBL], mut_t.style.border_width.left, mut_t.style.border_style[kBL], mut_t.border.left);
         mut_t.content_box.x += (mut_t.border.left - old_tbl_b.left);
         mut_t.content_box.y += (mut_t.border.top - old_tbl_b.top);
         if (has_definite_width && mut_t.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) {
@@ -1112,25 +1143,35 @@ void layout_table_container(GravityLayoutTree* tree,
                 kZeroPx, content_height + (old_tbl_b.top + old_tbl_b.bottom) -
                              (mut_t.border.top + mut_t.border.bottom));
         }
+
         for (size_t ci = 0U; ci < cells.size(); ++ci) {
-            BoxRecord& cb = tree->boxes[cells[ci].box];
+            const TableCellEntry& ce = cells[ci];
+            BoxRecord& cb = tree->boxes[ce.box];
             cb.style.margin = {};
-            const CollapsedEdge& et = cell_edges[ci * 4U + 0U];
-            const CollapsedEdge& er = cell_edges[ci * 4U + 1U];
-            const CollapsedEdge& eb = cell_edges[ci * 4U + 2U];
-            const CollapsedEdge& el = cell_edges[ci * 4U + 3U];
-            cb.style.border_width.top = GravityCssLength{GRAVITY_LEN_PX, et.width, kZeroPx};
-            cb.style.border_width.right = GravityCssLength{GRAVITY_LEN_PX, er.width, kZeroPx};
-            cb.style.border_width.bottom = GravityCssLength{GRAVITY_LEN_PX, eb.width, kZeroPx};
-            cb.style.border_width.left = GravityCssLength{GRAVITY_LEN_PX, el.width, kZeroPx};
-            cb.style.border_style[0] = et.style;
-            cb.style.border_style[1] = er.style;
-            cb.style.border_style[2] = eb.style;
-            cb.style.border_style[3] = el.style;
-            cb.style.border_top_color = et.color;
-            cb.style.border_right_color = er.color;
-            cb.style.border_bottom_color = eb.color;
-            cb.style.border_left_color = el.color;
+            const size_t vc0 = tbl_rtl ? (num_cols - (ce.col + ce.colspan)) : ce.col;
+            const size_t vc1 = vc0 + ce.colspan;
+            CollapsedEdge et{}, eb{}, el{}, er{};
+            for (size_t vc = vc0; vc < vc1 && vc < num_cols; ++vc) {
+                et = resolve_winning_edge(et, h_lattice[ce.row * num_cols + vc]);
+                eb = resolve_winning_edge(eb, h_lattice[(ce.row + ce.rowspan) * num_cols + vc]);
+            }
+            for (size_t rr = ce.row; rr < ce.row + ce.rowspan && rr < num_rows; ++rr) {
+                el = resolve_winning_edge(el, v_lattice[rr * (num_cols + 1U) + vc0]);
+                er = resolve_winning_edge(er, v_lattice[rr * (num_cols + 1U) + vc1]);
+            }
+            auto set_cell_half = [](const CollapsedEdge& e, GravityCssLength& lw,
+                                    GravityCssBorderStyle& ls, GravityCssColor& lc) {
+                const float hw = (e.style == GRAVITY_BORDER_HIDDEN || e.style == GRAVITY_BORDER_NONE)
+                                     ? 0.0F
+                                     : (e.width * kHalfBorder);
+                lw = GravityCssLength{GRAVITY_LEN_PX, hw, kZeroPx};
+                ls = (hw > kTableEps) ? e.style : GRAVITY_BORDER_NONE;
+                lc = e.color;
+            };
+            set_cell_half(et, cb.style.border_width.top, cb.style.border_style[0], cb.style.border_top_color);
+            set_cell_half(er, cb.style.border_width.right, cb.style.border_style[1], cb.style.border_right_color);
+            set_cell_half(eb, cb.style.border_width.bottom, cb.style.border_style[2], cb.style.border_bottom_color);
+            set_cell_half(el, cb.style.border_width.left, cb.style.border_style[3], cb.style.border_left_color);
         }
     }
 
@@ -1141,23 +1182,56 @@ void layout_table_container(GravityLayoutTree* tree,
     }
 
     std::vector<float> col_widths;
+    std::vector<bool> col_collapsed(num_cols, false);
+    for (size_t c = 0U; c < num_cols && c < col_hints.size(); ++c) {
+        col_collapsed[c] = col_hints[c].collapsed;
+    }
     float total_h_spacing = kZeroPx;
     if (num_cols > 0U && num_rows > 0U) {
         total_h_spacing = h_gap * static_cast<float>(num_cols + 1U);
         const float avail_w = std::max(kZeroPx, content_width - total_h_spacing);
         solve_column_widths(tree->boxes[container], cells, col_hints, num_cols, avail_w,
                             !has_definite_width, col_widths);
-        if (has_definite_width && !col_widths.empty()) {
+        bool any_col_collapsed = false;
+        size_t visible_col_cnt = 0U;
+        for (size_t c = 0U; c < num_cols; ++c) {
+            if (col_collapsed[c]) {
+                col_widths[c] = kZeroPx;
+                any_col_collapsed = true;
+            } else {
+                ++visible_col_cnt;
+            }
+        }
+        if (any_col_collapsed) {
+            total_h_spacing = visible_col_cnt > 0U
+                                  ? (h_gap * static_cast<float>(visible_col_cnt + 1U))
+                                  : kZeroPx;
+        }
+        const float avail_post_w = std::max(kZeroPx, content_width - total_h_spacing);
+        if (has_definite_width && !any_col_collapsed && !col_widths.empty()) {
             double col_sum_d = 0.0;
             for (const float cw : col_widths) col_sum_d += static_cast<double>(cw);
-            const double diff_d = static_cast<double>(avail_w) - col_sum_d;
+            const double diff_d = static_cast<double>(avail_post_w) - col_sum_d;
             if (std::fabs(diff_d) <= 0.05 && std::fabs(diff_d) > 0.0) {
                 col_widths.back() = std::max(kZeroPx, static_cast<float>(static_cast<double>(col_widths.back()) + diff_d));
             }
         }
+        float min_table_w = total_h_spacing;
+        {
+            std::vector<float> min_col(num_cols, 0.0F);
+            for (size_t c = 0U; c < num_cols && c < col_hints.size(); ++c) {
+                if (!col_collapsed[c] && col_hints[c].min_w > 0.0F) min_col[c] = col_hints[c].min_w;
+            }
+            for (const TableCellEntry& ce : cells) {
+                if (ce.colspan == 1U && !col_collapsed[ce.col]) {
+                    min_col[ce.col] = std::max(min_col[ce.col], ce.min_w);
+                }
+            }
+            for (size_t c = 0U; c < num_cols; ++c) min_table_w += min_col[c];
+        }
         float used_table_w = total_h_spacing;
         for (const float cw : col_widths) used_table_w += cw;
-        if (!has_definite_width) {
+        if (!has_definite_width || any_col_collapsed) {
             const BoxRecord& tb_chk = tree->boxes[container];
             const float tbl_h_chk =
                 tb_chk.padding.left + tb_chk.padding.right + tb_chk.border.left + tb_chk.border.right;
@@ -1167,9 +1241,11 @@ void layout_table_container(GravityLayoutTree* tree,
                 max_cap_w = std::max(max_cap_w, std::max(kZeroPx, ci.max_content_width - tbl_h_chk));
             }
             const BoxRecord& tb_ro = tree->boxes[container];
-            const float clamped_w = clamp_dimension_box(
-                tree, container, true, std::min(content_width, max_cap_w),
+            const float base_tgt = any_col_collapsed ? used_table_w : std::min(content_width, max_cap_w);
+            float clamped_w = clamp_dimension_box(
+                tree, container, true, base_tgt,
                 tb_ro.style.min_width, tb_ro.style.max_width, content_width, nullptr);
+            clamped_w = std::max(min_table_w, clamped_w);
             tree->boxes[container].content_box.width = clamped_w;
             if (std::fabs(clamped_w - used_table_w) > kTableEps && used_table_w > total_h_spacing) {
                 const float target_cols_w = std::max(kZeroPx, clamped_w - total_h_spacing);
@@ -1255,13 +1331,21 @@ void layout_table_container(GravityLayoutTree* tree,
     if (tbl_rtl) {
         float rx = tree->boxes[container].content_box.x + tree->boxes[container].content_box.width - h_gap;
         for (size_t c = 0U; c < num_cols; ++c) {
-            rx -= col_widths[c];
-            col_x[c] = rx;
-            rx -= h_gap;
+            if (col_collapsed[c]) {
+                col_x[c] = rx;
+            } else {
+                rx -= col_widths[c];
+                col_x[c] = rx;
+                rx -= h_gap;
+            }
         }
     } else {
-        for (size_t c = 1U; c < num_cols; ++c) {
-            col_x[c] = col_x[c - 1U] + col_widths[c - 1U] + h_gap;
+        float lx = tree->boxes[container].content_box.x + h_gap;
+        for (size_t c = 0U; c < num_cols; ++c) {
+            col_x[c] = lx;
+            if (!col_collapsed[c]) {
+                lx += col_widths[c] + h_gap;
+            }
         }
     }
 
@@ -1269,12 +1353,27 @@ void layout_table_container(GravityLayoutTree* tree,
     std::vector<float> cell_span_w(cells.size(), kZeroPx);
     for (size_t ci = 0U; ci < cells.size(); ++ci) {
         TableCellEntry& ce = cells[ci];
-        float span_w = h_gap * static_cast<float>(ce.colspan > 0U ? ce.colspan - 1U : 0U);
+        size_t span_vis_cols = 0U;
+        bool has_collapsed_col = false;
+        float span_w = 0.0F;
         for (size_t c = ce.col; c < ce.col + ce.colspan && c < num_cols; ++c) {
-            span_w += col_widths[c];
+            if (col_collapsed[c]) {
+                has_collapsed_col = true;
+            } else {
+                span_w += col_widths[c];
+                ++span_vis_cols;
+            }
+        }
+        if (span_vis_cols > 1U) {
+            span_w += h_gap * static_cast<float>(span_vis_cols - 1U);
         }
         cell_span_w[ci] = span_w;
         BoxRecord& cb = tree->boxes[ce.box];
+        if (has_collapsed_col && span_vis_cols == 0U) {
+            cb.style.visibility = GRAVITY_VISIBILITY_COLLAPSE;
+        } else if (has_collapsed_col) {
+            cb.synthetic_clip = true;
+        }
         cb.content_box = GravityRect{kZeroPx, kZeroPx, kZeroPx, kZeroPx};
         const GravityCssLength saved_w = cb.style.width;
         const GravityCssLength saved_max_w = cb.style.max_width;
@@ -1365,9 +1464,38 @@ void layout_table_container(GravityLayoutTree* tree,
             pct_h_basis, nullptr);
         const float desired_tbl_h = std::max(rows_sum, clamped_tbl_h);
         if (desired_tbl_h > rows_sum + kTableEps && visible_row_cnt > 0U) {
-            const float add_each = (desired_tbl_h - rows_sum) / static_cast<float>(visible_row_cnt);
+            std::vector<bool> row_has_fixed_h(num_rows, false);
+            for (size_t r = 0U; r < rows.size() && r < num_rows; ++r) {
+                if (rows[r].row_box != GRAVITY_BOX_INVALID) {
+                    const GravityCssLength rh = tree->boxes[rows[r].row_box].style.height;
+                    if (rh.unit != GRAVITY_LEN_AUTO && rh.unit != GRAVITY_LEN_NONE) {
+                        row_has_fixed_h[r] = true;
+                    }
+                }
+            }
+            for (const TableCellEntry& ce : cells) {
+                if (ce.rowspan == 1U && ce.row < num_rows) {
+                    const GravityCssLength ch = tree->boxes[ce.box].style.height;
+                    if (ch.unit != GRAVITY_LEN_AUTO && ch.unit != GRAVITY_LEN_NONE) {
+                        row_has_fixed_h[ce.row] = true;
+                    }
+                }
+            }
+            size_t auto_row_cnt = 0U;
             for (size_t r = 0U; r < num_rows; ++r) {
-                if (!row_collapsed[r]) row_heights[r] += add_each;
+                if (!row_collapsed[r] && !row_has_fixed_h[r]) ++auto_row_cnt;
+            }
+            const float excess = desired_tbl_h - rows_sum;
+            if (auto_row_cnt > 0U) {
+                const float add_auto = excess / static_cast<float>(auto_row_cnt);
+                for (size_t r = 0U; r < num_rows; ++r) {
+                    if (!row_collapsed[r] && !row_has_fixed_h[r]) row_heights[r] += add_auto;
+                }
+            } else {
+                const float add_each = excess / static_cast<float>(visible_row_cnt);
+                for (size_t r = 0U; r < num_rows; ++r) {
+                    if (!row_collapsed[r]) row_heights[r] += add_each;
+                }
             }
         }
     }
@@ -1515,21 +1643,152 @@ void layout_table_container(GravityLayoutTree* tree,
         const float v_chrome = cb.padding.top + cb.padding.bottom + cb.border.top + cb.border.bottom;
         if (has_collapsed_in_span) {
             cb.content_box.height = std::max(kZeroPx, target_h - v_chrome);
-            cb.style.overflow_y = GRAVITY_OVERFLOW_HIDDEN;
+            cb.synthetic_clip = true;
         } else {
             cb.content_box.height = std::max(cb.content_box.height, std::max(kZeroPx, target_h - v_chrome));
         }
         update_border_box_from_content(cb);
 
+        if (!has_collapsed_in_span) {
+            const GravityComputedStyleExt* cell_ex = box_ext(tree, ce.box);
+            const uint8_t valign = cell_ex != nullptr ? cell_ex->vertical_align : 0U;
+            if (valign == 2U || valign == 3U) {
+                float children_bottom = cb.content_box.y;
+                for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                     ch = tree->boxes[ch].next_sibling) {
+                    const BoxRecord& c_child = tree->boxes[ch];
+                    if (is_out_of_flow(c_child)) continue;
+                    children_bottom = std::max(
+                        children_bottom, c_child.border_box.y + c_child.border_box.height + c_child.margin.bottom);
+                }
+                const float cell_bot = cb.content_box.y + cb.content_box.height;
+                if (cell_bot > children_bottom + 0.1F) {
+                    const float extra_v = cell_bot - children_bottom;
+                    constexpr float kCellMiddleHalf = 0.5F;
+                    const float v_shift = (valign == 3U) ? extra_v : (extra_v * kCellMiddleHalf);
+                    for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                         ch = tree->boxes[ch].next_sibling) {
+                        if (!is_out_of_flow(tree->boxes[ch])) {
+                            shift_box_subtree(tree, ch, kZeroPx, v_shift);
+                        }
+                    }
+                }
+            }
+        }
+
         float cell_rel_dx = 0.0F;
         float cell_rel_dy = 0.0F;
         compute_relative_inset_offset(tree, ce.box, tbl_cb_w, tbl_cb_h, tbl_rtl, cell_rel_dx,
                                       cell_rel_dy);
-        const float cell_left_x = tbl_rtl
-                                      ? col_x[std::min(num_cols - 1U, ce.col + ce.colspan - 1U)]
-                                      : col_x[ce.col];
+        size_t first_vis_c = ce.col;
+        if (tbl_rtl) {
+            first_vis_c = std::min(num_cols - 1U, ce.col + ce.colspan - 1U);
+            while (first_vis_c > ce.col && col_collapsed[first_vis_c]) --first_vis_c;
+        } else {
+            while (first_vis_c + 1U < num_cols && first_vis_c + 1U < ce.col + ce.colspan &&
+                   col_collapsed[first_vis_c]) {
+                ++first_vis_c;
+            }
+        }
+        const float cell_left_x = col_x[first_vis_c];
         shift_box_subtree(tree, ce.box, (cell_left_x + cell_rel_dx) - cb.border_box.x,
                           (row_y[ce.row] + cell_rel_dy) - cb.border_box.y);
+    }
+
+    if (build_collapsed_lattice) {
+        const float rel_origin_x = tree->boxes[container].content_box.x;
+        const float rel_origin_y = tree->boxes[container].content_box.y;
+        std::vector<float> gx(num_cols + 1U, grid_cells_left - rel_origin_x);
+        for (size_t vc = 0U; vc < num_cols; ++vc) {
+            const size_t lc = tbl_rtl ? (num_cols - 1U - vc) : vc;
+            gx[vc] = col_x[lc] - rel_origin_x;
+            gx[vc + 1U] = (col_x[lc] + col_widths[lc]) - rel_origin_x;
+        }
+        std::vector<float> gy(num_rows + 1U, grid_rows_top - rel_origin_y);
+        for (size_t r = 0U; r < num_rows; ++r) {
+            gy[r] = row_y[r] - rel_origin_y;
+            gy[r + 1U] = (row_y[r] + row_heights[r]) - rel_origin_y;
+        }
+        auto active_edge_w = [](const CollapsedEdge& e) noexcept -> float {
+            if (e.style == GRAVITY_BORDER_NONE || e.style == GRAVITY_BORDER_HIDDEN ||
+                e.width <= kTableEps || e.color.a == 0U) {
+                return 0.0F;
+            }
+            return e.width;
+        };
+        auto vertex_v_half_ext = [&](size_t rb, size_t bc) noexcept -> float {
+            float mw = 0.0F;
+            if (rb > 0U) mw = std::max(mw, active_edge_w(v_lattice[(rb - 1U) * (num_cols + 1U) + bc]));
+            if (rb < num_rows) mw = std::max(mw, active_edge_w(v_lattice[rb * (num_cols + 1U) + bc]));
+            return mw * kHalfBorder;
+        };
+        auto vertex_h_half_ext = [&](size_t rb, size_t bc) noexcept -> float {
+            float mw = 0.0F;
+            if (bc > 0U) mw = std::max(mw, active_edge_w(h_lattice[rb * num_cols + (bc - 1U)]));
+            if (bc < num_cols) mw = std::max(mw, active_edge_w(h_lattice[rb * num_cols + bc]));
+            return mw * kHalfBorder;
+        };
+        struct RankedSeg {
+            GravityCollapsedBorderSeg seg{};
+            float floor_w = 0.0F;
+            int s_rank = 0;
+            uint8_t prio = 0U;
+            uint32_t seq = 0U;
+        };
+        std::vector<RankedSeg> ranked;
+        uint32_t seg_seq = 0U;
+        for (size_t rb = 0U; rb <= num_rows; ++rb) {
+            for (size_t vc = 0U; vc < num_cols; ++vc) {
+                const size_t lc = tbl_rtl ? (num_cols - 1U - vc) : vc;
+                if (col_collapsed[lc]) continue;
+                const CollapsedEdge& e = h_lattice[rb * num_cols + vc];
+                if (active_edge_w(e) <= kTableEps) continue;
+                const float hw = e.width * kHalfBorder;
+                const float l_ext = vertex_v_half_ext(rb, vc);
+                const float r_ext = vertex_v_half_ext(rb, vc + 1U);
+                const float x0 = gx[vc] - l_ext;
+                const float x1 = gx[vc + 1U] + r_ext;
+                RankedSeg rs{};
+                rs.seg = GravityCollapsedBorderSeg{
+                    container, GravityRect{x0, gy[rb] - hw, std::max(0.0F, x1 - x0), e.width},
+                    e.style, e.color, false};
+                rs.floor_w = floor_cmp_w(e.width);
+                rs.s_rank = style_rank(e.style);
+                rs.prio = e.origin_prio;
+                rs.seq = seg_seq++;
+                ranked.push_back(rs);
+            }
+        }
+        for (size_t r = 0U; r < num_rows; ++r) {
+            if (row_collapsed[r]) continue;
+            for (size_t bc = 0U; bc <= num_cols; ++bc) {
+                const CollapsedEdge& e = v_lattice[r * (num_cols + 1U) + bc];
+                if (active_edge_w(e) <= kTableEps) continue;
+                const float hw = e.width * kHalfBorder;
+                const float t_ext = vertex_h_half_ext(r, bc);
+                const float b_ext = vertex_h_half_ext(r + 1U, bc);
+                const float y0 = gy[r] - t_ext;
+                const float y1 = gy[r + 1U] + b_ext;
+                RankedSeg rs{};
+                rs.seg = GravityCollapsedBorderSeg{
+                    container, GravityRect{gx[bc] - hw, y0, e.width, std::max(0.0F, y1 - y0)},
+                    e.style, e.color, true};
+                rs.floor_w = floor_cmp_w(e.width);
+                rs.s_rank = style_rank(e.style);
+                rs.prio = e.origin_prio;
+                rs.seq = seg_seq++;
+                ranked.push_back(rs);
+            }
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const RankedSeg& a, const RankedSeg& b) {
+            if (a.floor_w != b.floor_w) return a.floor_w < b.floor_w;
+            if (a.s_rank != b.s_rank) return a.s_rank < b.s_rank;
+            if (a.prio != b.prio) return a.prio < b.prio;
+            return a.seq < b.seq;
+        });
+        for (const RankedSeg& rs : ranked) {
+            tree->collapsed_border_segs.push_back(rs.seg);
+        }
     }
 
     /* Apply position: relative on tr (row_box) and thead/tbody/tfoot (rowgroup_box) subtrees */

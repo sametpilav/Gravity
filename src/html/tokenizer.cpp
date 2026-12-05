@@ -250,6 +250,8 @@ struct GravityHtmlTokenizer {
     bool force_quirks = false;
 
     std::string pi_target;
+    size_t pi_eof_line = 1U;
+    size_t pi_eof_col = 1U;
     std::string temp_buf;
     uint32_t char_ref_code = 0U;
 
@@ -392,7 +394,7 @@ void start_new_attr(GravityHtmlTokenizer* tok) {
     tok->attrs.push_back(InternalAttr{});
 }
 
-void finish_current_attr_name_check(GravityHtmlTokenizer* tok) {
+void finish_current_attr_name_check(GravityHtmlTokenizer* tok, size_t err_line, size_t err_col) {
     if (tok->attrs.empty()) {
         return;
     }
@@ -403,7 +405,7 @@ void finish_current_attr_name_check(GravityHtmlTokenizer* tok) {
     for (size_t i = 0U; i + 1U < tok->attrs.size(); ++i) {
         if (!tok->attrs[i].duplicate && tok->attrs[i].name == cur.name) {
             cur.duplicate = true;
-            emit_error(tok, GRAVITY_HTML_ERR_DUPLICATE_ATTRIBUTE, tok->err_line, tok->err_col);
+            emit_error(tok, GRAVITY_HTML_ERR_DUPLICATE_ATTRIBUTE, err_line, err_col);
             break;
         }
     }
@@ -1300,11 +1302,12 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
         case GRAVITY_TOK_ATTR_NAME: {
             const uint32_t cp = peek_cp(tok, 0U);
             if (is_ascii_whitespace_cp(cp) || cp == '/' || cp == '>' || cp == kEofCodePoint) {
-                finish_current_attr_name_check(tok);
+                current_pos(tok, &cl, &cc);
+                finish_current_attr_name_check(tok, cl, cc);
                 tok->state = GRAVITY_TOK_AFTER_ATTR_NAME;
             } else if (cp == '=') {
                 consume_cp(tok);
-                finish_current_attr_name_check(tok);
+                finish_current_attr_name_check(tok, tok->err_line, tok->err_col);
                 tok->state = GRAVITY_TOK_BEFORE_ATTR_VALUE;
             } else if (is_ascii_upper(cp)) {
                 consume_cp(tok);
@@ -2214,6 +2217,8 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
             if (is_ascii_alpha(cp) || cp == '_') {
                 tok->current_kind = GRAVITY_HTML_TOK_PROCESSING_INSTRUCTION;
                 tok->pi_target.clear();
+                tok->pi_eof_line = 1U;
+                tok->pi_eof_col = 1U;
                 tok->text_buf.clear();
                 tok->temp_buf = "?";
                 tok->state = GRAVITY_TOK_PI_TARGET;
@@ -2254,11 +2259,15 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                     break;
                 }
                 if (is_ascii_whitespace_cp(cp)) {
+                    tok->pi_eof_line = tok->err_line;
+                    tok->pi_eof_col = tok->err_col;
                     tok->state = GRAVITY_TOK_AFTER_PI_TARGET;
                 } else if (cp == '>') {
                     tok->state = GRAVITY_TOK_DATA;
                     emit_current_token(tok);
                 } else if (cp == '?') {
+                    tok->pi_eof_line = tok->err_line;
+                    tok->pi_eof_col = tok->err_col;
                     tok->state = GRAVITY_TOK_PI_QUESTIONABLE;
                 } else if (cp == kEofCodePoint) {
                     emit_error(tok, GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION, tok->err_line, tok->err_col);
@@ -2286,7 +2295,8 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 consume_cp(tok);
                 tok->state = GRAVITY_TOK_PI_QUESTIONABLE;
             } else if (cp == kEofCodePoint) {
-                emit_error(tok, GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION, tok->err_line, tok->err_col);
+                emit_error(tok, GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION,
+                           tok->pi_eof_line, tok->pi_eof_col);
                 emit_eof(tok);
                 return false;
             } else {
@@ -2306,7 +2316,8 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 emit_error(tok, GRAVITY_HTML_ERR_UNEXPECTED_NULL_CHARACTER, tok->err_line, tok->err_col);
                 append_cp_wtf8(tok->text_buf, static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT));
             } else if (cp == kEofCodePoint) {
-                emit_error(tok, GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION, tok->err_line, tok->err_col);
+                emit_error(tok, GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION,
+                           tok->pi_eof_line, tok->pi_eof_col);
                 emit_eof(tok);
                 return false;
             } else {
@@ -2325,7 +2336,8 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 consume_cp(tok);
                 tok->text_buf.push_back('?');
             } else if (cp == kEofCodePoint) {
-                emit_error(tok, GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION, tok->err_line, tok->err_col);
+                emit_error(tok, GRAVITY_HTML_ERR_EOF_IN_PROCESSING_INSTRUCTION,
+                           tok->pi_eof_line, tok->pi_eof_col);
                 emit_eof(tok);
                 return false;
             } else {
@@ -2668,6 +2680,8 @@ void gravity_html_tokenizer_reset(GravityHtmlTokenizer* tok) {
     tok->public_id.clear();
     tok->system_id.clear();
     tok->pi_target.clear();
+    tok->pi_eof_line = 1U;
+    tok->pi_eof_col = 1U;
     tok->temp_buf.clear();
     tok->char_ref_code = 0U;
     tok->is_eof_feed = false;
