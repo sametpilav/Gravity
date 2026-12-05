@@ -291,7 +291,16 @@ int main() {
                     const std::string got(reinterpret_cast<const char*>(out_buf.data), out_buf.length);
                     iok = (got == std::get<std::string>(out_it->second.v));
                 }
-                if (iok) ++idna_passed;
+                if (iok) {
+                    ++idna_passed;
+                } else {
+                    std::fprintf(stderr, "[WPT IDNA FAIL] in='%s' st=%d got='%s'\n", in_s.c_str(),
+                                 static_cast<int>(st),
+                                 (st == GRAVITY_OK && out_buf.data != nullptr)
+                                     ? std::string(reinterpret_cast<const char*>(out_buf.data),
+                                                   out_buf.length).c_str()
+                                     : "<null>");
+                }
                 gravity_owned_buffer_free(&out_buf);
             }
         }
@@ -300,7 +309,12 @@ int main() {
                 idna_total > 0U ? (100.0 * static_cast<double>(idna_passed) / static_cast<double>(idna_total))
                                 : 0.0);
 
+#ifdef GRAVITY_HAVE_FULL_IDNA_TABLE
+    const bool url_ok = (total > 0U && passed == total);
+    const bool idna_ok = (idna_total > 0U && idna_passed == idna_total);
+#else
     const bool url_ok = (total > 0U && passed * 100U >= total * 95U);
     const bool idna_ok = (idna_total > 0U && idna_passed * 100U >= idna_total * 50U);
+#endif
     return (url_ok && idna_ok) ? 0 : 1;
 }

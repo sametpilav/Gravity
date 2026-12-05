@@ -507,6 +507,90 @@ void ensure_page_script_coordinator(GravityPage* page) {
                    ? gravity_page_query_selector(hs->page, sel, len)
                    : GRAVITY_NODE_INVALID;
     };
+    host.get_document = [](void* ctx) -> GravityDocument* {
+        const auto* hs = static_cast<const PageScriptHostState*>(ctx);
+        if (hs == nullptr || hs->page == nullptr) return nullptr;
+        return hs->page->document != nullptr ? hs->page->document
+                                             : hs->page->active_parsing_doc;
+    };
+    host.fetch_url = [](const char* url_utf8,
+                        size_t url_len,
+                        const char* method_utf8,
+                        size_t method_len,
+                        const uint8_t* body,
+                        size_t body_len,
+                        uint16_t* out_status,
+                        const GravityAllocator* alloc,
+                        GravityOwnedBuffer* out_body,
+                        void* ctx) -> GravityStatus {
+        const auto* hs = static_cast<const PageScriptHostState*>(ctx);
+        if (hs == nullptr || hs->page == nullptr || url_utf8 == nullptr || url_len == 0U ||
+            out_body == nullptr) {
+            return GRAVITY_ERR_INVALID_ARG;
+        }
+        if (hs->page->config.transport.execute == nullptr) {
+            return GRAVITY_ERR_INVALID_STATE;
+        }
+        GravityUrl* resolved = nullptr;
+        GravityStatus st =
+            gravity_url_parse(url_utf8, url_len, hs->page->url, hs->page->allocator, &resolved);
+        if (st != GRAVITY_OK) return st;
+
+        if (hs->page->csp != nullptr &&
+            !gravity_csp_allows_url(hs->page->csp, GRAVITY_CSP_CONNECT_SRC, resolved)) {
+            gravity_url_destroy(resolved);
+            return GRAVITY_ERR_SECURITY_BLOCKED;
+        }
+
+        GravityHttpMethod method = GRAVITY_HTTP_GET;
+        if (method_utf8 != nullptr && method_len > 0U) {
+            const std::string_view ms(method_utf8, method_len);
+            if (ms == "POST" || ms == "post") method = GRAVITY_HTTP_POST;
+            else if (ms == "PUT" || ms == "put") method = GRAVITY_HTTP_PUT;
+            else if (ms == "DELETE" || ms == "delete") method = GRAVITY_HTTP_DELETE;
+            else if (ms == "HEAD" || ms == "head") method = GRAVITY_HTTP_HEAD;
+            else if (ms == "OPTIONS" || ms == "options") method = GRAVITY_HTTP_OPTIONS;
+            else if (ms == "PATCH" || ms == "patch") method = GRAVITY_HTTP_PATCH;
+        }
+
+        const GravityStrSpan href = gravity_url_href(resolved);
+        GravityHttpRequest* req = nullptr;
+        st = gravity_net_request_create(method, href.data, href.length, hs->page->allocator, &req);
+        gravity_url_destroy(resolved);
+        if (st != GRAVITY_OK) return st;
+
+        if (hs->page->url != nullptr) {
+            gravity_net_request_set_origin(req, hs->page->url);
+            gravity_net_request_set_mode(req, GRAVITY_FETCH_MODE_CORS,
+                                         GRAVITY_CREDENTIALS_SAME_ORIGIN);
+        }
+        (void)body;
+        (void)body_len;
+
+        GravityHttpResponse* resp = nullptr;
+        st = gravity_net_fetch(req, &hs->page->config.transport, hs->page->allocator, &resp);
+        gravity_net_request_destroy(req);
+        if (st != GRAVITY_OK) return st;
+
+        if (out_status != nullptr) {
+            *out_status = gravity_net_response_status(resp);
+        }
+        size_t rlen = 0U;
+        const uint8_t* rbytes = gravity_net_response_body(resp, &rlen);
+        const GravityAllocator* dst_alloc =
+            alloc != nullptr ? alloc : hs->page->allocator;
+        std::memset(out_body, 0, sizeof(*out_body));
+        const GravityStatus ast = append_owned_buffer_utf8(
+            dst_alloc, out_body, reinterpret_cast<const char*>(rbytes), rlen);
+        gravity_net_response_destroy(resp);
+        return ast;
+    };
+    host.invalidate_layout = [](void* ctx) -> GravityStatus {
+        auto* hs = static_cast<PageScriptHostState*>(ctx);
+        if (hs == nullptr || hs->page == nullptr) return GRAVITY_ERR_INVALID_ARG;
+        if (hs->page->document == nullptr) return GRAVITY_OK;
+        return gravity_page_invalidate_and_relayout(hs->page);
+    };
 
     gravity_script_coordinator_create(
         &page->config.script_port, &host, page->allocator, &page->scripts);
@@ -763,6 +847,7 @@ GravityStatus gravity_page_render(GravityPage* page) {
                         static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)});
     GravityRasterizeOptions ropts{};
     ropts.glyph_port = page->config.glyph_port;
+    ropts.job_system = page->config.job_system;
     return gravity_paint_rasterize_ex(page->display_list, nullptr, &ropts, page->framebuffer);
 }
 

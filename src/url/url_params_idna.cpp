@@ -2,12 +2,17 @@
 #include "gravity/core/spec_constants.h"
 #include "gravity/url/url.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <new>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef GRAVITY_HAVE_FULL_IDNA_TABLE
+#include "generated_idna_uts46.inc"
+#endif
 
 namespace gravity::url_internal {
 namespace {
@@ -24,6 +29,7 @@ char to_ascii_lower(char c) noexcept {
     return is_ascii_upper(c) ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
+#ifndef GRAVITY_HAVE_FULL_IDNA_TABLE
 bool decode_utf8_domain(std::string_view s, std::vector<uint32_t>& out_cps) {
     out_cps.clear();
     size_t i = 0U;
@@ -59,6 +65,7 @@ bool decode_utf8_domain(std::string_view s, std::vector<uint32_t>& out_cps) {
     }
     return true;
 }
+#endif
 
 void encode_utf8_cp(uint32_t cp, std::string& out) {
     if (cp < kAsciiLimit) {
@@ -104,6 +111,7 @@ int decode_punycode_digit(char c) noexcept {
     return -1;
 }
 
+#ifndef GRAVITY_HAVE_FULL_IDNA_TABLE
 bool punycode_encode_label(std::string_view utf8_label, std::string& out_label) {
     out_label.clear();
     bool has_non_ascii = false;
@@ -175,6 +183,7 @@ bool punycode_encode_label(std::string_view utf8_label, std::string& out_label) 
     }
     return out_label.size() <= GRAVITY_PUNYCODE_MAX_DOMAIN_LABEL;
 }
+#endif
 
 bool punycode_decode_label(std::string_view label, std::string& out_utf8) {
     out_utf8.clear();
@@ -297,16 +306,6 @@ GravityStatus make_owned_buf(const GravityAllocator* allocator,
 
 } /* namespace */
 
-static bool is_uts46_disallowed_cp(uint32_t cp) noexcept {
-    if (cp == 0xFFFDUL) return true;
-    if ((cp >= 0xFDD0UL && cp <= 0xFDEFUL) || (cp & 0xFFFFUL) >= 0xFFFEUL) return true;
-    if (cp == 0x00A0UL || cp == 0x1680UL || (cp >= 0x2000UL && cp <= 0x200AUL) ||
-        cp == 0x2028UL || cp == 0x2029UL || cp == 0x202FUL || cp == 0x205FUL || cp == 0x3000UL) {
-        return true;
-    }
-    return false;
-}
-
 static bool is_uts46_forbidden_mapped_ascii(uint32_t cp) noexcept {
     if (cp <= 0x20UL || cp == 0x7FUL) return true;
     switch (cp) {
@@ -316,6 +315,479 @@ static bool is_uts46_forbidden_mapped_ascii(uint32_t cp) noexcept {
         default:
             return false;
     }
+}
+
+#ifdef GRAVITY_HAVE_FULL_IDNA_TABLE
+
+static constexpr uint32_t kHangulSBase = 0xAC00U;
+static constexpr uint32_t kHangulLBase = 0x1100U;
+static constexpr uint32_t kHangulVBase = 0x1161U;
+static constexpr uint32_t kHangulTBase = 0x11A7U;
+static constexpr uint32_t kHangulLCount = 19U;
+static constexpr uint32_t kHangulVCount = 21U;
+static constexpr uint32_t kHangulTCount = 28U;
+static constexpr uint32_t kHangulNCount = kHangulVCount * kHangulTCount;
+static constexpr uint32_t kHangulSCount = kHangulLCount * kHangulNCount;
+static constexpr uint8_t kViramaCcc = 9U;
+static constexpr uint32_t kCpDot = 0x002EU;
+static constexpr uint32_t kCpZwnj = 0x200CU;
+static constexpr uint32_t kCpZwj = 0x200DU;
+static constexpr size_t kMaxDomainOutputBytes = 4096U;
+
+static bool decode_utf8_exact(std::string_view input,
+                              std::vector<uint32_t>& out_cps,
+                              bool& out_has_non_ascii) {
+    out_cps.clear();
+    out_cps.reserve(input.size());
+    out_has_non_ascii = false;
+    size_t i = 0U;
+    while (i < input.size()) {
+        const uint8_t b0 = static_cast<uint8_t>(input[i]);
+        uint32_t cp = 0U;
+        if (b0 < kAsciiLimit) {
+            cp = b0;
+            ++i;
+        } else if ((b0 & 0xE0U) == 0xC0U && i + 1U < input.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(input[i + 1U]);
+            if ((b1 & 0xC0U) != 0x80U) return false;
+            cp = ((b0 & 0x1FU) << 6U) | (b1 & 0x3FU);
+            if (cp < 0x80U) return false;
+            out_has_non_ascii = true;
+            i += 2U;
+        } else if ((b0 & 0xF0U) == 0xE0U && i + 2U < input.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(input[i + 1U]);
+            const uint8_t b2 = static_cast<uint8_t>(input[i + 2U]);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return false;
+            cp = ((b0 & 0x0FU) << 12U) | ((b1 & 0x3FU) << 6U) | (b2 & 0x3FU);
+            if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) return false;
+            out_has_non_ascii = true;
+            i += 3U;
+        } else if ((b0 & 0xF8U) == 0xF0U && i + 3U < input.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(input[i + 1U]);
+            const uint8_t b2 = static_cast<uint8_t>(input[i + 2U]);
+            const uint8_t b3 = static_cast<uint8_t>(input[i + 3U]);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return false;
+            cp = ((b0 & 0x07U) << 18U) | ((b1 & 0x3FU) << 12U) | ((b2 & 0x3FU) << 6U) | (b3 & 0x3FU);
+            if (cp < 0x10000U) return false;
+            out_has_non_ascii = true;
+            i += 4U;
+        } else {
+            return false;
+        }
+        if (cp > static_cast<uint32_t>(GRAVITY_UNICODE_MAX_CODE_POINT)) return false;
+        out_cps.push_back(cp);
+    }
+    return true;
+}
+
+static void nfd_append_cp(uint32_t cp, std::vector<uint32_t>& out, size_t depth) {
+    if (cp >= kHangulSBase && cp < kHangulSBase + kHangulSCount) {
+        const uint32_t s_index = cp - kHangulSBase;
+        const uint32_t l = kHangulLBase + s_index / kHangulNCount;
+        const uint32_t v = kHangulVBase + (s_index % kHangulNCount) / kHangulTCount;
+        const uint32_t t = s_index % kHangulTCount;
+        out.push_back(l);
+        out.push_back(v);
+        if (t > 0U) {
+            out.push_back(kHangulTBase + t);
+        }
+        return;
+    }
+    const Uts46Meta& m = uts46_lookup(cp);
+    if (m.decomp_len > 0U && depth < 8U) {
+        for (size_t k = 0U; k < m.decomp_len; ++k) {
+            nfd_append_cp(kUts46CpPool[m.decomp_off + k], out, depth + 1U);
+        }
+        return;
+    }
+    out.push_back(cp);
+}
+
+static void normalize_nfc_cps(const std::vector<uint32_t>& src, std::vector<uint32_t>& out) {
+    out.clear();
+    out.reserve(src.size());
+    for (const uint32_t cp : src) {
+        nfd_append_cp(cp, out, 0U);
+    }
+    /* Canonical ordering (insertion sort on ccc > 0) */
+    for (size_t i = 1U; i < out.size(); ++i) {
+        const uint8_t cur_ccc = uts46_lookup(out[i]).ccc;
+        if (cur_ccc == 0U) continue;
+        size_t j = i;
+        const uint32_t val = out[i];
+        while (j > 0U && uts46_lookup(out[j - 1U]).ccc > cur_ccc) {
+            out[j] = out[j - 1U];
+            --j;
+        }
+        out[j] = val;
+    }
+    if (out.empty()) return;
+
+    /* Canonical composition (UAX #15) */
+    size_t write_idx = 1U;
+    size_t starter_idx = 0U;
+    uint8_t last_ccc = uts46_lookup(out[0]).ccc;
+
+    for (size_t i = 1U; i < out.size(); ++i) {
+        const uint32_t ch = out[i];
+        const uint8_t ch_ccc = uts46_lookup(ch).ccc;
+        bool composed = false;
+
+        if (last_ccc < ch_ccc || last_ccc == 0U) {
+            const uint32_t st = out[starter_idx];
+            /* Algorithmic Hangul L+V and LV+T composition */
+            if (st >= kHangulLBase && st < kHangulLBase + kHangulLCount &&
+                ch >= kHangulVBase && ch < kHangulVBase + kHangulVCount) {
+                const uint32_t lv = kHangulSBase +
+                                    ((st - kHangulLBase) * kHangulNCount) +
+                                    ((ch - kHangulVBase) * kHangulTCount);
+                out[starter_idx] = lv;
+                composed = true;
+            } else if (st >= kHangulSBase && st < kHangulSBase + kHangulSCount &&
+                       ((st - kHangulSBase) % kHangulTCount) == 0U &&
+                       ch > kHangulTBase && ch < kHangulTBase + kHangulTCount) {
+                out[starter_idx] = st + (ch - kHangulTBase);
+                composed = true;
+            } else {
+                const uint64_t key = (static_cast<uint64_t>(st) << 21U) | ch;
+                constexpr size_t kPairCount =
+                    sizeof(kUts46NfcCompPairs) / sizeof(kUts46NfcCompPairs[0]);
+                auto it = std::lower_bound(
+                    kUts46NfcCompPairs, kUts46NfcCompPairs + kPairCount, key,
+                    [](const Uts46CompPair& p, uint64_t k) noexcept { return p.key < k; });
+                if (it != kUts46NfcCompPairs + kPairCount && it->key == key) {
+                    out[starter_idx] = it->composed;
+                    composed = true;
+                }
+            }
+        }
+        if (composed) {
+            continue;
+        }
+        if (ch_ccc == 0U) {
+            starter_idx = write_idx;
+            last_ccc = 0U;
+        } else {
+            last_ccc = ch_ccc;
+        }
+        out[write_idx++] = ch;
+    }
+    out.resize(write_idx);
+}
+
+static bool punycode_decode_cps(std::string_view label, std::vector<uint32_t>& out_cps) {
+    out_cps.clear();
+    if (label.size() < 4U) return false;
+    const std::string_view body = label.substr(4U);
+    size_t idx = 0U;
+    const size_t delim = body.rfind('-');
+    if (delim != std::string_view::npos) {
+        if (delim == 0U) {
+            /* Leading '-' in punycode body without any basic chars */
+            return false;
+        }
+        for (size_t j = 0U; j < delim; ++j) {
+            const uint8_t b = static_cast<uint8_t>(body[j]);
+            if (b >= kAsciiLimit) return false;
+            out_cps.push_back(b);
+        }
+        idx = delim + 1U;
+    }
+    uint32_t n = GRAVITY_PUNYCODE_INITIAL_N;
+    uint32_t i = 0U;
+    uint32_t bias = GRAVITY_PUNYCODE_INITIAL_BIAS;
+    while (idx < body.size()) {
+        const uint32_t oldi = i;
+        uint32_t w = 1U;
+        for (uint32_t k = GRAVITY_PUNYCODE_BASE;; k += GRAVITY_PUNYCODE_BASE) {
+            if (idx >= body.size()) return false;
+            const int d = decode_punycode_digit(body[idx++]);
+            if (d < 0) return false;
+            const uint32_t digit = static_cast<uint32_t>(d);
+            if (digit > (UINT32_MAX - i) / w) return false;
+            i += digit * w;
+            const uint32_t t =
+                k <= bias ? GRAVITY_PUNYCODE_TMIN
+                          : (k >= bias + GRAVITY_PUNYCODE_TMAX ? GRAVITY_PUNYCODE_TMAX : (k - bias));
+            if (digit < t) break;
+            const uint32_t base_minus_t = GRAVITY_PUNYCODE_BASE - t;
+            if (w > UINT32_MAX / base_minus_t) return false;
+            w *= base_minus_t;
+        }
+        const uint32_t out_len_plus1 = static_cast<uint32_t>(out_cps.size()) + 1U;
+        bias = adapt_bias(i - oldi, out_len_plus1, oldi == 0U);
+        if (i / out_len_plus1 > UINT32_MAX - n) return false;
+        n += i / out_len_plus1;
+        i %= out_len_plus1;
+        if (n > static_cast<uint32_t>(GRAVITY_UNICODE_MAX_CODE_POINT)) return false;
+        out_cps.insert(out_cps.begin() + static_cast<ptrdiff_t>(i), n);
+        ++i;
+    }
+    return !out_cps.empty();
+}
+
+static bool punycode_encode_cps_unbounded(const std::vector<uint32_t>& cps, std::string& out_label) {
+    out_label = "xn--";
+    uint32_t basic_count = 0U;
+    for (const uint32_t cp : cps) {
+        if (cp < kAsciiLimit) {
+            out_label.push_back(static_cast<char>(cp));
+            ++basic_count;
+        }
+    }
+    if (basic_count > 0U) out_label.push_back('-');
+
+    uint32_t h = basic_count;
+    uint32_t n = GRAVITY_PUNYCODE_INITIAL_N;
+    uint32_t delta = 0U;
+    uint32_t bias = GRAVITY_PUNYCODE_INITIAL_BIAS;
+
+    while (h < cps.size()) {
+        uint32_t m = UINT32_MAX;
+        for (const uint32_t cp : cps) {
+            if (cp >= n && cp < m) m = cp;
+        }
+        const uint32_t step = h + 1U;
+        if (m - n > (UINT32_MAX - delta) / step) return false;
+        delta += (m - n) * step;
+        n = m;
+        for (const uint32_t cp : cps) {
+            if (cp < n) {
+                if (delta == UINT32_MAX) return false;
+                ++delta;
+            } else if (cp == n) {
+                uint32_t q = delta;
+                for (uint32_t k = GRAVITY_PUNYCODE_BASE;; k += GRAVITY_PUNYCODE_BASE) {
+                    const uint32_t t =
+                        k <= bias ? GRAVITY_PUNYCODE_TMIN
+                                  : (k >= bias + GRAVITY_PUNYCODE_TMAX ? GRAVITY_PUNYCODE_TMAX : (k - bias));
+                    if (q < t) break;
+                    const uint32_t rem = q - t;
+                    const uint32_t base_minus_t = GRAVITY_PUNYCODE_BASE - t;
+                    out_label.push_back(encode_punycode_digit(t + (rem % base_minus_t)));
+                    q = rem / base_minus_t;
+                }
+                out_label.push_back(encode_punycode_digit(q));
+                bias = adapt_bias(delta, h + 1U, h == basic_count);
+                delta = 0U;
+                ++h;
+            }
+        }
+        ++delta;
+        ++n;
+    }
+    return true;
+}
+
+static bool check_joiners_rfc5892(const std::vector<uint32_t>& label) noexcept {
+    for (size_t i = 0U; i < label.size(); ++i) {
+        if (label[i] == kCpZwj) {
+            if (i == 0U || uts46_lookup(label[i - 1U]).ccc != kViramaCcc) {
+                return false;
+            }
+        } else if (label[i] == kCpZwnj) {
+            if (i > 0U && uts46_lookup(label[i - 1U]).ccc == kViramaCcc) {
+                continue;
+            }
+            size_t left = i;
+            while (left > 0U && uts46_lookup(label[left - 1U]).join_type == kJoinT) {
+                --left;
+            }
+            if (left == 0U) return false;
+            const uint8_t lj = uts46_lookup(label[left - 1U]).join_type;
+            if (lj != kJoinL && lj != kJoinD) return false;
+
+            size_t right = i + 1U;
+            while (right < label.size() && uts46_lookup(label[right]).join_type == kJoinT) {
+                ++right;
+            }
+            if (right >= label.size()) return false;
+            const uint8_t rj = uts46_lookup(label[right]).join_type;
+            if (rj != kJoinR && rj != kJoinD) return false;
+        }
+    }
+    return true;
+}
+
+static bool check_bidi_rfc5893_label(const std::vector<uint32_t>& label) noexcept {
+    if (label.empty()) return true;
+    const uint8_t b0 = uts46_lookup(label[0]).bidi;
+    if (b0 != kBidiL && b0 != kBidiRAl) return false;
+
+    const bool is_rtl = (b0 == kBidiRAl);
+    bool seen_en = false;
+    bool seen_an = false;
+    uint8_t last_non_nsm = kBidiOther;
+
+    for (const uint32_t cp : label) {
+        const uint8_t bc = uts46_lookup(cp).bidi;
+        if (is_rtl) {
+            if (bc != kBidiRAl && bc != kBidiAn && bc != kBidiEn &&
+                bc != kBidiWeakOn && bc != kBidiNsm) {
+                return false;
+            }
+            if (bc == kBidiEn) seen_en = true;
+            if (bc == kBidiAn) seen_an = true;
+            if (seen_en && seen_an) return false;
+        } else {
+            if (bc != kBidiL && bc != kBidiEn && bc != kBidiWeakOn && bc != kBidiNsm) {
+                return false;
+            }
+        }
+        if (bc != kBidiNsm) {
+            last_non_nsm = bc;
+        }
+    }
+    if (is_rtl) {
+        return last_non_nsm == kBidiRAl || last_non_nsm == kBidiEn || last_non_nsm == kBidiAn;
+    }
+    return last_non_nsm == kBidiL || last_non_nsm == kBidiEn;
+}
+
+bool domain_to_ascii_string(std::string_view utf8_domain, std::string& out_ascii) {
+    out_ascii.clear();
+    if (utf8_domain.empty()) return false;
+
+    std::vector<uint32_t> raw_cps;
+    bool has_non_ascii = false;
+    if (!decode_utf8_exact(utf8_domain, raw_cps, has_non_ascii)) {
+        return false;
+    }
+
+    if (!has_non_ascii) {
+        out_ascii.reserve(raw_cps.size());
+        for (const uint32_t cp : raw_cps) {
+            if (is_uts46_forbidden_mapped_ascii(cp)) {
+                out_ascii.clear();
+                return false;
+            }
+            out_ascii.push_back(to_ascii_lower(static_cast<char>(cp)));
+        }
+        return out_ascii.size() <= kMaxDomainOutputBytes;
+    }
+
+    /* Step 1: Map per UTS #46 (Transitional=false, UseSTD3ASCIIRules=false) */
+    std::vector<uint32_t> mapped_cps;
+    mapped_cps.reserve(raw_cps.size());
+    for (const uint32_t cp : raw_cps) {
+        const Uts46Meta& m = uts46_lookup(cp);
+        if (m.status == kUts46Disallowed) {
+            return false;
+        }
+        if (m.status == kUts46Ignored) {
+            continue;
+        }
+        if (m.status == kUts46Mapped) {
+            for (size_t k = 0U; k < m.map_len; ++k) {
+                mapped_cps.push_back(kUts46CpPool[m.map_off + k]);
+            }
+            continue;
+        }
+        mapped_cps.push_back(cp);
+    }
+
+    /* Step 2: Unicode NFC Normalization */
+    std::vector<uint32_t> nfc_cps;
+    normalize_nfc_cps(mapped_cps, nfc_cps);
+
+    /* Step 3: Split into labels on '.' */
+    std::vector<std::vector<uint32_t>> labels;
+    labels.emplace_back();
+    for (const uint32_t cp : nfc_cps) {
+        if (cp == kCpDot) {
+            labels.emplace_back();
+        } else {
+            labels.back().push_back(cp);
+        }
+    }
+
+    /* Step 4a: Decode & validate explicit xn-- labels first */
+    std::vector<uint32_t> decoded_cps;
+    std::vector<uint32_t> check_nfc;
+    for (auto& lbl : labels) {
+        if (lbl.size() >= 4U && lbl[0] == 'x' && lbl[1] == 'n' && lbl[2] == '-' && lbl[3] == '-') {
+            std::string ascii_lbl;
+            ascii_lbl.reserve(lbl.size());
+            for (const uint32_t cp : lbl) {
+                if (cp >= kAsciiLimit) return false;
+                ascii_lbl.push_back(static_cast<char>(cp));
+            }
+            if (!punycode_decode_cps(ascii_lbl, decoded_cps)) return false;
+            bool has_non_ascii_dec = false;
+            for (const uint32_t dcp : decoded_cps) {
+                if (dcp >= kAsciiLimit) has_non_ascii_dec = true;
+                const Uts46Meta& dm = uts46_lookup(dcp);
+                if (dm.status == kUts46Disallowed || dm.status == kUts46Ignored ||
+                    dm.status == kUts46Mapped) {
+                    return false;
+                }
+            }
+            if (!has_non_ascii_dec) return false;
+            normalize_nfc_cps(decoded_cps, check_nfc);
+            if (check_nfc != decoded_cps) return false;
+            lbl = decoded_cps;
+        }
+    }
+
+    /* Check domain-wide Bidi trigger (RFC 5893 §2) */
+    bool domain_is_bidi = false;
+    for (const auto& lbl : labels) {
+        for (const uint32_t cp : lbl) {
+            const uint8_t bc = uts46_lookup(cp).bidi;
+            if (bc == kBidiRAl || bc == kBidiAn) {
+                domain_is_bidi = true;
+                break;
+            }
+        }
+        if (domain_is_bidi) break;
+    }
+
+    /* Step 4b: Validate & Punycode-encode each label */
+    std::string enc_lbl;
+    for (size_t li = 0U; li < labels.size(); ++li) {
+        const auto& lbl = labels[li];
+        if (li > 0U) out_ascii.push_back('.');
+        if (lbl.empty()) continue;
+
+        if (uts46_lookup(lbl[0]).is_mark != 0U) return false;
+        if (!check_joiners_rfc5892(lbl)) return false;
+        if (domain_is_bidi && !check_bidi_rfc5893_label(lbl)) return false;
+
+        bool lbl_non_ascii = false;
+        for (const uint32_t cp : lbl) {
+            if (cp >= kAsciiLimit) {
+                lbl_non_ascii = true;
+                break;
+            }
+        }
+        if (lbl_non_ascii) {
+            if (!punycode_encode_cps_unbounded(lbl, enc_lbl)) return false;
+            out_ascii.append(enc_lbl);
+        } else {
+            for (const uint32_t cp : lbl) {
+                if (is_uts46_forbidden_mapped_ascii(cp)) return false;
+                out_ascii.push_back(static_cast<char>(cp));
+            }
+        }
+    }
+
+    if (out_ascii.empty() || out_ascii.size() > kMaxDomainOutputBytes) return false;
+    for (unsigned char b : out_ascii) {
+        if (is_uts46_forbidden_mapped_ascii(b)) return false;
+    }
+    return true;
+}
+
+#else
+
+static bool is_uts46_disallowed_cp(uint32_t cp) noexcept {
+    if (cp == 0xFFFDUL) return true;
+    if ((cp >= 0xFDD0UL && cp <= 0xFDEFUL) || (cp & 0xFFFFUL) >= 0xFFFEUL) return true;
+    if (cp == 0x00A0UL || cp == 0x1680UL || (cp >= 0x2000UL && cp <= 0x200AUL) ||
+        cp == 0x2028UL || cp == 0x2029UL || cp == 0x202FUL || cp == 0x205FUL || cp == 0x3000UL) {
+        return true;
+    }
+    return false;
 }
 
 static bool normalize_uts46_domain(std::string_view input, std::string& out_mapped) {
@@ -355,16 +827,13 @@ static bool normalize_uts46_domain(std::string_view input, std::string& out_mapp
         if (cp > static_cast<uint32_t>(GRAVITY_UNICODE_MAX_CODE_POINT) || is_uts46_disallowed_cp(cp)) {
             return false;
         }
-        /* UTS #46 default-ignorable / mapped-to-empty */
         if (cp == 0x00ADUL || cp == 0x200BUL || cp == 0x2060UL || cp == 0xFEFFUL) {
             continue;
         }
-        /* Ideographic label separators -> ASCII '.' */
         if (cp == 0x3002UL || cp == 0xFF0EUL || cp == 0xFF61UL) {
             out_mapped.push_back('.');
             continue;
         }
-        /* Fullwidth ASCII U+FF01..U+FF5E */
         if (cp >= 0xFF01UL && cp <= 0xFF5EUL) {
             cp = (cp - 0xFF01UL) + 0x21UL;
         }
@@ -402,6 +871,8 @@ bool domain_to_ascii_string(std::string_view utf8_domain, std::string& out_ascii
     }
     return out_ascii.size() <= GRAVITY_PUNYCODE_MAX_DOMAIN_LEN;
 }
+
+#endif /* GRAVITY_HAVE_FULL_IDNA_TABLE */
 
 bool domain_to_unicode_string(std::string_view ascii_domain, std::string& out_utf8) {
     out_utf8.clear();

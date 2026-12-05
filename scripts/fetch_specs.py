@@ -84,6 +84,20 @@ def main() -> int:
         except Exception as exc:
             print(f"[fetch_specs] Note: {url} skipped ({exc})")
 
+    # Unicode UTS #46 & UCD tables for compact full IDNA binary trie
+    unicode_files = [
+        ("IdnaMappingTable.txt", "https://www.unicode.org/Public/idna/latest/IdnaMappingTable.txt"),
+        ("UnicodeData.txt", "https://www.unicode.org/Public/UCD/latest/ucd/UnicodeData.txt"),
+        ("CompositionExclusions.txt", "https://www.unicode.org/Public/UCD/latest/ucd/CompositionExclusions.txt"),
+        ("DerivedJoiningType.txt", "https://www.unicode.org/Public/UCD/latest/ucd/extracted/DerivedJoiningType.txt"),
+    ]
+    for fname, url in unicode_files:
+        try:
+            download_file(url, SPECS_DIR / "unicode" / fname)
+        except Exception as exc:
+            print(f"[fetch_specs] Note: {url} skipped ({exc})")
+
+    sync_git_sparse("https://github.com/quickjs-ng/quickjs.git", ROOT / "third_party" / "quickjs")
     sync_git_sparse("https://github.com/html5lib/html5lib-tests.git", SPECS_DIR / "html5lib-tests")
     sync_git_sparse(
         "https://github.com/web-platform-tests/wpt.git",

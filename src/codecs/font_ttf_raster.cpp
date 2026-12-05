@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <string_view>
 #include <unordered_map>
@@ -553,6 +554,7 @@ uint32_t decode_utf8_step(const char* s, size_t len, size_t& i) noexcept {
 struct GravityCodecs {
     const GravityAllocator* allocator = nullptr;
     ParsedTrueTypeFont font{};
+    std::mutex glyph_mutex;
     std::unordered_map<uint64_t, CachedGlyph> glyph_cache;
 };
 
@@ -671,6 +673,7 @@ GravityGlyphPort gravity_codecs_glyph_port(GravityCodecs* codecs) {
         if (c == nullptr || !c->font.valid || out_bmp == nullptr) return false;
         const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F));
         const uint64_t key = (static_cast<uint64_t>(qpx) << 32U) | cp;
+        std::lock_guard<std::mutex> lock(c->glyph_mutex);
         auto it = c->glyph_cache.find(key);
         if (it == c->glyph_cache.end()) {
             it = c->glyph_cache.emplace(key, rasterize_ttf_glyph(c->font, cp, fs)).first;

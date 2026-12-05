@@ -2,6 +2,7 @@
 #define GRAVITY_ENGINE_PAGE_H
 
 #include "gravity/core/allocator.h"
+#include "gravity/core/jobs.h"
 #include "gravity/core/span.h"
 #include "gravity/core/spec_constants.h"
 #include "gravity/core/status.h"
@@ -34,6 +35,7 @@ typedef struct GravityPageConfig {
     GravityGlyphPort glyph_port;
     GravityImageDecoderPort image_port;
     GravityScriptRuntimePort script_port;
+    GravityJobSystemPort job_system;
     GravityPreloadSink preload_sink;
     GravityDiagnosticSink diagnostic_sink;
 } GravityPageConfig;

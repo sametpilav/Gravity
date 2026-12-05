@@ -2,6 +2,7 @@
 #define GRAVITY_ADAPTERS_REFERENCE_PORTS_H
 
 #include "gravity/core/allocator.h"
+#include "gravity/core/jobs.h"
 #include "gravity/layout/layout.h"
 #include "gravity/net/net.h"
 
@@ -15,7 +16,9 @@ extern "C" {
 enum GravityRefPortDefaults {
     GRAVITY_REF_HTTP_OK = 200U,
     GRAVITY_REF_HTTP_NOT_FOUND = 404U,
-    GRAVITY_REF_PORT_DEFAULT_BUDGET_UNLIMITED = 0U
+    GRAVITY_REF_PORT_DEFAULT_BUDGET_UNLIMITED = 0U,
+    GRAVITY_REF_THREAD_POOL_AUTO_THREADS = 0U,
+    GRAVITY_REF_THREAD_POOL_MAX_THREADS = 256U
 };
 
 /**
@@ -81,6 +84,19 @@ GravityStatus gravity_ref_static_transport_init(GravityStaticTransportState* sta
                                                 const GravityStaticRouteEntry* routes,
                                                 size_t route_count,
                                                 const GravityAllocator* allocator);
+
+/**
+ * Opaque C++23 parallel worker pool backing `GravityJobSystemPort`.
+ * Pass `worker_count == GRAVITY_REF_THREAD_POOL_AUTO_THREADS` (0) to match CPU hardware threads.
+ */
+typedef struct GravityThreadPool GravityThreadPool;
+
+GravityStatus gravity_ref_thread_pool_create(uint32_t worker_count,
+                                             const GravityAllocator* allocator,
+                                             GravityThreadPool** out_pool);
+void gravity_ref_thread_pool_destroy(GravityThreadPool* pool);
+GravityJobSystemPort gravity_ref_thread_pool_port(GravityThreadPool* pool);
+uint32_t gravity_ref_thread_pool_worker_count(const GravityThreadPool* pool);
 
 #ifdef __cplusplus
 }

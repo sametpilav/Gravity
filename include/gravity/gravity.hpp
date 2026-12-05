@@ -2,8 +2,15 @@
 #define GRAVITY_GRAVITY_HPP
 
 #include "gravity/gravity.h"
+#include "gravity/adapters/reference_ports.h"
 #ifdef GRAVITY_HAVE_BUILTIN_CODECS
 #include "gravity/codecs/codecs.h"
+#endif
+#ifdef GRAVITY_HAVE_NET_CURL
+#include "gravity/adapters/net_curl.h"
+#endif
+#ifdef GRAVITY_HAVE_QUICKJS
+#include "gravity/adapters/script_quickjs.h"
 #endif
 
 #include <cstddef>
@@ -428,6 +435,11 @@ public:
                                           const GravityRect* damage = nullptr) noexcept {
         return gravity_paint_rasterize(list, damage, raw_);
     }
+    [[nodiscard]] GravityStatus rasterize_ex(const GravityDisplayList* list,
+                                             const GravityRasterizeOptions* opts,
+                                             const GravityRect* damage = nullptr) noexcept {
+        return gravity_paint_rasterize_ex(list, damage, opts, raw_);
+    }
     [[nodiscard]] std::span<const uint8_t> pixels() const noexcept {
         size_t len = 0U;
         const uint8_t* ptr = gravity_framebuffer_pixels(raw_, &len);
@@ -549,6 +561,44 @@ private:
     return gravity_version_string();
 }
 
+class ThreadPool final {
+public:
+    ThreadPool() = default;
+    ~ThreadPool() { gravity_ref_thread_pool_destroy(raw_); }
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+    ThreadPool(ThreadPool&& other) noexcept : raw_(std::exchange(other.raw_, nullptr)) {}
+    ThreadPool& operator=(ThreadPool&& other) noexcept {
+        if (this != &other) {
+            gravity_ref_thread_pool_destroy(raw_);
+            raw_ = std::exchange(other.raw_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static ThreadPool create(uint32_t worker_count = GRAVITY_REF_THREAD_POOL_AUTO_THREADS,
+                                           const GravityAllocator* alloc = nullptr) noexcept {
+        GravityThreadPool* out = nullptr;
+        if (gravity_ref_thread_pool_create(worker_count, alloc, &out) != GRAVITY_OK) {
+            return {};
+        }
+        return ThreadPool(out);
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return raw_ != nullptr; }
+    [[nodiscard]] GravityThreadPool* handle() noexcept { return raw_; }
+    [[nodiscard]] uint32_t worker_count() const noexcept {
+        return gravity_ref_thread_pool_worker_count(raw_);
+    }
+    [[nodiscard]] GravityJobSystemPort port() noexcept {
+        return gravity_ref_thread_pool_port(raw_);
+    }
+
+private:
+    explicit ThreadPool(GravityThreadPool* raw) noexcept : raw_(raw) {}
+    GravityThreadPool* raw_ = nullptr;
+};
+
 #ifdef GRAVITY_HAVE_BUILTIN_CODECS
 class BuiltinCodecs final {
 public:
@@ -584,6 +634,75 @@ public:
 
 private:
     GravityCodecs* raw_ = nullptr;
+};
+#endif
+
+#ifdef GRAVITY_HAVE_NET_CURL
+class CurlTransport final {
+public:
+    explicit CurlTransport(const GravityNetCurlConfig* cfg = nullptr) noexcept {
+        (void)gravity_net_curl_transport_create(cfg, &raw_);
+    }
+    ~CurlTransport() { gravity_net_curl_transport_destroy(raw_); }
+    CurlTransport(const CurlTransport&) = delete;
+    CurlTransport& operator=(const CurlTransport&) = delete;
+    CurlTransport(CurlTransport&& other) noexcept : raw_(std::exchange(other.raw_, nullptr)) {}
+    CurlTransport& operator=(CurlTransport&& other) noexcept {
+        if (this != &other) {
+            gravity_net_curl_transport_destroy(raw_);
+            raw_ = std::exchange(other.raw_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return raw_ != nullptr; }
+    [[nodiscard]] GravityNetCurlTransport* handle() noexcept { return raw_; }
+    [[nodiscard]] GravityTransportPort port() noexcept {
+        return gravity_net_curl_transport_port(raw_);
+    }
+    [[nodiscard]] static std::string_view backend_name() noexcept {
+        return gravity_net_curl_backend_name();
+    }
+
+private:
+    GravityNetCurlTransport* raw_ = nullptr;
+};
+#endif
+
+#ifdef GRAVITY_HAVE_QUICKJS
+class QuickJsRuntime final {
+public:
+    explicit QuickJsRuntime(const GravityQuickJsConfig* cfg = nullptr) noexcept {
+        (void)gravity_script_quickjs_create(cfg, &raw_);
+    }
+    ~QuickJsRuntime() { gravity_script_quickjs_destroy(raw_); }
+    QuickJsRuntime(const QuickJsRuntime&) = delete;
+    QuickJsRuntime& operator=(const QuickJsRuntime&) = delete;
+    QuickJsRuntime(QuickJsRuntime&& other) noexcept : raw_(std::exchange(other.raw_, nullptr)) {}
+    QuickJsRuntime& operator=(QuickJsRuntime&& other) noexcept {
+        if (this != &other) {
+            gravity_script_quickjs_destroy(raw_);
+            raw_ = std::exchange(other.raw_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return raw_ != nullptr; }
+    [[nodiscard]] GravityQuickJsAdapter* handle() noexcept { return raw_; }
+    [[nodiscard]] GravityScriptRuntimePort port() noexcept {
+        return gravity_script_quickjs_runtime_port(raw_);
+    }
+    [[nodiscard]] std::string_view console_log() const noexcept {
+        const GravityStrSpan sp = gravity_script_quickjs_console_log(raw_);
+        return sp.data != nullptr ? std::string_view{sp.data, sp.length} : std::string_view{};
+    }
+    [[nodiscard]] std::string_view last_error() const noexcept {
+        const GravityStrSpan sp = gravity_script_quickjs_last_error(raw_);
+        return sp.data != nullptr ? std::string_view{sp.data, sp.length} : std::string_view{};
+    }
+
+private:
+    GravityQuickJsAdapter* raw_ = nullptr;
 };
 #endif
 

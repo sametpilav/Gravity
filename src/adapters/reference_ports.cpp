@@ -1,8 +1,15 @@
 #include "gravity/adapters/reference_ports.h"
 #include "gravity/core/spec_constants.h"
 
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <new>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -184,6 +191,135 @@ GravityStatus static_transport_execute(const GravityTransportRequest* req,
     return GRAVITY_OK;
 }
 
+thread_local bool t_in_pool_dispatch = false;
+
+struct ScopedDispatchFlag {
+    bool prev = false;
+    ScopedDispatchFlag() noexcept : prev(t_in_pool_dispatch) { t_in_pool_dispatch = true; }
+    ~ScopedDispatchFlag() { t_in_pool_dispatch = prev; }
+    ScopedDispatchFlag(const ScopedDispatchFlag&) = delete;
+    ScopedDispatchFlag& operator=(const ScopedDispatchFlag&) = delete;
+};
+
+} /* namespace */
+
+struct GravityThreadPool {
+    const GravityAllocator* allocator = nullptr;
+    uint32_t total_workers = 1U;
+    std::vector<std::thread> workers;
+
+    std::mutex dispatch_mutex;
+    std::mutex mutex;
+    std::condition_variable work_cv;
+    std::condition_variable done_cv;
+    bool stop = false;
+    uint64_t generation = 0U;
+    size_t pending_workers = 0U;
+
+    std::atomic<size_t> next_index{0U};
+    size_t task_count = 0U;
+    size_t task_grain = 1U;
+    GravityParallelForFn task_fn = nullptr;
+    void* task_ctx = nullptr;
+};
+
+namespace {
+
+void pool_worker_main(GravityThreadPool* pool, uint32_t worker_idx) {
+    uint64_t seen_gen = 0U;
+    while (true) {
+        size_t count = 0U;
+        size_t grain = 1U;
+        GravityParallelForFn fn = nullptr;
+        void* ctx = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(pool->mutex);
+            pool->work_cv.wait(lock, [&]() {
+                return pool->stop || pool->generation != seen_gen;
+            });
+            if (pool->stop) {
+                return;
+            }
+            seen_gen = pool->generation;
+            count = pool->task_count;
+            grain = pool->task_grain;
+            fn = pool->task_fn;
+            ctx = pool->task_ctx;
+        }
+
+        if (fn != nullptr && count > 0U) {
+            const ScopedDispatchFlag guard;
+            while (true) {
+                const size_t start = pool->next_index.fetch_add(grain, std::memory_order_relaxed);
+                if (start >= count) {
+                    break;
+                }
+                const size_t end = std::min(count, start + grain);
+                fn(start, end, worker_idx, ctx);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(pool->mutex);
+            if (pool->pending_workers > 0U) {
+                --pool->pending_workers;
+            }
+            if (pool->pending_workers == 0U) {
+                pool->done_cv.notify_one();
+            }
+        }
+    }
+}
+
+void pool_parallel_for(size_t count,
+                       size_t min_grain,
+                       GravityParallelForFn fn,
+                       void* task_ctx,
+                       void* port_ctx) {
+    if (fn == nullptr || count == 0U) {
+        return;
+    }
+    const size_t grain = std::max<size_t>(1U, min_grain);
+    auto* pool = static_cast<GravityThreadPool*>(port_ctx);
+    if (pool == nullptr || t_in_pool_dispatch || pool->workers.empty() || count <= grain) {
+        fn(0U, count, 0U, task_ctx);
+        return;
+    }
+
+    std::lock_guard<std::mutex> dispatch_lock(pool->dispatch_mutex);
+    {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        pool->next_index.store(0U, std::memory_order_relaxed);
+        pool->task_count = count;
+        pool->task_grain = grain;
+        pool->task_fn = fn;
+        pool->task_ctx = task_ctx;
+        pool->pending_workers = pool->workers.size();
+        ++pool->generation;
+    }
+    pool->work_cv.notify_all();
+
+    {
+        const ScopedDispatchFlag guard;
+        while (true) {
+            const size_t start = pool->next_index.fetch_add(grain, std::memory_order_relaxed);
+            if (start >= count) {
+                break;
+            }
+            const size_t end = std::min(count, start + grain);
+            fn(start, end, 0U, task_ctx);
+        }
+    }
+
+    std::unique_lock<std::mutex> lock(pool->mutex);
+    pool->done_cv.wait(lock, [&]() { return pool->pending_workers == 0U; });
+}
+
+uint32_t pool_worker_count(void* port_ctx) {
+    const auto* pool = static_cast<const GravityThreadPool*>(port_ctx);
+    return pool != nullptr ? pool->total_workers : 1U;
+}
+
 } /* namespace */
 
 extern "C" {
@@ -233,6 +369,77 @@ GravityStatus gravity_ref_static_transport_init(GravityStaticTransportState* sta
     state->port.execute = &static_transport_execute;
     state->port.user_ctx = state;
     return GRAVITY_OK;
+}
+
+GravityStatus gravity_ref_thread_pool_create(uint32_t worker_count,
+                                             const GravityAllocator* allocator,
+                                             GravityThreadPool** out_pool) {
+    if (out_pool == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    *out_pool = nullptr;
+
+    uint32_t target = worker_count;
+    if (target == static_cast<uint32_t>(GRAVITY_REF_THREAD_POOL_AUTO_THREADS)) {
+        const unsigned int hw = std::thread::hardware_concurrency();
+        target = hw > 0U ? static_cast<uint32_t>(hw) : 1U;
+    }
+    target = std::clamp<uint32_t>(
+        target, 1U, static_cast<uint32_t>(GRAVITY_REF_THREAD_POOL_MAX_THREADS));
+
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    void* mem =
+        gravity_alloc_aligned(alloc, sizeof(GravityThreadPool), alignof(GravityThreadPool));
+    if (mem == nullptr) {
+        return GRAVITY_ERR_OOM;
+    }
+
+    auto* pool = new (mem) GravityThreadPool();
+    pool->allocator = alloc;
+    pool->total_workers = target;
+    if (target > 1U) {
+        pool->workers.reserve(static_cast<size_t>(target - 1U));
+        for (uint32_t i = 1U; i < target; ++i) {
+            pool->workers.emplace_back(&pool_worker_main, pool, i);
+        }
+    }
+    *out_pool = pool;
+    return GRAVITY_OK;
+}
+
+void gravity_ref_thread_pool_destroy(GravityThreadPool* pool) {
+    if (pool == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        pool->stop = true;
+        ++pool->generation;
+    }
+    pool->work_cv.notify_all();
+    for (std::thread& w : pool->workers) {
+        if (w.joinable()) {
+            w.join();
+        }
+    }
+    const GravityAllocator* alloc = pool->allocator;
+    pool->~GravityThreadPool();
+    gravity_free_aligned(alloc, pool, sizeof(GravityThreadPool), alignof(GravityThreadPool));
+}
+
+GravityJobSystemPort gravity_ref_thread_pool_port(GravityThreadPool* pool) {
+    GravityJobSystemPort port{};
+    if (pool != nullptr) {
+        port.parallel_for = &pool_parallel_for;
+        port.worker_count = &pool_worker_count;
+        port.port_ctx = pool;
+    }
+    return port;
+}
+
+uint32_t gravity_ref_thread_pool_worker_count(const GravityThreadPool* pool) {
+    return pool != nullptr ? pool->total_workers : 0U;
 }
 
 } /* extern "C" */

@@ -48,6 +48,18 @@ typedef struct GravityScriptHostCallbacks {
     GravityStatus (*document_write)(const char* html_utf8, size_t len, void* host_ctx);
     GravityNodeId (*query_selector)(const char* selector_utf8, size_t len, void* host_ctx);
     void (*set_title)(const char* title_utf8, size_t len, void* host_ctx);
+    GravityDocument* (*get_document)(void* host_ctx);
+    GravityStatus (*fetch_url)(const char* url_utf8,
+                               size_t url_len,
+                               const char* method_utf8,
+                               size_t method_len,
+                               const uint8_t* body,
+                               size_t body_len,
+                               uint16_t* out_status,
+                               const GravityAllocator* alloc,
+                               GravityOwnedBuffer* out_body,
+                               void* host_ctx);
+    GravityStatus (*invalidate_layout)(void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 

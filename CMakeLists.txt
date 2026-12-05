@@ -17,7 +17,10 @@ option(GRAVITY_ENABLE_SANITIZERS "Enable ASan and UBSan on Clang/GCC" OFF)
 option(GRAVITY_ENABLE_FUZZ "Enable libFuzzer targets on Clang" OFF)
 option(GRAVITY_BUILD_TESTS "Build Gravity unit and conformance tests" ON)
 option(GRAVITY_ENABLE_CJK_ENCODINGS "Build multi-byte WHATWG CJK encoding tables and decoders" ON)
+option(GRAVITY_ENABLE_FULL_IDNA_TABLE "Build full compact UTS #46 binary trie for WPT IDNA conformance" ON)
 option(GRAVITY_ENABLE_BUILTIN_CODECS "Build decoupled PNG/GIF/JPEG/SVG/TTF codecs library" ON)
+option(GRAVITY_ENABLE_NET_CURL "Build decoupled HTTP/HTTPS transport adapter (libcurl/WinHTTP)" ON)
+option(GRAVITY_ENABLE_QUICKJS "Build decoupled QuickJS-ng script runtime adapter" ON)
 option(GRAVITY_BUILD_BENCHMARKS "Build Gravity pipeline throughput benchmarks" ON)
 
 function(gravity_apply_strict_flags target_name)
@@ -101,6 +104,9 @@ target_include_directories(gravity_url PUBLIC
     $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(gravity_url PUBLIC gravity_core)
+if(GRAVITY_ENABLE_FULL_IDNA_TABLE)
+    target_compile_definitions(gravity_url PUBLIC GRAVITY_HAVE_FULL_IDNA_TABLE=1)
+endif()
 gravity_apply_strict_flags(gravity_url)
 
 add_library(gravity_css STATIC
@@ -133,6 +139,7 @@ gravity_apply_strict_flags(gravity_layout)
 add_library(gravity_paint STATIC
     src/paint/display_list.cpp
     src/paint/rasterizer.cpp
+    src/paint/rasterizer_simd.cpp
 )
 target_include_directories(gravity_paint PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -140,6 +147,15 @@ target_include_directories(gravity_paint PUBLIC
 )
 target_link_libraries(gravity_paint PUBLIC gravity_core gravity_css gravity_layout)
 gravity_apply_strict_flags(gravity_paint)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
+    if(MSVC)
+        set_source_files_properties(src/paint/rasterizer_simd.cpp PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(src/paint/rasterizer_simd.cpp PROPERTIES
+            COMPILE_OPTIONS "-mavx2")
+    endif()
+endif()
 
 add_library(gravity_net STATIC
     src/net/fetch.cpp
@@ -228,6 +244,72 @@ if(GRAVITY_ENABLE_BUILTIN_CODECS)
     gravity_apply_strict_flags(gravity_codecs)
 endif()
 
+if(GRAVITY_ENABLE_NET_CURL)
+    add_library(gravity_net_curl STATIC
+        src/adapters/net_curl.cpp
+    )
+    target_include_directories(gravity_net_curl PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    target_link_libraries(gravity_net_curl PUBLIC gravity_core gravity_url gravity_net)
+    target_compile_definitions(gravity_net_curl PUBLIC GRAVITY_HAVE_NET_CURL=1)
+    find_package(CURL QUIET)
+    if(CURL_FOUND)
+        target_link_libraries(gravity_net_curl PRIVATE CURL::libcurl)
+        target_compile_definitions(gravity_net_curl PRIVATE GRAVITY_NET_CURL_USE_LIBCURL=1)
+    elseif(WIN32)
+        target_link_libraries(gravity_net_curl PRIVATE winhttp)
+    endif()
+    gravity_apply_strict_flags(gravity_net_curl)
+endif()
+
+if(GRAVITY_ENABLE_QUICKJS)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs/quickjs.c")
+        message(FATAL_ERROR "Missing third_party/quickjs/quickjs.c. Run scripts/fetch_specs.py or pass -DGRAVITY_ENABLE_QUICKJS=OFF")
+    endif()
+    add_library(gravity_quickjs_vendor STATIC
+        third_party/quickjs/dtoa.c
+        third_party/quickjs/libregexp.c
+        third_party/quickjs/libunicode.c
+        third_party/quickjs/quickjs.c
+    )
+    target_include_directories(gravity_quickjs_vendor PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs>
+    )
+    target_compile_definitions(gravity_quickjs_vendor PRIVATE
+        QUICKJS_NG_BUILD
+        _GNU_SOURCE
+        $<$<BOOL:${WIN32}>:WIN32_LEAN_AND_MEAN>
+        $<$<BOOL:${WIN32}>:_WIN32_WINNT=0x0601>
+    )
+    if(MSVC)
+        target_compile_options(gravity_quickjs_vendor PRIVATE /W0 /utf-8)
+    else()
+        target_compile_options(gravity_quickjs_vendor PRIVATE -w)
+        if(GRAVITY_ENABLE_SANITIZERS)
+            target_compile_options(gravity_quickjs_vendor PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(gravity_quickjs_vendor PRIVATE -fsanitize=address,undefined)
+        endif()
+    endif()
+    if(NOT WIN32)
+        find_package(Threads REQUIRED)
+        target_link_libraries(gravity_quickjs_vendor PUBLIC m ${CMAKE_DL_LIBS} Threads::Threads)
+    endif()
+
+    add_library(gravity_script_quickjs STATIC
+        src/adapters/script_quickjs.cpp
+    )
+    target_include_directories(gravity_script_quickjs PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    target_link_libraries(gravity_script_quickjs PUBLIC gravity_core gravity_dom gravity_css gravity_url gravity_net gravity_script)
+    target_link_libraries(gravity_script_quickjs PRIVATE gravity_quickjs_vendor)
+    target_compile_definitions(gravity_script_quickjs PUBLIC GRAVITY_HAVE_QUICKJS=1)
+    gravity_apply_strict_flags(gravity_script_quickjs)
+endif()
+
 add_executable(gravity_cli src/cli/gravity_cli.cpp)
 if(GRAVITY_ENABLE_BUILTIN_CODECS)
     target_link_libraries(gravity_cli PRIVATE gravity_engine gravity_codecs)
@@ -285,6 +367,14 @@ if(GRAVITY_BUILD_TESTS)
     gravity_apply_strict_flags(gravity_test_layout_paint)
     add_test(NAME unit_layout_paint COMMAND gravity_test_layout_paint)
 
+    add_executable(gravity_test_rasterizer_simd_tiles tests/unit/test_rasterizer_simd_tiles.cpp)
+    target_link_libraries(gravity_test_rasterizer_simd_tiles PRIVATE gravity_engine gravity_adapters)
+    if(GRAVITY_ENABLE_BUILTIN_CODECS)
+        target_link_libraries(gravity_test_rasterizer_simd_tiles PRIVATE gravity_codecs)
+    endif()
+    gravity_apply_strict_flags(gravity_test_rasterizer_simd_tiles)
+    add_test(NAME unit_rasterizer_simd_tiles COMMAND gravity_test_rasterizer_simd_tiles)
+
     if(GRAVITY_ENABLE_BUILTIN_CODECS)
         add_executable(gravity_test_codecs_and_paint tests/unit/test_codecs_and_paint.cpp)
         target_link_libraries(gravity_test_codecs_and_paint PRIVATE gravity_engine gravity_codecs)
@@ -297,10 +387,27 @@ if(GRAVITY_BUILD_TESTS)
     gravity_apply_strict_flags(gravity_test_net)
     add_test(NAME unit_net COMMAND gravity_test_net)
 
+    if(GRAVITY_ENABLE_NET_CURL)
+        add_executable(gravity_test_net_curl tests/unit/test_net_curl.cpp)
+        target_link_libraries(gravity_test_net_curl PRIVATE gravity_engine gravity_net_curl)
+        if(WIN32)
+            target_link_libraries(gravity_test_net_curl PRIVATE ws2_32)
+        endif()
+        gravity_apply_strict_flags(gravity_test_net_curl)
+        add_test(NAME unit_net_curl COMMAND gravity_test_net_curl)
+    endif()
+
     add_executable(gravity_test_script_engine tests/unit/test_script_and_engine.cpp)
     target_link_libraries(gravity_test_script_engine PRIVATE gravity_engine)
     gravity_apply_strict_flags(gravity_test_script_engine)
     add_test(NAME unit_script_engine COMMAND gravity_test_script_engine)
+
+    if(GRAVITY_ENABLE_QUICKJS)
+        add_executable(gravity_test_quickjs_runtime tests/unit/test_quickjs_runtime.cpp)
+        target_link_libraries(gravity_test_quickjs_runtime PRIVATE gravity_engine gravity_script_quickjs)
+        gravity_apply_strict_flags(gravity_test_quickjs_runtime)
+        add_test(NAME unit_quickjs_runtime COMMAND gravity_test_quickjs_runtime)
+    endif()
 
     add_executable(gravity_test_dom_events_script tests/unit/test_dom_events_script.cpp)
     target_link_libraries(gravity_test_dom_events_script PRIVATE gravity_engine)
@@ -336,7 +443,7 @@ endif()
 
 if(GRAVITY_BUILD_BENCHMARKS)
     add_executable(gravity_bench benchmarks/bench_pipeline.cpp)
-    target_link_libraries(gravity_bench PRIVATE gravity_engine)
+    target_link_libraries(gravity_bench PRIVATE gravity_engine gravity_adapters)
     gravity_apply_strict_flags(gravity_bench)
 endif()
 
@@ -378,6 +485,12 @@ set(GRAVITY_EXPORT_TARGETS
 )
 if(GRAVITY_ENABLE_BUILTIN_CODECS)
     list(APPEND GRAVITY_EXPORT_TARGETS gravity_codecs)
+endif()
+if(GRAVITY_ENABLE_NET_CURL)
+    list(APPEND GRAVITY_EXPORT_TARGETS gravity_net_curl)
+endif()
+if(GRAVITY_ENABLE_QUICKJS)
+    list(APPEND GRAVITY_EXPORT_TARGETS gravity_quickjs_vendor gravity_script_quickjs)
 endif()
 
 install(TARGETS ${GRAVITY_EXPORT_TARGETS}

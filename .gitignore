@@ -10,6 +10,7 @@ compile_commands.json
 
 # Downloaded specification & conformance suites
 third_party/specs/
+third_party/quickjs/
 
 # Compiled objects, libraries, binaries & debug symbols
 *.obj

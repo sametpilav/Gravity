@@ -541,16 +541,6 @@ std::string join_path(const std::vector<std::string>& segs) {
     return join_path_ex(segs, true);
 }
 
-bool ascii_eq_ci(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0U; i < a.size(); ++i) {
-        if (to_lower(static_cast<uint8_t>(a[i])) != to_lower(static_cast<uint8_t>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool starts_with_windows_drive(std::string_view sv) noexcept {
     if (sv.size() < 2U) return false;
     if (!is_ascii_alpha(static_cast<uint8_t>(sv[0]))) return false;
@@ -643,12 +633,13 @@ bool parse_authority_and_port(std::string_view auth,
         return true;
     }
 
-    if (is_file && ascii_eq_ci(raw_host, "localhost")) {
-        out_host->clear();
-        return true;
+    if (!normalize_host(raw_host, is_special, out_host)) {
+        return false;
     }
-
-    return normalize_host(raw_host, is_special, out_host);
+    if (is_file && *out_host == "localhost") {
+        out_host->clear();
+    }
+    return true;
 }
 
 } /* namespace */

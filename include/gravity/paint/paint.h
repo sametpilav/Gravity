@@ -2,6 +2,7 @@
 #define GRAVITY_PAINT_PAINT_H
 
 #include "gravity/core/allocator.h"
+#include "gravity/core/jobs.h"
 #include "gravity/core/span.h"
 #include "gravity/core/spec_constants.h"
 #include "gravity/core/status.h"
@@ -94,6 +95,8 @@ typedef struct GravityGlyphPort {
 
 typedef struct GravityRasterizeOptions {
     GravityGlyphPort glyph_port;
+    GravityJobSystemPort job_system;
+    bool disable_simd;
 } GravityRasterizeOptions;
 
 typedef struct GravityRenderPort {
@@ -159,6 +162,8 @@ GravityStatus gravity_paint_rasterize_ex(const GravityDisplayList* list,
                                          const GravityRect* damage_clip,
                                          const GravityRasterizeOptions* opts,
                                          GravityFramebuffer* fb);
+bool gravity_paint_cpu_has_avx2(void);
+bool gravity_paint_cpu_has_neon(void);
 GravityStatus gravity_framebuffer_write_ppm(const GravityFramebuffer* fb,
                                             const GravityAllocator* allocator,
                                             GravityOwnedBuffer* out_ppm);
