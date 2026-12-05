@@ -40,7 +40,9 @@ typedef enum GravityCssDisplay {
     GRAVITY_DISPLAY_TABLE_CAPTION,
     GRAVITY_DISPLAY_INLINE_TABLE,
     GRAVITY_DISPLAY_CONTENTS,
-    GRAVITY_DISPLAY_FLOW_ROOT
+    GRAVITY_DISPLAY_FLOW_ROOT,
+    GRAVITY_DISPLAY_TABLE_COLUMN,
+    GRAVITY_DISPLAY_TABLE_COLUMN_GROUP
 } GravityCssDisplay;
 
 typedef enum GravityCssPosition {
@@ -127,7 +129,12 @@ typedef enum GravityCssBorderStyle {
     GRAVITY_BORDER_SOLID,
     GRAVITY_BORDER_DASHED,
     GRAVITY_BORDER_DOTTED,
-    GRAVITY_BORDER_DOUBLE
+    GRAVITY_BORDER_DOUBLE,
+    GRAVITY_BORDER_HIDDEN,
+    GRAVITY_BORDER_GROOVE,
+    GRAVITY_BORDER_RIDGE,
+    GRAVITY_BORDER_INSET,
+    GRAVITY_BORDER_OUTSET
 } GravityCssBorderStyle;
 
 typedef enum GravityCssDirection {
@@ -231,7 +238,9 @@ typedef struct GravityCssTransform2D {
 
 typedef struct GravityCssGradientStop {
     GravityCssColor color;
-    float position; /* [0.0, 1.0] */
+    float position; /* [0.0, 1.0] when !is_length_px; px distance when is_length_px */
+    bool is_length_px;
+    bool has_position;
 } GravityCssGradientStop;
 
 typedef struct GravityCssGradient {
@@ -317,6 +326,10 @@ typedef struct GravityCssBackgroundLayer {
     float grad_cy_pct;
     float pos_x_pct;
     float pos_y_pct;
+    float pos_x_px;
+    float pos_y_px;
+    bool pos_x_is_px;
+    bool pos_y_is_px;
     float size_w_px;
     float size_h_px;
     GravityCssBgSizeKind size_kind;
@@ -429,6 +442,11 @@ typedef struct GravityCssCalcContext {
     float percentage_basis_px;
 } GravityCssCalcContext;
 
+typedef float (*GravityCssMeasureChFn)(float font_size_px,
+                                       uint16_t font_weight,
+                                       const char* font_family,
+                                       void* user_ctx);
+
 typedef struct GravityCssResolveOptions {
     float viewport_width_px;
     float viewport_height_px;
@@ -442,6 +460,8 @@ typedef struct GravityCssResolveOptions {
     float animation_time_sec;
     GravityStrSpan target_fragment;
     bool prefers_reduced_motion;
+    GravityCssMeasureChFn measure_ch_px;
+    void* measure_ch_user_ctx;
 } GravityCssResolveOptions;
 
 typedef enum GravityCssTextDecorationLine {
@@ -475,6 +495,14 @@ typedef struct GravityCssFontFaceRule {
     bool italic;
     bool has_src;
 } GravityCssFontFaceRule;
+
+typedef enum GravityCssAlignSpecFlags {
+    GRAVITY_ALIGN_FLAG_NONE = 0,
+    GRAVITY_ALIGN_FLAG_SELF_DIR = 1 << 0,
+    GRAVITY_ALIGN_FLAG_PHYSICAL_LR = 1 << 1,
+    GRAVITY_ALIGN_FLAG_LAST_BASELINE = 1 << 2,
+    GRAVITY_ALIGN_FLAG_NORMAL = 1 << 3
+} GravityCssAlignSpecFlags;
 
 typedef struct GravityComputedStyleExt {
     GravityCssAlign justify_items;
@@ -520,6 +548,7 @@ typedef struct GravityComputedStyleExt {
     float gradient_cy_pct;
     uint8_t extra_bg_layer_count;
     GravityCssBackgroundLayer bg_layers[GRAVITY_CSS_MAX_BG_LAYERS];
+    uint8_t background_clip; /* 0=border-box, 1=padding-box, 2=content-box */
     bool box_shadow_inset;
     uint8_t extra_shadow_count;
     GravityCssBoxShadow extra_shadows[GRAVITY_CSS_MAX_SHADOWS];
@@ -532,6 +561,14 @@ typedef struct GravityComputedStyleExt {
     GravityCssGradient mask_gradient;
     GravityCssTransform3D transform_3d;
     GravityCssTextShadow text_shadow;
+    uint8_t align_items_flags;
+    uint8_t align_self_flags;
+    uint8_t justify_items_flags;
+    uint8_t justify_self_flags;
+    bool was_inline_display;
+    GravityCssLength text_indent;
+    bool caption_side_bottom;
+    uint8_t vertical_align; /* 0=baseline, 1=top, 2=middle, 3=bottom */
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -552,6 +589,12 @@ void gravity_css_stylesheet_destroy(GravityCssStylesheet* sheet);
 size_t gravity_css_stylesheet_rule_count(const GravityCssStylesheet* sheet);
 size_t gravity_css_stylesheet_import_count(const GravityCssStylesheet* sheet);
 GravityStrSpan gravity_css_stylesheet_import_at(const GravityCssStylesheet* sheet, size_t index);
+bool gravity_css_stylesheet_import_matches(const GravityCssStylesheet* sheet,
+                                           size_t index,
+                                           const GravityCssResolveOptions* options);
+bool gravity_css_eval_media_query(const char* media,
+                                  size_t len,
+                                  const GravityCssResolveOptions* options);
 
 GravityStatus gravity_css_parse_selector(const char* selector_text,
                                          size_t len,

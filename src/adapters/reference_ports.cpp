@@ -97,15 +97,44 @@ void counting_free(void* ptr, size_t size, size_t alignment, void* ctx) {
     s->upstream->free(ptr, size, alignment, s->upstream->user_ctx);
 }
 
+bool is_zero_width_format_cp(uint32_t cp) noexcept {
+    return (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_ZWSP) &&
+            cp <= static_cast<uint32_t>(GRAVITY_UNICODE_RLM)) ||
+           (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRE) &&
+            cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_RLO)) ||
+           cp == static_cast<uint32_t>(GRAVITY_UNICODE_WORD_JOINER) ||
+           (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRI) &&
+            cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_PDI)) ||
+           cp == static_cast<uint32_t>(GRAVITY_UNICODE_BOM);
+}
+
 size_t count_utf8_codepoints(const char* utf8, size_t len) noexcept {
     if (utf8 == nullptr || len == 0U) {
         return 0U;
     }
     size_t count = 0U;
-    for (size_t i = 0U; i < len; ++i) {
+    size_t i = 0U;
+    while (i < len) {
         const uint8_t b = static_cast<uint8_t>(utf8[i]);
-        if ((b & 0xC0U) != 0x80U) {
+        if (b < 0x80U) {
             ++count;
+            ++i;
+        } else if ((b & 0xE0U) == 0xC0U && i + 1U < len) {
+            ++count;
+            i += 2U;
+        } else if ((b & 0xF0U) == 0xE0U && i + 2U < len) {
+            const uint32_t cp =
+                (static_cast<uint32_t>(b & 0x0FU) << 12U) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 1U]) & 0x3FU) << 6U) |
+                static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 2U]) & 0x3FU);
+            if (!is_zero_width_format_cp(cp)) ++count;
+            i += 3U;
+        } else if ((b & 0xF8U) == 0xF0U && i + 3U < len) {
+            ++count;
+            i += 4U;
+        } else {
+            ++count;
+            ++i;
         }
     }
     return count;
@@ -127,6 +156,124 @@ GravityTextMetrics fixed_measure_text(const char* utf8,
         font_size_px * asc_r,
         font_size_px * desc_r,
     };
+}
+
+struct AhemGlyphToken {
+    const GravityAllocator* allocator = nullptr;
+    size_t total_bytes = 0U;
+    uint8_t* alpha = nullptr;
+};
+
+constexpr uint32_t kAhemCodepointSpace = 0x0020U;
+constexpr uint32_t kAhemCodepointTab = 0x0009U;
+constexpr uint32_t kAhemCodepointLf = 0x000AU;
+constexpr uint32_t kAhemCodepointCr = 0x000DU;
+constexpr uint32_t kAhemCodepointNbsp = 0x00A0U;
+constexpr uint32_t kAhemCodepointDescenderP = static_cast<uint32_t>('p');
+constexpr uint32_t kAhemCodepointAscenderEAcute = 0x00C9U;
+
+GravityTextMetrics ahem_measure_text(const char* utf8,
+                                     size_t len,
+                                     float font_size_px,
+                                     uint16_t font_weight,
+                                     void* user_ctx) {
+    (void)font_weight;
+    (void)user_ctx;
+    if (font_size_px <= 0.0F) return GravityTextMetrics{0.0F, 0.0F, 0.0F};
+    const float fs = font_size_px;
+    const float adv_r = static_cast<float>(GRAVITY_AHEM_ADVANCE_NUM) /
+                        static_cast<float>(GRAVITY_AHEM_ADVANCE_DEN);
+    const float asc_r = static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
+                        static_cast<float>(GRAVITY_AHEM_ASCENT_DEN);
+    const float desc_r = static_cast<float>(GRAVITY_AHEM_DESCENT_NUM) /
+                         static_cast<float>(GRAVITY_AHEM_DESCENT_DEN);
+    const size_t cps = count_utf8_codepoints(utf8, len);
+    return GravityTextMetrics{static_cast<float>(cps) * fs * adv_r, fs * asc_r, fs * desc_r};
+}
+
+bool ahem_rasterize_codepoint(uint32_t codepoint,
+                              float font_size_px,
+                              uint16_t font_weight,
+                              GravityGlyphBitmap* out_glyph,
+                              void** out_glyph_token,
+                              void* user_ctx) {
+    (void)font_weight;
+    if (out_glyph == nullptr || out_glyph_token == nullptr) return false;
+    *out_glyph = GravityGlyphBitmap{};
+    *out_glyph_token = nullptr;
+
+    const auto* s = static_cast<const GravityAhemFontState*>(user_ctx);
+    const GravityAllocator* alloc =
+        (s != nullptr && s->allocator != nullptr) ? s->allocator : gravity_default_allocator();
+    if (font_size_px <= 0.0F) return false;
+    const float fs = font_size_px;
+    const float adv_px = fs * static_cast<float>(GRAVITY_AHEM_ADVANCE_NUM) /
+                         static_cast<float>(GRAVITY_AHEM_ADVANCE_DEN);
+    if (is_zero_width_format_cp(codepoint)) {
+        out_glyph->advance_px = 0.0F;
+        return true;
+    }
+    if (codepoint == kAhemCodepointSpace || codepoint == kAhemCodepointTab ||
+        codepoint == kAhemCodepointLf || codepoint == kAhemCodepointCr ||
+        codepoint == kAhemCodepointNbsp) {
+        out_glyph->advance_px = adv_px;
+        return true;
+    }
+
+    const int32_t asc_px = static_cast<int32_t>(std::lround(
+        fs * static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
+        static_cast<float>(GRAVITY_AHEM_ASCENT_DEN)));
+    const int32_t desc_px = static_cast<int32_t>(std::lround(
+        fs * static_cast<float>(GRAVITY_AHEM_DESCENT_NUM) /
+        static_cast<float>(GRAVITY_AHEM_DESCENT_DEN)));
+    const uint32_t gw = static_cast<uint32_t>(std::max(
+        static_cast<int32_t>(GRAVITY_AHEM_MIN_SIZE_PX),
+        static_cast<int32_t>(std::lround(adv_px))));
+    uint32_t gh = static_cast<uint32_t>(std::max(
+        static_cast<int32_t>(GRAVITY_AHEM_MIN_SIZE_PX), asc_px + desc_px));
+    int32_t bearing_y = asc_px;
+
+    if (codepoint == kAhemCodepointDescenderP) {
+        gh = static_cast<uint32_t>(std::max(static_cast<int32_t>(GRAVITY_AHEM_MIN_SIZE_PX), desc_px));
+        bearing_y = 0;
+    } else if (codepoint == kAhemCodepointAscenderEAcute) {
+        gh = static_cast<uint32_t>(std::max(static_cast<int32_t>(GRAVITY_AHEM_MIN_SIZE_PX), asc_px));
+        bearing_y = asc_px;
+    }
+
+    size_t alpha_bytes = 0U;
+    size_t total_bytes = 0U;
+    if (!gravity_checked_mul_size(static_cast<size_t>(gw), static_cast<size_t>(gh), &alpha_bytes) ||
+        !gravity_checked_add_size(sizeof(AhemGlyphToken), alpha_bytes, &total_bytes)) {
+        return false;
+    }
+    void* mem = gravity_alloc_aligned(alloc, total_bytes, alignof(AhemGlyphToken));
+    if (mem == nullptr) return false;
+
+    auto* tok = static_cast<AhemGlyphToken*>(mem);
+    tok->allocator = alloc;
+    tok->total_bytes = total_bytes;
+    tok->alpha = static_cast<uint8_t*>(mem) + sizeof(AhemGlyphToken);
+    std::memset(tok->alpha, GRAVITY_AHEM_COVERAGE_OPAQUE, alpha_bytes);
+
+    out_glyph->bearing_x = 0;
+    out_glyph->bearing_y = bearing_y;
+    out_glyph->width = gw;
+    out_glyph->height = gh;
+    out_glyph->advance_px = adv_px;
+    out_glyph->alpha_coverage = tok->alpha;
+    *out_glyph_token = tok;
+    return true;
+}
+
+void ahem_free_glyph(void* glyph_token, void* user_ctx) {
+    (void)user_ctx;
+    auto* tok = static_cast<AhemGlyphToken*>(glyph_token);
+    if (tok == nullptr) return;
+    const GravityAllocator* alloc = tok->allocator != nullptr ? tok->allocator
+                                                              : gravity_default_allocator();
+    const size_t bytes = tok->total_bytes;
+    gravity_free_aligned(alloc, tok, bytes, alignof(AhemGlyphToken));
 }
 
 void release_static_response(GravityTransportResponse* resp, void* user_ctx) {
@@ -1128,6 +1275,18 @@ GravityStatus wasm_call_export(void* inst,
 } /* namespace */
 
 extern "C" {
+
+GravityStatus gravity_ref_ahem_font_port_init(GravityAhemFontState* state,
+                                              const GravityAllocator* allocator) {
+    if (state == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    state->allocator = allocator != nullptr ? allocator : gravity_default_allocator();
+    state->text_port.measure_text = &ahem_measure_text;
+    state->text_port.user_ctx = state;
+    state->glyph_port.rasterize_codepoint = &ahem_rasterize_codepoint;
+    state->glyph_port.free_glyph = &ahem_free_glyph;
+    state->glyph_port.user_ctx = state;
+    return GRAVITY_OK;
+}
 
 GravityStatus gravity_ref_manual_clock_init(GravityManualClockState* state,
                                             uint64_t initial_ms,

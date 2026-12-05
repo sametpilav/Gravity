@@ -489,6 +489,134 @@ int test_phase18_gradients_clip_path_shadows_filters_blend_3d_and_stacking() {
     return 0;
 }
 
+int test_wpt_layout_grid_flex_table_and_layer_backgrounds() {
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; font-size: 16px; }"
+        ".fl_blk::first-line { color: #008000; }"
+        ".flet_blk::first-letter { color: #0000ff; }"
+        ".grid_no_fl { display: grid; grid-template-columns: 100px; }"
+        ".grid_no_fl::first-line { color: #ff0000; }"
+        ".grid_svg { display: grid; grid-template-columns: 80px 80px; grid-template-rows: 80px; position: relative; width: 160px; height: 80px; }"
+        ".svg_norm { background: #112233; }"
+        ".svg_stretch { justify-self: stretch; align-self: stretch; background: #223344; }"
+        ".oof_neg { position: absolute; grid-column: -5 / -6; grid-row: -5 / -6; width: 10px; height: 10px; left: 0; top: 0; }"
+        ".col_wrap { display: flex; flex-direction: column; flex-wrap: wrap; max-height: 45px; width: 100px; }"
+        ".cw_item { width: 30px; height: 20px; }"
+        ".td_min_h { height: 20px; overflow: hidden; padding: 0; }"
+        ".tbl_cap_bot { border: 10px solid #ffff00; overflow: hidden; width: 80px; height: 60px; caption-side: bottom; border-collapse: separate; }"
+        ".tbl_col_bg { border-collapse: separate; border-spacing: 10px; width: 90px; }"
+        ".col_bg { background: #00ff00; }"
+        ".tbl_vis { border-collapse: collapse; }"
+        ".vis_col { visibility: collapse; height: 30px; }"
+        ".anon_wrap > .inner_rg { display: table-row-group; }"
+        ".va_line { line-height: 60px; }"
+        ".va_top { display: inline-block; vertical-align: top; width: 20px; height: 20px; }"
+        ".va_tall { display: inline-block; width: 20px; height: 60px; }"
+        "</style></head><body>"
+        "<div id='fl_blk' class='fl_blk' style='width:60px'>Line1 Line2Wrap</div>"
+        "<div id='flet_blk' class='flet_blk'>Hello</div>"
+        "<div id='grid_no_fl' class='grid_no_fl'><div>G</div></div>"
+        "<div class='grid_svg'>"
+        "  <svg id='svg_norm' class='svg_norm'></svg>"
+        "  <svg id='svg_str' class='svg_stretch'></svg>"
+        "  <div id='oof_neg' class='oof_neg'></div>"
+        "</div>"
+        "<div class='col_wrap'><div id='cw1' class='cw_item'></div><div id='cw2' class='cw_item'></div><div id='cw3' class='cw_item'></div></div>"
+        "<table style='border-collapse:collapse'><tr><td id='td_mh' class='td_min_h'><div style='height:55px;width:20px'></div></td></tr></table>"
+        "<table id='tbl_cb' class='tbl_cap_bot'><caption id='cap_b' style='height:25px'>Cap</caption><tr><td>T</td></tr></table>"
+        "<table id='tbl_cb2' class='tbl_col_bg'><colgroup><col id='col_g' class='col_bg' style='width:30px'><col style='width:30px'></colgroup>"
+        "  <tr><td id='c_td0' style='height:30px;padding:0'></td><td style='height:30px;padding:0'></td></tr></table>"
+        "<table class='tbl_vis'><tr><td id='rspan' rowspan='0' style='padding:0'><div style='height:80px;width:20px'></div></td><td style='height:25px;padding:0'>A</td></tr>"
+        "  <tr class='vis_col'><td style='height:40px;padding:0'>B</td></tr></table>"
+        "<div id='anon_host' class='anon_wrap'><div class='inner_rg'><div style='display:table-row'><div id='anon_td' style='display:table-cell;width:45px;height:15px'></div></div></div></div>"
+        "<div id='va_box' class='va_line'><div id='va_t' class='va_top'></div><div id='va_b' class='va_tall'></div></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GravityLayoutOptions lopts = gravity_layout_default_options();
+    lopts.viewport_width_px = 400.0F;
+    lopts.viewport_height_px = 600.0F;
+    auto layout = gravity::LayoutTree::compute(doc, styles.handle(), &lopts);
+    GRAVITY_TEST_CHECK(layout.valid());
+
+    auto get_view = [&](const char* sel) -> GravityLayoutBoxView {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        GravityLayoutBoxView v{};
+        gravity_layout_get_box(layout.handle(), layout.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. ::first-line split clone + ::first-letter wrapper + skipped on grid container */
+    const auto fl_blk = get_view("#fl_blk");
+    GRAVITY_TEST_CHECK(fl_blk.first_child != GRAVITY_BOX_INVALID);
+    GravityLayoutBoxView fl_first{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(layout.handle(), fl_blk.first_child, &fl_first));
+    GRAVITY_TEST_CHECK(fl_first.style.color.g == 128U && fl_first.style.color.r == 0U);
+    GRAVITY_TEST_CHECK(fl_first.next_sibling != GRAVITY_BOX_INVALID);
+    const auto flet_blk = get_view("#flet_blk");
+    GravityLayoutBoxView flet_first{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(layout.handle(), flet_blk.first_child, &flet_first));
+    GRAVITY_TEST_CHECK(flet_first.style.color.b == 255U);
+    const auto g_nfl = get_view("#grid_no_fl");
+    GRAVITY_TEST_CHECK(g_nfl.first_child != GRAVITY_BOX_INVALID);
+
+    /* 2. Grid replaced SVG normal=start vs stretch, plus out-of-range OOF lines -> auto padding edge */
+    const auto svg_norm = get_view("#svg_norm");
+    const auto svg_str = get_view("#svg_str");
+    GRAVITY_TEST_CHECK(svg_norm.border_box.width > 80.0F || svg_norm.border_box.height > 80.0F);
+    GRAVITY_TEST_CHECK(approx(svg_str.border_box.width, 80.0F));
+    GRAVITY_TEST_CHECK(approx(svg_str.border_box.height, 80.0F));
+    const auto oof_neg = get_view("#oof_neg");
+    GRAVITY_TEST_CHECK(approx(oof_neg.border_box.x, 0.0F) && oof_neg.border_box.y > 0.0F);
+
+    /* 3. Flexbox column-wrap bounded by max-height: cw3 wraps into second column */
+    const auto cw1 = get_view("#cw1");
+    const auto cw3 = get_view("#cw3");
+    GRAVITY_TEST_CHECK(cw3.border_box.x >= cw1.border_box.x + 29.0F);
+    GRAVITY_TEST_CHECK(approx(cw3.border_box.y, cw1.border_box.y));
+
+    /* 4. Table cell height min-bound despite overflow:hidden, bottom caption outside grid clip, rowspan=0 + collapsed tr */
+    const auto td_mh = get_view("#td_mh");
+    GRAVITY_TEST_CHECK(td_mh.border_box.height >= 54.5F);
+    const auto cap_b = get_view("#cap_b");
+    const auto tbl_cb = get_view("#tbl_cb");
+    GRAVITY_TEST_CHECK(cap_b.border_box.y >= tbl_cb.border_box.y + 59.0F);
+    GRAVITY_TEST_CHECK(approx(cap_b.border_box.width, tbl_cb.border_box.width));
+    const auto rspan = get_view("#rspan");
+    GRAVITY_TEST_CHECK(rspan.border_box.height <= 30.0F);
+
+    /* 5. Anonymous table fixup around table-row-group, vertical-align:top, and <col> cell background paint */
+    const auto anon_host = get_view("#anon_host");
+    GravityLayoutBoxView anon_tbl{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(layout.handle(), anon_host.first_child, &anon_tbl));
+    GRAVITY_TEST_CHECK(anon_tbl.kind == GRAVITY_BOX_TABLE);
+    const auto anon_td = get_view("#anon_td");
+    GRAVITY_TEST_CHECK(approx(anon_td.content_box.width, 45.0F));
+    const auto va_t = get_view("#va_t");
+    const auto va_b = get_view("#va_b");
+    GRAVITY_TEST_CHECK(approx(va_t.border_box.y, va_b.border_box.y));
+
+    auto dl = gravity::DisplayList::build(layout.handle());
+    GRAVITY_TEST_CHECK(dl.valid());
+    auto fb = gravity::Framebuffer::create(400U, 600U);
+    fb.clear({255, 255, 255, 255});
+    GRAVITY_TEST_CHECK(fb.rasterize(dl.handle()) == GRAVITY_OK);
+    size_t fb_len = 0U;
+    const uint8_t* px = gravity_framebuffer_pixels(fb.handle(), &fb_len);
+    GRAVITY_TEST_CHECK(px != nullptr);
+    const auto c_td0 = get_view("#c_td0");
+    const uint32_t sx = static_cast<uint32_t>(c_td0.border_box.x + 5.0F);
+    const uint32_t sy = static_cast<uint32_t>(c_td0.border_box.y + 5.0F);
+    const size_t idx = (static_cast<size_t>(sy) * 400U + sx) * 4U;
+    GRAVITY_TEST_CHECK(px[idx] == 0U && px[idx + 1U] == 255U && px[idx + 2U] == 0U);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -499,5 +627,6 @@ int main() {
     GRAVITY_RUN_TEST(test_phase17_flex_grid_and_table_enhancements);
     GRAVITY_RUN_TEST(test_phase17_inline_uax14_ellipsis_and_bdo);
     GRAVITY_RUN_TEST(test_phase18_gradients_clip_path_shadows_filters_blend_3d_and_stacking);
+    GRAVITY_RUN_TEST(test_wpt_layout_grid_flex_table_and_layer_backgrounds);
     GRAVITY_TEST_SUMMARY();
 }

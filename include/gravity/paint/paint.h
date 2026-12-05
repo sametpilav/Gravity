@@ -76,6 +76,10 @@ typedef struct GravityPaintCommand {
     GravityCssBgSizeKind bg_size_kind;
     float bg_pos_x_pct;
     float bg_pos_y_pct;
+    float bg_pos_x_px;
+    float bg_pos_y_px;
+    bool bg_pos_x_is_px;
+    bool bg_pos_y_is_px;
     float bg_size_w_px;
     float bg_size_h_px;
 } GravityPaintCommand;

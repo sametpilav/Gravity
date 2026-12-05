@@ -234,7 +234,7 @@ target_include_directories(gravity_adapters PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(gravity_adapters PUBLIC gravity_core gravity_layout gravity_net gravity_url)
+target_link_libraries(gravity_adapters PUBLIC gravity_core gravity_layout gravity_net gravity_paint gravity_url)
 gravity_apply_strict_flags(gravity_adapters)
 
 if(GRAVITY_ENABLE_BUILTIN_CODECS)

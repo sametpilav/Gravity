@@ -240,7 +240,7 @@ int test_l4_selectors_has_rel_is_where_nth_of_and_attr_flags() {
     const char* css_state =
         "section:target { z-index: 42; }"
         "form:focus-within { opacity: 0.5; }"
-        "a:visited { opacity: 0.25; }";
+        "a:visited { color: #0c2238; opacity: 0.25; }";
     GravityCssStylesheet* st = nullptr;
     GRAVITY_TEST_CHECK(gravity_css_parse_stylesheet(css_state, std::strlen(css_state),
                                                     GRAVITY_CSS_ORIGIN_AUTHOR, nullptr, &st) == GRAVITY_OK);
@@ -270,7 +270,11 @@ int test_l4_selectors_has_rel_is_where_nth_of_and_attr_flags() {
     GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, sec_node)->has_z_index);
     GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, sec_node)->z_index == 42);
     GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, form_node)->opacity < 0.6F);
-    GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, a_node)->opacity < 0.3F);
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, a_node)->color.r == 12U);
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, a_node)->color.g == 34U);
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, a_node)->color.b == 56U);
+    /* Privacy: non-color declarations under :visited must be ignored */
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(tree, a_node)->opacity > 0.99F);
 
     gravity_css_style_tree_destroy(tree);
     gravity_css_stylesheet_destroy(st);
@@ -426,6 +430,64 @@ int test_css_values4_colors_units_math_and_deferred_calc() {
     return 0;
 }
 
+int test_css_layout_reftest_hardening_cascade_and_values() {
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        ".grad { width: 100px; height: 60px; "
+        "        background-image: linear-gradient(45deg, #ffa500 0, #ffa500 10px, #dcdcdc 3px, #0000ff 20px); "
+        "        background-position: 12px 24px; "
+        "        background-position-x: -4px; background-position-y: -64px; }"
+        ".tbl_rtl { text-align: right; }"
+        ".tbl_bot { caption-side: bottom; }"
+        ".th_inh { text-align: inherit; }"
+        ".th_left { text-align: left; }"
+        ".fz0 { font-size: 0px; }"
+        ".va_top { vertical-align: top; }"
+        ".va_mid { vertical-align: middle; }"
+        "</style></head><body>"
+        "<div id='g' class='grad'></div>"
+        "<table><tr><th id='th_def'>H</th></tr></table>"
+        "<table class='tbl_rtl'><tr><th id='th_rtl'>R</th><th id='th_inh' class='th_inh'>I</th><th id='th_left' class='th_left'>L</th></tr></table>"
+        "<table class='tbl_bot'><caption id='cap_bot'>C</caption><tr><td>X</td></tr></table>"
+        "<div id='fz0' class='fz0'></div>"
+        "<div id='vt' class='va_top'></div><div id='vm' class='va_mid'></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto tree = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(tree.valid());
+
+    auto get_ext = [&](const char* sel) -> const GravityComputedStyleExt* {
+        return tree.style_ext_for(gravity::CssSelector::parse(sel).query_first(doc));
+    };
+    auto get_st = [&](const char* sel) -> const GravityComputedStyle* {
+        return gravity_css_style_for_node(tree.handle(), gravity::CssSelector::parse(sel).query_first(doc));
+    };
+
+    const GravityComputedStyleExt* g_ext = get_ext("#g");
+    GRAVITY_TEST_CHECK(g_ext != nullptr && g_ext->extra_bg_layer_count == 1U);
+    const GravityCssBackgroundLayer& l0 = g_ext->bg_layers[0];
+    GRAVITY_TEST_CHECK(l0.active && l0.gradient.has_gradient && l0.gradient.stop_count == 4U);
+    GRAVITY_TEST_CHECK(l0.gradient.stops[0].has_position && approx(l0.gradient.stops[0].position, 0.0F));
+    GRAVITY_TEST_CHECK(l0.gradient.stops[1].is_length_px && approx(l0.gradient.stops[1].position, 10.0F));
+    GRAVITY_TEST_CHECK(l0.gradient.stops[2].is_length_px && approx(l0.gradient.stops[2].position, 3.0F));
+    GRAVITY_TEST_CHECK(l0.pos_x_is_px && approx(l0.pos_x_px, -4.0F));
+    GRAVITY_TEST_CHECK(l0.pos_y_is_px && approx(l0.pos_y_px, -64.0F));
+
+    GRAVITY_TEST_CHECK(get_st("#th_def")->text_align == GRAVITY_TEXT_ALIGN_CENTER);
+    GRAVITY_TEST_CHECK(get_st("#th_rtl")->text_align == GRAVITY_TEXT_ALIGN_RIGHT);
+    GRAVITY_TEST_CHECK(get_st("#th_inh")->text_align == GRAVITY_TEXT_ALIGN_RIGHT);
+
+    GRAVITY_TEST_CHECK(get_ext("#cap_bot")->caption_side_bottom);
+    GRAVITY_TEST_CHECK(approx(get_st("#fz0")->font_size_px, 0.0F));
+    GRAVITY_TEST_CHECK(get_ext("#vt")->vertical_align == 1U);
+    GRAVITY_TEST_CHECK(get_ext("#vm")->vertical_align == 2U);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -435,5 +497,6 @@ int main() {
     GRAVITY_RUN_TEST(test_l4_selectors_has_rel_is_where_nth_of_and_attr_flags);
     GRAVITY_RUN_TEST(test_cascade_supports_layers_property_iacvt_and_counters);
     GRAVITY_RUN_TEST(test_css_values4_colors_units_math_and_deferred_calc);
+    GRAVITY_RUN_TEST(test_css_layout_reftest_hardening_cascade_and_values);
     GRAVITY_TEST_SUMMARY();
 }

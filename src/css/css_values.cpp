@@ -372,7 +372,8 @@ bool dimension_unit_to_px(std::string_view u,
                           double val,
                           const GravityCssCalcContext& ctx,
                           double& out_px,
-                          bool& out_is_fr) noexcept {
+                          bool& out_is_fr,
+                          const CssFontMetricHint* metric_hint = nullptr) noexcept {
     out_is_fr = false;
     const double root_font = ctx.root_font_px > 0.0F
                                  ? static_cast<double>(ctx.root_font_px)
@@ -385,19 +386,33 @@ bool dimension_unit_to_px(std::string_view u,
     if (u == "px") { out_px = val; return true; }
     if (u == "em") { out_px = val * cur_font; return true; }
     if (u == "rem") { out_px = val * root_font; return true; }
-    if (u == "ch" || u == "ic") {
-        out_px = val * cur_font * static_cast<double>(GRAVITY_CSS_CH_WIDTH_RATIO_NUM) /
-                 static_cast<double>(GRAVITY_CSS_CH_WIDTH_RATIO_DEN);
+    if (u == "ch") {
+        const double ch_r = metric_hint != nullptr
+                                ? static_cast<double>(metric_hint->ch_em_ratio)
+                                : (static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
+                                   static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN));
+        out_px = val * cur_font * ch_r;
+        return true;
+    }
+    if (u == "ic") {
+        const double ic_r = metric_hint != nullptr ? static_cast<double>(metric_hint->ic_em_ratio) : 1.0;
+        out_px = val * cur_font * ic_r;
         return true;
     }
     if (u == "ex") {
-        out_px = val * cur_font * static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
-                 static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN);
+        const double ex_r = metric_hint != nullptr
+                                ? static_cast<double>(metric_hint->ex_em_ratio)
+                                : (static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
+                                   static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN));
+        out_px = val * cur_font * ex_r;
         return true;
     }
     if (u == "cap") {
-        out_px = val * cur_font * static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
-                 static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN);
+        const double cap_r = metric_hint != nullptr
+                                 ? static_cast<double>(metric_hint->cap_em_ratio)
+                                 : (static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
+                                    static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN));
+        out_px = val * cur_font * cap_r;
         return true;
     }
     if (u == "in") { out_px = val * dpi; return true; }
@@ -856,12 +871,17 @@ struct CalcVal {
     bool is_scalar = true;
     bool is_angle = false;
     bool has_deferred = false;
+    bool has_pct_operand = false;
 };
 
 class CalcParser {
 public:
-    CalcParser(const std::vector<Token>& tokens, size_t start, size_t end, const GravityCssCalcContext& ctx)
-        : tokens_(tokens), pos_(start), end_(end), ctx_(ctx) {}
+    CalcParser(const std::vector<Token>& tokens,
+               size_t start,
+               size_t end,
+               const GravityCssCalcContext& ctx,
+               const CssFontMetricHint* metric_hint)
+        : tokens_(tokens), pos_(start), end_(end), ctx_(ctx), metric_hint_(metric_hint) {}
 
     bool parse_expr(CalcVal& out, int depth) {
         if (depth > kMaxCalcRecursion) return false;
@@ -875,9 +895,8 @@ public:
                 ++pos_;
                 CalcVal rhs;
                 if (!parse_term(rhs, depth)) return false;
-                if (out.is_scalar != rhs.is_scalar && !(out.px == 0.0 && out.pct == 0.0) &&
-                    !(rhs.px == 0.0 && rhs.pct == 0.0)) {
-                    /* Mixing pure 0 with dimension is valid; otherwise require matching scalarness */
+                if (out.is_scalar != rhs.is_scalar || out.is_angle != rhs.is_angle) {
+                    /* CSS Values 4 §10.4: adding/subtracting <number> (even 0) with dimension/% or angle is invalid */
                     return false;
                 }
                 if (op == '+') {
@@ -890,6 +909,7 @@ public:
                 out.is_scalar = out.is_scalar && rhs.is_scalar;
                 out.is_angle = out.is_angle || rhs.is_angle;
                 out.has_deferred = out.has_deferred || rhs.has_deferred;
+                out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
             } else {
                 break;
             }
@@ -930,10 +950,12 @@ private:
                         out.is_scalar = rhs.is_scalar;
                         out.is_angle = rhs.is_angle;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
+                        out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
                     } else if (rhs.is_scalar) {
                         out.px *= rhs.px;
                         out.pct *= rhs.px;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
+                        out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
                     } else {
                         return false;
                     }
@@ -943,6 +965,7 @@ private:
                         out.px /= rhs.px;
                         out.pct /= rhs.px;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
+                        out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
                     } else if (out.is_angle && rhs.is_angle && std::fabs(rhs.px) >= kZeroEpsilon) {
                         out = CalcVal{out.px / rhs.px, 0.0, true, false,
                                       out.has_deferred || rhs.has_deferred};
@@ -1029,7 +1052,17 @@ private:
                 out = args[0];
                 return true;
             }
+            auto all_args_same_kind = [&]() noexcept -> bool {
+                for (size_t i = 1U; i < args.size(); ++i) {
+                    if (args[i].is_scalar != args[0].is_scalar ||
+                        args[i].is_angle != args[0].is_angle) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             if (fn == "min" || fn == "max") {
+                if (!all_args_same_kind()) return false;
                 out = args[0];
                 bool has_pct_or_def = any_deferred();
                 for (size_t i = 1U; i < args.size(); ++i) {
@@ -1043,6 +1076,7 @@ private:
                 return true;
             }
             if (fn == "clamp" && args.size() == 3U) {
+                if (!all_args_same_kind()) return false;
                 const double lo = to_px(args[0]);
                 const double val = to_px(args[1]);
                 const double hi = to_px(args[2]);
@@ -1163,7 +1197,7 @@ private:
             return true;
         }
         if (t.kind == TokenKind::Percentage) {
-            out = CalcVal{0.0, t.number_value, false, false, false};
+            out = CalcVal{0.0, t.number_value, false, false, false, true};
             ++pos_;
             return true;
         }
@@ -1171,14 +1205,16 @@ private:
             const std::string u = ascii_lower(t.unit);
             double deg = 0.0;
             if (parse_angle_deg(t, deg) && (u == "deg" || u == "rad" || u == "grad" || u == "turn")) {
-                out = CalcVal{deg * (kPiConst / kHalfCircleDeg), 0.0, false, true, false};
+                out = CalcVal{deg * (kPiConst / kHalfCircleDeg), 0.0, false, true, false, false};
                 ++pos_;
                 return true;
             }
             double px = 0.0;
             bool is_fr = false;
-            if (!dimension_unit_to_px(u, t.number_value, ctx_, px, is_fr) || is_fr) return false;
-            out = CalcVal{px, 0.0, false, false, false};
+            if (!dimension_unit_to_px(u, t.number_value, ctx_, px, is_fr, metric_hint_) || is_fr) {
+                return false;
+            }
+            out = CalcVal{px, 0.0, false, false, false, false};
             ++pos_;
             return true;
         }
@@ -1189,6 +1225,7 @@ private:
     size_t pos_;
     size_t end_;
     const GravityCssCalcContext& ctx_;
+    const CssFontMetricHint* metric_hint_;
 };
 
 bool evaluate_calc_tokens(const std::vector<Token>& tokens,
@@ -1196,21 +1233,25 @@ bool evaluate_calc_tokens(const std::vector<Token>& tokens,
                           size_t end,
                           const GravityCssCalcContext& ctx,
                           GravityCssLength& out_len,
-                          bool* out_is_deferred = nullptr) {
+                          bool* out_is_deferred = nullptr,
+                          const CssFontMetricHint* metric_hint = nullptr,
+                          bool* out_is_scalar = nullptr) {
     if (out_is_deferred != nullptr) *out_is_deferred = false;
-    CalcParser parser(tokens, start, end, ctx);
+    if (out_is_scalar != nullptr) *out_is_scalar = false;
+    CalcParser parser(tokens, start, end, ctx, metric_hint);
     CalcVal v;
     if (!parser.parse_expr(v, 0) || !parser.at_end()) {
         return false;
     }
-    if (v.has_deferred && ctx.percentage_basis_px <= 0.0F) {
+    if (out_is_scalar != nullptr) *out_is_scalar = (v.is_scalar || v.is_angle);
+    if ((v.has_deferred || v.has_pct_operand) && ctx.percentage_basis_px <= 0.0F) {
         if (out_is_deferred != nullptr) *out_is_deferred = true;
     }
     if (v.pct != 0.0 && std::fabs(v.px) < kZeroEpsilon && ctx.percentage_basis_px <= 0.0F && !v.has_deferred) {
         out_len = GravityCssLength{GRAVITY_LEN_PERCENT, static_cast<float>(v.pct), 0.0F};
         return true;
     }
-    if (v.pct != 0.0 && ctx.percentage_basis_px <= 0.0F) {
+    if ((v.pct != 0.0 || v.has_pct_operand) && ctx.percentage_basis_px <= 0.0F) {
         if (out_is_deferred != nullptr) *out_is_deferred = true;
         out_len = GravityCssLength{GRAVITY_LEN_CALC, static_cast<float>(v.px), static_cast<float>(v.pct)};
         return true;
@@ -1288,16 +1329,18 @@ bool evaluate_calc_token_range(const std::vector<Token>& tokens,
                                size_t start,
                                size_t end_inclusive,
                                const GravityCssCalcContext& ctx,
-                               GravityCssLength& out_len) {
+                               GravityCssLength& out_len,
+                               const CssFontMetricHint* metric_hint) {
     const size_t end = std::min(tokens.size(), end_inclusive + 1U);
-    return evaluate_calc_tokens(tokens, start, end, ctx, out_len, nullptr);
+    return evaluate_calc_tokens(tokens, start, end, ctx, out_len, nullptr, metric_hint);
 }
 
 bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
                                    const GravityCssCalcContext& ctx,
                                    bool allow_auto,
                                    GravityCssLength& out_len,
-                                   bool& out_is_deferred_calc) {
+                                   bool& out_is_deferred_calc,
+                                   const CssFontMetricHint* metric_hint) {
     out_is_deferred_calc = false;
     size_t start = 0U;
     size_t end = tokens.size();
@@ -1342,7 +1385,7 @@ bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
             const std::string u = ascii_lower(t.unit);
             double px = 0.0;
             bool is_fr = false;
-            if (!dimension_unit_to_px(u, t.number_value, ctx, px, is_fr)) return false;
+            if (!dimension_unit_to_px(u, t.number_value, ctx, px, is_fr, metric_hint)) return false;
             out_len = GravityCssLength{is_fr ? GRAVITY_LEN_FR : GRAVITY_LEN_PX,
                                        static_cast<float>(px), 0.0F};
             return true;
@@ -1355,7 +1398,12 @@ bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
             fn == "abs" || fn == "sign" || fn == "round" || fn == "mod" || fn == "rem" ||
             fn == "sin" || fn == "cos" || fn == "tan" || fn == "sqrt" || fn == "pow" ||
             fn == "hypot" || fn == "log" || fn == "exp") {
-            return evaluate_calc_tokens(tokens, start, end, ctx, out_len, &out_is_deferred_calc);
+            bool is_scalar_res = false;
+            if (!evaluate_calc_tokens(tokens, start, end, ctx, out_len, &out_is_deferred_calc,
+                                      metric_hint, &is_scalar_res)) {
+                return false;
+            }
+            return !is_scalar_res;
         }
     }
     return false;
@@ -1364,9 +1412,10 @@ bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
 bool parse_length_from_tokens(const std::vector<Token>& tokens,
                               const GravityCssCalcContext& ctx,
                               bool allow_auto,
-                              GravityCssLength& out_len) {
+                              GravityCssLength& out_len,
+                              const CssFontMetricHint* metric_hint) {
     bool unused_def = false;
-    return parse_length_or_deferred_calc(tokens, ctx, allow_auto, out_len, unused_def);
+    return parse_length_or_deferred_calc(tokens, ctx, allow_auto, out_len, unused_def, metric_hint);
 }
 
 bool parse_color_with_scheme(const std::vector<Token>& tokens,
@@ -1577,22 +1626,49 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
 
         if (args.size() - stop_start < 2U) return false;
         std::vector<GravityCssGradientStop> stops;
-        std::vector<bool> has_pos;
+        bool any_length_stop = false;
+        const GravityCssCalcContext stop_ctx{};
         for (size_t si = stop_start;
              si < args.size() && stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS);
              ++si) {
             std::vector<Token> color_toks;
-            float pos = 0.0F;
-            bool explicit_pos = false;
+            struct ParsedStopPos {
+                float value = 0.0F;
+                bool is_length_px = false;
+            };
+            std::vector<ParsedStopPos> stop_positions;
+            size_t paren_depth = 0U;
             for (const Token& tok : args[si]) {
+                if (tok.kind == TokenKind::Function || tok.kind == TokenKind::LeftParen) {
+                    ++paren_depth;
+                    color_toks.push_back(tok);
+                    continue;
+                }
+                if (tok.kind == TokenKind::RightParen) {
+                    if (paren_depth > 0U) --paren_depth;
+                    color_toks.push_back(tok);
+                    continue;
+                }
+                if (paren_depth > 0U) {
+                    color_toks.push_back(tok);
+                    continue;
+                }
                 if (tok.kind == TokenKind::Percentage) {
-                    pos = static_cast<float>(clamp_01(tok.number_value / kPercentDivisor));
-                    explicit_pos = true;
-                } else if (is_con && tok.kind == TokenKind::Dimension) {
+                    stop_positions.push_back(ParsedStopPos{
+                        static_cast<float>(tok.number_value / kPercentDivisor), false});
+                } else if (tok.kind == TokenKind::Number && tok.number_value == 0.0) {
+                    stop_positions.push_back(ParsedStopPos{0.0F, false});
+                } else if (tok.kind == TokenKind::Dimension) {
                     double deg_s = 0.0;
-                    if (parse_angle_deg(tok, deg_s)) {
-                        pos = static_cast<float>(clamp_01(deg_s / 360.0));
-                        explicit_pos = true;
+                    GravityCssLength len_s{};
+                    if (is_con && parse_angle_deg(tok, deg_s)) {
+                        stop_positions.push_back(ParsedStopPos{
+                            static_cast<float>(deg_s / kHueCircleDeg), false});
+                    } else if (!is_con &&
+                               parse_length_from_tokens(std::vector<Token>{tok}, stop_ctx, false, len_s) &&
+                               len_s.unit == GRAVITY_LEN_PX) {
+                        stop_positions.push_back(ParsedStopPos{len_s.value, true});
+                        any_length_stop = true;
                     } else {
                         color_toks.push_back(tok);
                     }
@@ -1604,24 +1680,43 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
             if (color_toks.empty() || !parse_color_from_tokens(color_toks, current_color, sc)) {
                 return false;
             }
-            stops.push_back(GravityCssGradientStop{sc, pos});
-            has_pos.push_back(explicit_pos);
+            if (stop_positions.empty()) {
+                stops.push_back(GravityCssGradientStop{sc, 0.0F, false, false});
+            } else {
+                for (size_t pi = 0U;
+                     pi < stop_positions.size() &&
+                     stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS);
+                     ++pi) {
+                    stops.push_back(GravityCssGradientStop{
+                        sc, stop_positions[pi].value, stop_positions[pi].is_length_px, true});
+                }
+            }
         }
         if (stops.size() < 2U) return false;
-        if (!has_pos.front()) stops.front().position = 0.0F;
-        if (!has_pos.back()) stops.back().position = 1.0F;
+        if (!stops.front().has_position) {
+            stops.front().position = 0.0F;
+            stops.front().is_length_px = false;
+            stops.front().has_position = true;
+        }
+        if (!stops.back().has_position) {
+            stops.back().position = 1.0F;
+            stops.back().is_length_px = false;
+            stops.back().has_position = true;
+        }
 
-        for (size_t k = 0U; k < stops.size(); ++k) {
-            if (!has_pos[k] && k > 0U && k + 1U < stops.size()) {
-                size_t next_set = k + 1U;
-                while (next_set < stops.size() - 1U && !has_pos[next_set]) ++next_set;
-                const float p0 = stops[k - 1U].position;
-                const float p1 = stops[next_set].position;
-                const size_t span = next_set - (k - 1U);
-                for (size_t m = k; m < next_set; ++m) {
-                    stops[m].position =
-                        p0 + (p1 - p0) * (static_cast<float>(m - (k - 1U)) / static_cast<float>(span));
-                    has_pos[m] = true;
+        if (!any_length_stop) {
+            for (size_t k = 0U; k < stops.size(); ++k) {
+                if (!stops[k].has_position && k > 0U && k + 1U < stops.size()) {
+                    size_t next_set = k + 1U;
+                    while (next_set < stops.size() - 1U && !stops[next_set].has_position) ++next_set;
+                    const float p0 = stops[k - 1U].position;
+                    const float p1 = stops[next_set].position;
+                    const size_t span = next_set - (k - 1U);
+                    for (size_t m = k; m < next_set; ++m) {
+                        stops[m].position =
+                            p0 + (p1 - p0) * (static_cast<float>(m - (k - 1U)) / static_cast<float>(span));
+                        stops[m].has_position = true;
+                    }
                 }
             }
         }
@@ -2115,6 +2210,11 @@ GravityCssBorderStyle parse_border_style_kw(std::string_view kw) noexcept {
     if (kw == "dashed") return GRAVITY_BORDER_DASHED;
     if (kw == "dotted") return GRAVITY_BORDER_DOTTED;
     if (kw == "double") return GRAVITY_BORDER_DOUBLE;
+    if (kw == "hidden") return GRAVITY_BORDER_HIDDEN;
+    if (kw == "groove") return GRAVITY_BORDER_GROOVE;
+    if (kw == "ridge") return GRAVITY_BORDER_RIDGE;
+    if (kw == "inset") return GRAVITY_BORDER_INSET;
+    if (kw == "outset") return GRAVITY_BORDER_OUTSET;
     return GRAVITY_BORDER_NONE;
 }
 

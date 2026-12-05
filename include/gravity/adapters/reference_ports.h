@@ -7,6 +7,7 @@
 #include "gravity/engine/ports.h"
 #include "gravity/layout/layout.h"
 #include "gravity/net/net.h"
+#include "gravity/paint/paint.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -60,6 +61,20 @@ GravityStatus gravity_ref_fixed_text_port_init(GravityFixedTextPortState* state,
                                                float advance_em_ratio,
                                                float ascent_em_ratio,
                                                float descent_em_ratio);
+
+/**
+ * OS-neutral deterministic Ahem square-metric font adapter (`1em` pitch,
+ * `0.8em` ascent, `0.2em` descent) backing both `GravityTextPort` and `GravityGlyphPort`
+ * for exact WPT CSS conformance without platform font dependencies.
+ */
+typedef struct GravityAhemFontState {
+    const GravityAllocator* allocator;
+    GravityTextPort text_port;
+    GravityGlyphPort glyph_port;
+} GravityAhemFontState;
+
+GravityStatus gravity_ref_ahem_font_port_init(GravityAhemFontState* state,
+                                              const GravityAllocator* allocator);
 
 typedef struct GravityStaticRouteEntry {
     const char* url;

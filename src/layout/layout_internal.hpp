@@ -27,8 +27,18 @@ struct BoxRecord {
     float scroll_height = 0.0F;
     float static_pos_x = 0.0F;
     float static_pos_y = 0.0F;
+    GravityRect inline_first_frag{};
+    GravityRect inline_last_frag{};
+    GravityRect oof_cb_rect{};
+    GravityRect oof_align_rect{};
+    bool has_inline_frags = false;
+    bool has_oof_cb_override = false;
+    bool has_oof_align_rect = false;
+    bool oof_queued = false;
     bool has_static_pos = false;
+    bool static_pos_from_right = false;
     bool has_intrinsic_hint = false;
+    bool has_intrinsic_ratio = false;
     float intrinsic_hint_w = 0.0F;
     float intrinsic_hint_h = 0.0F;
 };
@@ -117,6 +127,16 @@ float clamp_dimension_box(const GravityLayoutTree* tree,
 GravityEdgeSizes resolve_edges_px(const GravityCssEdges& edges, float basis_px) noexcept;
 void update_border_box_from_content(BoxRecord& b) noexcept;
 void shift_box_subtree(GravityLayoutTree* tree, GravityBoxId box, float dx, float dy) noexcept;
+GravityBoxId create_synthetic_box(GravityLayoutTree* tree,
+                                  GravityBoxKind kind,
+                                  const GravityComputedStyle& style);
+void insert_box_before(GravityLayoutTree* tree,
+                       GravityBoxId parent,
+                       GravityBoxId sibling_after,
+                       GravityBoxId new_box) noexcept;
+void remove_box_from_parent(GravityLayoutTree* tree,
+                            GravityBoxId parent,
+                            GravityBoxId target) noexcept;
 
 GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
                                 std::string_view text,
@@ -127,10 +147,19 @@ GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
 
 IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                        GravityBoxId box,
-                                       const GravityLayoutOptions& opts);
+                                       const GravityLayoutOptions& opts,
+                                       bool ignore_specified_width = false);
 IntrinsicSizes compute_grid_intrinsic_sizes(const GravityLayoutTree* tree,
                                             GravityBoxId grid_box,
                                             const GravityLayoutOptions& opts);
+
+void compute_relative_inset_offset(const GravityLayoutTree* tree,
+                                   GravityBoxId box,
+                                   float container_content_width,
+                                   float container_content_height,
+                                   bool container_is_rtl,
+                                   float& out_dx,
+                                   float& out_dy) noexcept;
 
 void layout_box_node(GravityLayoutTree* tree,
                      const GravityStyleTree* styles,
@@ -201,7 +230,9 @@ void layout_table_container(GravityLayoutTree* tree,
                             GravityBoxId container,
                             float content_width,
                             float content_height,
+                            float container_content_height,
                             bool has_definite_width,
+                            bool has_definite_height,
                             const GravityLayoutOptions& opts,
                             size_t depth,
                             float& out_used_height);

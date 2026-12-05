@@ -195,11 +195,11 @@ GravityCssSpecificity compute_compound_specificity(const CompoundSelector& c) no
 }
 
 void finalize_complex_selector(ComplexSelector& sel) {
-    /* Stored left-to-right during parse; reverse to right-to-left for matching */
+    /* Stored left-to-right during parse; reverse to right-to-left for matching.
+       Note: parse_complex_selector stores on parts[k].combinator the combinator linking
+       parts[k] to parts[k-1] on its left, so std::reverse puts each part's real
+       right-to-left combinator directly in place with zero shifting! */
     std::reverse(sel.parts.begin(), sel.parts.end());
-    for (size_t i = 0U; i + 1U < sel.parts.size(); ++i) {
-        sel.parts[i].combinator = sel.parts[i + 1U].combinator;
-    }
     if (!sel.parts.empty()) {
         sel.parts.back().combinator = Combinator::None;
         sel.pseudo_element = sel.parts[0].compound.pseudo_element;
@@ -207,14 +207,14 @@ void finalize_complex_selector(ComplexSelector& sel) {
 
     GravityCssSpecificity total{};
     uint64_t bloom = 0ULL;
-    bool in_ancestor_chain = false;
     for (size_t i = 0U; i < sel.parts.size(); ++i) {
         const GravityCssSpecificity cs = compute_compound_specificity(sel.parts[i].compound);
         total.a = static_cast<uint16_t>(total.a + cs.a);
         total.b = static_cast<uint16_t>(total.b + cs.b);
         total.c = static_cast<uint16_t>(total.c + cs.c);
 
-        if (in_ancestor_chain) {
+        if (i > 0U && (sel.parts[i - 1U].combinator == Combinator::Descendant ||
+                       sel.parts[i - 1U].combinator == Combinator::Child)) {
             if (!sel.parts[i].compound.type_lower.empty()) {
                 bloom_add_string(bloom, sel.parts[i].compound.type_lower);
             }
@@ -224,10 +224,6 @@ void finalize_complex_selector(ComplexSelector& sel) {
             for (const auto& cls : sel.parts[i].compound.classes) {
                 bloom_add_string(bloom, std::string(".") + cls);
             }
-        }
-        if (sel.parts[i].combinator == Combinator::Descendant ||
-            sel.parts[i].combinator == Combinator::Child) {
-            in_ancestor_chain = true;
         }
     }
     sel.specificity = total;
@@ -474,11 +470,28 @@ bool parse_compound(const std::vector<Token>& tokens,
                     if (!parse_an_plus_b(expr, pm.nth_a, pm.nth_b)) return false;
                 } else if (fn == "lang") {
                     pm.kind = PseudoKind::Lang;
+                    bool expect_range = true;
+                    bool has_any = false;
                     for (size_t k = arg_start; k < arg_end; ++k) {
-                        pm.arg_text.append(tokens[k].text);
+                        const Token& tk = tokens[k];
+                        if (tk.kind == TokenKind::Whitespace) continue;
+                        if (tk.kind == TokenKind::Comma) {
+                            if (expect_range) return false;
+                            pm.arg_text.push_back(',');
+                            expect_range = true;
+                            continue;
+                        }
+                        if (expect_range &&
+                            (tk.kind == TokenKind::Ident || tk.kind == TokenKind::String) &&
+                            !tk.text.empty()) {
+                            pm.arg_text.append(ascii_lower(tk.text));
+                            has_any = true;
+                            expect_range = false;
+                        } else {
+                            return false;
+                        }
                     }
-                    pm.arg_text = ascii_lower(trim_ascii_ws(pm.arg_text));
-                    if (pm.arg_text.empty()) return false;
+                    if (!has_any || expect_range) return false;
                 } else if (fn == "dir") {
                     pm.kind = PseudoKind::Dir;
                     for (size_t k = arg_start; k < arg_end; ++k) {
@@ -659,6 +672,7 @@ struct SelectorMatchCtx {
     std::string_view target_fragment{};
     GravityNodeId has_anchor = GRAVITY_NODE_INVALID;
     Combinator has_leading = Combinator::Descendant;
+    bool in_has_eval = false;
 };
 
 bool match_complex_at_ctx(const ComplexSelector& sel,
@@ -1172,9 +1186,11 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 break;
             }
             case PseudoKind::Has: {
+                SelectorMatchCtx has_ctx = mctx;
+                has_ctx.in_has_eval = true;
                 bool any = false;
                 for (const ComplexSelector& sub : pm.sub_selectors) {
-                    if (has_relative_match(sub, doc, element, mctx)) {
+                    if (has_relative_match(sub, doc, element, has_ctx)) {
                         any = true;
                         break;
                     }
@@ -1191,7 +1207,7 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 const bool is_link_el = ((tag == "a" || tag == "area") &&
                                          get_elem_attr_ci(doc, element, "href", href)) ||
                                         ((bits & (GRAVITY_STATE_LINK | GRAVITY_STATE_VISITED)) != 0U);
-                const bool is_vis = (bits & GRAVITY_STATE_VISITED) != 0U;
+                const bool is_vis = !mctx.in_has_eval && ((bits & GRAVITY_STATE_VISITED) != 0U);
                 if (pm.kind == PseudoKind::AnyLink && !is_link_el) return false;
                 if (pm.kind == PseudoKind::Visited && !is_vis) return false;
                 if (pm.kind == PseudoKind::Link && (!is_link_el || is_vis)) return false;
@@ -1309,6 +1325,7 @@ bool match_compound_ctx(const CompoundSelector& comp,
             }
             case PseudoKind::Lang: {
                 std::string elem_lang;
+                bool has_lang_attr = false;
                 for (GravityNodeId p = element; p != GRAVITY_NODE_INVALID;
                      p = gravity_dom_node_parent(doc, p)) {
                     if (gravity_dom_node_kind(doc, p) != GRAVITY_NODE_ELEMENT) continue;
@@ -1316,10 +1333,25 @@ bool match_compound_ctx(const CompoundSelector& comp,
                     if (get_elem_attr_ci(doc, p, "lang", lv) ||
                         get_elem_attr_ci(doc, p, "xml:lang", lv)) {
                         elem_lang = ascii_lower(trim_ascii_ws(lv));
+                        has_lang_attr = true;
                         break;
                     }
                 }
-                if (elem_lang.empty()) return false;
+                if (!has_lang_attr || elem_lang.empty()) return false;
+                auto split_subtags = [](std::string_view tag_sv) {
+                    std::vector<std::string_view> out;
+                    size_t pos = 0U;
+                    while (pos <= tag_sv.size()) {
+                        const size_t dash = tag_sv.find('-', pos);
+                        const size_t end = (dash == std::string_view::npos) ? tag_sv.size() : dash;
+                        if (end > pos) out.push_back(tag_sv.substr(pos, end - pos));
+                        if (dash == std::string_view::npos) break;
+                        pos = dash + 1U;
+                    }
+                    return out;
+                };
+                const auto el_tags = split_subtags(elem_lang);
+                if (el_tags.empty()) return false;
                 bool matched_lang = false;
                 size_t lp = 0U;
                 while (lp < pm.arg_text.size()) {
@@ -1330,11 +1362,28 @@ bool match_compound_ctx(const CompoundSelector& comp,
                     if (pat.size() >= 2U && pat.front() == '"' && pat.back() == '"') {
                         pat = pat.substr(1U, pat.size() - 2U);
                     }
-                    if (pat == "*" || elem_lang == pat ||
-                        (elem_lang.size() > pat.size() && elem_lang.starts_with(pat) &&
-                         elem_lang[pat.size()] == '-')) {
-                        matched_lang = true;
-                        break;
+                    const auto pat_tags = split_subtags(pat);
+                    if (!pat_tags.empty()) {
+                        /* RFC 4647 §3.3.2 Extended Filtering for CSS Selectors L4 :lang() */
+                        if (pat_tags[0] == "*" || pat_tags[0] == el_tags[0]) {
+                            size_t ei = 1U;
+                            size_t pi = 1U;
+                            while (pi < pat_tags.size() && ei < el_tags.size()) {
+                                if (pat_tags[pi] == "*") {
+                                    ++pi;
+                                } else if (pat_tags[pi] == el_tags[ei]) {
+                                    ++pi;
+                                    ++ei;
+                                } else {
+                                    ++ei;
+                                }
+                            }
+                            while (pi < pat_tags.size() && pat_tags[pi] == "*") ++pi;
+                            if (pi == pat_tags.size()) {
+                                matched_lang = true;
+                                break;
+                            }
+                        }
                     }
                     lp = comma + 1U;
                 }
@@ -1480,6 +1529,31 @@ bool complex_selector_matches_raw(const ComplexSelector& sel,
     if (sel.parts.empty()) return false;
     SelectorMatchCtx mctx{};
     return match_complex_at_ctx(sel, 0U, doc, element, mctx);
+}
+
+bool compound_contains_visited(const CompoundSelector& comp) noexcept;
+
+bool complex_contains_visited(const ComplexSelector& sel) noexcept {
+    for (const ComplexPart& part : sel.parts) {
+        if (compound_contains_visited(part.compound)) return true;
+    }
+    return false;
+}
+
+bool compound_contains_visited(const CompoundSelector& comp) noexcept {
+    for (const PseudoMatcher& pm : comp.pseudos) {
+        if (pm.kind == PseudoKind::Visited) return true;
+        if (pm.kind == PseudoKind::Is || pm.kind == PseudoKind::Where || pm.kind == PseudoKind::Not) {
+            for (const ComplexSelector& sub : pm.sub_selectors) {
+                if (complex_contains_visited(sub)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool selector_contains_visited(const ComplexSelector& sel) noexcept {
+    return complex_contains_visited(sel);
 }
 
 bool selector_matches_element_with_state(const ComplexSelector& sel,

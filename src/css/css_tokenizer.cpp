@@ -15,11 +15,13 @@ constexpr uint32_t kUtf8Lead3 = 0xE0U;
 constexpr uint32_t kUtf8Lead4 = 0xF0U;
 constexpr uint32_t kUtf8ContMask = 0x3FU;
 constexpr uint32_t kUtf8ContPrefix = 0x80U;
-constexpr uint32_t kShift6 = 6U;
-constexpr uint32_t kShift12 = 12U;
-constexpr uint32_t kShift18 = 18U;
+constexpr size_t kShift18 = 18U;
+constexpr size_t kShift12 = 12U;
+constexpr size_t kShift6 = 6U;
 constexpr uint32_t kHexBitShift = 4U;
 constexpr double kExponentBase = 10.0;
+constexpr std::string_view kCdataOpen = "<![CDATA[";
+constexpr std::string_view kCdataClose = "]]>";
 
 bool is_ws(uint8_t c) noexcept {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
@@ -443,6 +445,14 @@ void tokenize_css(std::string_view input, std::vector<Token>& out_tokens) {
             tok.kind = TokenKind::AtKeyword;
             tok.text = consume_ident_sequence(input, pos);
             out_tokens.push_back(std::move(tok));
+            continue;
+        }
+        if (c == '<' && input.substr(pos).starts_with(kCdataOpen)) {
+            pos += kCdataOpen.size();
+            continue;
+        }
+        if (c == ']' && input.substr(pos).starts_with(kCdataClose)) {
+            pos += kCdataClose.size();
             continue;
         }
         if (c == '<' && input.substr(pos).starts_with("<!--")) {

@@ -200,9 +200,20 @@ struct FontFaceEntry {
     bool has_src = false;
 };
 
+struct CssFontMetricHint {
+    float ch_em_ratio = static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
+                        static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN);
+    float ex_em_ratio = static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
+                        static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN);
+    float ic_em_ratio = 1.0F;
+    float cap_em_ratio = static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
+                         static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN);
+};
+
 struct DeferredCalcEntry {
     std::vector<Token> tokens;
     GravityCssCalcContext ctx{};
+    CssFontMetricHint metric_hint{};
     bool allow_auto = false;
 };
 
@@ -239,6 +250,7 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
 bool complex_selector_matches_raw(const ComplexSelector& sel,
                                   const GravityDocument* doc,
                                   GravityNodeId element);
+bool selector_contains_visited(const ComplexSelector& sel) noexcept;
 
 uint64_t bloom_hash_string(std::string_view s) noexcept;
 void bloom_add_string(uint64_t& mask, std::string_view s) noexcept;
@@ -256,17 +268,20 @@ std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start
 bool parse_length_from_tokens(const std::vector<Token>& tokens,
                               const GravityCssCalcContext& ctx,
                               bool allow_auto,
-                              GravityCssLength& out_len);
+                              GravityCssLength& out_len,
+                              const CssFontMetricHint* metric_hint = nullptr);
 bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
                                    const GravityCssCalcContext& ctx,
                                    bool allow_auto,
                                    GravityCssLength& out_len,
-                                   bool& out_is_deferred_calc);
+                                   bool& out_is_deferred_calc,
+                                   const CssFontMetricHint* metric_hint = nullptr);
 bool evaluate_calc_token_range(const std::vector<Token>& tokens,
                                size_t start,
                                size_t end_inclusive,
                                const GravityCssCalcContext& ctx,
-                               GravityCssLength& out_len);
+                               GravityCssLength& out_len,
+                               const CssFontMetricHint* metric_hint = nullptr);
 bool parse_color_from_tokens(const std::vector<Token>& tokens,
                              GravityCssColor current_color,
                              GravityCssColor& out_color);
@@ -327,6 +342,12 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                               GravityCssGridTrack& out_auto_repeat_track,
                               bool& out_is_subgrid);
 
+struct ImportEntry {
+    std::string url;
+    std::string media_query;
+    bool supports_ok = true;
+};
+
 } /* namespace gravity::css_internal */
 
 struct GravityCssStylesheet {
@@ -335,6 +356,7 @@ struct GravityCssStylesheet {
     std::vector<gravity::css_internal::StyleRule> rules;
     std::vector<gravity::css_internal::KeyframeRule> keyframes;
     std::vector<std::string> imports;
+    std::vector<gravity::css_internal::ImportEntry> import_metas;
     std::vector<std::string> layer_order;
     std::vector<gravity::css_internal::LayerOp> layer_ops;
     std::vector<gravity::css_internal::PropertyRule> property_rules;

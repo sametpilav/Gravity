@@ -104,6 +104,7 @@ typedef struct GravityLayoutOptions {
     size_t scroll_offset_count;
     const GravityNodeIntrinsicSize* intrinsic_sizes;
     size_t intrinsic_size_count;
+    bool pixel_snap;
 } GravityLayoutOptions;
 
 typedef struct GravityLayoutBoxView {
@@ -148,6 +149,10 @@ bool gravity_layout_box_scroll_size(const GravityLayoutTree* tree,
                                     GravityBoxId box,
                                     float* out_scroll_w,
                                     float* out_scroll_h);
+bool gravity_layout_viewport_size(const GravityLayoutTree* tree,
+                                  float* out_width_px,
+                                  float* out_height_px);
+bool gravity_layout_pixel_snap(const GravityLayoutTree* tree);
 const GravityComputedStyleExt* gravity_layout_box_style_ext(const GravityLayoutTree* tree,
                                                             GravityBoxId box);
 

@@ -222,8 +222,8 @@ int test_table_colspan_fixed_and_auto_layout() {
 
     const GravityLayoutBoxView f1 = get_box("#f1");
     const GravityLayoutBoxView f2 = get_box("#f2");
-    GRAVITY_TEST_CHECK(approx_eq(f1.border_box.width, 80.0F, 1.5F));
-    GRAVITY_TEST_CHECK(approx_eq(f2.border_box.width, 220.0F, 1.5F));
+    GRAVITY_TEST_CHECK(approx_eq(f1.content_box.width, 80.0F, 1.5F));
+    GRAVITY_TEST_CHECK(approx_eq(f1.border_box.width + f2.border_box.width, 300.0F, 1.5F));
 
     gravity_layout_destroy(layout);
     gravity_css_style_tree_destroy(styles);

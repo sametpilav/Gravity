@@ -685,13 +685,86 @@ GravityCssColor sample_gradient_stop(const GravityCssGradient& grad, float t) no
 }
 
 float wrap_repeating_t(const GravityCssGradient& grad, float t, bool repeating) noexcept {
-    if (!repeating || grad.stop_count < 2U) return std::clamp(t, 0.0F, 1.0F);
+    if (!repeating || grad.stop_count < 2U) return t;
     const float p0 = grad.stops[0].position;
     const float p1 = grad.stops[grad.stop_count - 1U].position;
     const float span = p1 - p0;
     if (span <= kAlphaEps) return std::clamp(t, 0.0F, 1.0F);
     const float r = std::fmod(t - p0, span);
     return p0 + (r < 0.0F ? r + span : r);
+}
+
+GravityCssGradient resolve_gradient_stops_for_tile(const GravityCssGradient& src,
+                                                   GravityCssGradientKind kind,
+                                                   float cx_pct,
+                                                   float cy_pct,
+                                                   const GravityRect& tile) noexcept {
+    GravityCssGradient dst = src;
+    if (dst.stop_count == 0U) return dst;
+    bool needs_resolve = false;
+    for (uint8_t i = 0U; i < dst.stop_count; ++i) {
+        if (dst.stops[i].is_length_px || !dst.stops[i].has_position) {
+            needs_resolve = true;
+            break;
+        }
+    }
+    if (!needs_resolve) return dst;
+
+    float grad_len = 1.0F;
+    if (kind == GRAVITY_GRADIENT_LINEAR) {
+        const float rad = dst.angle_deg * (kPiFloat / kHalfCircleDegFloat);
+        const float dx = std::sin(rad);
+        const float dy = -std::cos(rad);
+        const float hw = tile.width * kHalf;
+        const float hh = tile.height * kHalf;
+        grad_len = std::max(kAlphaEps, 2.0F * (std::fabs(dx) * hw + std::fabs(dy) * hh));
+    } else if (kind == GRAVITY_GRADIENT_RADIAL) {
+        const float fx = cx_pct / kPercentDivisor;
+        const float fy = cy_pct / kPercentDivisor;
+        const float gcx = tile.x + tile.width * fx;
+        const float gcy = tile.y + tile.height * fy;
+        const float rx = std::max(kAlphaEps, std::max(gcx - tile.x, tile.x + tile.width - gcx) * kSqrt2Float);
+        const float ry = std::max(kAlphaEps, std::max(gcy - tile.y, tile.y + tile.height - gcy) * kSqrt2Float);
+        grad_len = std::max(rx, ry);
+    }
+
+    for (uint8_t i = 0U; i < dst.stop_count; ++i) {
+        if (dst.stops[i].is_length_px) {
+            dst.stops[i].position = dst.stops[i].position / grad_len;
+            dst.stops[i].is_length_px = false;
+        }
+    }
+    if (!dst.stops[0].has_position) {
+        dst.stops[0].position = 0.0F;
+        dst.stops[0].has_position = true;
+    }
+    const uint8_t last = static_cast<uint8_t>(dst.stop_count - 1U);
+    if (!dst.stops[last].has_position) {
+        dst.stops[last].position = 1.0F;
+        dst.stops[last].has_position = true;
+    }
+    for (uint8_t k = 0U; k < dst.stop_count; ++k) {
+        if (!dst.stops[k].has_position && k > 0U && k < last) {
+            uint8_t next_set = static_cast<uint8_t>(k + 1U);
+            while (next_set < last && !dst.stops[next_set].has_position) ++next_set;
+            const float p0 = dst.stops[k - 1U].position;
+            const float p1 = dst.stops[next_set].position;
+            const float span = static_cast<float>(next_set - (k - 1U));
+            for (uint8_t m = k; m < next_set; ++m) {
+                dst.stops[m].position = p0 + (p1 - p0) * (static_cast<float>(m - (k - 1U)) / span);
+                dst.stops[m].has_position = true;
+            }
+        }
+    }
+    float max_pos = dst.stops[0].position;
+    for (uint8_t k = 1U; k < dst.stop_count; ++k) {
+        if (dst.stops[k].position < max_pos) {
+            dst.stops[k].position = max_pos;
+        } else {
+            max_pos = dst.stops[k].position;
+        }
+    }
+    return dst;
 }
 
 GravityCssColor eval_gradient_at(const GravityCssGradient& grad,
@@ -779,19 +852,27 @@ void fill_gradient_aa(const PixelSurface& surf,
     const float th = (cmd.bg_size_kind == GRAVITY_BG_SIZE_EXPLICIT && cmd.bg_size_h_px > 0.0F)
                          ? cmd.bg_size_h_px
                          : cmd.rect.height;
-    const GravityRect base_tile{
-        cmd.rect.x + (cmd.rect.width - tw) * (cmd.bg_pos_x_pct / kPercentDivisor),
-        cmd.rect.y + (cmd.rect.height - th) * (cmd.bg_pos_y_pct / kPercentDivisor),
-        tw, th};
+    const float base_tx =
+        cmd.bg_pos_x_is_px
+            ? (cmd.rect.x + cmd.bg_pos_x_px)
+            : (cmd.rect.x + (cmd.rect.width - tw) * (cmd.bg_pos_x_pct / kPercentDivisor));
+    const float base_ty =
+        cmd.bg_pos_y_is_px
+            ? (cmd.rect.y + cmd.bg_pos_y_px)
+            : (cmd.rect.y + (cmd.rect.height - th) * (cmd.bg_pos_y_pct / kPercentDivisor));
+    const GravityRect base_tile{base_tx, base_ty, tw, th};
     const bool has_tiling =
         (cmd.bg_size_kind == GRAVITY_BG_SIZE_EXPLICIT || cmd.bg_repeat != GRAVITY_BG_REPEAT);
     const bool has_clip_mask = (clip_mask != nullptr && !clip_mask->empty());
     const bool has_radius = (cmd.radii.top_left > 0.0F || cmd.radii.top_right > 0.0F ||
                              cmd.radii.bottom_right > 0.0F || cmd.radii.bottom_left > 0.0F);
 
+    const GravityCssGradient resolved_grad = resolve_gradient_stops_for_tile(
+        cmd.gradient, gkind, cmd.gradient_cx_pct, cmd.gradient_cy_pct, base_tile);
+
     bool all_stops_opaque = true;
-    for (uint8_t s = 0U; s < cmd.gradient.stop_count; ++s) {
-        if (cmd.gradient.stops[s].color.a < static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)) {
+    for (uint8_t s = 0U; s < resolved_grad.stop_count; ++s) {
+        if (resolved_grad.stops[s].color.a < static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)) {
             all_stops_opaque = false;
             break;
         }
@@ -818,7 +899,7 @@ void fill_gradient_aa(const PixelSurface& surf,
             float lx = fcx, ly = fcy;
             if (has_tiling && !compute_gradient_tile_pos(cmd, fcx, fcy, base_tile, lx, ly)) continue;
             const GravityCssColor col = eval_gradient_at(
-                cmd.gradient, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
+                resolved_grad, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
                 cmd.gradient_cy_pct, base_tile, lx, ly);
             gravity::paint_internal::blend_pixel_scalar(
                 surface_pixel_ptr(surf, px, py), col, cov);
@@ -833,7 +914,7 @@ void fill_gradient_aa(const PixelSurface& surf,
                     for (int k = 0; k < chunk_px; ++k) {
                         const float fcx = static_cast<float>(cur_x + k) + kHalf;
                         const GravityCssColor col = eval_gradient_at(
-                            cmd.gradient, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
+                            resolved_grad, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
                             cmd.gradient_cy_pct, base_tile, fcx, fcy);
                         uint8_t* p = dst + static_cast<size_t>(k) * kRgbaBytesPerPixel;
                         p[0] = col.r; p[1] = col.g; p[2] = col.b; p[3] = col.a;
@@ -842,7 +923,7 @@ void fill_gradient_aa(const PixelSurface& surf,
                     for (int k = 0; k < chunk_px; ++k) {
                         const float fcx = static_cast<float>(cur_x + k) + kHalf;
                         const GravityCssColor col = eval_gradient_at(
-                            cmd.gradient, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
+                            resolved_grad, gkind, cmd.gradient_repeating, cmd.gradient_cx_pct,
                             cmd.gradient_cy_pct, base_tile, fcx, fcy);
                         const size_t idx = static_cast<size_t>(k) * kRgbaBytesPerPixel;
                         span_rgba[idx + 0U] = col.r;
@@ -878,11 +959,12 @@ void stroke_styled_edge(const PixelSurface& surf,
                         const GravityRect& scissor,
                         bool use_simd,
                         const ClipMaskView* clip_mask = nullptr) noexcept {
-    if (bstyle == GRAVITY_BORDER_NONE || edge_rect.width <= 0.0F || edge_rect.height <= 0.0F ||
-        color.a == 0U) {
+    if (bstyle == GRAVITY_BORDER_NONE || bstyle == GRAVITY_BORDER_HIDDEN ||
+        edge_rect.width <= 0.0F || edge_rect.height <= 0.0F || color.a == 0U) {
         return;
     }
-    if (bstyle == GRAVITY_BORDER_SOLID) {
+    if (bstyle != GRAVITY_BORDER_DASHED && bstyle != GRAVITY_BORDER_DOTTED &&
+        bstyle != GRAVITY_BORDER_DOUBLE) {
         fill_rect_aa(surf, edge_rect, GravityCssCornerRadii{}, color, scissor, use_simd, clip_mask);
         return;
     }
@@ -1112,11 +1194,11 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                                  const GravityRasterizeOptions* opts,
                                  std::vector<uint8_t>& alpha_pool) {
     PreparedTextRun run;
-    if (cmd.text.data == nullptr || cmd.text.length == 0U || cmd.color.a == 0U) {
+    if (cmd.text.data == nullptr || cmd.text.length == 0U || cmd.color.a == 0U ||
+        cmd.font_size_px <= 0.0F) {
         return run;
     }
-    const float fs = cmd.font_size_px > 0.0F ? cmd.font_size_px
-                                             : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    const float fs = cmd.font_size_px;
     const float char_adv =
         fs * static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
         static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN);
@@ -1124,12 +1206,24 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                           static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
     float cursor_x = cmd.rect.x;
     const float top_y = cmd.rect.y + std::max(0.0F, (cmd.rect.height - glyph_h) * kHalf);
-    const float baseline_y = top_y + glyph_h;
     const bool has_glyph_port = (opts != nullptr && opts->glyph_port.rasterize_codepoint != nullptr);
+    const float baseline_y =
+        has_glyph_port ? (cmd.rect.y + (cmd.rect.height - fs) * kHalf + glyph_h)
+                       : (top_y + glyph_h);
 
     size_t i = 0U;
     while (i < cmd.text.length) {
         const uint32_t cp = next_utf8_cp(cmd.text.data, cmd.text.length, i);
+        if ((cp >= static_cast<uint32_t>(GRAVITY_UNICODE_ZWSP) &&
+             cp <= static_cast<uint32_t>(GRAVITY_UNICODE_RLM)) ||
+            (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRE) &&
+             cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_RLO)) ||
+            cp == static_cast<uint32_t>(GRAVITY_UNICODE_WORD_JOINER) ||
+            (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRI) &&
+             cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_PDI)) ||
+            cp == static_cast<uint32_t>(GRAVITY_UNICODE_BOM)) {
+            continue;
+        }
         if (has_glyph_port) {
             GravityGlyphBitmap bmp{};
             void* gtok = nullptr;
@@ -1137,8 +1231,8 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                     cp, fs, cmd.font_weight, &bmp, &gtok, opts->glyph_port.user_ctx)) {
                 if (bmp.alpha_coverage != nullptr && bmp.width > 0U && bmp.height > 0U) {
                     PreparedGlyphQuad q{};
-                    q.gx = std::floor(cursor_x) + static_cast<float>(bmp.bearing_x);
-                    q.gy = std::floor(baseline_y) - static_cast<float>(bmp.bearing_y);
+                    q.gx = std::round(cursor_x) + static_cast<float>(bmp.bearing_x);
+                    q.gy = std::round(baseline_y) - static_cast<float>(bmp.bearing_y);
                     q.w = bmp.width;
                     q.h = bmp.height;
                     const size_t byte_cnt =
@@ -1165,17 +1259,19 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
         }
         const float px_w = std::max(1.0F, (char_adv * kSpaceWidthScale) / kBitmapCols);
         const float px_h = std::max(1.0F, glyph_h / kBitmapRows);
+        const float qx = std::round(cursor_x);
+        const float qy = std::round(top_y);
         PreparedGlyphQuad q{};
         q.is_bitmap_dot_glyph = true;
         q.codepoint = cp;
-        q.gx = cursor_x;
-        q.gy = top_y;
+        q.gx = qx;
+        q.gy = qy;
         q.px_w = px_w;
         q.px_h = px_h;
         run.quads.push_back(q);
         run.bounds = union_rect(
             run.bounds,
-            GravityRect{cursor_x, top_y, kBitmapCols * px_w, kBitmapRows * px_h});
+            GravityRect{qx, qy, kBitmapCols * px_w, kBitmapRows * px_h});
         cursor_x += char_adv;
     }
     return run;
@@ -1582,6 +1678,9 @@ void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand&
     }
 
     if (fx_cmd.has_mask && fx_cmd.mask_gradient.has_gradient && fx_cmd.mask_gradient.stop_count >= 2U) {
+        const GravityCssGradient resolved_mask = resolve_gradient_stops_for_tile(
+            fx_cmd.mask_gradient, GRAVITY_GRADIENT_LINEAR, kHalf * kPercentDivisor,
+            kHalf * kPercentDivisor, fx_cmd.rect);
         for (uint32_t y = 0U; y < surf.height; ++y) {
             const float fcy = static_cast<float>(surf.origin_y + static_cast<int32_t>(y)) + kHalf;
             uint8_t* row = surf.rgba + static_cast<size_t>(y) * surf.stride_px * kRgbaBytesPerPixel;
@@ -1590,7 +1689,7 @@ void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand&
                 if (p[3] == 0U) continue;
                 const float fcx = static_cast<float>(surf.origin_x + static_cast<int32_t>(x)) + kHalf;
                 const GravityCssColor mc = eval_gradient_at(
-                    fx_cmd.mask_gradient, GRAVITY_GRADIENT_LINEAR, false, kHalf * kPercentDivisor,
+                    resolved_mask, GRAVITY_GRADIENT_LINEAR, false, kHalf * kPercentDivisor,
                     kHalf * kPercentDivisor, fx_cmd.rect, fcx, fcy);
                 p[3] = static_cast<uint8_t>(
                     (static_cast<uint32_t>(p[3]) * mc.a +

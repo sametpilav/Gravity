@@ -185,6 +185,19 @@ static int test_c11_full_page_pipeline(void) {
     GRAVITY_TEST_CHECK(gravity_accessibility_tree_count(ax) >= 1u);
     gravity_accessibility_tree_destroy(ax);
 
+    /* Validate extended style/background C11 ABI struct fields & pseudo getters */
+    GravityComputedStyleExt ext_init = {0};
+    ext_init.caption_side_bottom = true;
+    ext_init.vertical_align = 1u;
+    ext_init.bg_layers[0].pos_x_is_px = true;
+    ext_init.bg_layers[0].pos_x_px = -4.0F;
+    GRAVITY_TEST_CHECK(ext_init.caption_side_bottom && ext_init.vertical_align == 1u &&
+                       ext_init.bg_layers[0].pos_x_is_px);
+    const GravityStyleTree* st = gravity_page_styles(page);
+    GRAVITY_TEST_CHECK(st != NULL);
+    GRAVITY_TEST_CHECK(gravity_css_first_line_style_for_node(st, hit) == NULL);
+    GRAVITY_TEST_CHECK(gravity_css_first_letter_style_for_node(st, hit) == NULL);
+
     gravity_page_destroy(page);
     return 0;
 }

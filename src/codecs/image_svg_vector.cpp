@@ -1,4 +1,5 @@
 #include "codecs_internal.hpp"
+#include "gravity/core/spec_constants.h"
 #include "gravity/css/css.h"
 
 #include <algorithm>
@@ -11,8 +12,8 @@
 namespace gravity::codecs_internal {
 namespace {
 
-constexpr uint32_t kDefaultSvgWidth = 128U;
-constexpr uint32_t kDefaultSvgHeight = 128U;
+constexpr uint32_t kDefaultSvgWidth = static_cast<uint32_t>(GRAVITY_LAYOUT_SVG_DEFAULT_WIDTH);
+constexpr uint32_t kDefaultSvgHeight = static_cast<uint32_t>(GRAVITY_LAYOUT_SVG_DEFAULT_HEIGHT);
 constexpr size_t kSvgRgbaStride = 4U;
 constexpr int kSvgSupersample = 4;
 constexpr float kBezierFlatTolerance = 0.25F;
