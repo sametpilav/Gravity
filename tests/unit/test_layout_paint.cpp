@@ -860,7 +860,7 @@ int test_wpt_100_layout_bidi_paint_fixes() {
 
 int test_phase21a_calc_layout_fixes() {
     const std::string html =
-        "<!doctype html><html><head><style>"
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
         "body { margin: 0; font-size: 10px; line-height: 10px; }"
         "#fl_flag::first-letter { font-size: 20px; }"
         "</style></head><body>"
@@ -1238,6 +1238,201 @@ int test_phase22_flex_writing_mode_balance_and_safe_oof() {
     return 0;
 }
 
+int test_phase22b6_container_backdrop_and_subgrid() {
+    const std::string html =
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        "body { margin: 0; }"
+        "#cq { width: 320px; container-type: inline-size; }"
+        "#cq_ch { width: 40px; height: 20px; }"
+        "@container (min-width: 280px) { #cq_ch { width: 160px; } }"
+        "#bg { position: relative; width: 40px; height: 40px; background: rgb(255,0,0); }"
+        "#glass { position: absolute; left: 0; top: 0; width: 40px; height: 40px; "
+        "         backdrop-filter: blur(4px); }"
+        "</style></head><body>"
+        "<div id='cq'><div id='cq_ch'></div></div>"
+        "<div id='bg'><div id='glass'></div></div>"
+        "</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = 400U;
+    cfg.viewport_height = 200U;
+    GravityPage* page = gravity_page_create(&cfg);
+    GRAVITY_TEST_CHECK(page != nullptr);
+    GRAVITY_TEST_CHECK(gravity_page_load_html(page, reinterpret_cast<const uint8_t*>(html.data()),
+                                              html.size(), nullptr, 0U) == GRAVITY_OK);
+    const GravityDocument* doc = gravity_page_document(page);
+    const GravityLayoutTree* lyt = gravity_page_layout(page);
+    GRAVITY_TEST_CHECK(doc != nullptr && lyt != nullptr);
+
+    const GravityNodeId cq_ch_node = gravity::CssSelector::parse("#cq_ch").query_first(doc);
+    GRAVITY_TEST_CHECK(cq_ch_node != GRAVITY_NODE_INVALID);
+    GravityLayoutBoxView bv{};
+    const GravityBoxId b_id = gravity_layout_box_for_node(lyt, cq_ch_node);
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(lyt, b_id, &bv));
+    GRAVITY_TEST_CHECK(approx(bv.border_box.width, 160.0F));
+
+    const GravityDisplayList* dl = gravity_page_display_list(page);
+    GRAVITY_TEST_CHECK(dl != nullptr);
+    bool has_backdrop = false;
+    const size_t n_cmds = gravity_display_list_command_count(dl);
+    for (size_t i = 0U; i < n_cmds; ++i) {
+        GravityPaintCommand cmd{};
+        if (gravity_display_list_get_command(dl, i, &cmd) &&
+            cmd.kind == GRAVITY_PAINT_PUSH_BACKDROP_FILTER) {
+            has_backdrop = true;
+            break;
+        }
+    }
+    GRAVITY_TEST_CHECK(has_backdrop);
+    gravity_page_destroy(page);
+    return 0;
+}
+
+int test_phase25_uax9_bidi_and_overflow_scrollbars() {
+    const std::string html =
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        "body { margin: 0; font-size: 16px; }"
+        "#rtl_line { width: 240px; direction: rtl; }"
+        "#sc { width: 100px; height: 80px; overflow: scroll; background: white; }"
+        "#sc_in { width: 180px; height: 200px; background: blue; }"
+        "</style></head><body>"
+        "<div id='rtl_line'>"
+        "<span id='l0'>abc</span> "
+        "<span id='r0' style='unicode-bidi:isolate;direction:rtl'>\xD7\x90\xD7\x91</span>"
+        "</div>"
+        "<div id='sc'><div id='sc_in'></div></div>"
+        "</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = 300U;
+    cfg.viewport_height = 200U;
+    cfg.enable_scrollbar_chrome = true;
+    GravityPage* page = gravity_page_create(&cfg);
+    GRAVITY_TEST_CHECK(page != nullptr);
+    GRAVITY_TEST_CHECK(gravity_page_load_html(page, reinterpret_cast<const uint8_t*>(html.data()),
+                                              html.size(), nullptr, 0U) == GRAVITY_OK);
+    const GravityDocument* doc = gravity_page_document(page);
+    const GravityLayoutTree* lyt = gravity_page_layout(page);
+    const GravityDisplayList* dl = gravity_page_display_list(page);
+    GRAVITY_TEST_CHECK(doc != nullptr && lyt != nullptr && dl != nullptr);
+
+    /* UAX #9 RTL visual order: isolate r0 appears left of l0? Wait in RTL visual order, first logical item (l0) is rightmost! */
+    const GravityNodeId n_l0 = gravity::CssSelector::parse("#l0").query_first(doc);
+    const GravityNodeId n_r0 = gravity::CssSelector::parse("#r0").query_first(doc);
+    GravityLayoutBoxView bv_l0{}, bv_r0{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(lyt, gravity_layout_box_for_node(lyt, n_l0), &bv_l0));
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(lyt, gravity_layout_box_for_node(lyt, n_r0), &bv_r0));
+    if (!(bv_r0.border_box.x < bv_l0.border_box.x)) {
+        std::printf("Phase25 BiDi debug: l0=(%.1f,w=%.1f) r0=(%.1f,w=%.1f)\n",
+                    bv_l0.border_box.x, bv_l0.border_box.width,
+                    bv_r0.border_box.x, bv_r0.border_box.width);
+    }
+    GRAVITY_TEST_CHECK(bv_r0.border_box.x < bv_l0.border_box.x);
+
+    /* Overflow scrollbar chrome emitted for #sc (track at x = 100 - 8 = 92) */
+    bool found_vscroll_track = false;
+    bool found_hscroll_track = false;
+    const size_t n_cmds = gravity_display_list_command_count(dl);
+    for (size_t i = 0U; i < n_cmds; ++i) {
+        GravityPaintCommand cmd{};
+        if (gravity_display_list_get_command(dl, i, &cmd) &&
+            cmd.kind == GRAVITY_PAINT_FILL_RECT &&
+            cmd.rect.width == static_cast<float>(GRAVITY_SCROLLBAR_THICKNESS_PX) &&
+            approx(cmd.rect.x, 100.0F - static_cast<float>(GRAVITY_SCROLLBAR_THICKNESS_PX))) {
+            found_vscroll_track = true;
+        }
+        if (cmd.kind == GRAVITY_PAINT_FILL_RECT &&
+            cmd.rect.height == static_cast<float>(GRAVITY_SCROLLBAR_THICKNESS_PX)) {
+            found_hscroll_track = true;
+        }
+    }
+    GRAVITY_TEST_CHECK(found_vscroll_track && found_hscroll_track);
+
+    gravity_page_destroy(page);
+    return 0;
+}
+
+int test_phase27_vertical_baseline_subgrid_and_br_clear() {
+    constexpr float kViewportSpanPx = 600.0F;
+    constexpr float kExpectedVlrLargeX = 0.0F;
+    constexpr float kExpectedVlrSmallShiftX = 8.0F; /* (64 - 24) * (1 - 0.8) = 40 * 0.2 = 8.0px */
+    constexpr float kExpectedVrlLargeWidthPx = 64.0F;
+    constexpr float kExpectedBrClearAfterY = 20.0F;
+    constexpr float kExpectedVrlGridTotalWidth = 76.0F; /* 24.8px (20+0.2*24) left + 51.2px (0.8*64) right = 76.0px */
+
+    const std::string html =
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        "body { margin: 0; font-family: Ahem; }"
+        ".vlr { writing-mode: vertical-lr; text-orientation: sideways; height: 200px; }"
+        ".vrl { writing-mode: vertical-rl; text-orientation: sideways; height: 200px; }"
+        ".ib { display: inline-block; }"
+        ".s24 { font-size: 24px; line-height: 1; }"
+        ".s64 { font-size: 64px; line-height: 1; }"
+        ".flt { float: left; width: 30px; height: 20px; }"
+        "#vg { float: left; display: grid; grid: auto / repeat(2, auto); align-items: baseline; height: 200px; }"
+        "</style></head><body>"
+        "<div id='vlr_host' class='vlr'>"
+        "  <div id='vlr_sm' class='ib s24'>X</div><div id='vlr_lg' class='ib s64'>X</div>"
+        "</div>"
+        "<div style='width:200px'>"
+        "  <div id='flt_a' class='flt'></div><br clear='all'><div id='flt_b' class='flt'></div>"
+        "</div>"
+        "<div id='vg' class='vrl'>"
+        "  <div id='vg_1' class='s24' style='padding-left:20px'>X</div>"
+        "  <div id='vg_2' class='s64'>X</div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kViewportSpanPx;
+    opts.viewport_height_px = kViewportSpanPx;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. Vertical-lr inline-block alphabetic baseline aligns 0.2*em descent from left */
+    const auto vlr_h = box("#vlr_host");
+    const auto vlr_s = box("#vlr_sm");
+    const auto vlr_l = box("#vlr_lg");
+    GRAVITY_TEST_CHECK(approx(vlr_l.border_box.x - vlr_h.border_box.x, kExpectedVlrLargeX));
+    GRAVITY_TEST_CHECK(approx(vlr_s.border_box.x - vlr_h.border_box.x, kExpectedVlrSmallShiftX));
+    GRAVITY_TEST_CHECK(approx(vlr_l.border_box.width, kExpectedVrlLargeWidthPx));
+
+    /* 2. <br clear='all'> clears preceding float box height */
+    const auto fa = box("#flt_a");
+    const auto fb = box("#flt_b");
+    GRAVITY_TEST_CHECK(approx(fb.border_box.y - fa.border_box.y, kExpectedBrClearAfterY));
+    GRAVITY_TEST_CHECK(approx(fb.border_box.x, fa.border_box.x));
+
+    /* 3. Vertical-rl grid baseline grows shrink-wrap width when under-edge padding shifts smaller item */
+    const auto vg = box("#vg");
+    const auto vg1 = box("#vg_1");
+    const auto vg2 = box("#vg_2");
+    GRAVITY_TEST_CHECK(approx(vg.border_box.width, kExpectedVrlGridTotalWidth));
+    /* vg_1: 20px left-pad + 0.2*24 = 24.8, 0.8*24 = 19.2 from right.
+     * vg_2: 0.2*64 = 12.8 left, 0.8*64 = 51.2 right -> aligns baseline at x_right - 51.2 -> total 72.0px */
+    const float vg1_right = vg1.border_box.x + vg1.border_box.width;
+    const float vg2_right = vg2.border_box.x + vg2.border_box.width;
+    constexpr float kAscNum = static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM);
+    constexpr float kAscDen = static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
+    const float vg1_base = vg1_right - 24.0F * (kAscNum / kAscDen);
+    const float vg2_base = vg2_right - 64.0F * (kAscNum / kAscDen);
+    GRAVITY_TEST_CHECK(approx(vg1_base, vg2_base));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1254,5 +1449,8 @@ int main() {
     GRAVITY_RUN_TEST(test_phase21b_grid_and_table_fixes);
     GRAVITY_RUN_TEST(test_phase21c_flexbox_and_grid_100_fixes);
     GRAVITY_RUN_TEST(test_phase22_flex_writing_mode_balance_and_safe_oof);
+    GRAVITY_RUN_TEST(test_phase22b6_container_backdrop_and_subgrid);
+    GRAVITY_RUN_TEST(test_phase25_uax9_bidi_and_overflow_scrollbars);
+    GRAVITY_RUN_TEST(test_phase27_vertical_baseline_subgrid_and_br_clear);
     GRAVITY_TEST_SUMMARY();
 }

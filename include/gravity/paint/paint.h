@@ -231,6 +231,12 @@ GravityStatus gravity_paint_build_display_list_ex(const GravityLayoutTree* layou
                                                   size_t image_count,
                                                   const GravityAllocator* allocator,
                                                   GravityDisplayList** out_list);
+GravityStatus gravity_paint_build_display_list_chrome(const GravityLayoutTree* layout,
+                                                      const GravityNodeImageBinding* images,
+                                                      size_t image_count,
+                                                      bool enable_scrollbar_chrome,
+                                                      const GravityAllocator* allocator,
+                                                      GravityDisplayList** out_list);
 void gravity_display_list_destroy(GravityDisplayList* list);
 size_t gravity_display_list_command_count(const GravityDisplayList* list);
 bool gravity_display_list_get_command(const GravityDisplayList* list,

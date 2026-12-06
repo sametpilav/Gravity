@@ -1331,6 +1331,114 @@ void gravity_dom_assigned_nodes_free(const GravityAllocator* allocator, GravityN
     gravity_free_aligned(alloc, nodes, 0U, alignof(GravityNodeId));
 }
 
+GravityNodeId gravity_dom_tree_root(const GravityDocument* doc, GravityNodeId node) {
+    if (!is_valid_node(doc, node)) return GRAVITY_NODE_INVALID;
+    GravityNodeId cur = node;
+    while (cur != GRAVITY_NODE_INVALID) {
+        const DomNodeRecord& r = doc->nodes[cur];
+        if (r.kind == GRAVITY_NODE_DOCUMENT || r.kind == GRAVITY_NODE_SHADOW_ROOT ||
+            r.parent == GRAVITY_NODE_INVALID) {
+            return cur;
+        }
+        cur = r.parent;
+    }
+    return GRAVITY_NODE_INVALID;
+}
+
+GravityNodeId gravity_dom_flat_parent(const GravityDocument* doc, GravityNodeId node) {
+    if (!is_valid_node(doc, node)) return GRAVITY_NODE_INVALID;
+    const DomNodeRecord& rec = doc->nodes[node];
+    if (rec.kind == GRAVITY_NODE_SHADOW_ROOT) {
+        return rec.shadow_host;
+    }
+    const GravityNodeId p = rec.parent;
+    if (!is_valid_node(doc, p)) return GRAVITY_NODE_INVALID;
+    const DomNodeRecord& prec = doc->nodes[p];
+    if (prec.kind == GRAVITY_NODE_SHADOW_ROOT) {
+        return prec.shadow_host;
+    }
+    if (prec.kind == GRAVITY_NODE_ELEMENT && prec.shadow_root != GRAVITY_NODE_INVALID) {
+        return find_slot_for_child_internal(doc, node, false);
+    }
+    if (prec.kind == GRAVITY_NODE_ELEMENT && prec.ns == GRAVITY_NS_HTML &&
+        prec.local_name == GRAVITY_ATOM_SLOT) {
+        /* Fallback children belong to <slot> only if no light nodes are assigned to it. */
+        GravityNodeId sr = prec.parent;
+        while (is_valid_node(doc, sr) && doc->nodes[sr].kind != GRAVITY_NODE_SHADOW_ROOT) {
+            sr = doc->nodes[sr].parent;
+        }
+        if (is_valid_node(doc, sr)) {
+            const GravityNodeId host = doc->nodes[sr].shadow_host;
+            if (is_valid_node(doc, host)) {
+                for (GravityNodeId c = doc->nodes[host].first_child; c != GRAVITY_NODE_INVALID;
+                     c = doc->nodes[c].next_sibling) {
+                    if (find_slot_for_child_internal(doc, c, false) == p) {
+                        return GRAVITY_NODE_INVALID;
+                    }
+                }
+            }
+        }
+        return p;
+    }
+    return p;
+}
+
+GravityStatus gravity_dom_flat_children(const GravityDocument* doc,
+                                        GravityNodeId node,
+                                        const GravityAllocator* allocator,
+                                        GravityNodeId** out_nodes,
+                                        size_t* out_count) {
+    if (!is_valid_node(doc, node) || out_nodes == nullptr || out_count == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    *out_nodes = nullptr;
+    *out_count = 0U;
+    const DomNodeRecord& rec = doc->nodes[node];
+    if (rec.kind == GRAVITY_NODE_ELEMENT && rec.shadow_root != GRAVITY_NODE_INVALID) {
+        std::vector<GravityNodeId> kids;
+        for (GravityNodeId c = doc->nodes[rec.shadow_root].first_child; c != GRAVITY_NODE_INVALID;
+             c = doc->nodes[c].next_sibling) {
+            kids.push_back(c);
+        }
+        if (kids.empty()) return GRAVITY_OK;
+        const GravityAllocator* alloc = allocator != nullptr ? allocator : gravity_default_allocator();
+        auto* arr = static_cast<GravityNodeId*>(
+            gravity_alloc_aligned(alloc, kids.size() * sizeof(GravityNodeId), alignof(GravityNodeId)));
+        if (arr == nullptr) return GRAVITY_ERR_OOM;
+        std::memcpy(arr, kids.data(), kids.size() * sizeof(GravityNodeId));
+        *out_nodes = arr;
+        *out_count = kids.size();
+        return GRAVITY_OK;
+    }
+    if (rec.kind == GRAVITY_NODE_ELEMENT && rec.ns == GRAVITY_NS_HTML &&
+        rec.local_name == GRAVITY_ATOM_SLOT) {
+        GravityNodeId sr = rec.parent;
+        while (is_valid_node(doc, sr) && doc->nodes[sr].kind != GRAVITY_NODE_SHADOW_ROOT) {
+            sr = doc->nodes[sr].parent;
+        }
+        if (is_valid_node(doc, sr)) {
+            return gravity_dom_slot_assigned_nodes(doc, node, true, allocator, out_nodes, out_count);
+        }
+    }
+    std::vector<GravityNodeId> kids;
+    for (GravityNodeId c = rec.first_child; c != GRAVITY_NODE_INVALID; c = doc->nodes[c].next_sibling) {
+        kids.push_back(c);
+    }
+    if (kids.empty()) return GRAVITY_OK;
+    const GravityAllocator* alloc = allocator != nullptr ? allocator : gravity_default_allocator();
+    auto* arr = static_cast<GravityNodeId*>(
+        gravity_alloc_aligned(alloc, kids.size() * sizeof(GravityNodeId), alignof(GravityNodeId)));
+    if (arr == nullptr) return GRAVITY_ERR_OOM;
+    std::memcpy(arr, kids.data(), kids.size() * sizeof(GravityNodeId));
+    *out_nodes = arr;
+    *out_count = kids.size();
+    return GRAVITY_OK;
+}
+
+void gravity_dom_flat_children_free(const GravityAllocator* allocator, GravityNodeId* nodes) {
+    gravity_dom_assigned_nodes_free(allocator, nodes);
+}
+
 GravityStatus gravity_dom_set_form_owner(GravityDocument* doc,
                                          GravityNodeId elem,
                                          GravityNodeId form_elem) {

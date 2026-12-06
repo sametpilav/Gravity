@@ -138,6 +138,20 @@ GravityCanvas2DPort gravity_ref_canvas2d_port(const GravityAllocator* allocator)
  */
 GravityWasmPort gravity_ref_wasm_port(const GravityAllocator* allocator);
 
+/**
+ * ThreadPool-backed Web Worker DIP port (`GravityWorkerPort`).
+ * Forward-declared runtime port avoids linking gravity_script unless provided.
+ */
+struct GravityScriptRuntimePort;
+typedef struct GravityRefWorkerPoolPortState GravityRefWorkerPoolPortState;
+
+GravityStatus gravity_ref_worker_port_create(GravityThreadPool* pool,
+                                             const struct GravityScriptRuntimePort* runtime_port,
+                                             const GravityAllocator* allocator,
+                                             GravityRefWorkerPoolPortState** out_state);
+void gravity_ref_worker_port_destroy(GravityRefWorkerPoolPortState* state);
+GravityWorkerPort gravity_ref_worker_port(GravityRefWorkerPoolPortState* state);
+
 #ifdef __cplusplus
 }
 #endif

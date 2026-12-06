@@ -114,6 +114,43 @@ typedef struct GravityScriptHostCallbacks {
                                     GravityOwnedBuffer* out_source,
                                     GravityOwnedBuffer* out_resolved_url,
                                     void* host_ctx);
+    /* Phase 24: History, Multi-Document iframes, Workers */
+    size_t (*history_length)(void* host_ctx);
+    GravityStrSpan (*history_state)(void* host_ctx);
+    GravityStatus (*history_push_state)(const char* state_json,
+                                        size_t state_len,
+                                        const char* url_utf8,
+                                        size_t url_len,
+                                        void* host_ctx);
+    GravityStatus (*history_replace_state)(const char* state_json,
+                                           size_t state_len,
+                                           const char* url_utf8,
+                                           size_t url_len,
+                                           void* host_ctx);
+    GravityStatus (*history_go)(int32_t delta, void* host_ctx);
+    GravityStatus (*post_frame_message)(GravityNodeId iframe_node,
+                                        bool to_parent,
+                                        const char* msg_json,
+                                        size_t msg_len,
+                                        const char* target_origin,
+                                        size_t target_origin_len,
+                                        void* host_ctx);
+    GravityStrSpan (*iframe_url)(GravityNodeId iframe_node, void* host_ctx);
+    GravityStatus (*iframe_set_srcdoc)(GravityNodeId iframe_node,
+                                       const char* html_utf8,
+                                       size_t html_len,
+                                       void* host_ctx);
+    uint32_t (*spawn_worker)(const char* script_or_url_utf8,
+                             size_t len,
+                             const char* name_utf8,
+                             size_t name_len,
+                             void* host_ctx);
+    GravityStatus (*post_worker_message)(uint32_t worker_id,
+                                         const char* msg_json,
+                                         size_t msg_len,
+                                         void* host_ctx);
+    void (*terminate_worker)(uint32_t worker_id, void* host_ctx);
+    void (*worker_post_to_parent)(const char* msg_json, size_t msg_len, void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 
@@ -144,6 +181,15 @@ typedef struct GravityScriptRuntimePort {
                           size_t body_len,
                           void* port_ctx);
     void (*pump_microtasks)(void* vm, void* port_ctx);
+    void (*notify_layout_observers)(void* vm, void* port_ctx);
+    void (*dispatch_message)(void* vm,
+                             uint32_t channel_kind, /* 0=window, 1=worker_instance, 2=worker_self, 3=popstate */
+                             uint32_t worker_id,
+                             const char* msg_json,
+                             size_t msg_len,
+                             const char* origin_utf8,
+                             size_t origin_len,
+                             void* port_ctx);
     void* port_ctx;
 } GravityScriptRuntimePort;
 
@@ -181,6 +227,14 @@ void gravity_script_resolve_fetch(GravityScriptCoordinator* coord,
                                   const uint8_t* body,
                                   size_t body_len);
 void gravity_script_pump_microtasks(GravityScriptCoordinator* coord);
+void gravity_script_notify_layout_observers(GravityScriptCoordinator* coord);
+void gravity_script_dispatch_message(GravityScriptCoordinator* coord,
+                                     uint32_t channel_kind,
+                                     uint32_t worker_id,
+                                     const char* msg_json,
+                                     size_t msg_len,
+                                     const char* origin_utf8,
+                                     size_t origin_len);
 size_t gravity_script_pending_async_count(const GravityScriptCoordinator* coord);
 size_t gravity_script_executed_count(const GravityScriptCoordinator* coord);
 

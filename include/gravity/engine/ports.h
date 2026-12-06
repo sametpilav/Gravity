@@ -94,6 +94,91 @@ typedef struct GravityWasmPort {
     void* port_ctx;
 } GravityWasmPort;
 
+typedef void (*GravityWorkerMessageCallback)(uint32_t worker_id,
+                                             const char* msg_json_utf8,
+                                             size_t msg_len,
+                                             void* user_ctx);
+
+typedef struct GravityWorkerPort {
+    void* (*spawn)(const char* script_utf8,
+                   size_t script_len,
+                   const char* name_utf8,
+                   size_t name_len,
+                   uint32_t worker_id,
+                   GravityWorkerMessageCallback on_message,
+                   void* user_ctx,
+                   void* port_ctx);
+    void (*post_message)(void* worker_handle,
+                         const char* msg_json_utf8,
+                         size_t msg_len,
+                         void* port_ctx);
+    void (*terminate)(void* worker_handle, void* port_ctx);
+    void* port_ctx;
+} GravityWorkerPort;
+
+/* Phase 25: Decoupled Hardware GPU / WebGL / MediaCodec / Clipboard / IME / TLS Pinning DIP Ports */
+typedef struct GravityGpuCompositorPort {
+    void* (*create_surface)(uint32_t width, uint32_t height, void* port_ctx);
+    void (*destroy_surface)(void* surface, void* port_ctx);
+    GravityStatus (*upload_rgba)(void* surface,
+                                 const uint8_t* rgba,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 void* port_ctx);
+    GravityStatus (*present)(void* surface, void* port_ctx);
+    void* port_ctx;
+} GravityGpuCompositorPort;
+
+typedef struct GravityWebGlPort {
+    void* (*create_context)(uint32_t width, uint32_t height, void* port_ctx);
+    void (*destroy_context)(void* gl_ctx, void* port_ctx);
+    void (*clear_color)(void* gl_ctx, float r, float g, float b, float a, void* port_ctx);
+    void (*draw_arrays)(void* gl_ctx, uint32_t mode, uint32_t first, uint32_t count, void* port_ctx);
+    const uint8_t* (*read_pixels_rgba)(void* gl_ctx,
+                                       uint32_t* out_w,
+                                       uint32_t* out_h,
+                                       size_t* out_len,
+                                       void* port_ctx);
+    void* port_ctx;
+} GravityWebGlPort;
+
+typedef struct GravityMediaDecoderPort {
+    void* (*open_decoder)(const uint8_t* init_bytes, size_t init_len, bool is_video, void* port_ctx);
+    void (*close_decoder)(void* dec, void* port_ctx);
+    GravityStatus (*decode_packet)(void* dec,
+                                   const uint8_t* packet,
+                                   size_t packet_len,
+                                   uint32_t* out_w_or_rate,
+                                   uint32_t* out_h_or_ch,
+                                   const GravityAllocator* alloc,
+                                   GravityOwnedBuffer* out_samples_or_rgba,
+                                   void* port_ctx);
+    void* port_ctx;
+} GravityMediaDecoderPort;
+
+typedef struct GravityClipboardPort {
+    GravityStatus (*read_text_utf8)(const GravityAllocator* alloc,
+                                    GravityOwnedBuffer* out_utf8,
+                                    void* port_ctx);
+    GravityStatus (*write_text_utf8)(const char* utf8, size_t len, void* port_ctx);
+    void* port_ctx;
+} GravityClipboardPort;
+
+typedef struct GravityImePort {
+    void (*set_cursor_rect)(float x_px, float y_px, float w_px, float h_px, void* port_ctx);
+    void (*set_composition_text)(const char* utf8, size_t len, uint32_t cursor_utf8_off, void* port_ctx);
+    void (*commit_text)(const char* utf8, size_t len, void* port_ctx);
+    void* port_ctx;
+} GravityImePort;
+
+typedef struct GravityTlsPinningPort {
+    bool (*verify_spki_sha256)(const char* host_utf8,
+                               size_t host_len,
+                               const uint8_t spki_sha256[32],
+                               void* port_ctx);
+    void* port_ctx;
+} GravityTlsPinningPort;
+
 #ifdef __cplusplus
 }
 #endif

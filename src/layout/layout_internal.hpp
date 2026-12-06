@@ -294,12 +294,36 @@ IntrinsicSizes compute_table_intrinsic_sizes(const GravityLayoutTree* tree,
 struct SubgridAxisOverride {
     bool has_cols = false;
     bool has_rows = false;
+    bool auto_cols_from_span = false;
+    bool auto_rows_from_span = false;
+    size_t span_col_count = 0U;
+    size_t span_row_count = 0U;
     std::vector<float> col_widths;
     std::vector<float> row_heights;
+    bool has_col_offsets = false;
+    bool has_row_offsets = false;
+    std::vector<float> col_offsets;
+    std::vector<float> row_offsets;
     float col_gap = 0.0F;
     float row_gap = 0.0F;
     bool has_col_gap = false;
     bool has_row_gap = false;
+    std::vector<std::vector<std::string>> col_line_names;
+    std::vector<std::vector<std::string>> row_line_names;
+};
+
+struct MulticolProjection {
+    bool active = false;
+    bool is_vert = false;
+    bool vert_rl = false;
+    bool rtl = false;
+    uint32_t col_count = 1U;
+    uint32_t page_count = 1U;
+    float col_inline_size = 0.0F;
+    float col_gap = 0.0F;
+    float page_block_size = 0.0F;
+    float strip_origin_b = 0.0F;
+    GravityRect content_rect{};
 };
 
 } /* namespace gravity::layout_internal */
@@ -312,6 +336,7 @@ struct GravityLayoutTree {
     std::vector<GravityBoxId> deferred_oof_boxes;
     std::vector<GravityCollapsedBorderSeg> collapsed_border_segs;
     std::unordered_map<GravityBoxId, gravity::layout_internal::SubgridAxisOverride> subgrid_overrides;
+    std::unordered_map<GravityBoxId, gravity::layout_internal::MulticolProjection> multicol_projections;
     GravityBoxId root_box = GRAVITY_BOX_INVALID;
     const GravityDocument* document = nullptr;
     const GravityStyleTree* styles = nullptr;

@@ -4,6 +4,7 @@
 #include "gravity/core/allocator.h"
 #include "gravity/core/span.h"
 #include "gravity/core/status.h"
+#include "gravity/engine/ports.h"
 #include "gravity/net/net.h"
 
 #include <stdbool.h>
@@ -26,7 +27,9 @@ typedef struct GravityNetCurlConfig {
     uint32_t transfer_timeout_ms;
     size_t max_response_bytes;
     bool verify_tls_peer;
+    bool enable_http2;
     const char* user_agent;
+    GravityTlsPinningPort tls_pinning_port;
 } GravityNetCurlConfig;
 
 typedef struct GravityNetCurlTransport GravityNetCurlTransport;

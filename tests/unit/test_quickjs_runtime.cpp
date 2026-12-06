@@ -121,10 +121,78 @@ int test_quickjs_syntax_error_isolation() {
     return 0;
 }
 
+int test_phase23_shadow_dom_custom_elements_and_parser() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><body>"
+        "<div id='h1'></div>"
+        "<div id='h2'><span id='s1' slot='x'>Light</span></div>"
+        "<my-widget id='w1' label='init'></my-widget>"
+        "<script>"
+        "const log = [];"
+        "const h1 = document.getElementById('h1');"
+        "const sr1 = h1.attachShadow({ mode: 'open' });"
+        "sr1.innerHTML = '<button id=\"btn\">Go</button>';"
+        "log.push('sr:' + (h1.shadowRoot === sr1 && sr1.host === h1 && sr1.mode === 'open'));"
+        "log.push('leak:' + (document.getElementById('btn') === null && sr1.getElementById('btn') !== null));"
+        "let retargeted = '';"
+        "let compLen = 0;"
+        "h1.addEventListener('ping', e => { retargeted = e.target.id; compLen = e.composedPath().length; });"
+        "sr1.getElementById('btn').dispatchEvent(new CustomEvent('ping', { bubbles: true, composed: true }));"
+        "log.push('ev:' + retargeted + ':' + (compLen >= 3));"
+        "const h2 = document.getElementById('h2');"
+        "const sr2 = h2.attachShadow({ mode: 'closed' });"
+        "sr2.innerHTML = '<slot name=\"x\"></slot>';"
+        "log.push('closed:' + (h2.shadowRoot === null && sr2.querySelector('slot').assignedNodes().length === 1));"
+        "const reactions = [];"
+        "class MyWidget extends HTMLElement {"
+        "  static get observedAttributes() { return ['label']; }"
+        "  connectedCallback() { reactions.push('conn'); }"
+        "  disconnectedCallback() { reactions.push('disc'); }"
+        "  attributeChangedCallback(n, o, v) { reactions.push('attr:' + n + ':' + o + ':' + v); }"
+        "}"
+        "customElements.define('my-widget', MyWidget);"
+        "const w1 = document.getElementById('w1');"
+        "w1.setAttribute('label', 'next');"
+        "w1.remove();"
+        "log.push('ce:' + (customElements.get('my-widget') === MyWidget) + ':' + reactions.join(','));"
+        "const dp = new DOMParser().parseFromString('<article id=\"a\">Hi</article>', 'text/html');"
+        "const xs = new XMLSerializer().serializeToString(dp.querySelector('article'));"
+        "log.push('dp:' + (dp.querySelector('article').textContent === 'Hi') + ':' + (xs.indexOf('<article') >= 0));"
+        "console.log(log.join('|'));"
+        "</script></body>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/ce.html") == GRAVITY_OK);
+    if (!qjs.last_error().empty()) {
+        const std::string_view err = qjs.last_error();
+        std::printf("Phase 23 JS err: %.*s\n", static_cast<int>(err.size()), err.data());
+    }
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string clog(qjs.console_log());
+    if (clog.find("sr:true|leak:true|ev:h1:true|closed:true|ce:true:") == std::string::npos) {
+        std::printf("Phase 23 log: [%s]\n", clog.c_str());
+    }
+    GRAVITY_TEST_CHECK(
+        clog.find("sr:true|leak:true|ev:h1:true|closed:true|ce:true:") != std::string::npos);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("conn") != std::string::npos);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("attr:label:null:init") != std::string::npos);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("attr:label:init:next") != std::string::npos);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("disc|dp:true:true") != std::string::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
     GRAVITY_RUN_TEST(test_quickjs_live_dom_write_events_and_fetch);
     GRAVITY_RUN_TEST(test_quickjs_syntax_error_isolation);
+    GRAVITY_RUN_TEST(test_phase23_shadow_dom_custom_elements_and_parser);
     GRAVITY_TEST_SUMMARY();
 }

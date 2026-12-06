@@ -102,6 +102,7 @@ enum GravityCssSpecConstants {
     GRAVITY_CSS_CHANNEL_MAX = 255,
     GRAVITY_CSS_PERCENT_FULL = 100,
     GRAVITY_CSS_MAX_INLINE_TRACKS = 32,
+    GRAVITY_CSS_MAX_AUTO_REPEAT_TRACKS = 8,
     GRAVITY_CSS_MAX_SPAN_TRACKS = 2048,
     GRAVITY_CSS_VAR_DEPTH_LIMIT = 64
 };
@@ -315,6 +316,30 @@ enum GravityPhase22Constants {
     GRAVITY_CSS_CH_FALLBACK_RATIO_NUM = 1,
     GRAVITY_CSS_CH_FALLBACK_RATIO_DEN = 2,
     GRAVITY_CSS_FLEX_BALANCE_DP_MAX_ITEMS = 256
+};
+
+enum GravityPhase24Constants {
+    /* WHATWG HTML §15.3.2 / CSS §10.3.2 default replaced <iframe> intrinsic dimensions */
+    GRAVITY_IFRAME_DEFAULT_WIDTH_PX = 300,
+    GRAVITY_IFRAME_DEFAULT_HEIGHT_PX = 150,
+    /* Bounded browsing context history, subframes, and workers */
+    GRAVITY_MAX_SESSION_HISTORY_ENTRIES = 128,
+    GRAVITY_MAX_SUBFRAMES_PER_PAGE = 64,
+    GRAVITY_MAX_SUBFRAME_DEPTH = 8,
+    GRAVITY_MAX_WORKER_INSTANCES = 64
+};
+
+enum GravityPhase25Constants {
+    /* Unicode UAX #9 §3.3.5 BD16 bracket stack cap (see GRAVITY_BIDI_MAX_DEPTH=125 above) */
+    GRAVITY_BIDI_MAX_PAIR_STACK = 63,
+    /* RFC 9113 §3.5 / §4.1 HTTP/2 connection preface & frame header lengths */
+    GRAVITY_HTTP2_FRAME_HEADER_LEN = 9,
+    GRAVITY_HTTP2_PREFACE_LEN = 24,
+    GRAVITY_HTTP2_MAX_FRAME_SIZE_DEFAULT = 16384,
+    /* Non-intrusive overflow scrollbar chrome geometry */
+    GRAVITY_SCROLLBAR_THICKNESS_PX = 8,
+    GRAVITY_SCROLLBAR_MIN_THUMB_PX = 16,
+    GRAVITY_TLS_SPKI_SHA256_BYTES = 32
 };
 
 #ifdef __cplusplus

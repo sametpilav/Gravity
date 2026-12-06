@@ -172,6 +172,28 @@ void gravity_script_pump_microtasks(GravityScriptCoordinator* coord) {
     coord->runtime.pump_microtasks(coord->vm, coord->runtime.port_ctx);
 }
 
+void gravity_script_notify_layout_observers(GravityScriptCoordinator* coord) {
+    if (coord == nullptr || coord->vm == nullptr ||
+        coord->runtime.notify_layout_observers == nullptr) {
+        return;
+    }
+    coord->runtime.notify_layout_observers(coord->vm, coord->runtime.port_ctx);
+}
+
+void gravity_script_dispatch_message(GravityScriptCoordinator* coord,
+                                     uint32_t channel_kind,
+                                     uint32_t worker_id,
+                                     const char* msg_json,
+                                     size_t msg_len,
+                                     const char* origin_utf8,
+                                     size_t origin_len) {
+    if (coord == nullptr || coord->vm == nullptr || coord->runtime.dispatch_message == nullptr) {
+        return;
+    }
+    coord->runtime.dispatch_message(coord->vm, channel_kind, worker_id, msg_json, msg_len,
+                                    origin_utf8, origin_len, coord->runtime.port_ctx);
+}
+
 size_t gravity_script_pending_async_count(const GravityScriptCoordinator* coord) {
     return coord != nullptr ? coord->async_queue.size() : 0U;
 }

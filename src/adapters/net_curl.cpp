@@ -281,6 +281,11 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
                      static_cast<long>(tr->config.transfer_timeout_ms));
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, tr->config.verify_tls_peer ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, tr->config.verify_tls_peer ? 2L : 0L);
+#ifdef CURL_HTTP_VERSION_2TLS
+    if (tr->config.enable_http2) {
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+    }
+#endif
     curl_easy_setopt(curl, CURLOPT_USERAGENT,
                      tr->config.user_agent != nullptr ? tr->config.user_agent : kDefaultUserAgent);
 
@@ -442,6 +447,12 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
 
     DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+    if (tr->config.enable_http2) {
+        DWORD h2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        (void)WinHttpSetOption(h_request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &h2_flag, sizeof(h2_flag));
+    }
+#endif
 
     if (is_https && !tr->config.verify_tls_peer) {
         DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
@@ -640,6 +651,7 @@ GravityNetCurlConfig gravity_net_curl_default_config(void) {
     cfg.transfer_timeout_ms = GRAVITY_NET_CURL_DEFAULT_TRANSFER_TIMEOUT_MS;
     cfg.max_response_bytes = GRAVITY_NET_CURL_DEFAULT_MAX_RESPONSE_BYTES;
     cfg.verify_tls_peer = true;
+    cfg.enable_http2 = true;
     cfg.user_agent = kDefaultUserAgent;
     return cfg;
 }

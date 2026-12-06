@@ -257,11 +257,106 @@ struct GridModel {
     size_t explicit_row_count = 0U;
     bool col_auto_fill = false;
     bool col_auto_fit = false;
+    size_t col_auto_repeat_start = 0U;
+    size_t col_auto_repeat_end = 0U;
+    bool row_auto_fill = false;
+    bool row_auto_fit = false;
+    size_t row_auto_repeat_start = 0U;
+    size_t row_auto_repeat_end = 0U;
     bool subgrid_cols_active = false;
     bool subgrid_rows_active = false;
+    bool has_subgrid_col_offsets = false;
+    bool has_subgrid_row_offsets = false;
+    std::vector<float> subgrid_col_offsets;
+    std::vector<float> subgrid_row_offsets;
     float col_gap = 0.0F;
     float row_gap = 0.0F;
+    std::vector<std::vector<std::string>> col_line_names;
+    std::vector<std::vector<std::string>> row_line_names;
 };
+
+void resolve_grid_axis_line_placement(const GravityStyleTree* styles,
+                                      GravityNodeId item_node,
+                                      bool is_col,
+                                      size_t exp_tracks,
+                                      const std::vector<std::vector<std::string>>& lnames,
+                                      int32_t in_s,
+                                      int32_t in_e,
+                                      bool in_span,
+                                      int32_t& out_s,
+                                      int32_t& out_e,
+                                      bool& out_span) {
+    out_s = in_s;
+    out_e = in_e;
+    out_span = in_span;
+    GravityCssGridPlacementToken ps{};
+    GravityCssGridPlacementToken pe{};
+    const bool has_ps = gravity_css_grid_placement_spec(styles, item_node, is_col, false, &ps);
+    const bool has_pe = gravity_css_grid_placement_spec(styles, item_node, is_col, true, &pe);
+    if (!has_ps && !has_pe) return;
+
+    auto find_nth_line = [&](std::string_view name, int32_t nth) noexcept -> int32_t {
+        if (nth == 0) nth = 1;
+        const size_t b_cnt = lnames.size();
+        if (nth > 0) {
+            int32_t seen = 0;
+            for (size_t i = 0U; i < b_cnt; ++i) {
+                for (const std::string& cand : lnames[i]) {
+                    if (cand == name) {
+                        ++seen;
+                        if (seen == nth) return static_cast<int32_t>(i) + 1;
+                    }
+                }
+            }
+            return static_cast<int32_t>(exp_tracks + 1U) + (nth - seen);
+        }
+        const int32_t want = -nth;
+        int32_t seen = 0;
+        for (size_t i = b_cnt; i > 0U; --i) {
+            const size_t idx = i - 1U;
+            for (const std::string& cand : lnames[idx]) {
+                if (cand == name) {
+                    ++seen;
+                    if (seen == want) return static_cast<int32_t>(idx) + 1;
+                }
+            }
+        }
+        return 1 - (want - seen);
+    };
+    auto find_span_to_name = [&](int32_t start_line1, std::string_view name, int32_t count) noexcept -> int32_t {
+        const int32_t want = std::max(1, count);
+        int32_t seen = 0;
+        const size_t start_search = (start_line1 > 0) ? static_cast<size_t>(start_line1) : 1U;
+        for (size_t i = start_search; i < lnames.size(); ++i) {
+            for (const std::string& cand : lnames[i]) {
+                if (cand == name) {
+                    ++seen;
+                    if (seen == want) return static_cast<int32_t>(i) + 1;
+                }
+            }
+        }
+        const int32_t fallback = static_cast<int32_t>(exp_tracks + 1U) + (want - seen);
+        return std::max(start_line1 + 1, fallback);
+    };
+
+    if (has_ps && !ps.is_span && ps.ident_len > 0U) {
+        out_s = find_nth_line(std::string_view(ps.ident, ps.ident_len), ps.num);
+    }
+    if (has_pe) {
+        if (pe.is_span && pe.ident_len > 0U) {
+            if (out_s != 0) {
+                out_e = find_span_to_name(out_s, std::string_view(pe.ident, pe.ident_len), pe.num);
+                out_span = false;
+            } else {
+                out_e = -std::max(1, pe.num);
+                out_span = true;
+            }
+        } else if (!pe.is_span && pe.ident_len > 0U) {
+            out_e = find_nth_line(std::string_view(pe.ident, pe.ident_len), pe.num);
+            out_span = false;
+        }
+    }
+}
 
 bool is_fit_content_track(const GridTrackSpec& tr) noexcept {
     return !tr.is_minmax && tr.min_len.unit == GRAVITY_LEN_FIT_CONTENT &&
@@ -320,8 +415,78 @@ void build_grid_model(GravityLayoutTree* tree,
                       GridModel& out_model) {
     const BoxRecord& cbox = tree->boxes[container];
     const GravityComputedStyleExt* cex = box_ext(tree, container);
-    out_model.col_gap = resolve_box_prop_px(tree, container, "column-gap", cbox.style.column_gap, avail_width, 0.0F);
-    out_model.row_gap = resolve_box_prop_px(tree, container, "row-gap", cbox.style.row_gap, avail_height, 0.0F);
+    const bool vert_wm = (cex != nullptr && is_vertical_writing_mode(cex->writing_mode));
+    const float col_avail = vert_wm ? avail_height : avail_width;
+    const float row_avail = vert_wm ? avail_width : avail_height;
+    out_model.col_gap = resolve_box_prop_px(tree, container, "column-gap", cbox.style.column_gap, col_avail, 0.0F);
+    out_model.row_gap = resolve_box_prop_px(tree, container, "row-gap", cbox.style.row_gap, row_avail, 0.0F);
+
+    auto populate_axis_tracks = [&](const GravityCssGridTrack* explicit_ptr,
+                                    size_t explicit_cnt,
+                                    const GravityCssAutoRepeat& rep,
+                                    float axis_avail,
+                                    float axis_gap,
+                                    std::vector<GridTrackSpec>& out_tracks,
+                                    bool& out_auto_fill,
+                                    bool& out_auto_fit,
+                                    size_t& out_rep_start,
+                                    size_t& out_rep_end) {
+        if (rep.mode == 0U || rep.count == 0U) {
+            for (size_t i = 0U; i < explicit_cnt; ++i) {
+                out_tracks.push_back(GridTrackSpec{explicit_ptr[i].min_size, explicit_ptr[i].max_size,
+                                                   explicit_ptr[i].is_minmax});
+            }
+            return;
+        }
+        out_auto_fill = (rep.mode == 1U);
+        out_auto_fit = (rep.mode == 2U);
+        const size_t insert_at = std::min<size_t>(rep.insert_index, explicit_cnt);
+        float non_rep_px = axis_gap * static_cast<float>(explicit_cnt);
+        for (size_t i = 0U; i < explicit_cnt; ++i) {
+            float tx = resolve_length_px(explicit_ptr[i].min_size, axis_avail, 0.0F);
+            if (tx < 1.0F && explicit_ptr[i].is_minmax) {
+                tx = resolve_length_px(explicit_ptr[i].max_size, axis_avail, 0.0F);
+            }
+            non_rep_px += std::max(0.0F, tx);
+        }
+        const size_t pat_cnt = std::min<size_t>(rep.count, static_cast<size_t>(GRAVITY_CSS_MAX_AUTO_REPEAT_TRACKS));
+        float pat_min_sum = 0.0F;
+        for (size_t k = 0U; k < pat_cnt; ++k) {
+            const GravityCssGridTrack& rt = rep.tracks[k];
+            float tk_px = resolve_length_px(rt.min_size, axis_avail, 0.0F);
+            if (tk_px < 1.0F && rt.is_minmax) {
+                tk_px = resolve_length_px(rt.max_size, axis_avail, 0.0F);
+            }
+            pat_min_sum += std::max(0.0F, tk_px);
+        }
+        if (pat_min_sum < 1.0F) pat_min_sum = static_cast<float>(pat_cnt);
+        const float rep_unit = pat_min_sum + static_cast<float>(pat_cnt) * axis_gap;
+        const float rem_avail = std::max(0.0F, axis_avail - non_rep_px);
+        const size_t max_reps = std::max<size_t>(
+            1U, static_cast<size_t>(GRAVITY_CSS_MAX_INLINE_TRACKS) / std::max<size_t>(1U, pat_cnt));
+        const size_t reps = std::clamp<size_t>(
+            (rem_avail > 0.0F && rep_unit > kEps)
+                ? static_cast<size_t>(std::floor((rem_avail + axis_gap) / rep_unit))
+                : 1U,
+            1U, max_reps);
+
+        for (size_t i = 0U; i < insert_at; ++i) {
+            out_tracks.push_back(GridTrackSpec{explicit_ptr[i].min_size, explicit_ptr[i].max_size,
+                                               explicit_ptr[i].is_minmax});
+        }
+        out_rep_start = out_tracks.size();
+        for (size_t r = 0U; r < reps; ++r) {
+            for (size_t k = 0U; k < pat_cnt; ++k) {
+                const GravityCssGridTrack& rt = rep.tracks[k];
+                out_tracks.push_back(GridTrackSpec{rt.min_size, rt.max_size, rt.is_minmax});
+            }
+        }
+        out_rep_end = out_tracks.size();
+        for (size_t i = insert_at; i < explicit_cnt; ++i) {
+            out_tracks.push_back(GridTrackSpec{explicit_ptr[i].min_size, explicit_ptr[i].max_size,
+                                               explicit_ptr[i].is_minmax});
+        }
+    };
 
     const auto sgit = tree->subgrid_overrides.find(container);
     const SubgridAxisOverride* sg_ov = (sgit != tree->subgrid_overrides.end()) ? &sgit->second : nullptr;
@@ -349,24 +514,26 @@ void build_grid_model(GravityLayoutTree* tree,
             const GravityCssLength fl{GRAVITY_LEN_PX, std::max(0.0F, w), 0.0F};
             out_model.cols.push_back(GridTrackSpec{fl, fl, false});
         }
+        if (sg_ov->has_col_offsets && sg_ov->col_offsets.size() == sg_ov->col_widths.size()) {
+            out_model.has_subgrid_col_offsets = true;
+            out_model.subgrid_col_offsets = sg_ov->col_offsets;
+        }
+    } else if (cex != nullptr && cex->grid_is_subgrid_cols && sg_ov != nullptr &&
+               sg_ov->auto_cols_from_span && sg_ov->span_col_count > 0U) {
+        if (cbox.style.column_gap.unit == GRAVITY_LEN_NONE && sg_ov->has_col_gap) {
+            out_model.col_gap = sg_ov->col_gap;
+        }
+        const GravityCssLength al{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+        for (size_t c = 0U; c < sg_ov->span_col_count; ++c) {
+            out_model.cols.push_back(GridTrackSpec{al, al, false});
+        }
+    } else if (cex != nullptr) {
+        populate_axis_tracks(tmpl_cols, tmpl_col_count, cex->grid_col_auto_repeat, col_avail, out_model.col_gap,
+                             out_model.cols, out_model.col_auto_fill, out_model.col_auto_fit,
+                             out_model.col_auto_repeat_start, out_model.col_auto_repeat_end);
     } else {
         for (size_t c = 0U; c < tmpl_col_count; ++c) {
             out_model.cols.push_back(GridTrackSpec{tmpl_cols[c].min_size, tmpl_cols[c].max_size, tmpl_cols[c].is_minmax});
-        }
-        if (cex != nullptr && cex->grid_col_auto_repeat_mode != 0U) {
-            out_model.col_auto_fill = (cex->grid_col_auto_repeat_mode == 1U);
-            out_model.col_auto_fit = (cex->grid_col_auto_repeat_mode == 2U);
-            const GravityCssGridTrack& rep = cex->grid_col_auto_repeat_track;
-            float min_px = resolve_length_px(rep.min_size, avail_width, 50.0F);
-            if (min_px < 1.0F && rep.is_minmax) min_px = resolve_length_px(rep.max_size, avail_width, 50.0F);
-            min_px = std::max(1.0F, min_px);
-            const float unit = min_px + out_model.col_gap;
-            const size_t reps = std::clamp<size_t>(
-                avail_width > 0.0F ? static_cast<size_t>(std::floor((avail_width + out_model.col_gap) / unit)) : 1U,
-                1U, static_cast<size_t>(GRAVITY_CSS_MAX_INLINE_TRACKS));
-            for (size_t r = 0U; r < reps; ++r) {
-                out_model.cols.push_back(GridTrackSpec{rep.min_size, rep.max_size, rep.is_minmax});
-            }
         }
     }
     if (cex != nullptr && cex->grid_is_subgrid_rows && sg_ov != nullptr && sg_ov->has_rows &&
@@ -379,13 +546,32 @@ void build_grid_model(GravityLayoutTree* tree,
             const GravityCssLength fl{GRAVITY_LEN_PX, std::max(0.0F, h), 0.0F};
             out_model.rows.push_back(GridTrackSpec{fl, fl, false});
         }
+        if (sg_ov->has_row_offsets && sg_ov->row_offsets.size() == sg_ov->row_heights.size()) {
+            out_model.has_subgrid_row_offsets = true;
+            out_model.subgrid_row_offsets = sg_ov->row_offsets;
+        }
+    } else if (cex != nullptr && cex->grid_is_subgrid_rows && sg_ov != nullptr &&
+               sg_ov->auto_rows_from_span && sg_ov->span_row_count > 0U) {
+        if (cbox.style.row_gap.unit == GRAVITY_LEN_NONE && sg_ov->has_row_gap) {
+            out_model.row_gap = sg_ov->row_gap;
+        }
+        const GravityCssLength al{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+        for (size_t r = 0U; r < sg_ov->span_row_count; ++r) {
+            out_model.rows.push_back(GridTrackSpec{al, al, false});
+        }
     } else {
         if (cex != nullptr && cex->grid_is_subgrid_rows && sg_ov != nullptr && sg_ov->has_row_gap &&
             cbox.style.row_gap.unit == GRAVITY_LEN_NONE) {
             out_model.row_gap = sg_ov->row_gap;
         }
-        for (size_t r = 0U; r < tmpl_row_count; ++r) {
-            out_model.rows.push_back(GridTrackSpec{tmpl_rows[r].min_size, tmpl_rows[r].max_size, tmpl_rows[r].is_minmax});
+        if (cex != nullptr) {
+            populate_axis_tracks(tmpl_rows, tmpl_row_count, cex->grid_row_auto_repeat, row_avail, out_model.row_gap,
+                                 out_model.rows, out_model.row_auto_fill, out_model.row_auto_fit,
+                                 out_model.row_auto_repeat_start, out_model.row_auto_repeat_end);
+        } else {
+            for (size_t r = 0U; r < tmpl_row_count; ++r) {
+                out_model.rows.push_back(GridTrackSpec{tmpl_rows[r].min_size, tmpl_rows[r].max_size, tmpl_rows[r].is_minmax});
+            }
         }
     }
 
@@ -397,6 +583,57 @@ void build_grid_model(GravityLayoutTree* tree,
     const size_t explicit_rows = std::max<size_t>(1U, raw_explicit_row_count);
     const bool col_flow = cex != nullptr && cex->grid_auto_flow_column;
     const bool dense = cbox.style.grid_auto_flow_dense;
+
+    auto build_axis_line_names = [&](bool is_col,
+                                     size_t track_count,
+                                     size_t rep_start,
+                                     size_t rep_end,
+                                     const std::vector<std::vector<std::string>>* sg_inherited,
+                                     std::vector<std::vector<std::string>>& out_names) {
+        out_names.assign(track_count + 1U, {});
+        if (sg_inherited != nullptr && !sg_inherited->empty()) {
+            const size_t lim = std::min(sg_inherited->size(), out_names.size());
+            for (size_t i = 0U; i < lim; ++i) {
+                for (const std::string& nm : (*sg_inherited)[i]) out_names[i].push_back(nm);
+            }
+        }
+        const GravityCssGridNamedLine* raw_lines = nullptr;
+        size_t pat_len = 0U;
+        size_t exp_before = 0U;
+        const size_t raw_cnt = gravity_css_grid_named_lines(
+            styles, cbox.dom_node, is_col, &raw_lines, &pat_len, &exp_before);
+        if (raw_lines == nullptr || raw_cnt == 0U) return;
+        const size_t reps = (pat_len > 0U && rep_end > rep_start) ? ((rep_end - rep_start) / pat_len) : 0U;
+        auto push_ln = [&](size_t idx, const char* nm, size_t nlen) {
+            if (nm == nullptr || nlen == 0U || idx >= out_names.size()) return;
+            out_names[idx].emplace_back(nm, nlen);
+        };
+        for (size_t i = 0U; i < raw_cnt; ++i) {
+            const GravityCssGridNamedLine& nl = raw_lines[i];
+            if (nl.is_in_repeat) {
+                if (pat_len > 0U && reps > 0U) {
+                    for (size_t r = 0U; r < reps; ++r) {
+                        const int64_t idx =
+                            static_cast<int64_t>(rep_start + r * pat_len) + nl.line_index;
+                        if (idx >= 0) push_ln(static_cast<size_t>(idx), nl.name, nl.name_len);
+                    }
+                }
+            } else if (nl.is_after_repeat) {
+                const int64_t idx = static_cast<int64_t>(rep_end) + nl.line_index;
+                if (idx >= 0) push_ln(static_cast<size_t>(idx), nl.name, nl.name_len);
+            } else if (nl.line_index >= 0) {
+                push_ln(static_cast<size_t>(nl.line_index), nl.name, nl.name_len);
+            }
+        }
+    };
+    build_axis_line_names(true, out_model.cols.size(), out_model.col_auto_repeat_start,
+                          out_model.col_auto_repeat_end,
+                          (out_model.subgrid_cols_active && sg_ov != nullptr) ? &sg_ov->col_line_names : nullptr,
+                          out_model.col_line_names);
+    build_axis_line_names(false, out_model.rows.size(), out_model.row_auto_repeat_start,
+                          out_model.row_auto_repeat_end,
+                          (out_model.subgrid_rows_active && sg_ov != nullptr) ? &sg_ov->row_line_names : nullptr,
+                          out_model.row_line_names);
 
     std::vector<GravityBoxId> children;
     for (GravityBoxId ch = cbox.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
@@ -475,11 +712,23 @@ void build_grid_model(GravityLayoutTree* tree,
         const GravityComputedStyleExt* iex = box_ext(tree, ch);
         const bool cs_span = iex != nullptr ? iex->grid_col_end_is_span : (b.style.grid_col_end < 0);
         const bool rs_span = iex != nullptr ? iex->grid_row_end_is_span : (b.style.grid_row_end < 0);
+        int32_t rs_col = b.style.grid_col_start;
+        int32_t re_col = b.style.grid_col_end;
+        bool r_cs_span = cs_span;
+        resolve_grid_axis_line_placement(styles, b.dom_node, true, raw_explicit_col_count,
+                                         out_model.col_line_names, rs_col, re_col, r_cs_span,
+                                         rs_col, re_col, r_cs_span);
+        int32_t rs_row = b.style.grid_row_start;
+        int32_t re_row = b.style.grid_row_end;
+        bool r_rs_span = rs_span;
+        resolve_grid_axis_line_placement(styles, b.dom_node, false, raw_explicit_row_count,
+                                         out_model.row_line_names, rs_row, re_row, r_rs_span,
+                                         rs_row, re_row, r_rs_span);
         PendingItemPlacement p;
         p.box = ch;
-        resolve_signed_span_and_start(b.style.grid_col_start, b.style.grid_col_end, cs_span,
+        resolve_signed_span_and_start(rs_col, re_col, r_cs_span,
                                       raw_explicit_col_count, p.req_c, p.req_cs, p.has_c);
-        resolve_signed_span_and_start(b.style.grid_row_start, b.style.grid_row_end, rs_span,
+        resolve_signed_span_and_start(rs_row, re_row, r_rs_span,
                                       raw_explicit_row_count, p.req_r, p.req_rs, p.has_r);
         if (p.has_c) min_c_idx = std::min(min_c_idx, p.req_c);
         if (p.has_r) min_r_idx = std::min(min_r_idx, p.req_r);
@@ -498,6 +747,8 @@ void build_grid_model(GravityLayoutTree* tree,
                 ? GridTrackSpec{auto_cols[0].min_size, auto_cols[0].max_size, auto_cols[0].is_minmax}
                 : GridTrackSpec{fallback_col, fallback_col, false};
         out_model.cols.insert(out_model.cols.begin(), static_cast<size_t>(col_off), neg_col);
+        out_model.col_auto_repeat_start += static_cast<size_t>(col_off);
+        out_model.col_auto_repeat_end += static_cast<size_t>(col_off);
     }
     if (row_off > 0) {
         const GravityCssLength auto_len{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
@@ -506,6 +757,8 @@ void build_grid_model(GravityLayoutTree* tree,
                 ? GridTrackSpec{auto_rows[0].min_size, auto_rows[0].max_size, auto_rows[0].is_minmax}
                 : GridTrackSpec{auto_len, auto_len, false};
         out_model.rows.insert(out_model.rows.begin(), static_cast<size_t>(row_off), neg_row);
+        out_model.row_auto_repeat_start += static_cast<size_t>(row_off);
+        out_model.row_auto_repeat_end += static_cast<size_t>(row_off);
     }
 
     std::vector<std::vector<bool>> occupied;
@@ -537,86 +790,140 @@ void build_grid_model(GravityLayoutTree* tree,
         }
     };
 
-    size_t cursor_r = static_cast<size_t>(row_off);
-    size_t cursor_c = static_cast<size_t>(col_off);
+    size_t cursor_r = 0U;
+    size_t cursor_c = 0U;
     const size_t eff_explicit_cols = std::max(explicit_cols + static_cast<size_t>(col_off), out_model.cols.size());
-    const size_t eff_explicit_rows = std::max(explicit_rows + static_cast<size_t>(row_off), out_model.rows.size());
-    const size_t col_limit_for_row_flow = col_flow ? 0U : eff_explicit_cols;
-
-    for (const PendingItemPlacement& p : pending) {
-        const GravityBoxId ch = p.box;
-        const size_t req_c = p.has_c ? static_cast<size_t>(p.req_c + col_off) : 0U;
-        const size_t req_r = p.has_r ? static_cast<size_t>(p.req_r + row_off) : 0U;
-        const size_t req_cs = p.req_cs;
-        const size_t req_rs = p.req_rs;
-        const bool has_c = p.has_c;
-        const bool has_r = p.has_r;
-
-        GridPlacedItem gi;
-        gi.box = ch;
-        gi.col_span = req_cs;
-        gi.row_span = req_rs;
-        gi.intr = compute_intrinsic_sizes(tree, ch, opts);
-
-        if (has_c && has_r) {
-            gi.col = req_c;
-            gi.row = req_r;
-        } else if (has_c) {
-            gi.col = req_c;
-            size_t r = 0U;
-            while (!can_place(r, gi.col, gi.row_span, gi.col_span, 0U)) ++r;
-            gi.row = r;
-        } else if (has_r) {
-            gi.row = req_r;
-            size_t c = 0U;
-            while (!can_place(gi.row, c, gi.row_span, gi.col_span, 0U)) ++c;
-            gi.col = c;
-        } else if (col_flow) {
-            const size_t row_lim = eff_explicit_rows;
-            size_t sr = dense ? 0U : cursor_r;
-            size_t sc = dense ? 0U : cursor_c;
-            while (!can_place(sr, sc, gi.row_span, gi.col_span, 0U)) {
-                ++sr;
-                if (sr + gi.row_span > row_lim) {
-                    sr = 0U;
-                    ++sc;
-                }
+    size_t implicit_max_c = eff_explicit_cols;
+    if (!col_flow) {
+        for (const PendingItemPlacement& p : pending) {
+            if (p.has_c) {
+                implicit_max_c = std::max(implicit_max_c, static_cast<size_t>(p.req_c + col_off) + p.req_cs);
+            } else {
+                implicit_max_c = std::max(implicit_max_c, p.req_cs);
             }
-            gi.row = sr;
-            gi.col = sc;
-            if (!dense) {
-                cursor_r = sr + gi.row_span;
-                cursor_c = sc;
-                if (cursor_r >= row_lim) {
-                    cursor_r = 0U;
-                    ++cursor_c;
+        }
+    }
+    const size_t eff_explicit_rows = std::max(explicit_rows + static_cast<size_t>(row_off), out_model.rows.size());
+    const size_t col_limit_for_row_flow = col_flow ? 0U : implicit_max_c;
+
+    std::vector<GridPlacedItem> placed_items(pending.size());
+    std::vector<bool> item_is_placed(pending.size(), false);
+    auto place_at_index = [&](size_t idx, size_t r, size_t c) {
+        const PendingItemPlacement& p = pending[idx];
+        GridPlacedItem gi;
+        gi.box = p.box;
+        gi.col_span = p.req_cs;
+        gi.row_span = p.req_rs;
+        gi.row = r;
+        gi.col = c;
+        gi.intr = compute_intrinsic_sizes(tree, p.box, opts);
+        mark_placed(gi.row, gi.col, gi.row_span, gi.col_span);
+        placed_items[idx] = std::move(gi);
+        item_is_placed[idx] = true;
+    };
+
+    /* CSS Grid §8.5 Step 1: Place items with definite grid positions on BOTH axes */
+    for (size_t i = 0U; i < pending.size(); ++i) {
+        const PendingItemPlacement& p = pending[i];
+        if (p.has_c && p.has_r) {
+            place_at_index(i, static_cast<size_t>(p.req_r + row_off), static_cast<size_t>(p.req_c + col_off));
+        }
+    }
+    /* CSS Grid §8.5 Step 2: Place items locked to the primary grid axis (row in row-flow; col in col-flow) */
+    for (size_t i = 0U; i < pending.size(); ++i) {
+        if (item_is_placed[i]) continue;
+        const PendingItemPlacement& p = pending[i];
+        if (!col_flow && p.has_r && !p.has_c) {
+            const size_t rr = static_cast<size_t>(p.req_r + row_off);
+            size_t c = 0U;
+            while (!can_place(rr, c, p.req_rs, p.req_cs, 0U)) ++c;
+            place_at_index(i, rr, c);
+        } else if (col_flow && p.has_c && !p.has_r) {
+            const size_t cc = static_cast<size_t>(p.req_c + col_off);
+            size_t r = 0U;
+            while (!can_place(r, cc, p.req_rs, p.req_cs, 0U)) ++r;
+            place_at_index(i, r, cc);
+        }
+    }
+    /* CSS Grid §8.5 Step 3-4: Auto-place remaining items in DOM/order sequence with proper cursor advance */
+    for (size_t i = 0U; i < pending.size(); ++i) {
+        if (item_is_placed[i]) continue;
+        const PendingItemPlacement& p = pending[i];
+        if (col_flow) {
+            const size_t row_lim = std::max(eff_explicit_rows, p.req_rs);
+            if (p.has_r) {
+                const size_t sr = static_cast<size_t>(p.req_r + row_off);
+                size_t sc = dense ? 0U : cursor_c;
+                if (!dense && sr < cursor_r) ++sc;
+                while (!can_place(sr, sc, p.req_rs, p.req_cs, 0U)) ++sc;
+                place_at_index(i, sr, sc);
+                if (!dense) {
+                    cursor_r = sr + p.req_rs;
+                    cursor_c = sc;
+                    if (cursor_r >= row_lim) {
+                        cursor_r = 0U;
+                        ++cursor_c;
+                    }
+                }
+            } else {
+                size_t sr = dense ? 0U : cursor_r;
+                size_t sc = dense ? 0U : cursor_c;
+                while (!can_place(sr, sc, p.req_rs, p.req_cs, 0U)) {
+                    ++sr;
+                    if (sr + p.req_rs > row_lim) {
+                        sr = 0U;
+                        ++sc;
+                    }
+                }
+                place_at_index(i, sr, sc);
+                if (!dense) {
+                    cursor_r = sr + p.req_rs;
+                    cursor_c = sc;
+                    if (cursor_r >= row_lim) {
+                        cursor_r = 0U;
+                        ++cursor_c;
+                    }
                 }
             }
         } else {
-            size_t sr = dense ? 0U : cursor_r;
-            size_t sc = dense ? 0U : cursor_c;
-            const size_t lim = std::max(col_limit_for_row_flow, gi.col_span);
-            while (!can_place(sr, sc, gi.row_span, gi.col_span, lim)) {
-                ++sc;
-                if (sc + gi.col_span > lim) {
-                    sc = 0U;
-                    ++sr;
+            const size_t lim = std::max(col_limit_for_row_flow, p.req_cs);
+            if (p.has_c) {
+                const size_t sc = static_cast<size_t>(p.req_c + col_off);
+                size_t sr = dense ? 0U : cursor_r;
+                if (!dense && sc < cursor_c) ++sr;
+                while (!can_place(sr, sc, p.req_rs, p.req_cs, 0U)) ++sr;
+                place_at_index(i, sr, sc);
+                if (!dense) {
+                    cursor_r = sr;
+                    cursor_c = sc + p.req_cs;
+                    if (cursor_c >= lim) {
+                        cursor_c = 0U;
+                        ++cursor_r;
+                    }
                 }
-            }
-            gi.row = sr;
-            gi.col = sc;
-            if (!dense) {
-                cursor_r = sr;
-                cursor_c = sc + gi.col_span;
-                if (cursor_c >= lim) {
-                    cursor_c = 0U;
-                    ++cursor_r;
+            } else {
+                size_t sr = dense ? 0U : cursor_r;
+                size_t sc = dense ? 0U : cursor_c;
+                while (!can_place(sr, sc, p.req_rs, p.req_cs, lim)) {
+                    ++sc;
+                    if (sc + p.req_cs > lim) {
+                        sc = 0U;
+                        ++sr;
+                    }
+                }
+                place_at_index(i, sr, sc);
+                if (!dense) {
+                    cursor_r = sr;
+                    cursor_c = sc + p.req_cs;
+                    if (cursor_c >= lim) {
+                        cursor_c = 0U;
+                        ++cursor_r;
+                    }
                 }
             }
         }
-        mark_placed(gi.row, gi.col, gi.row_span, gi.col_span);
-        out_model.placed.push_back(gi);
     }
+    for (GridPlacedItem& gi : placed_items) out_model.placed.push_back(std::move(gi));
 
     size_t final_cols = std::max<size_t>(1U, out_model.cols.size());
     size_t final_rows = std::max<size_t>(1U, out_model.rows.size());
@@ -662,10 +969,20 @@ IntrinsicSizes compute_grid_intrinsic_sizes(const GravityLayoutTree* tree,
                                             const GravityLayoutOptions& opts) {
     IntrinsicSizes res{};
     if (tree == nullptr || grid_box == GRAVITY_BOX_INVALID) return res;
-    GridModel model;
-    build_grid_model(const_cast<GravityLayoutTree*>(tree), tree->styles, grid_box, 0.0F, 0.0F, opts,
-                     false, model);
+    const BoxRecord& gb = tree->boxes[grid_box];
     const GravityComputedStyleExt* gex = box_ext(tree, grid_box);
+    float hint_avail_w = 0.0F;
+    if (gb.style.max_width.unit == GRAVITY_LEN_PX) {
+        const GravityEdgeSizes pad = resolve_edges_px(gb.style.padding, 0.0F);
+        const GravityEdgeSizes brd = resolve_edges_px(gb.style.border_width, 0.0F);
+        const float hchr = (gb.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                               ? (pad.left + pad.right + brd.left + brd.right)
+                               : 0.0F;
+        hint_avail_w = std::max(0.0F, gb.style.max_width.value - hchr);
+    }
+    GridModel model;
+    build_grid_model(const_cast<GravityLayoutTree*>(tree), tree->styles, grid_box, hint_avail_w, 0.0F, opts,
+                     false, model);
     if (gex != nullptr && is_vertical_writing_mode(gex->writing_mode)) {
         const size_t num_rows = model.rows.size();
         std::vector<float> row_min(num_rows, 0.0F);
@@ -714,10 +1031,23 @@ IntrinsicSizes compute_grid_intrinsic_sizes(const GravityLayoutTree* tree,
         return res;
     }
     const size_t num_cols = model.cols.size();
+    std::vector<bool> col_has_item(num_cols, false);
+    for (const GridPlacedItem& gi : model.placed) {
+        for (size_t c = gi.col; c < gi.col + gi.col_span && c < num_cols; ++c) col_has_item[c] = true;
+    }
+    std::vector<bool> col_collapsed(num_cols, false);
+    size_t active_cols = 0U;
+    for (size_t c = 0U; c < num_cols; ++c) {
+        const bool in_af =
+            model.col_auto_fit && c >= model.col_auto_repeat_start && c < model.col_auto_repeat_end;
+        col_collapsed[c] = (in_af && !col_has_item[c]);
+        if (!col_collapsed[c]) ++active_cols;
+    }
     std::vector<float> col_min(num_cols, 0.0F);
     std::vector<float> col_max(num_cols, 0.0F);
 
     for (size_t c = 0U; c < num_cols; ++c) {
+        if (col_collapsed[c]) continue;
         const GridTrackSpec& tr = model.cols[c];
         float intr_mn = 0.0F, intr_mx = 0.0F;
         for (const GridPlacedItem& gi : model.placed) {
@@ -741,15 +1071,60 @@ IntrinsicSizes compute_grid_intrinsic_sizes(const GravityLayoutTree* tree,
             col_max[c] = std::max(col_min[c], eval_track_max_px(tr, 0.0F, intr_mn, intr_mx));
         }
     }
-    const float gap_sum = model.col_gap * static_cast<float>(num_cols > 0U ? num_cols - 1U : 0U);
+    /* CSS Grid §11.5.2: Distribute spanning item intrinsic contributions across intrinsic/percent tracks. */
+    size_t intr_max_span = 1U;
+    for (const GridPlacedItem& gi : model.placed) intr_max_span = std::max(intr_max_span, gi.col_span);
+    for (size_t sp = 2U; sp <= intr_max_span; ++sp) {
+        for (const GridPlacedItem& gi : model.placed) {
+            if (gi.col_span != sp) continue;
+            const GravityEdgeSizes gim = resolve_edges_px(tree->boxes[gi.box].style.margin, 0.0F);
+            const float mw = gim.left + gim.right;
+            const float req_mn = gi.intr.min_content_width + mw;
+            const float req_mx = std::max(req_mn, gi.intr.max_content_width + mw);
+            size_t gaps = 0U;
+            bool prev_a = false;
+            float sum_mn = 0.0F;
+            std::vector<size_t> elig_mn, elig_mx;
+            for (size_t c = gi.col; c < gi.col + gi.col_span && c < num_cols; ++c) {
+                if (col_collapsed[c]) continue;
+                if (prev_a) ++gaps;
+                prev_a = true;
+                sum_mn += col_min[c];
+                const GridTrackSpec& tr = model.cols[c];
+                const auto u_mn = effective_min_len(tr).unit;
+                const auto u_mx = effective_max_len(tr).unit;
+                if (u_mn != GRAVITY_LEN_PX) elig_mn.push_back(c);
+                if (u_mx != GRAVITY_LEN_PX) elig_mx.push_back(c);
+            }
+            const float gap_w = model.col_gap * static_cast<float>(gaps);
+            if (!elig_mn.empty() && req_mn > sum_mn + gap_w + kEps) {
+                const float extra = (req_mn - sum_mn - gap_w) / static_cast<float>(elig_mn.size());
+                for (size_t c : elig_mn) {
+                    col_min[c] += extra;
+                    col_max[c] = std::max(col_max[c], col_min[c]);
+                }
+            }
+            float post_sum_mx = 0.0F;
+            for (size_t c = gi.col; c < gi.col + gi.col_span && c < num_cols; ++c) {
+                if (!col_collapsed[c]) post_sum_mx += col_max[c];
+            }
+            if (!elig_mx.empty() && req_mx > post_sum_mx + gap_w + kEps) {
+                const float extra = (req_mx - post_sum_mx - gap_w) / static_cast<float>(elig_mx.size());
+                for (size_t c : elig_mx) col_max[c] += extra;
+            }
+        }
+    }
+    const float gap_sum = model.col_gap * static_cast<float>(active_cols > 1U ? active_cols - 1U : 0U);
     float max_fr_ratio = 0.0F;
     for (size_t c = 0U; c < num_cols; ++c) {
+        if (col_collapsed[c]) continue;
         const float fw = track_fr(model.cols[c]);
         if (fw > 0.0F) max_fr_ratio = std::max(max_fr_ratio, col_max[c] / fw);
     }
     res.min_content_width = gap_sum;
     res.max_content_width = gap_sum;
     for (size_t c = 0U; c < num_cols; ++c) {
+        if (col_collapsed[c]) continue;
         res.min_content_width += col_min[c];
         const float fw = track_fr(model.cols[c]);
         res.max_content_width += (fw > 0.0F) ? std::max(col_max[c], fw * max_fr_ratio) : col_max[c];
@@ -786,6 +1161,10 @@ void layout_flex_container(GravityLayoutTree* tree,
     const bool phys_main_rev = (base_main_rev != raw_is_rev);
     const bool wrap_reverse = is_flex_wrap_reverse(cbox.style.flex_wrap);
     const bool phys_cross_rev = (base_cross_rev != wrap_reverse);
+    const GravityComputedStyleExt* pex_c =
+        (cbox.parent != GRAVITY_BOX_INVALID) ? box_ext(tree, cbox.parent) : nullptr;
+    const bool parent_is_vert = (pex_c != nullptr && is_vertical_writing_mode(pex_c->writing_mode));
+    const bool orth_vert_cont = (cont_is_vert && !parent_is_vert);
     const bool has_explicit_w =
         (cbox.style.width.unit != GRAVITY_LEN_AUTO && cbox.style.width.unit != GRAVITY_LEN_NONE) ||
         cbox.is_stretched_grid_item;
@@ -794,7 +1173,8 @@ void layout_flex_container(GravityLayoutTree* tree,
          (tree->boxes[cbox.parent].kind == GRAVITY_BOX_FLEX ||
           tree->boxes[cbox.parent].kind == GRAVITY_BOX_GRID));
     const bool vert_shrink_cross_w = (!is_row && cont_is_vert && !has_explicit_w && !parent_flex_or_grid);
-    const bool has_definite_main = is_row ? true : has_definite_height;
+    const bool vert_shrink_main_w = (is_row && orth_vert_cont && !has_explicit_w && !parent_flex_or_grid);
+    bool has_definite_main = is_row ? !vert_shrink_main_w : has_definite_height;
     const GravityEdgeSizes cpad = resolve_edges_px(cbox.style.padding, content_width);
     const GravityEdgeSizes cbrd = resolve_edges_px(cbox.style.border_width, content_width);
     const float cv_chrome = cpad.top + cpad.bottom + cbrd.top + cbrd.bottom;
@@ -823,7 +1203,7 @@ void layout_flex_container(GravityLayoutTree* tree,
     const float gap_block_base =
         cont_is_vert ? (has_explicit_w ? content_width : 0.0F)
                      : (has_definite_height ? content_height : 0.0F);
-    const float main_gap =
+    float main_gap =
         resolve_box_prop_px(tree, container, raw_is_row ? "column-gap" : "row-gap",
                             raw_is_row ? cbox.style.column_gap : cbox.style.row_gap,
                             raw_is_row ? gap_inline_base : gap_block_base, 0.0F);
@@ -831,11 +1211,12 @@ void layout_flex_container(GravityLayoutTree* tree,
         resolve_box_prop_px(tree, container, raw_is_row ? "row-gap" : "column-gap",
                             raw_is_row ? cbox.style.row_gap : cbox.style.column_gap,
                             raw_is_row ? gap_block_base : gap_inline_base, 0.0F);
-    const float avail_main = is_row ? content_width : (has_definite_height ? content_height : 0.0F);
-    const float wrap_limit_main =
+    float avail_main =
+        is_row ? (vert_shrink_main_w ? 0.0F : content_width) : (has_definite_height ? content_height : 0.0F);
+    float wrap_limit_main =
         has_definite_main ? (has_wrap_max_main ? std::min(avail_main, wrap_max_main) : avail_main)
                           : (has_wrap_max_main ? wrap_max_main : 0.0F);
-    const bool has_wrap_limit = (has_definite_main || has_wrap_max_main) && (wrap_limit_main > 0.0F);
+    bool has_wrap_limit = (has_definite_main || has_wrap_max_main) && (wrap_limit_main > 0.0F);
 
     std::vector<GravityBoxId> children;
     std::vector<GravityBoxId> oof_children;
@@ -1223,6 +1604,30 @@ void layout_flex_container(GravityLayoutTree* tree,
         items.push_back(it);
     }
 
+    float orth_inline_h = 0.0F;
+    if (!is_row && orth_vert_cont && !has_definite_height && !parent_flex_or_grid &&
+        !cbox.is_stretched_grid_item && !items.empty() && raw_is_row &&
+        (cbox.style.column_gap.unit == GRAVITY_LEN_PERCENT ||
+         cbox.style.column_gap.unit == GRAVITY_LEN_CALC)) {
+        float sum_il = 0.0F;
+        for (const FlexItem& it : items) {
+            const float eff_b = std::clamp(it.base_main, it.min_main, std::max(it.min_main, it.max_main));
+            sum_il += eff_b + it.outer_main_chrome;
+        }
+        const float vp_h = (opts.viewport_height_px > 0.0F)
+                               ? opts.viewport_height_px
+                               : static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT);
+        orth_inline_h = std::max(cont_min_h_bound, std::min({sum_il, wrap_max_main, vp_h}));
+        if (orth_inline_h > 0.0F) {
+            main_gap = resolve_box_prop_px(tree, container, "column-gap", cbox.style.column_gap,
+                                           orth_inline_h, 0.0F);
+            avail_main = orth_inline_h;
+            wrap_limit_main = has_wrap_max_main ? std::min(avail_main, wrap_max_main) : avail_main;
+            has_definite_main = true;
+            has_wrap_limit = (wrap_limit_main > 0.0F);
+        }
+    }
+
     bool any_collapsed = false;
     std::vector<FlexLine> lines;
     float total_cross = 0.0F;
@@ -1435,7 +1840,49 @@ void layout_flex_container(GravityLayoutTree* tree,
                 tree->boxes[it.box].style.width = saved_w;
                 tree->boxes[it.box].style.height = saved_h;
 
-                if (is_indef_max_col_h) {
+                const bool is_cont_col_intr =
+                    (!is_row && !has_definite_main &&
+                     (cbox.style.height.unit == GRAVITY_LEN_MIN_CONTENT ||
+                      cbox.style.height.unit == GRAVITY_LEN_MAX_CONTENT));
+                if (is_cont_col_intr) {
+                    const BoxRecord& ib_cur = tree->boxes[it.box];
+                    const GravityComputedStyleExt* iex_cur = box_ext(tree, it.box);
+                    const bool can_g = (it.grow > 0.0F);
+                    const bool can_s = (it.shrink > 0.0F);
+                    const bool h_fixed =
+                        (saved_h.unit == GRAVITY_LEN_PX ||
+                         (saved_h.unit == GRAVITY_LEN_CALC && std::fabs(saved_h.percent) <= kEps));
+                    float spec_c = -1.0F;
+                    if (h_fixed) {
+                        spec_c = std::max(0.0F, resolve_length_px(saved_h, 0.0F, 0.0F));
+                        if (is_bb) spec_c = std::max(0.0F, spec_c - it.content_main_chrome);
+                    }
+                    const float unflex_c = ib_cur.content_box.height;
+                    float contrib_c = unflex_c;
+                    if (spec_c >= 0.0F) contrib_c = std::max(contrib_c, spec_c);
+                    if (!can_g) contrib_c = std::min(contrib_c, it.base_main);
+                    if (!can_s) contrib_c = std::max(contrib_c, it.base_main);
+                    const bool has_exp_min_h = (iex_cur != nullptr && iex_cur->has_explicit_min_height);
+                    if (has_exp_min_h &&
+                        (ib_cur.style.min_height.unit == GRAVITY_LEN_PX ||
+                         (ib_cur.style.min_height.unit == GRAVITY_LEN_CALC &&
+                          std::fabs(ib_cur.style.min_height.percent) <= kEps))) {
+                        float mnh = std::max(0.0F, resolve_length_px(ib_cur.style.min_height, 0.0F, 0.0F));
+                        if (is_bb) mnh = std::max(0.0F, mnh - it.content_main_chrome);
+                        contrib_c = std::max(contrib_c, mnh);
+                    }
+                    if (ib_cur.style.max_height.unit == GRAVITY_LEN_PX ||
+                        (ib_cur.style.max_height.unit == GRAVITY_LEN_CALC &&
+                         std::fabs(ib_cur.style.max_height.percent) <= kEps)) {
+                        float mxh = std::max(0.0F, resolve_length_px(ib_cur.style.max_height, 0.0F, 0.0F));
+                        if (is_bb) mxh = std::max(0.0F, mxh - it.content_main_chrome);
+                        contrib_c = std::min(contrib_c, mxh);
+                    }
+                    contrib_c = std::max(0.0F, contrib_c);
+                    it.target_main = contrib_c;
+                    tree->boxes[it.box].content_box.height = contrib_c;
+                    update_border_box_from_content(tree->boxes[it.box]);
+                } else if (is_indef_max_col_h) {
                     tree->boxes[it.box].content_box.height = it.target_main;
                     update_border_box_from_content(tree->boxes[it.box]);
                 } else if (!is_row && !is_def_col_h) {
@@ -1599,11 +2046,21 @@ void layout_flex_container(GravityLayoutTree* tree,
         if (active_cnt > 1U) used_m += main_gap * static_cast<float>(active_cnt - 1U);
         max_line_main_used = std::max(max_line_main_used, used_m);
     }
-    const float final_avail_main =
+    float final_avail_main =
         has_definite_main ? avail_main
                           : std::max(cont_min_h_bound, std::min(max_line_main_used, wrap_max_main));
 
-    const float effective_box_w = vert_shrink_cross_w ? container_cross : content_width;
+    float effective_box_w = content_width;
+    if (vert_shrink_cross_w) {
+        effective_box_w = container_cross;
+    } else if (vert_shrink_main_w) {
+        effective_box_w = clamp_dimension_box(tree, container, true, max_line_main_used,
+                                              cbox.style.min_width, cbox.style.max_width,
+                                              content_width, nullptr);
+        final_avail_main = effective_box_w;
+        tree->boxes[container].content_box.width = effective_box_w;
+        update_border_box_from_content(tree->boxes[container]);
+    }
     const float cross_span = is_row ? container_cross : effective_box_w;
     const float cross_base = is_row ? cbox.content_box.y : cbox.content_box.x;
     float cur_cross = cross_start_off;
@@ -1815,7 +2272,7 @@ void layout_flex_container(GravityLayoutTree* tree,
     if (is_row) {
         out_used_height = container_cross;
     } else {
-        out_used_height = max_line_main_used;
+        out_used_height = (orth_inline_h > 0.0F) ? orth_inline_h : max_line_main_used;
     }
     const float final_h_for_rel = has_definite_height ? content_height : out_used_height;
     const bool cont_rtl_rel = (cbox.style.direction == GRAVITY_DIRECTION_RTL);
@@ -1999,94 +2456,20 @@ void layout_grid_container(GravityLayoutTree* tree,
         }
     }
 
-    if (cex != nullptr && is_vertical_writing_mode(cex->writing_mode) && !model.placed.empty()) {
-        /* CSS Writing Modes §3 & CSS Grid §5: inline-axis columns run vertically (Y), block-axis rows run horizontally (X) */
-        const bool vert_rl = is_vertical_rl_order(cex->writing_mode);
-        const float eff_il_h = has_definite_height
-                                   ? content_height
-                                   : (opts.viewport_height_px > 0.0F
-                                          ? opts.viewport_height_px
-                                          : static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT));
-        std::vector<float> col_il_h(num_cols, 0.0F);
-        float fixed_il_h = model.col_gap * static_cast<float>(num_cols > 1U ? num_cols - 1U : 0U);
-        float tot_fr = 0.0F;
-        for (size_t c = 0U; c < num_cols; ++c) {
-            const float fw = track_fr(model.cols[c]);
-            if (fw > 0.0F) tot_fr += fw;
-            else {
-                const float hv = eval_track_min_px(model.cols[c], eff_il_h, 0.0F, 0.0F);
-                col_il_h[c] = hv;
-                fixed_il_h += hv;
-            }
-        }
-        const float fr_px = tot_fr > kEps ? (std::max(0.0F, eff_il_h - fixed_il_h) / tot_fr) : 0.0F;
-        for (size_t c = 0U; c < num_cols; ++c) {
-            const float fw = track_fr(model.cols[c]);
-            if (fw > 0.0F) col_il_h[c] = std::max(col_il_h[c], fw * fr_px);
-        }
-        std::vector<float> row_blk_w(num_rows, 0.0F);
-        for (size_t r = 0U; r < num_rows; ++r) {
-            if (track_fr(model.rows[r]) <= 0.0F) {
-                row_blk_w[r] = eval_track_min_px(model.rows[r], content_width, 0.0F, 0.0F);
-            }
-        }
-        for (const GridPlacedItem& gi : model.placed) {
-            float cell_il_h = model.col_gap * static_cast<float>(gi.col_span > 1U ? gi.col_span - 1U : 0U);
-            for (size_t c = gi.col; c < gi.col + gi.col_span && c < num_cols; ++c) cell_il_h += col_il_h[c];
-            float cell_blk_w = model.row_gap * static_cast<float>(gi.row_span > 1U ? gi.row_span - 1U : 0U);
-            for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) cell_blk_w += row_blk_w[r];
-            FloatTracker fl_v;
-            tree->boxes[gi.box].content_box = GravityRect{0.0F, 0.0F, 0.0F, 0.0F};
-            layout_box_node(tree, styles, gi.box, cell_blk_w > 0.0F ? cell_blk_w : content_width,
-                            cell_il_h, cell_blk_w > 0.0F, opts, depth + 1U, &fl_v, 0.0F, nullptr);
-            const BoxRecord& done = tree->boxes[gi.box];
-            const float need_w = done.border_box.width + done.margin.left + done.margin.right;
-            const float need_h = done.border_box.height + done.margin.top + done.margin.bottom;
-            if (gi.row_span == 1U && model.rows[gi.row].min_len.unit != GRAVITY_LEN_PX) {
-                row_blk_w[gi.row] = std::max(row_blk_w[gi.row], need_w);
-            }
-            if (gi.col_span == 1U && track_fr(model.cols[gi.col]) <= 0.0F &&
-                model.cols[gi.col].min_len.unit != GRAVITY_LEN_PX) {
-                col_il_h[gi.col] = std::max(col_il_h[gi.col], need_h);
-            }
-        }
-        float fixed_rw = model.row_gap * static_cast<float>(num_rows > 1U ? num_rows - 1U : 0U);
-        float fr_row = 0.0F;
-        for (size_t r = 0U; r < num_rows; ++r) {
-            const float fw = track_fr(model.rows[r]);
-            if (fw > 0.0F) fr_row += fw;
-            else fixed_rw += row_blk_w[r];
-        }
-        const float px_fr_r = fr_row > kEps ? (std::max(0.0F, content_width - fixed_rw) / fr_row) : 0.0F;
-        for (size_t r = 0U; r < num_rows; ++r) {
-            const float fw = track_fr(model.rows[r]);
-            if (fw > 0.0F) row_blk_w[r] = std::max(row_blk_w[r], fw * px_fr_r);
-        }
-        std::vector<float> col_y_v(num_cols, cbox.content_box.y);
-        for (size_t c = 1U; c < num_cols; ++c) col_y_v[c] = col_y_v[c - 1U] + col_il_h[c - 1U] + model.col_gap;
-        std::vector<float> row_x_v(num_rows, cbox.content_box.x);
-        if (vert_rl) {
-            float rx_cur = cbox.content_box.x + content_width;
-            for (size_t r = 0U; r < num_rows; ++r) {
-                if (r > 0U) rx_cur -= model.row_gap;
-                rx_cur -= row_blk_w[r];
-                row_x_v[r] = rx_cur;
-            }
-        } else {
-            for (size_t r = 1U; r < num_rows; ++r) row_x_v[r] = row_x_v[r - 1U] + row_blk_w[r - 1U] + model.row_gap;
-        }
-        for (const GridPlacedItem& gi : model.placed) {
-            const BoxRecord& b = tree->boxes[gi.box];
-            const float px = row_x_v[gi.row] + b.margin.left;
-            const float py = col_y_v[gi.col] + b.margin.top;
-            shift_box_subtree(tree, gi.box, px - b.border_box.x, py - b.border_box.y);
-        }
-        float tot_y_h = model.col_gap * static_cast<float>(num_cols > 1U ? num_cols - 1U : 0U);
-        for (const float hv : col_il_h) tot_y_h += hv;
-        out_used_height = tot_y_h;
-        return;
-    }
+    const GravityCssWritingMode c_wm = (cex != nullptr) ? cex->writing_mode : GRAVITY_WM_HORIZONTAL_TB;
+    const bool vert_wm = is_vertical_writing_mode(c_wm);
+    const float col_avail =
+        vert_wm ? (has_definite_height ? content_height : 0.0F) : content_width;
+    float block_avail = vert_wm ? content_width : content_height;
+    const bool has_def_cols = vert_wm ? has_definite_height : true;
+    const bool has_def_rows = vert_wm ? true : has_definite_height;
+    const GravityEdgeSizes c_mrg_root = resolve_edges_px(cbox.style.margin, content_width);
+    (void)c_mrg_root;
 
+    auto is_pct_len = [](GravityCssLength l) noexcept -> bool {
+        return l.unit == GRAVITY_LEN_PERCENT ||
+               (l.unit == GRAVITY_LEN_CALC && std::fabs(l.percent) > kEps);
+    };
     auto grid_item_contribs = [&](const GridPlacedItem& gi,
                                   float& out_minimum,
                                   float& out_min_content,
@@ -2094,9 +2477,39 @@ void layout_grid_container(GravityLayoutTree* tree,
         const BoxRecord& gb = tree->boxes[gi.box];
         const GravityComputedStyleExt* gex = box_ext(tree, gi.box);
         const GravityEdgeSizes gim = resolve_edges_px(gb.style.margin, content_width);
+        if (vert_wm) {
+            /* In vertical writing mode, grid inline tracks run along physical Y;
+             * resolved item inline contributions come from Pass 1 measurement. */
+            const float mv = gim.top + gim.bottom;
+            out_minimum = mv;
+            out_min_content = mv;
+            out_max_content = mv;
+            return;
+        }
         const float mw = gim.left + gim.right;
+        bool cyclic_col = true;
+        for (size_t c = gi.col; c < gi.col + gi.col_span && c < num_cols; ++c) {
+            const GridTrackSpec& tr = model.cols[c];
+            const bool col_def =
+                !tr.is_minmax &&
+                (tr.min_len.unit == GRAVITY_LEN_PX || track_fr(tr) > 0.0F ||
+                 (has_def_cols &&
+                  (tr.min_len.unit == GRAVITY_LEN_PERCENT || tr.min_len.unit == GRAVITY_LEN_CALC)));
+            if (col_def) { cyclic_col = false; break; }
+        }
+        const GravityEdgeSizes gp = resolve_edges_px(gb.style.padding, content_width);
+        const GravityEdgeSizes gbr = resolve_edges_px(gb.style.border_width, content_width);
+        const float hchr = gp.left + gp.right + gbr.left + gbr.right;
+        const bool min_w_pct = is_pct_len(gb.style.min_width);
+        const bool cap_w_pct = is_pct_len(gb.style.width) || is_pct_len(gb.style.max_width);
         out_min_content = gi.intr.min_content_width + mw;
         out_max_content = gi.intr.max_content_width + mw;
+        if (cyclic_col && min_w_pct && cap_w_pct) {
+            out_minimum = hchr + mw;
+            out_min_content = hchr + mw;
+            out_max_content = hchr + mw;
+            return;
+        }
 
         const bool ov_x_clips =
             (gb.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE) ||
@@ -2105,24 +2518,21 @@ void layout_grid_container(GravityLayoutTree* tree,
             (gb.style.min_width.unit == GRAVITY_LEN_AUTO || gb.style.min_width.unit == GRAVITY_LEN_NONE ||
              gex == nullptr || !gex->has_explicit_min_width);
         if (!unspec_min_w) {
-            if (gb.style.min_width.unit == GRAVITY_LEN_MIN_CONTENT) {
+            if (cyclic_col && min_w_pct) {
+                out_minimum = hchr + mw;
+            } else if (gb.style.min_width.unit == GRAVITY_LEN_MIN_CONTENT) {
                 out_minimum = out_min_content;
             } else if (gb.style.min_width.unit == GRAVITY_LEN_MAX_CONTENT ||
                        gb.style.min_width.unit == GRAVITY_LEN_FIT_CONTENT) {
                 out_minimum = out_max_content;
             } else {
-                const GravityEdgeSizes gp = resolve_edges_px(gb.style.padding, content_width);
-                const GravityEdgeSizes gbr = resolve_edges_px(gb.style.border_width, content_width);
-                const float hchr = gp.left + gp.right + gbr.left + gbr.right;
                 float mv = resolve_box_prop_px(tree, gi.box, "min-width", gb.style.min_width,
                                                content_width, 0.0F);
                 if (gb.style.box_sizing != GRAVITY_BOX_SIZING_BORDER_BOX) mv += hchr;
                 out_minimum = std::max(0.0F, mv + mw);
             }
         } else if (ov_x_clips && gb.style.width.unit != GRAVITY_LEN_PX) {
-            const GravityEdgeSizes gp = resolve_edges_px(gb.style.padding, content_width);
-            const GravityEdgeSizes gbr = resolve_edges_px(gb.style.border_width, content_width);
-            out_minimum = gp.left + gp.right + gbr.left + gbr.right + mw;
+            out_minimum = hchr + mw;
         } else {
             out_minimum = out_min_content;
         }
@@ -2139,47 +2549,107 @@ void layout_grid_container(GravityLayoutTree* tree,
     std::vector<bool> col_collapsed(num_cols, false);
     size_t active_col_cnt = 0U;
     for (size_t c = 0U; c < num_cols; ++c) {
-        col_collapsed[c] = (model.col_auto_fit && !col_has_item[c]);
+        const bool in_col_auto_fit =
+            model.col_auto_fit && c >= model.col_auto_repeat_start && c < model.col_auto_repeat_end;
+        col_collapsed[c] = (in_col_auto_fit && !col_has_item[c]);
         if (!col_collapsed[c]) ++active_col_cnt;
     }
     const size_t active_col_gaps = (active_col_cnt > 1U) ? (active_col_cnt - 1U) : 0U;
+    auto col_track_is_definite = [&](size_t c) noexcept -> bool {
+        if (c >= num_cols || col_collapsed[c]) return false;
+        const GridTrackSpec& tr = model.cols[c];
+        if (tr.is_minmax) return false;
+        return tr.min_len.unit == GRAVITY_LEN_PX ||
+               track_fr(tr) > 0.0F ||
+               (has_def_cols &&
+                (tr.min_len.unit == GRAVITY_LEN_PERCENT || tr.min_len.unit == GRAVITY_LEN_CALC));
+    };
 
-    auto is_fixed_len = [](GravityCssLength l) noexcept -> bool {
-        return l.unit == GRAVITY_LEN_PX || l.unit == GRAVITY_LEN_PERCENT || l.unit == GRAVITY_LEN_CALC;
+    auto is_fixed_len = [&](GravityCssLength l, bool axis_def) noexcept -> bool {
+        return l.unit == GRAVITY_LEN_PX ||
+               (axis_def && (l.unit == GRAVITY_LEN_PERCENT || l.unit == GRAVITY_LEN_CALC));
+    };
+    auto subgrid_edge_gap_delta = [](size_t idx, size_t span, float sg_gap, float parent_gap) noexcept -> float {
+        const float half_diff = (sg_gap - parent_gap) * kHalf;
+        float d = 0.0F;
+        if (idx > 0U) d += half_diff;
+        if (idx + 1U < span) d += half_diff;
+        return d;
     };
     /* CSS Grid Level 2 §2.5: Collect intrinsic subgrid column contributions onto parent columns */
     std::vector<float> subgrid_col_min(num_cols, 0.0F);
     std::vector<float> subgrid_col_max(num_cols, 0.0F);
+    const bool p_col_rev_sg = is_physical_axis_reversed(c_wm, cbox.style.direction, !vert_wm);
+    const bool p_row_rev_sg = vert_wm && is_vertical_rl_order(c_wm);
     for (const GridPlacedItem& gi : model.placed) {
         const GravityComputedStyleExt* gex = box_ext(tree, gi.box);
-        if (gex == nullptr || !gex->grid_is_subgrid_cols || gi.col_span == 0U) continue;
+        if (gex == nullptr || gi.col_span == 0U) continue;
+        const BoxRecord& sgb = tree->boxes[gi.box];
+        const GravityCssWritingMode sg_wm = gex->writing_mode;
+        const bool sg_vert = is_vertical_writing_mode(sg_wm);
+        const bool sg_orth = (sg_vert != vert_wm);
+        const bool binds_parent_cols = sg_orth ? gex->grid_is_subgrid_rows : gex->grid_is_subgrid_cols;
+        if (!binds_parent_cols) continue;
+
         SubgridAxisOverride probe_ov;
-        probe_ov.has_cols = true;
-        probe_ov.col_widths.assign(gi.col_span, 0.0F);
-        probe_ov.has_col_gap = true;
-        probe_ov.col_gap = model.col_gap;
+        if (sg_orth) {
+            probe_ov.auto_rows_from_span = true;
+            probe_ov.span_row_count = gi.col_span;
+            probe_ov.has_row_gap = true;
+            probe_ov.row_gap = model.col_gap;
+            if (gex->grid_is_subgrid_cols) {
+                probe_ov.auto_cols_from_span = true;
+                probe_ov.span_col_count = std::max<size_t>(1U, gi.row_span);
+                probe_ov.has_col_gap = true;
+                probe_ov.col_gap = model.row_gap;
+            }
+        } else {
+            probe_ov.has_cols = true;
+            probe_ov.col_widths.assign(gi.col_span, 0.0F);
+            probe_ov.has_col_gap = true;
+            probe_ov.col_gap = model.col_gap;
+            if (gex->grid_is_subgrid_rows) {
+                probe_ov.auto_rows_from_span = true;
+                probe_ov.span_row_count = std::max<size_t>(1U, gi.row_span);
+                probe_ov.has_row_gap = true;
+                probe_ov.row_gap = model.row_gap;
+            }
+        }
         tree->subgrid_overrides[gi.box] = probe_ov;
         GridModel sg_model;
         build_grid_model(tree, styles, gi.box, 0.0F, 0.0F, opts, false, sg_model);
         tree->subgrid_overrides.erase(gi.box);
 
-        const BoxRecord& sgb = tree->boxes[gi.box];
         const GravityEdgeSizes sgp = resolve_edges_px(sgb.style.padding, content_width);
         const GravityEdgeSizes sgb_e = resolve_edges_px(sgb.style.border_width, content_width);
         const GravityEdgeSizes sgm = resolve_edges_px(sgb.style.margin, content_width);
-        const float start_extra = sgp.left + sgb_e.left + sgm.left;
-        const float end_extra = sgp.right + sgb_e.right + sgm.right;
+        const float start_extra = vert_wm ? (sgp.top + sgb_e.top + sgm.top) : (sgp.left + sgb_e.left + sgm.left);
+        const float end_extra = vert_wm ? (sgp.bottom + sgb_e.bottom + sgm.bottom) : (sgp.right + sgb_e.right + sgm.right);
+        const size_t sg_end_pc = std::min(num_cols - 1U, gi.col + gi.col_span - 1U);
+        subgrid_col_min[gi.col] = std::max(subgrid_col_min[gi.col], std::max(0.0F, start_extra));
+        subgrid_col_max[gi.col] = std::max(subgrid_col_max[gi.col], std::max(0.0F, start_extra));
+        subgrid_col_min[sg_end_pc] = std::max(subgrid_col_min[sg_end_pc], std::max(0.0F, end_extra));
+        subgrid_col_max[sg_end_pc] = std::max(subgrid_col_max[sg_end_pc], std::max(0.0F, end_extra));
+        const bool sg_axis_rev =
+            sg_orth ? (sg_vert && is_vertical_rl_order(sg_wm))
+                    : is_physical_axis_reversed(sg_wm, sgb.style.direction, !sg_vert);
+        const bool same_order = (sg_axis_rev == p_col_rev_sg);
         for (const GridPlacedItem& sgi : sg_model.placed) {
-            if (sgi.col_span != 1U || sgi.col >= gi.col_span) continue;
-            const size_t pc = gi.col + sgi.col;
+            const size_t local_idx = sg_orth ? sgi.row : sgi.col;
+            const size_t local_sp = sg_orth ? sgi.row_span : sgi.col_span;
+            if (local_sp != 1U || local_idx >= gi.col_span) continue;
+            const size_t mapped_i = same_order ? local_idx : (gi.col_span - 1U - local_idx);
+            const size_t pc = gi.col + mapped_i;
             if (pc >= num_cols) continue;
             const GravityEdgeSizes sim = resolve_edges_px(tree->boxes[sgi.box].style.margin, content_width);
-            float mn_c = sgi.intr.min_content_width + sim.left + sim.right;
-            float mx_c = sgi.intr.max_content_width + sim.left + sim.right;
-            if (sgi.col == 0U) { mn_c += start_extra; mx_c += start_extra; }
-            if (sgi.col + 1U == gi.col_span) { mn_c += end_extra; mx_c += end_extra; }
-            subgrid_col_min[pc] = std::max(subgrid_col_min[pc], mn_c);
-            subgrid_col_max[pc] = std::max(subgrid_col_max[pc], mx_c);
+            const float gap_used = sg_orth ? sg_model.row_gap : sg_model.col_gap;
+            const float gap_d = subgrid_edge_gap_delta(mapped_i, gi.col_span, gap_used, model.col_gap);
+            float mn_c = sgi.intr.min_content_width + (vert_wm ? (sim.top + sim.bottom) : (sim.left + sim.right)) + gap_d;
+            float mx_c = sgi.intr.max_content_width + (vert_wm ? (sim.top + sim.bottom) : (sim.left + sim.right)) + gap_d;
+            if (mapped_i == 0U) { mn_c += start_extra; mx_c += start_extra; }
+            if (mapped_i + 1U == gi.col_span) { mn_c += end_extra; mx_c += end_extra; }
+            subgrid_col_min[pc] = std::max(subgrid_col_min[pc], std::max(0.0F, mn_c));
+            subgrid_col_max[pc] = std::max(subgrid_col_max[pc], std::max(0.0F, mx_c));
         }
     }
 
@@ -2190,7 +2660,7 @@ void layout_grid_container(GravityLayoutTree* tree,
         const GravityCssLength mn_fn = effective_min_len(tr);
         const GravityCssLength mx_fn = effective_max_len(tr);
         if (is_fit_content_track(tr)) {
-            col_fc_cap[c] = std::max(0.0F, resolve_length_px(tr.max_len, content_width, kInfinitySize));
+            col_fc_cap[c] = std::max(0.0F, resolve_length_px(tr.max_len, col_avail, kInfinitySize));
         }
         float c_min = subgrid_col_min[c], c_mc = subgrid_col_min[c], c_mxc = subgrid_col_max[c];
         for (const GridPlacedItem& gi : model.placed) {
@@ -2204,8 +2674,8 @@ void layout_grid_container(GravityLayoutTree* tree,
                 c_mxc = std::max(c_mxc, i_mxc);
             }
         }
-        if (is_fixed_len(mn_fn)) {
-            col_widths[c] = std::max(0.0F, resolve_length_px(mn_fn, content_width, 0.0F));
+        if (is_fixed_len(mn_fn, has_def_cols)) {
+            col_widths[c] = std::max(0.0F, resolve_length_px(mn_fn, col_avail, 0.0F));
         } else if (mn_fn.unit == GRAVITY_LEN_MIN_CONTENT) {
             col_widths[c] = c_mc;
         } else if (mn_fn.unit == GRAVITY_LEN_MAX_CONTENT) {
@@ -2220,8 +2690,8 @@ void layout_grid_container(GravityLayoutTree* tree,
             total_fr_col += fw;
             col_max[c] = col_widths[c];
             col_lim_inf[c] = true;
-        } else if (is_fixed_len(mx_fn)) {
-            col_max[c] = std::max(col_widths[c], resolve_length_px(mx_fn, content_width, 0.0F));
+        } else if (is_fixed_len(mx_fn, has_def_cols)) {
+            col_max[c] = std::max(col_widths[c], resolve_length_px(mx_fn, col_avail, 0.0F));
             col_lim_inf[c] = false;
         } else {
             float intr_lim = 0.0F;
@@ -2234,6 +2704,8 @@ void layout_grid_container(GravityLayoutTree* tree,
         }
     }
 
+    const std::vector<bool> col_init_lim_inf = col_lim_inf;
+
     /* CSS Grid §11.5.2: Distribute spanning item intrinsic contributions in span-count batches. */
     size_t max_col_span = 1U;
     for (const GridPlacedItem& gi : model.placed) {
@@ -2245,6 +2717,11 @@ void layout_grid_container(GravityLayoutTree* tree,
             std::fill(planned.begin(), planned.end(), 0.0F);
             for (const GridPlacedItem& gi : model.placed) {
                 if (gi.col_span != span_sz) continue;
+                const GravityComputedStyleExt* gex = box_ext(tree, gi.box);
+                if (gex != nullptr) {
+                    const bool sg_orth = (is_vertical_writing_mode(gex->writing_mode) != vert_wm);
+                    if (sg_orth ? gex->grid_is_subgrid_rows : gex->grid_is_subgrid_cols) continue;
+                }
                 float i_min = 0.0F, i_mc = 0.0F, i_mxc = 0.0F;
                 grid_item_contribs(gi, i_min, i_mc, i_mxc);
                 const float req = contrib_selector(i_min, i_mc, i_mxc);
@@ -2268,12 +2745,33 @@ void layout_grid_container(GravityLayoutTree* tree,
 
                 std::vector<float> add(elig.size(), 0.0F);
                 std::vector<bool> frozen(elig.size(), false);
+                bool relaxed_finite_cap = false;
                 while (rem > kEps) {
                     size_t active_k = 0U;
                     for (size_t ei = 0U; ei < elig.size(); ++ei) {
                         if (!frozen[ei]) ++active_k;
                     }
-                    if (active_k == 0U) break;
+                    if (active_k == 0U) {
+                        if (!relaxed_finite_cap) {
+                            relaxed_finite_cap = true;
+                            bool reopened = false;
+                            for (size_t ei = 0U; ei < elig.size(); ++ei) {
+                                const size_t c = elig[ei];
+                                if (into_limit) {
+                                    if (is_fit_content_track(model.cols[c]) && !col_init_lim_inf[c] &&
+                                        col_max[c] + add[ei] < col_fc_cap[c] - kEps) {
+                                        frozen[ei] = false;
+                                        reopened = true;
+                                    }
+                                } else {
+                                    frozen[ei] = false;
+                                    reopened = true;
+                                }
+                            }
+                            if (reopened) continue;
+                        }
+                        break;
+                    }
                     const float share = rem / static_cast<float>(active_k);
                     float next_rem = 0.0F;
                     bool hit_cap = false;
@@ -2282,9 +2780,14 @@ void layout_grid_container(GravityLayoutTree* tree,
                         const size_t c = elig[ei];
                         const float cur_v =
                             into_limit ? (col_lim_inf[c] ? col_widths[c] : col_max[c]) : col_widths[c];
-                        const float cap_v = into_limit ? col_fc_cap[c] : col_max[c];
-                        const bool has_cap = into_limit ? is_fit_content_track(model.cols[c])
-                                                        : (!col_lim_inf[c]);
+                        float cap_v = into_limit ? col_fc_cap[c] : col_max[c];
+                        bool has_cap = into_limit ? is_fit_content_track(model.cols[c])
+                                                  : (!relaxed_finite_cap && !col_lim_inf[c]);
+                        if (into_limit && !relaxed_finite_cap &&
+                            is_fit_content_track(model.cols[c]) && !col_init_lim_inf[c]) {
+                            has_cap = true;
+                            cap_v = col_max[c];
+                        }
                         const float avail_room = has_cap ? std::max(0.0F, cap_v - (cur_v + add[ei]))
                                                          : kInfinitySize;
                         if (has_cap && share >= avail_room - kEps) {
@@ -2353,113 +2856,145 @@ void layout_grid_container(GravityLayoutTree* tree,
     }
 
     /* CSS Grid §11.6 & §11.7.2: Maximize tracks up to growth limit, then stretch `auto` tracks */
-    float avail_expand = std::max(0.0F, content_width - fixed_cols_w);
-    if (total_fr_col <= kEps && avail_expand > kEps) {
-        while (avail_expand > kEps) {
-            size_t grow_cnt = 0U;
-            float min_headroom = kInfinitySize;
+    const bool just_normal_or_stretch =
+        (cbox.style.justify_content == GRAVITY_ALIGN_STRETCH) ||
+        (cex != nullptr && (cex->justify_content_flags & GRAVITY_ALIGN_FLAG_NORMAL) != 0U);
+    auto finalize_col_positions = [&](std::vector<float>& out_col_x) {
+        const float origin = vert_wm ? cbox.content_box.y : cbox.content_box.x;
+        if (model.has_subgrid_col_offsets && model.subgrid_col_offsets.size() == num_cols) {
+            out_col_x.resize(num_cols);
             for (size_t c = 0U; c < num_cols; ++c) {
-                if (!col_collapsed[c] && !col_lim_inf[c] && col_max[c] > col_widths[c] + kEps) {
-                    ++grow_cnt;
-                    min_headroom = std::min(min_headroom, col_max[c] - col_widths[c]);
-                }
+                out_col_x[c] = origin + model.subgrid_col_offsets[c];
             }
-            if (grow_cnt == 0U) break;
-            const float step = std::min(min_headroom, avail_expand / static_cast<float>(grow_cnt));
-            if (step <= kEps) break;
-            for (size_t c = 0U; c < num_cols; ++c) {
-                if (!col_collapsed[c] && !col_lim_inf[c] && col_max[c] > col_widths[c] + kEps) {
-                    const float add = std::min(step, col_max[c] - col_widths[c]);
-                    col_widths[c] += add;
-                    fixed_cols_w += add;
-                    avail_expand -= add;
-                }
-            }
+            return;
         }
-        if (cbox.style.justify_content == GRAVITY_ALIGN_STRETCH ||
-            cbox.style.justify_content == GRAVITY_ALIGN_FLEX_START) {
-            size_t auto_cnt = 0U;
-            for (size_t c = 0U; c < num_cols; ++c) {
-                if (!col_collapsed[c] && !is_fit_content_track(model.cols[c]) &&
-                    effective_max_len(model.cols[c]).unit == GRAVITY_LEN_AUTO) {
-                    ++auto_cnt;
-                }
-            }
-            if (auto_cnt > 0U && avail_expand > kEps) {
-                const float add = avail_expand / static_cast<float>(auto_cnt);
-                for (size_t c = 0U; c < num_cols; ++c) {
-                    if (!col_collapsed[c] && !is_fit_content_track(model.cols[c]) &&
-                        effective_max_len(model.cols[c]).unit == GRAVITY_LEN_AUTO) {
-                        col_widths[c] += add;
-                        fixed_cols_w += add;
-                    }
-                }
-            }
+        float used_col_sum = model.col_gap * static_cast<float>(active_col_gaps);
+        for (const float cw : col_widths) used_col_sum += cw;
+        float cx_start = 0.0F;
+        float cx_step = model.col_gap;
+        if (col_avail > used_col_sum && active_col_cnt > 0U) {
+            compute_just_offsets(cbox.style.justify_content, false, col_avail - used_col_sum,
+                                 active_col_cnt, model.col_gap, cx_start, cx_step);
         }
-    }
-    const float free_col_px = std::max(0.0F, content_width - fixed_cols_w);
-    const float fr_divisor_col = std::max(1.0F, total_fr_col);
-    const float px_per_fr_col = total_fr_col > kEps ? (free_col_px / fr_divisor_col) : 0.0F;
-    for (size_t c = 0U; c < num_cols; ++c) {
-        if (col_collapsed[c]) continue;
-        const float fw = track_fr(model.cols[c]);
-        if (fw > 0.0F) {
-            col_widths[c] = std::max(col_widths[c], fw * px_per_fr_col);
-        }
-    }
-
-    float total_cols_used = model.col_gap * static_cast<float>(active_col_gaps);
-    for (const float cw : col_widths) total_cols_used += cw;
-    float col_x_start = 0.0F;
-    float col_x_step = model.col_gap;
-    if (content_width > total_cols_used && active_col_cnt > 0U) {
-        compute_just_offsets(cbox.style.justify_content, false, content_width - total_cols_used,
-                             active_col_cnt, model.col_gap, col_x_start, col_x_step);
-    }
-
-    const bool grid_rtl = (cbox.style.direction == GRAVITY_DIRECTION_RTL);
-    std::vector<float> col_x(num_cols, cbox.content_box.x + col_x_start);
-    {
-        if (grid_rtl) {
-            float cx_cur = cbox.content_box.x + content_width - col_x_start;
+        const bool col_rev = is_physical_axis_reversed(c_wm, cbox.style.direction, !vert_wm);
+        out_col_x.assign(num_cols, origin + cx_start);
+        if (col_rev) {
+            float cur = origin + col_avail - cx_start;
             bool prev_act = false;
             for (size_t c = 0U; c < num_cols; ++c) {
                 if (col_collapsed[c]) {
-                    col_x[c] = cx_cur;
+                    out_col_x[c] = cur;
                 } else {
-                    if (prev_act) cx_cur -= col_x_step;
-                    cx_cur -= col_widths[c];
-                    col_x[c] = cx_cur;
+                    if (prev_act) cur -= cx_step;
+                    cur -= col_widths[c];
+                    out_col_x[c] = cur;
                     prev_act = true;
                 }
             }
         } else {
-            float cx_cur = cbox.content_box.x + col_x_start;
+            float cur = origin + cx_start;
             bool prev_act = false;
             for (size_t c = 0U; c < num_cols; ++c) {
                 if (col_collapsed[c]) {
-                    col_x[c] = cx_cur;
+                    out_col_x[c] = cur;
                 } else {
-                    if (prev_act) cx_cur += col_x_step;
-                    col_x[c] = cx_cur;
-                    cx_cur += col_widths[c];
+                    if (prev_act) cur += cx_step;
+                    out_col_x[c] = cur;
+                    cur += col_widths[c];
                     prev_act = true;
                 }
             }
         }
-    }
+    };
+    auto resolve_col_distribution = [&]() {
+        fixed_cols_w = model.col_gap * static_cast<float>(active_col_gaps);
+        for (size_t c = 0U; c < num_cols; ++c) {
+            if (!col_collapsed[c] && track_fr(model.cols[c]) <= 0.0F) fixed_cols_w += col_widths[c];
+        }
+        float avail_expand = std::max(0.0F, col_avail - fixed_cols_w);
+        if (total_fr_col <= kEps && avail_expand > kEps) {
+            while (avail_expand > kEps) {
+                size_t grow_cnt = 0U;
+                float min_headroom = kInfinitySize;
+                for (size_t c = 0U; c < num_cols; ++c) {
+                    if (!col_collapsed[c] && !col_lim_inf[c] && col_max[c] > col_widths[c] + kEps) {
+                        ++grow_cnt;
+                        min_headroom = std::min(min_headroom, col_max[c] - col_widths[c]);
+                    }
+                }
+                if (grow_cnt == 0U) break;
+                const float step = std::min(min_headroom, avail_expand / static_cast<float>(grow_cnt));
+                if (step <= kEps) break;
+                for (size_t c = 0U; c < num_cols; ++c) {
+                    if (!col_collapsed[c] && !col_lim_inf[c] && col_max[c] > col_widths[c] + kEps) {
+                        const float add = std::min(step, col_max[c] - col_widths[c]);
+                        col_widths[c] += add;
+                        fixed_cols_w += add;
+                        avail_expand -= add;
+                    }
+                }
+            }
+            if (just_normal_or_stretch) {
+                size_t auto_cnt = 0U;
+                for (size_t c = 0U; c < num_cols; ++c) {
+                    if (!col_collapsed[c] && !is_fit_content_track(model.cols[c]) &&
+                        effective_max_len(model.cols[c]).unit == GRAVITY_LEN_AUTO) {
+                        ++auto_cnt;
+                    }
+                }
+                if (auto_cnt > 0U && avail_expand > kEps) {
+                    const float add = avail_expand / static_cast<float>(auto_cnt);
+                    for (size_t c = 0U; c < num_cols; ++c) {
+                        if (!col_collapsed[c] && !is_fit_content_track(model.cols[c]) &&
+                            effective_max_len(model.cols[c]).unit == GRAVITY_LEN_AUTO) {
+                            col_widths[c] += add;
+                            fixed_cols_w += add;
+                        }
+                    }
+                }
+            }
+        }
+        const float free_col_px = std::max(0.0F, col_avail - fixed_cols_w);
+        const float fr_divisor_col = std::max(1.0F, total_fr_col);
+        const float px_per_fr_col = total_fr_col > kEps ? (free_col_px / fr_divisor_col) : 0.0F;
+        for (size_t c = 0U; c < num_cols; ++c) {
+            if (col_collapsed[c]) continue;
+            const float fw = track_fr(model.cols[c]);
+            if (fw > 0.0F) {
+                col_widths[c] = std::max(col_widths[c], fw * px_per_fr_col);
+            }
+        }
+    };
+    resolve_col_distribution();
 
-    /* Layout each placed item and accumulate row heights */
+    std::vector<float> col_x;
+    finalize_col_positions(col_x);
+
+    /* Layout each placed item and accumulate block-axis (row) sizes */
+    std::vector<bool> row_has_item(num_rows, false);
+    for (const GridPlacedItem& gi : model.placed) {
+        for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) row_has_item[r] = true;
+    }
+    std::vector<bool> row_collapsed(num_rows, false);
+    size_t active_row_cnt = 0U;
+    for (size_t r = 0U; r < num_rows; ++r) {
+        const bool in_row_auto_fit =
+            model.row_auto_fit && r >= model.row_auto_repeat_start && r < model.row_auto_repeat_end;
+        row_collapsed[r] = (in_row_auto_fit && !row_has_item[r]);
+        if (!row_collapsed[r]) ++active_row_cnt;
+    }
+    const size_t active_row_gaps = (active_row_cnt > 1U) ? (active_row_cnt - 1U) : 0U;
+
     std::vector<float> row_heights(num_rows, 0.0F);
     for (size_t r = 0U; r < num_rows; ++r) {
-        if (track_fr(model.rows[r]) <= 0.0F) {
-            row_heights[r] = eval_track_min_px(model.rows[r], content_height, 0.0F, 0.0F);
+        if (!row_collapsed[r] && track_fr(model.rows[r]) <= 0.0F) {
+            row_heights[r] = eval_track_min_px(model.rows[r], block_avail, 0.0F, 0.0F);
         }
     }
 
     auto span_col_bounds = [&](size_t c_start, size_t c_span, float& out_x, float& out_w) noexcept {
         if (num_cols == 0U || c_start >= num_cols || c_span == 0U) {
-            out_x = cbox.content_box.x;
+            out_x = vert_wm ? cbox.content_box.y : cbox.content_box.x;
             out_w = 0.0F;
             return;
         }
@@ -2477,11 +3012,11 @@ void layout_grid_container(GravityLayoutTree* tree,
     };
 
     auto row_track_is_definite = [&](size_t r) noexcept -> bool {
-        if (r >= num_rows) return false;
+        if (r >= num_rows || row_collapsed[r]) return false;
         const GridTrackSpec& tr = model.rows[r];
         if (tr.is_minmax) return false;
         return tr.min_len.unit == GRAVITY_LEN_PX ||
-               (has_definite_height &&
+               (has_def_rows &&
                 (tr.min_len.unit == GRAVITY_LEN_PERCENT || tr.min_len.unit == GRAVITY_LEN_CALC));
     };
 
@@ -2519,19 +3054,21 @@ void layout_grid_container(GravityLayoutTree* tree,
     std::vector<float> item_pass1_avail_h(model.placed.size(), 0.0F);
     std::vector<float> row_unspanned_floor(num_rows, 0.0F);
     std::vector<GridPlacedItem> pass1_spanners;
+    bool vert_cols_expanded = false;
     for (size_t gi_idx = 0U; gi_idx < model.placed.size(); ++gi_idx) {
         const GridPlacedItem& gi = model.placed[gi_idx];
-        const float cell_w = span_width_cols(gi.col, gi.col_span);
+        const float cell_inline = span_width_cols(gi.col, gi.col_span);
         bool rows_def = (gi.row_span > 0U);
-        float def_cell_h = model.row_gap * static_cast<float>(gi.row_span > 1U ? gi.row_span - 1U : 0U);
+        float def_cell_block = model.row_gap * static_cast<float>(gi.row_span > 1U ? gi.row_span - 1U : 0U);
         for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
             if (!row_track_is_definite(r)) {
                 rows_def = false;
                 break;
             }
-            def_cell_h += row_heights[r];
+            def_cell_block += row_heights[r];
         }
-        const float pass1_h = rows_def ? def_cell_h : 0.0F;
+        const float pass1_w = vert_wm ? (rows_def ? def_cell_block : content_width) : cell_inline;
+        const float pass1_h = vert_wm ? cell_inline : (rows_def ? def_cell_block : 0.0F);
         item_pass1_avail_h[gi_idx] = pass1_h;
 
         BoxRecord& ib = tree->boxes[gi.box];
@@ -2542,150 +3079,333 @@ void layout_grid_container(GravityLayoutTree* tree,
             (iex != nullptr && iex->has_justify_self) ? iex->justify_self_flags : default_just_flags;
         const bool has_h_auto_m = (ib.style.margin.left.unit == GRAVITY_LEN_AUTO ||
                                    ib.style.margin.right.unit == GRAVITY_LEN_AUTO);
+        const bool has_v_auto_m = (ib.style.margin.top.unit == GRAVITY_LEN_AUTO ||
+                                   ib.style.margin.bottom.unit == GRAVITY_LEN_AUTO);
         const GravityCssAlign j_align =
-            resolve_grid_item_align(raw_j, j_flags, ib.has_intrinsic_hint, has_h_auto_m);
-        const bool item_auto_w =
-            (ib.style.width.unit == GRAVITY_LEN_AUTO || ib.style.width.unit == GRAVITY_LEN_NONE);
-        const bool shrink_item_w = (j_align != GRAVITY_ALIGN_STRETCH && item_auto_w);
-
+            resolve_grid_item_align(raw_j, j_flags, ib.has_intrinsic_hint, vert_wm ? has_v_auto_m : has_h_auto_m);
         const GravityCssAlign raw_a =
             ib.style.has_align_self ? ib.style.align_self : cbox.style.align_items;
         const uint8_t a_flags =
             ib.style.has_align_self ? (iex != nullptr ? iex->align_self_flags : 0U) : default_align_flags;
-        const bool has_v_auto_m = (ib.style.margin.top.unit == GRAVITY_LEN_AUTO ||
-                                   ib.style.margin.bottom.unit == GRAVITY_LEN_AUTO);
         const GravityCssAlign a_align =
-            resolve_grid_item_align(raw_a, a_flags, ib.has_intrinsic_hint, has_v_auto_m);
+            resolve_grid_item_align(raw_a, a_flags, ib.has_intrinsic_hint, vert_wm ? has_h_auto_m : has_v_auto_m);
+
+        const GravityCssAlign x_align = vert_wm ? a_align : j_align;
+        const GravityCssAlign y_align = vert_wm ? j_align : a_align;
+        const bool item_auto_w =
+            (ib.style.width.unit == GRAVITY_LEN_AUTO || ib.style.width.unit == GRAVITY_LEN_NONE);
         const bool item_auto_h =
             (ib.style.height.unit == GRAVITY_LEN_AUTO || ib.style.height.unit == GRAVITY_LEN_NONE);
+        const bool def_x_cell = vert_wm ? rows_def : true;
+        const bool shrink_item_w = !def_x_cell || (x_align != GRAVITY_ALIGN_STRETCH && item_auto_w);
+
+        bool cols_def = (gi.col_span > 0U);
+        for (size_t c = gi.col; c < gi.col + gi.col_span && c < num_cols; ++c) {
+            if (!col_track_is_definite(c)) {
+                cols_def = false;
+                break;
+            }
+        }
         const GravityCssLength saved_ih = ib.style.height;
-        if (rows_def && a_align == GRAVITY_ALIGN_STRETCH && item_auto_h && !ib.has_intrinsic_hint &&
-            (ib.kind == GRAVITY_BOX_GRID || ib.kind == GRAVITY_BOX_FLEX)) {
-            const GravityEdgeSizes ipd = resolve_edges_px(ib.style.padding, cell_w);
-            const GravityEdgeSizes ibr = resolve_edges_px(ib.style.border_width, cell_w);
-            const GravityEdgeSizes img = resolve_edges_px(ib.style.margin, cell_w);
+        const bool ib_ov_y_clips =
+            (ib.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) ||
+            (iex != nullptr && iex->overflow_y != GRAVITY_OVERFLOW_VISIBLE);
+        if (y_align == GRAVITY_ALIGN_STRETCH && item_auto_h && !ib.has_intrinsic_hint &&
+            (ib.kind == GRAVITY_BOX_GRID || ib.kind == GRAVITY_BOX_FLEX ||
+             (ib.kind == GRAVITY_BOX_BLOCK && ((vert_wm ? cols_def : rows_def) || ib_ov_y_clips))) &&
+            (vert_wm ? cols_def : rows_def)) {
+            const float tgt_total_h = vert_wm ? cell_inline : pass1_h;
+            const GravityEdgeSizes ipd = resolve_edges_px(ib.style.padding, pass1_w);
+            const GravityEdgeSizes ibr = resolve_edges_px(ib.style.border_width, pass1_w);
+            const GravityEdgeSizes img = resolve_edges_px(ib.style.margin, pass1_w);
             const float vch = ipd.top + ipd.bottom + ibr.top + ibr.bottom + img.top + img.bottom;
             const float tgt_h = (ib.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
-                                    ? std::max(0.0F, pass1_h - img.top - img.bottom)
-                                    : std::max(0.0F, pass1_h - vch);
+                                    ? std::max(0.0F, tgt_total_h - img.top - img.bottom)
+                                    : std::max(0.0F, tgt_total_h - vch);
             ib.style.height = GravityCssLength{GRAVITY_LEN_PX, tgt_h, 0.0F};
         }
 
         ib.content_box = GravityRect{0.0F, 0.0F, 0.0F, 0.0F};
         const bool is_subgrid_child =
             (iex != nullptr && (iex->grid_is_subgrid_cols || iex->grid_is_subgrid_rows));
+        const GravityCssWritingMode sg_wm = (iex != nullptr) ? iex->writing_mode : c_wm;
+        const bool sg_vert = is_vertical_writing_mode(sg_wm);
+        const bool sg_orth = (sg_vert != vert_wm);
+        const bool sg_col_rev = is_physical_axis_reversed(sg_wm, ib.style.direction, !sg_vert);
+        const bool sg_row_rev = sg_vert && is_vertical_rl_order(sg_wm);
+        auto build_subgrid_axis_geom = [](const std::vector<float>& p_pos,
+                                          const std::vector<float>& p_sz,
+                                          size_t p_start,
+                                          size_t p_span,
+                                          float p_gap,
+                                          float sg_gap,
+                                          float sg_lo_chrome,
+                                          float sg_hi_chrome,
+                                          bool p_rev,
+                                          bool sg_rev,
+                                          const std::vector<std::vector<std::string>>& p_names,
+                                          std::vector<float>& out_w,
+                                          std::vector<float>& out_off,
+                                          std::vector<std::vector<std::string>>& out_names) {
+            out_w.clear();
+            out_off.clear();
+            out_names.clear();
+            if (p_span == 0U || p_start + p_span > p_sz.size() || p_start + p_span > p_pos.size()) return;
+            const size_t p_end = p_start + p_span - 1U;
+            const float area_lo = std::min(p_pos[p_start], p_pos[p_end]);
+            const float content_lo = area_lo + sg_lo_chrome;
+            const float half_diff = (sg_gap - p_gap) * kHalf;
+            const bool same_order = (sg_rev == p_rev);
+            out_w.reserve(p_span);
+            out_off.reserve(p_span);
+            for (size_t li = 0U; li < p_span; ++li) {
+                const size_t p_idx = same_order ? (p_start + li) : (p_end - li);
+                const float t_l = p_pos[p_idx];
+                const float t_r = p_pos[p_idx] + p_sz[p_idx];
+                const bool phys_left_outer = p_rev ? (p_idx == p_end) : (p_idx == p_start);
+                const bool phys_right_outer = p_rev ? (p_idx == p_start) : (p_idx == p_end);
+                const float adj_l = t_l + (phys_left_outer ? sg_lo_chrome : half_diff);
+                const float adj_r = t_r - (phys_right_outer ? sg_hi_chrome : half_diff);
+                out_w.push_back(std::max(0.0F, adj_r - adj_l));
+                out_off.push_back(adj_l - content_lo);
+            }
+            if (!p_names.empty()) {
+                out_names.resize(p_span + 1U);
+                for (size_t li = 0U; li <= p_span; ++li) {
+                    const size_t n_idx = same_order ? (p_start + li) : (p_start + p_span - li);
+                    if (n_idx < p_names.size()) out_names[li] = p_names[n_idx];
+                }
+            }
+        };
         if (is_subgrid_child) {
             SubgridAxisOverride sg_ov{};
-            sg_ov.has_cols = iex->grid_is_subgrid_cols;
-            sg_ov.has_col_gap = true;
-            sg_ov.col_gap = model.col_gap;
-            sg_ov.has_row_gap = true;
-            sg_ov.row_gap = model.row_gap;
             const GravityEdgeSizes sg_pad = resolve_edges_px(ib.style.padding, content_width);
             const GravityEdgeSizes sg_brd = resolve_edges_px(ib.style.border_width, content_width);
             const GravityEdgeSizes sg_mrg = resolve_edges_px(ib.style.margin, content_width);
-            if (sg_ov.has_cols) {
-                for (size_t c = gi.col; c < gi.col + gi.col_span && c < num_cols; ++c) {
-                    float w = col_widths[c];
-                    if (c == gi.col) w = std::max(0.0F, w - (sg_pad.left + sg_brd.left + sg_mrg.left));
-                    if (c + 1U == gi.col + gi.col_span) {
-                        w = std::max(0.0F, w - (sg_pad.right + sg_brd.right + sg_mrg.right));
-                    }
-                    sg_ov.col_widths.push_back(w);
+            const float x_lo_chr = sg_pad.left + sg_brd.left + sg_mrg.left;
+            const float x_hi_chr = sg_pad.right + sg_brd.right + sg_mrg.right;
+            const float y_lo_chr = sg_pad.top + sg_brd.top + sg_mrg.top;
+            const float y_hi_chr = sg_pad.bottom + sg_brd.bottom + sg_mrg.bottom;
+            const float sg_col_gap =
+                (ib.style.column_gap.unit != GRAVITY_LEN_NONE)
+                    ? resolve_box_prop_px(tree, gi.box, "column-gap", ib.style.column_gap,
+                                          sg_vert ? block_avail : col_avail, sg_orth ? model.row_gap : model.col_gap)
+                    : (sg_orth ? model.row_gap : model.col_gap);
+            const float sg_row_gap =
+                (ib.style.row_gap.unit != GRAVITY_LEN_NONE)
+                    ? resolve_box_prop_px(tree, gi.box, "row-gap", ib.style.row_gap,
+                                          sg_vert ? col_avail : block_avail, sg_orth ? model.col_gap : model.row_gap)
+                    : (sg_orth ? model.col_gap : model.row_gap);
+            sg_ov.has_col_gap = true;
+            sg_ov.col_gap = sg_orth ? model.row_gap : model.col_gap;
+            sg_ov.has_row_gap = true;
+            sg_ov.row_gap = sg_orth ? model.col_gap : model.row_gap;
+
+            if (!sg_orth) {
+                if (iex->grid_is_subgrid_cols) {
+                    sg_ov.has_cols = true;
+                    sg_ov.has_col_offsets = true;
+                    build_subgrid_axis_geom(
+                        col_x, col_widths, gi.col, gi.col_span, model.col_gap, sg_col_gap,
+                        vert_wm ? y_lo_chr : x_lo_chr, vert_wm ? y_hi_chr : x_hi_chr,
+                        p_col_rev_sg, sg_col_rev, model.col_line_names,
+                        sg_ov.col_widths, sg_ov.col_offsets, sg_ov.col_line_names);
                 }
-            }
-            if (iex->grid_is_subgrid_rows && rows_def) {
-                sg_ov.has_rows = true;
-                for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
-                    float h = row_heights[r];
-                    if (r == gi.row) h = std::max(0.0F, h - (sg_pad.top + sg_brd.top + sg_mrg.top));
-                    if (r + 1U == gi.row + gi.row_span) {
-                        h = std::max(0.0F, h - (sg_pad.bottom + sg_brd.bottom + sg_mrg.bottom));
+                if (iex->grid_is_subgrid_rows && rows_def) {
+                    sg_ov.has_rows = true;
+                    sg_ov.has_row_offsets = true;
+                    std::vector<float> cur_row_pos(num_rows, vert_wm ? cbox.content_box.x : cbox.content_box.y);
+                    {
+                        float pcur = vert_wm ? cbox.content_box.x : cbox.content_box.y;
+                        if (p_row_rev_sg) pcur += block_avail;
+                        bool prev_a = false;
+                        for (size_t r = 0U; r < num_rows; ++r) {
+                            if (row_collapsed[r]) { cur_row_pos[r] = pcur; continue; }
+                            if (prev_a) pcur += p_row_rev_sg ? -model.row_gap : model.row_gap;
+                            if (p_row_rev_sg) pcur -= row_heights[r];
+                            cur_row_pos[r] = pcur;
+                            if (!p_row_rev_sg) pcur += row_heights[r];
+                            prev_a = true;
+                        }
                     }
-                    sg_ov.row_heights.push_back(h);
+                    build_subgrid_axis_geom(
+                        cur_row_pos, row_heights, gi.row, gi.row_span, model.row_gap, sg_row_gap,
+                        vert_wm ? x_lo_chr : y_lo_chr, vert_wm ? x_hi_chr : y_hi_chr,
+                        p_row_rev_sg, sg_row_rev, model.row_line_names,
+                        sg_ov.row_heights, sg_ov.row_offsets, sg_ov.row_line_names);
+                } else if (iex->grid_is_subgrid_rows) {
+                    sg_ov.auto_rows_from_span = true;
+                    sg_ov.span_row_count = std::max<size_t>(1U, gi.row_span);
+                }
+            } else {
+                /* Orthogonal subgrid: subgrid cols align with parent rows (physical Y if parent horiz);
+                 * subgrid rows align with parent cols (physical X if parent horiz). */
+                if (iex->grid_is_subgrid_rows) {
+                    sg_ov.has_rows = true;
+                    sg_ov.has_row_offsets = true;
+                    build_subgrid_axis_geom(
+                        col_x, col_widths, gi.col, gi.col_span, model.col_gap, sg_row_gap,
+                        vert_wm ? y_lo_chr : x_lo_chr, vert_wm ? y_hi_chr : x_hi_chr,
+                        p_col_rev_sg, sg_row_rev, model.col_line_names,
+                        sg_ov.row_heights, sg_ov.row_offsets, sg_ov.row_line_names);
+                }
+                if (iex->grid_is_subgrid_cols && rows_def) {
+                    sg_ov.has_cols = true;
+                    sg_ov.has_col_offsets = true;
+                    std::vector<float> cur_row_pos(num_rows, vert_wm ? cbox.content_box.x : cbox.content_box.y);
+                    {
+                        float pcur = vert_wm ? cbox.content_box.x : cbox.content_box.y;
+                        if (p_row_rev_sg) pcur += block_avail;
+                        bool prev_a = false;
+                        for (size_t r = 0U; r < num_rows; ++r) {
+                            if (row_collapsed[r]) { cur_row_pos[r] = pcur; continue; }
+                            if (prev_a) pcur += p_row_rev_sg ? -model.row_gap : model.row_gap;
+                            if (p_row_rev_sg) pcur -= row_heights[r];
+                            cur_row_pos[r] = pcur;
+                            if (!p_row_rev_sg) pcur += row_heights[r];
+                            prev_a = true;
+                        }
+                    }
+                    build_subgrid_axis_geom(
+                        cur_row_pos, row_heights, gi.row, gi.row_span, model.row_gap, sg_col_gap,
+                        vert_wm ? x_lo_chr : y_lo_chr, vert_wm ? x_hi_chr : y_hi_chr,
+                        p_row_rev_sg, sg_col_rev, model.row_line_names,
+                        sg_ov.col_widths, sg_ov.col_offsets, sg_ov.col_line_names);
+                } else if (iex->grid_is_subgrid_cols) {
+                    sg_ov.auto_cols_from_span = true;
+                    sg_ov.span_col_count = std::max<size_t>(1U, gi.row_span);
                 }
             }
             tree->subgrid_overrides[gi.box] = std::move(sg_ov);
         }
         const bool saved_stretched = ib.is_stretched_grid_item;
-        ib.is_stretched_grid_item = (j_align == GRAVITY_ALIGN_STRETCH && item_auto_w);
+        ib.is_stretched_grid_item = (x_align == GRAVITY_ALIGN_STRETCH && item_auto_w && def_x_cell);
         FloatTracker fl_tmp;
-        layout_box_node(tree, styles, gi.box, cell_w, pass1_h, !shrink_item_w, opts, depth + 1U,
+        layout_box_node(tree, styles, gi.box, pass1_w, pass1_h, !shrink_item_w, opts, depth + 1U,
                         &fl_tmp, 0.0F, nullptr);
-        if (iex != nullptr && iex->grid_is_subgrid_rows && !rows_def) {
-            /* Pull Pass-1 resolved subgrid row tracks into parent row_heights! */
+        const bool subgrid_binds_parent_rows =
+            (iex != nullptr) && (sg_orth ? iex->grid_is_subgrid_cols : iex->grid_is_subgrid_rows);
+        if (subgrid_binds_parent_rows && !rows_def) {
+            /* Pull Pass-1 resolved subgrid track sizes onto parent row_heights! */
             GridModel child_m;
-            build_grid_model(tree, styles, gi.box, cell_w, pass1_h, opts, false, child_m);
+            build_grid_model(tree, styles, gi.box, pass1_w, pass1_h, opts, false, child_m);
             std::vector<float> sg_rh(gi.row_span, 0.0F);
+            const bool same_row_order =
+                sg_orth ? (sg_col_rev == p_row_rev_sg) : (sg_row_rev == p_row_rev_sg);
             for (const GridPlacedItem& sgi : child_m.placed) {
-                if (sgi.row_span == 1U && sgi.row < gi.row_span) {
+                const size_t local_idx = sg_orth ? sgi.col : sgi.row;
+                const size_t local_sp = sg_orth ? sgi.col_span : sgi.row_span;
+                if (local_sp == 1U && local_idx < gi.row_span) {
+                    const size_t p_local = same_row_order ? local_idx : (gi.row_span - 1U - local_idx);
                     const BoxRecord& sb = tree->boxes[sgi.box];
-                    const float sh = sb.border_box.height + sb.margin.top + sb.margin.bottom;
-                    sg_rh[sgi.row] = std::max(sg_rh[sgi.row], sh);
+                    const float sh = vert_wm
+                                         ? (sb.border_box.width + sb.margin.left + sb.margin.right)
+                                         : (sb.border_box.height + sb.margin.top + sb.margin.bottom);
+                    sg_rh[p_local] = std::max(sg_rh[p_local], sh);
                 }
             }
             const BoxRecord& p_done = tree->boxes[gi.box];
+            const float sg_gap_used = sg_orth ? child_m.col_gap : child_m.row_gap;
             for (size_t r = 0U; r < gi.row_span && (gi.row + r) < num_rows; ++r) {
-                float add_chr = 0.0F;
-                if (r == 0U) add_chr += p_done.padding.top + p_done.border.top + p_done.margin.top;
+                const float gap_d = subgrid_edge_gap_delta(r, gi.row_span, sg_gap_used, model.row_gap);
+                float add_chr = gap_d;
+                if (r == 0U) add_chr += vert_wm ? (p_done.padding.left + p_done.border.left + p_done.margin.left)
+                                                : (p_done.padding.top + p_done.border.top + p_done.margin.top);
                 if (r + 1U == gi.row_span) {
-                    add_chr += p_done.padding.bottom + p_done.border.bottom + p_done.margin.bottom;
+                    add_chr += vert_wm ? (p_done.padding.right + p_done.border.right + p_done.margin.right)
+                                       : (p_done.padding.bottom + p_done.border.bottom + p_done.margin.bottom);
                 }
                 if (!row_track_is_definite(gi.row + r)) {
-                    row_heights[gi.row + r] = std::max(row_heights[gi.row + r], sg_rh[r] + add_chr);
+                    row_heights[gi.row + r] = std::max(row_heights[gi.row + r], std::max(0.0F, sg_rh[r] + add_chr));
                 }
             }
         }
         tree->boxes[gi.box].is_stretched_grid_item = saved_stretched;
         tree->boxes[gi.box].style.height = saved_ih;
-        apply_replaced_grid_stretch_width(gi.box, cell_w, j_align);
+        if (!vert_wm) apply_replaced_grid_stretch_width(gi.box, pass1_w, j_align);
         const BoxRecord& done_ib = tree->boxes[gi.box];
-        const bool ov_y_clips =
-            (done_ib.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) ||
-            (iex != nullptr && iex->overflow_y != GRAVITY_OVERFLOW_VISIBLE);
-        const float min_h_clip_floor =
-            (done_ib.padding.top + done_ib.padding.bottom + done_ib.border.top +
-             done_ib.border.bottom + done_ib.margin.top + done_ib.margin.bottom);
-        float need_h = done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom;
-        const bool unspec_min_h =
-            (done_ib.style.min_height.unit == GRAVITY_LEN_AUTO ||
-             done_ib.style.min_height.unit == GRAVITY_LEN_NONE ||
-             iex == nullptr || !iex->has_explicit_min_height);
-        if (has_definite_height && !row_track_is_definite(gi.row) && ov_y_clips && unspec_min_h &&
-            item_auto_h) {
-            need_h = min_h_clip_floor;
+        if (vert_wm && gi.col_span == 1U && !col_track_is_definite(gi.col)) {
+            const float need_il = done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom;
+            if (need_il > col_widths[gi.col] + kEps) {
+                col_widths[gi.col] = need_il;
+                col_max[gi.col] = std::max(col_max[gi.col], need_il);
+                vert_cols_expanded = true;
+            }
+        }
+        const bool ov_blk_clips =
+            vert_wm
+                ? ((done_ib.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE) ||
+                   (iex != nullptr && iex->overflow_x != GRAVITY_OVERFLOW_VISIBLE))
+                : ((done_ib.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) ||
+                   (iex != nullptr && iex->overflow_y != GRAVITY_OVERFLOW_VISIBLE));
+        const float min_blk_clip_floor =
+            vert_wm
+                ? (done_ib.padding.left + done_ib.padding.right + done_ib.border.left +
+                   done_ib.border.right + done_ib.margin.left + done_ib.margin.right)
+                : (done_ib.padding.top + done_ib.padding.bottom + done_ib.border.top +
+                   done_ib.border.bottom + done_ib.margin.top + done_ib.margin.bottom);
+        float need_blk = vert_wm
+                             ? (done_ib.border_box.width + done_ib.margin.left + done_ib.margin.right)
+                             : (done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom);
+        const bool unspec_min_blk =
+            vert_wm
+                ? (done_ib.style.min_width.unit == GRAVITY_LEN_AUTO ||
+                   done_ib.style.min_width.unit == GRAVITY_LEN_NONE ||
+                   iex == nullptr || !iex->has_explicit_min_width)
+                : (done_ib.style.min_height.unit == GRAVITY_LEN_AUTO ||
+                   done_ib.style.min_height.unit == GRAVITY_LEN_NONE ||
+                   iex == nullptr || !iex->has_explicit_min_height);
+        const bool item_auto_blk = vert_wm ? item_auto_w : item_auto_h;
+        const bool min_blk_pct =
+            vert_wm ? (iex != nullptr && iex->has_explicit_min_width && is_pct_len(done_ib.style.min_width))
+                    : (iex != nullptr && iex->has_explicit_min_height && is_pct_len(done_ib.style.min_height));
+        const bool cap_blk_pct =
+            vert_wm ? (is_pct_len(done_ib.style.width) || is_pct_len(done_ib.style.max_width))
+                    : (is_pct_len(done_ib.style.height) || is_pct_len(done_ib.style.max_height));
+        if (!row_track_is_definite(gi.row) &&
+            ((has_def_rows && ov_blk_clips && unspec_min_blk && item_auto_blk) ||
+             (min_blk_pct && cap_blk_pct))) {
+            need_blk = min_blk_clip_floor;
         }
         if (gi.row_span == 1U) {
-            if (!row_track_is_definite(gi.row)) {
-                row_heights[gi.row] = std::max(row_heights[gi.row], need_h);
+            if (!row_collapsed[gi.row] && !row_track_is_definite(gi.row)) {
+                row_heights[gi.row] = std::max(row_heights[gi.row], need_blk);
             }
         } else {
             pass1_spanners.push_back(gi);
         }
     }
+    if (vert_cols_expanded) {
+        resolve_col_distribution();
+        finalize_col_positions(col_x);
+    }
     row_unspanned_floor = row_heights;
     for (const GridPlacedItem& gi : pass1_spanners) {
         const BoxRecord& done_ib = tree->boxes[gi.box];
-        const float need_h = done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom;
+        const float need_h = vert_wm
+                                 ? (done_ib.border_box.width + done_ib.margin.left + done_ib.margin.right)
+                                 : (done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom);
         float spanned_h = model.row_gap * static_cast<float>(gi.row_span - 1U);
         size_t flex_cnt = 0U;
         for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
+            if (row_collapsed[r]) continue;
             spanned_h += row_heights[r];
             if (!row_track_is_definite(r)) ++flex_cnt;
         }
         if (flex_cnt > 0U && need_h > spanned_h) {
             const float add_each = (need_h - spanned_h) / static_cast<float>(flex_cnt);
             for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
-                if (!row_track_is_definite(r)) row_heights[r] += add_each;
+                if (!row_collapsed[r] && !row_track_is_definite(r)) row_heights[r] += add_each;
             }
         }
     }
 
-    /* CSS Grid §11.7: Expand indefinite-height fr rows using max(track_size / fr) */
-    if (!has_definite_height && num_rows > 0U) {
+    /* CSS Grid §11.7: Expand indefinite-block-size fr rows using max(track_size / fr) */
+    if (!has_def_rows && num_rows > 0U) {
         float used_fr_row = 0.0F;
         bool has_any_fr_row = false;
         for (size_t r = 0U; r < num_rows; ++r) {
+            if (row_collapsed[r]) continue;
             const float fw = track_fr(model.rows[r]);
             if (fw > kEps) {
                 has_any_fr_row = true;
@@ -2696,10 +3416,13 @@ void layout_grid_container(GravityLayoutTree* tree,
             for (const GridPlacedItem& gi : model.placed) {
                 if (gi.row_span <= 1U) continue;
                 const BoxRecord& done_ib = tree->boxes[gi.box];
-                const float need_h = done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom;
+                const float need_h = vert_wm
+                                         ? (done_ib.border_box.width + done_ib.margin.left + done_ib.margin.right)
+                                         : (done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom);
                 float non_fr_sum = model.row_gap * static_cast<float>(gi.row_span - 1U);
                 float span_fr = 0.0F;
                 for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
+                    if (row_collapsed[r]) continue;
                     const float fw = track_fr(model.rows[r]);
                     if (fw > kEps) span_fr += fw;
                     else non_fr_sum += row_heights[r];
@@ -2709,6 +3432,7 @@ void layout_grid_container(GravityLayoutTree* tree,
                 }
             }
             for (size_t r = 0U; r < num_rows; ++r) {
+                if (row_collapsed[r]) continue;
                 const float fw = track_fr(model.rows[r]);
                 if (fw > kEps) row_heights[r] = std::max(row_heights[r], fw * used_fr_row);
             }
@@ -2716,7 +3440,7 @@ void layout_grid_container(GravityLayoutTree* tree,
     }
 
     float indef_resolved_total_h = -1.0F;
-    if (!has_definite_height && num_rows > 0U) {
+    if (!has_def_rows && num_rows > 0U) {
         bool has_pct_row = false;
         for (size_t r = 0U; r < num_rows; ++r) {
             const GridTrackSpec& tr = model.rows[r];
@@ -2727,13 +3451,13 @@ void layout_grid_container(GravityLayoutTree* tree,
             }
         }
         if (has_pct_row) {
-            float est_h = model.row_gap * static_cast<float>(num_rows > 0U ? num_rows - 1U : 0U);
+            float est_h = model.row_gap * static_cast<float>(active_row_gaps);
             for (const float rh : row_heights) est_h += rh;
             if (est_h > 0.0F) {
                 indef_resolved_total_h = est_h;
                 for (size_t r = 0U; r < num_rows; ++r) {
                     const GridTrackSpec& tr = model.rows[r];
-                    if (!tr.is_minmax &&
+                    if (!row_collapsed[r] && !tr.is_minmax &&
                         (tr.min_len.unit == GRAVITY_LEN_PERCENT || tr.min_len.unit == GRAVITY_LEN_CALC)) {
                         row_heights[r] = eval_track_min_px(tr, est_h, 0.0F, 0.0F);
                     }
@@ -2741,11 +3465,13 @@ void layout_grid_container(GravityLayoutTree* tree,
                 for (const GridPlacedItem& gi : model.placed) {
                     if (gi.row_span <= 1U) continue;
                     const BoxRecord& done_ib = tree->boxes[gi.box];
-                    const float need_h =
-                        done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom;
+                    const float need_h = vert_wm
+                                             ? (done_ib.border_box.width + done_ib.margin.left + done_ib.margin.right)
+                                             : (done_ib.border_box.height + done_ib.margin.top + done_ib.margin.bottom);
                     float spanned_h = model.row_gap * static_cast<float>(gi.row_span - 1U);
                     size_t nonpct_cnt = 0U;
                     for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
+                        if (row_collapsed[r]) continue;
                         spanned_h += row_heights[r];
                         const GridTrackSpec& tr = model.rows[r];
                         if (!row_track_is_definite(r) &&
@@ -2758,7 +3484,7 @@ void layout_grid_container(GravityLayoutTree* tree,
                         const float add_each = (need_h - spanned_h) / static_cast<float>(nonpct_cnt);
                         for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
                             const GridTrackSpec& tr = model.rows[r];
-                            if (!row_track_is_definite(r) &&
+                            if (!row_collapsed[r] && !row_track_is_definite(r) &&
                                 tr.min_len.unit != GRAVITY_LEN_PERCENT &&
                                 tr.min_len.unit != GRAVITY_LEN_CALC) {
                                 row_heights[r] += add_each;
@@ -2771,48 +3497,63 @@ void layout_grid_container(GravityLayoutTree* tree,
     }
 
     const bool indef_pct_row_gap =
-        (!has_definite_height &&
+        (!has_def_rows &&
          (cbox.style.row_gap.unit == GRAVITY_LEN_PERCENT || cbox.style.row_gap.unit == GRAVITY_LEN_CALC));
     float rows_only_h = 0.0F;
     for (const float rh : row_heights) rows_only_h += rh;
+    const float indef_base_gap_sum = indef_pct_row_gap
+        ? (resolve_box_prop_px(tree, container, "row-gap", cbox.style.row_gap, 0.0F, 0.0F) *
+           static_cast<float>(active_row_gaps))
+        : 0.0F;
+    const float indef_resolved_h = rows_only_h + indef_base_gap_sum;
     if (indef_pct_row_gap) {
         model.row_gap = resolve_box_prop_px(tree, container, "row-gap", cbox.style.row_gap,
-                                            rows_only_h, 0.0F);
+                                            indef_resolved_h, 0.0F);
     }
 
-    /* Distribute fr rows cleanly when height definite */
-    if (has_definite_height && num_rows > 0U) {
-        float fixed_rows_h = model.row_gap * static_cast<float>(num_rows - 1U);
+    /* Distribute fr rows cleanly when block-axis size is definite */
+    if (has_def_rows && num_rows > 0U) {
+        float fixed_rows_h = model.row_gap * static_cast<float>(active_row_gaps);
         float total_fr_row = 0.0F;
         for (size_t r = 0U; r < num_rows; ++r) {
+            if (row_collapsed[r]) continue;
             const float fw = track_fr(model.rows[r]);
             if (fw > 0.0F) total_fr_row += fw;
             else fixed_rows_h += row_heights[r];
         }
         const float px_per_fr_row =
-            total_fr_row > kEps ? (std::max(0.0F, content_height - fixed_rows_h) / std::max(1.0F, total_fr_row)) : 0.0F;
+            total_fr_row > kEps ? (std::max(0.0F, block_avail - fixed_rows_h) / std::max(1.0F, total_fr_row)) : 0.0F;
         for (size_t r = 0U; r < num_rows; ++r) {
+            if (row_collapsed[r]) continue;
             const float fw = track_fr(model.rows[r]);
             if (fw > 0.0F) row_heights[r] = std::max(row_heights[r], fw * px_per_fr_row);
         }
     }
 
-    float total_tracks_h =
-        (indef_pct_row_gap ? 0.0F : (model.row_gap * static_cast<float>(num_rows > 0U ? num_rows - 1U : 0U)));
-    for (const float rh : row_heights) total_tracks_h += rh;
+    float total_tracks_h = indef_pct_row_gap
+        ? indef_resolved_h
+        : (model.row_gap * static_cast<float>(active_row_gaps) + rows_only_h);
+    if (!indef_pct_row_gap && has_def_rows) {
+        total_tracks_h = model.row_gap * static_cast<float>(active_row_gaps);
+        for (const float rh : row_heights) total_tracks_h += rh;
+    }
 
     float extra_row_start = 0.0F;
     float extra_row_step = model.row_gap;
-    const bool has_target_row_stretch_h = has_definite_height || (indef_resolved_total_h > 0.0F);
-    const float target_row_total_h = has_definite_height ? content_height : indef_resolved_total_h;
-    if (has_target_row_stretch_h && target_row_total_h > total_tracks_h && num_rows > 0U) {
-        if (cbox.style.align_content == GRAVITY_ALIGN_STRETCH) {
+    const bool align_normal_or_stretch =
+        (cbox.style.align_content == GRAVITY_ALIGN_STRETCH) ||
+        (cex != nullptr && (cex->align_content_flags & GRAVITY_ALIGN_FLAG_NORMAL) != 0U);
+    const bool has_target_row_stretch_h = has_def_rows || (indef_resolved_total_h > 0.0F);
+    const float target_row_total_h = has_def_rows ? block_avail : indef_resolved_total_h;
+    if (has_target_row_stretch_h && target_row_total_h > total_tracks_h && active_row_cnt > 0U) {
+        if (align_normal_or_stretch) {
             size_t stretch_row_cnt = 0U;
             for (size_t r = 0U; r < num_rows; ++r) {
+                if (row_collapsed[r]) continue;
                 const bool pct_r = (model.rows[r].min_len.unit == GRAVITY_LEN_PERCENT ||
                                     model.rows[r].min_len.unit == GRAVITY_LEN_CALC);
                 if (track_fr(model.rows[r]) <= 0.0F && model.rows[r].max_len.unit == GRAVITY_LEN_AUTO &&
-                    (!pct_r || has_definite_height)) {
+                    (!pct_r || has_def_rows)) {
                     ++stretch_row_cnt;
                 }
             }
@@ -2820,34 +3561,80 @@ void layout_grid_container(GravityLayoutTree* tree,
                 const float add_r =
                     (target_row_total_h - total_tracks_h) / static_cast<float>(stretch_row_cnt);
                 for (size_t r = 0U; r < num_rows; ++r) {
+                    if (row_collapsed[r]) continue;
                     const bool pct_r = (model.rows[r].min_len.unit == GRAVITY_LEN_PERCENT ||
                                         model.rows[r].min_len.unit == GRAVITY_LEN_CALC);
                     if (track_fr(model.rows[r]) <= 0.0F &&
                         model.rows[r].max_len.unit == GRAVITY_LEN_AUTO &&
-                        (!pct_r || has_definite_height)) {
+                        (!pct_r || has_def_rows)) {
                         row_heights[r] += add_r;
                     }
                 }
             }
-        } else if (has_definite_height) {
-            compute_just_offsets(cbox.style.align_content, false, content_height - total_tracks_h, num_rows,
+        } else if (has_def_rows) {
+            compute_just_offsets(cbox.style.align_content, false, block_avail - total_tracks_h, active_row_cnt,
                                  model.row_gap, extra_row_start, extra_row_step);
         }
     }
 
-    std::vector<float> row_y(num_rows, cbox.content_box.y + extra_row_start);
+    const bool row_rev = vert_wm && is_vertical_rl_order(c_wm);
+    std::vector<float> row_y(num_rows, (vert_wm ? cbox.content_box.x : cbox.content_box.y) + extra_row_start);
     auto recompute_row_y = [&]() noexcept {
         if (num_rows == 0U) return;
-        row_y[0] = cbox.content_box.y + extra_row_start;
-        for (size_t r = 1U; r < num_rows; ++r) {
-            row_y[r] = row_y[r - 1U] + row_heights[r - 1U] + extra_row_step;
+        const float origin_r = vert_wm ? cbox.content_box.x : cbox.content_box.y;
+        if (model.has_subgrid_row_offsets && model.subgrid_row_offsets.size() == num_rows) {
+            for (size_t r = 0U; r < num_rows; ++r) {
+                row_y[r] = origin_r + model.subgrid_row_offsets[r];
+            }
+            return;
         }
+        if (row_rev) {
+            float cur = origin_r + block_avail - extra_row_start;
+            bool prev_act = false;
+            for (size_t r = 0U; r < num_rows; ++r) {
+                if (row_collapsed[r]) {
+                    row_y[r] = cur;
+                } else {
+                    if (prev_act) cur -= extra_row_step;
+                    cur -= row_heights[r];
+                    row_y[r] = cur;
+                    prev_act = true;
+                }
+            }
+        } else {
+            float cur = origin_r + extra_row_start;
+            bool prev_act = false;
+            for (size_t r = 0U; r < num_rows; ++r) {
+                if (row_collapsed[r]) {
+                    row_y[r] = cur;
+                } else {
+                    if (prev_act) cur += extra_row_step;
+                    row_y[r] = cur;
+                    cur += row_heights[r];
+                    prev_act = true;
+                }
+            }
+        }
+    };
+    auto span_row_bounds = [&](size_t r_start, size_t r_span, float& out_p, float& out_sz) noexcept {
+        if (num_rows == 0U || r_start >= num_rows || r_span == 0U) {
+            out_p = vert_wm ? cbox.content_box.x : cbox.content_box.y;
+            out_sz = 0.0F;
+            return;
+        }
+        const size_t r_end = std::min(num_rows - 1U, r_start + r_span - 1U);
+        const float lo = std::min(row_y[r_start], row_y[r_end]);
+        const float hi = std::max(row_y[r_start] + row_heights[r_start],
+                                  row_y[r_end] + row_heights[r_end]);
+        out_p = lo;
+        out_sz = std::max(0.0F, hi - lo);
     };
     recompute_row_y();
 
     struct GridAlignCache {
         GravityCssAlign j_align = GRAVITY_ALIGN_STRETCH;
         GravityCssAlign a_align = GRAVITY_ALIGN_STRETCH;
+        uint8_t j_flags = 0U;
         uint8_t a_flags = 0U;
         size_t share_row = 0U;
         bool is_baseline = false;
@@ -2867,6 +3654,59 @@ void layout_grid_container(GravityLayoutTree* tree,
     std::vector<float> last_orth_max_base(num_rows, 0.0F);
     std::vector<bool> last_orth_has_base(num_rows, false);
 
+    struct ColBaselineCache {
+        bool is_col_base = false;
+        bool is_last = false;
+        bool from_end = false;
+        bool is_orth = false;
+        size_t share_col = 0U;
+        float base_from_edge = 0.0F;
+    };
+    std::vector<ColBaselineCache> col_aligns(model.placed.size());
+    std::vector<float> col_start_max_base(num_cols, 0.0F);
+    std::vector<bool> col_start_has_base(num_cols, false);
+    std::vector<float> col_end_max_base(num_cols, 0.0F);
+    std::vector<bool> col_end_has_base(num_cols, false);
+    std::vector<float> col_last_start_max_base(num_cols, 0.0F);
+    std::vector<bool> col_last_start_has_base(num_cols, false);
+    std::vector<float> col_last_end_max_base(num_cols, 0.0F);
+    std::vector<bool> col_last_end_has_base(num_cols, false);
+
+    auto build_subgrid_axis_geom_pass2 = [](const std::vector<float>& p_pos,
+                                            const std::vector<float>& p_sz,
+                                            size_t p_start,
+                                            size_t p_span,
+                                            float p_gap,
+                                            float sg_gap,
+                                            float sg_lo_chrome,
+                                            float sg_hi_chrome,
+                                            bool p_rev,
+                                            bool sg_rev,
+                                            std::vector<float>& out_w,
+                                            std::vector<float>& out_off) {
+        out_w.clear();
+        out_off.clear();
+        if (p_span == 0U || p_start + p_span > p_sz.size() || p_start + p_span > p_pos.size()) return;
+        const size_t p_end = p_start + p_span - 1U;
+        const float area_lo = std::min(p_pos[p_start], p_pos[p_end]);
+        const float content_lo = area_lo + sg_lo_chrome;
+        const float half_diff = (sg_gap - p_gap) * kHalf;
+        const bool same_order = (sg_rev == p_rev);
+        out_w.reserve(p_span);
+        out_off.reserve(p_span);
+        for (size_t li = 0U; li < p_span; ++li) {
+            const size_t p_idx = same_order ? (p_start + li) : (p_end - li);
+            const float t_l = p_pos[p_idx];
+            const float t_r = p_pos[p_idx] + p_sz[p_idx];
+            const bool phys_left_outer = p_rev ? (p_idx == p_end) : (p_idx == p_start);
+            const bool phys_right_outer = p_rev ? (p_idx == p_start) : (p_idx == p_end);
+            const float adj_l = t_l + (phys_left_outer ? sg_lo_chrome : half_diff);
+            const float adj_r = t_r - (phys_right_outer ? sg_hi_chrome : half_diff);
+            out_w.push_back(std::max(0.0F, adj_r - adj_l));
+            out_off.push_back(adj_l - content_lo);
+        }
+    };
+
     for (size_t gi_idx = 0U; gi_idx < model.placed.size(); ++gi_idx) {
         const GridPlacedItem& gi = model.placed[gi_idx];
         BoxRecord& b = tree->boxes[gi.box];
@@ -2877,55 +3717,111 @@ void layout_grid_container(GravityLayoutTree* tree,
             (iex != nullptr && iex->has_justify_self) ? iex->justify_self_flags : default_just_flags;
         const bool has_h_auto_m = (b.style.margin.left.unit == GRAVITY_LEN_AUTO ||
                                    b.style.margin.right.unit == GRAVITY_LEN_AUTO);
+        const bool has_v_auto_m = (b.style.margin.top.unit == GRAVITY_LEN_AUTO ||
+                                   b.style.margin.bottom.unit == GRAVITY_LEN_AUTO);
         const GravityCssAlign j_align =
-            resolve_grid_item_align(raw_j, j_flags, b.has_intrinsic_hint, has_h_auto_m);
+            resolve_grid_item_align(raw_j, j_flags, b.has_intrinsic_hint, vert_wm ? has_v_auto_m : has_h_auto_m);
 
         const GravityCssAlign raw_a =
             b.style.has_align_self ? b.style.align_self : cbox.style.align_items;
         const uint8_t a_flags =
             b.style.has_align_self ? (iex != nullptr ? iex->align_self_flags : 0U) : default_align_flags;
-        const bool has_v_auto_m = (b.style.margin.top.unit == GRAVITY_LEN_AUTO ||
-                                   b.style.margin.bottom.unit == GRAVITY_LEN_AUTO);
         GravityCssAlign a_align =
-            resolve_grid_item_align(raw_a, a_flags, b.has_intrinsic_hint, has_v_auto_m);
-        if (a_align == GRAVITY_ALIGN_BASELINE && has_v_auto_m) a_align = GRAVITY_ALIGN_FLEX_START;
+            resolve_grid_item_align(raw_a, a_flags, b.has_intrinsic_hint, vert_wm ? has_h_auto_m : has_v_auto_m);
+        if (a_align == GRAVITY_ALIGN_BASELINE && (vert_wm ? has_h_auto_m : has_v_auto_m)) {
+            a_align = GRAVITY_ALIGN_FLEX_START;
+        }
 
-        const float cell_w = span_width_cols(gi.col, gi.col_span);
-        float cell_h = extra_row_step * static_cast<float>(gi.row_span > 0U ? gi.row_span - 1U : 0U);
-        for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) cell_h += row_heights[r];
+        const float cell_inline = span_width_cols(gi.col, gi.col_span);
+        float cell_block_pos = 0.0F;
+        float cell_block = 0.0F;
+        span_row_bounds(gi.row, gi.row_span, cell_block_pos, cell_block);
+        const float cell_w = vert_wm ? cell_block : cell_inline;
+        const float cell_h = vert_wm ? cell_inline : cell_block;
 
         const bool pct_h_dep =
             (b.style.height.unit == GRAVITY_LEN_PERCENT || b.style.height.unit == GRAVITY_LEN_CALC ||
              b.style.min_height.unit == GRAVITY_LEN_PERCENT ||
              b.style.max_height.unit == GRAVITY_LEN_PERCENT);
+        const bool item_auto_w =
+            (b.style.width.unit == GRAVITY_LEN_AUTO || b.style.width.unit == GRAVITY_LEN_NONE);
         const bool item_auto_h =
             (b.style.height.unit == GRAVITY_LEN_AUTO || b.style.height.unit == GRAVITY_LEN_NONE);
+        const GravityCssAlign x_align = vert_wm ? a_align : j_align;
+        const GravityCssAlign y_align = vert_wm ? j_align : a_align;
+        const bool item_vert_wm = (iex != nullptr && is_vertical_writing_mode(iex->writing_mode));
+        const bool ov_y_clips_p2 =
+            (b.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) ||
+            (iex != nullptr && iex->overflow_y != GRAVITY_OVERFLOW_VISIBLE);
+        bool rows_def2 = (gi.row_span > 0U);
+        for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
+            if (!row_track_is_definite(r)) { rows_def2 = false; break; }
+        }
         const bool stretch_container_relayout =
-            (a_align == GRAVITY_ALIGN_STRETCH && item_auto_h && !b.has_intrinsic_hint &&
-             (b.kind == GRAVITY_BOX_GRID || b.kind == GRAVITY_BOX_FLEX));
-        const bool is_sg_row_pass2 = (iex != nullptr && iex->grid_is_subgrid_rows);
-        if ((pct_h_dep || stretch_container_relayout || is_sg_row_pass2) &&
-            (is_sg_row_pass2 || std::fabs(cell_h - item_pass1_avail_h[gi_idx]) > kEps) &&
-            cell_h > 0.0F) {
+            (y_align == GRAVITY_ALIGN_STRETCH && item_auto_h && !b.has_intrinsic_hint &&
+             (b.kind == GRAVITY_BOX_GRID || b.kind == GRAVITY_BOX_FLEX || item_vert_wm ||
+              (b.kind == GRAVITY_BOX_BLOCK && ((vert_wm ? true : rows_def2) || ov_y_clips_p2))));
+        const bool sg_orth_2 = (item_vert_wm != vert_wm);
+        const bool is_sg_row_pass2 =
+            (iex != nullptr) && (sg_orth_2 ? iex->grid_is_subgrid_cols : iex->grid_is_subgrid_rows);
+        if ((pct_h_dep || stretch_container_relayout || is_sg_row_pass2 || vert_wm || item_vert_wm) &&
+            (is_sg_row_pass2 || vert_wm || item_vert_wm || std::fabs(cell_h - item_pass1_avail_h[gi_idx]) > kEps) &&
+            cell_h > 0.0F && cell_w > 0.0F) {
             if (is_sg_row_pass2) {
                 auto& sg_ov = tree->subgrid_overrides[gi.box];
-                sg_ov.has_rows = true;
-                sg_ov.row_heights.clear();
                 const GravityEdgeSizes sgp = resolve_edges_px(b.style.padding, content_width);
                 const GravityEdgeSizes sgb = resolve_edges_px(b.style.border_width, content_width);
                 const GravityEdgeSizes sgm = resolve_edges_px(b.style.margin, content_width);
-                for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) {
-                    float h = row_heights[r];
-                    if (r == gi.row) h = std::max(0.0F, h - (sgp.top + sgb.top + sgm.top));
-                    if (r + 1U == gi.row + gi.row_span) {
-                        h = std::max(0.0F, h - (sgp.bottom + sgb.bottom + sgm.bottom));
+                const float x_lo_chr = sgp.left + sgb.left + sgm.left;
+                const float x_hi_chr = sgp.right + sgb.right + sgm.right;
+                const float y_lo_chr = sgp.top + sgb.top + sgm.top;
+                const float y_hi_chr = sgp.bottom + sgb.bottom + sgm.bottom;
+                const GravityCssWritingMode sg_wm2 = (iex != nullptr) ? iex->writing_mode : c_wm;
+                const bool sg_col_rev2 = is_physical_axis_reversed(sg_wm2, b.style.direction, !item_vert_wm);
+                const bool sg_row_rev2 = item_vert_wm && is_vertical_rl_order(sg_wm2);
+                const float sg_gap_2 =
+                    sg_orth_2
+                        ? ((b.style.column_gap.unit != GRAVITY_LEN_NONE)
+                               ? resolve_box_prop_px(tree, gi.box, "column-gap", b.style.column_gap,
+                                                     block_avail, model.row_gap)
+                               : model.row_gap)
+                        : ((b.style.row_gap.unit != GRAVITY_LEN_NONE)
+                               ? resolve_box_prop_px(tree, gi.box, "row-gap", b.style.row_gap,
+                                                     block_avail, model.row_gap)
+                               : model.row_gap);
+                std::vector<float> cur_row_pos(num_rows, vert_wm ? cbox.content_box.x : cbox.content_box.y);
+                {
+                    float pcur = vert_wm ? cbox.content_box.x : cbox.content_box.y;
+                    if (p_row_rev_sg) pcur += block_avail;
+                    bool prev_a = false;
+                    for (size_t r = 0U; r < num_rows; ++r) {
+                        if (row_collapsed[r]) { cur_row_pos[r] = pcur; continue; }
+                        if (prev_a) pcur += p_row_rev_sg ? -model.row_gap : model.row_gap;
+                        if (p_row_rev_sg) pcur -= row_heights[r];
+                        cur_row_pos[r] = pcur;
+                        if (!p_row_rev_sg) pcur += row_heights[r];
+                        prev_a = true;
                     }
-                    sg_ov.row_heights.push_back(h);
+                }
+                if (sg_orth_2) {
+                    sg_ov.auto_cols_from_span = false;
+                    sg_ov.has_cols = true;
+                    sg_ov.has_col_offsets = true;
+                    build_subgrid_axis_geom_pass2(
+                        cur_row_pos, row_heights, gi.row, gi.row_span, model.row_gap, sg_gap_2,
+                        vert_wm ? x_lo_chr : y_lo_chr, vert_wm ? x_hi_chr : y_hi_chr,
+                        p_row_rev_sg, sg_col_rev2, sg_ov.col_widths, sg_ov.col_offsets);
+                } else {
+                    sg_ov.auto_rows_from_span = false;
+                    sg_ov.has_rows = true;
+                    sg_ov.has_row_offsets = true;
+                    build_subgrid_axis_geom_pass2(
+                        cur_row_pos, row_heights, gi.row, gi.row_span, model.row_gap, sg_gap_2,
+                        vert_wm ? x_lo_chr : y_lo_chr, vert_wm ? x_hi_chr : y_hi_chr,
+                        p_row_rev_sg, sg_row_rev2, sg_ov.row_heights, sg_ov.row_offsets);
                 }
             }
-            const bool item_auto_w =
-                (b.style.width.unit == GRAVITY_LEN_AUTO || b.style.width.unit == GRAVITY_LEN_NONE);
-            const bool shrink_item_w = (j_align != GRAVITY_ALIGN_STRETCH && item_auto_w);
+            const bool shrink_item_w = (x_align != GRAVITY_ALIGN_STRETCH && item_auto_w);
             const GravityCssLength saved_h2 = b.style.height;
             if (stretch_container_relayout) {
                 const GravityEdgeSizes ipd = resolve_edges_px(b.style.padding, cell_w);
@@ -2938,17 +3834,32 @@ void layout_grid_container(GravityLayoutTree* tree,
                 b.style.height = GravityCssLength{GRAVITY_LEN_PX, tgt_h, 0.0F};
             }
             const bool saved_str2 = b.is_stretched_grid_item;
-            b.is_stretched_grid_item = (j_align == GRAVITY_ALIGN_STRETCH && item_auto_w);
+            b.is_stretched_grid_item = (x_align == GRAVITY_ALIGN_STRETCH && item_auto_w);
             b.content_box = GravityRect{0.0F, 0.0F, 0.0F, 0.0F};
             FloatTracker fl_tmp;
             layout_box_node(tree, styles, gi.box, cell_w, cell_h, !shrink_item_w, opts, depth + 1U,
                             &fl_tmp, 0.0F, nullptr);
             tree->boxes[gi.box].is_stretched_grid_item = saved_str2;
             tree->boxes[gi.box].style.height = saved_h2;
-            apply_replaced_grid_stretch_width(gi.box, cell_w, j_align);
+            apply_replaced_grid_stretch_width(gi.box, cell_w, x_align);
         }
 
-        if (a_align == GRAVITY_ALIGN_STRETCH && item_auto_h) {
+        if (x_align == GRAVITY_ALIGN_STRETCH && item_auto_w && vert_wm) {
+            const float h_chrome = b.padding.left + b.padding.right + b.border.left + b.border.right +
+                                   b.margin.left + b.margin.right;
+            const float stretch_w = clamp_dimension_box(tree, gi.box, true, std::max(0.0F, cell_w - h_chrome),
+                                                        b.style.min_width, b.style.max_width, cell_w, nullptr);
+            const bool ov_x_clips =
+                (b.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE) ||
+                (iex != nullptr && iex->overflow_x != GRAVITY_OVERFLOW_VISIBLE);
+            if (b.has_intrinsic_hint || ov_x_clips) {
+                b.content_box.width = stretch_w;
+            } else {
+                b.content_box.width = std::max(b.content_box.width, stretch_w);
+            }
+            update_border_box_from_content(b);
+        }
+        if (y_align == GRAVITY_ALIGN_STRETCH && item_auto_h) {
             const float v_chrome = b.padding.top + b.padding.bottom + b.border.top + b.border.bottom +
                                    b.margin.top + b.margin.bottom;
             const float stretch_h = clamp_dimension_box(tree, gi.box, false, std::max(0.0F, cell_h - v_chrome),
@@ -2967,10 +3878,87 @@ void layout_grid_container(GravityLayoutTree* tree,
         GridAlignCache& ac = item_aligns[gi_idx];
         ac.j_align = j_align;
         ac.a_align = a_align;
+        ac.j_flags = j_flags;
         ac.a_flags = a_flags;
         ac.cell_w = cell_w;
         ac.cell_h = cell_h;
-        if (a_align == GRAVITY_ALIGN_BASELINE && num_rows > 0U) {
+        auto compute_vert_baseline_x = [&](GravityBoxId item_id, bool from_right,
+                                           bool use_last, bool is_orth) noexcept -> float {
+            const BoxRecord& root = tree->boxes[item_id];
+            const GravityComputedStyleExt* rex = box_ext(tree, item_id);
+            const bool over_is_left = (rex != nullptr && rex->writing_mode == GRAVITY_WM_SIDEWAYS_LR);
+            if (is_orth) {
+                const float under_x = over_is_left ? (root.border_box.x + root.border_box.width)
+                                                   : root.border_box.x;
+                return from_right ? ((root.border_box.x + root.border_box.width) - under_x)
+                                  : (under_x - root.border_box.x);
+            }
+            std::vector<GravityBoxId> stk{item_id};
+            while (!stk.empty()) {
+                const GravityBoxId bid = stk.back();
+                stk.pop_back();
+                const BoxRecord& bcur = tree->boxes[bid];
+                if (bcur.kind == GRAVITY_BOX_TEXT && !bcur.text.empty() && bcur.border_box.width > 0.0F) {
+                    const GravityComputedStyleExt* bex = box_ext(tree, bid);
+                    const float half_lead =
+                        (bcur.border_box.width - bcur.style.font_size_px) * kHalf;
+                    const float asc = half_lead +
+                                      bcur.style.font_size_px *
+                                          (static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
+                                           static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN));
+                    float base_x = bcur.border_box.x + bcur.border_box.width * kHalf;
+                    if (bex == nullptr || bex->text_orientation != GRAVITY_TEXT_ORIENT_UPRIGHT) {
+                        const bool asc_left =
+                            (bex != nullptr && bex->writing_mode == GRAVITY_WM_SIDEWAYS_LR);
+                        base_x = asc_left ? (bcur.border_box.x + asc)
+                                          : (bcur.border_box.x + bcur.border_box.width - asc);
+                    }
+                    return from_right ? ((root.border_box.x + root.border_box.width) - base_x)
+                                      : (base_x - root.border_box.x);
+                }
+                std::vector<GravityBoxId> chs;
+                for (GravityBoxId c = bcur.first_child; c != GRAVITY_BOX_INVALID; c = tree->boxes[c].next_sibling) {
+                    if (!is_out_of_flow(tree->boxes[c])) chs.push_back(c);
+                }
+                if (use_last) {
+                    for (GravityBoxId c : chs) stk.push_back(c);
+                } else {
+                    for (size_t i = chs.size(); i > 0U; --i) stk.push_back(chs[i - 1U]);
+                }
+            }
+            return from_right ? 0.0F : root.border_box.width;
+        };
+        const bool is_subgrid_row_container =
+            (iex != nullptr && !sg_orth_2 && iex->grid_is_subgrid_rows);
+        if (is_subgrid_row_container && num_rows > 0U && !vert_wm) {
+            ac.a_align = GRAVITY_ALIGN_FLEX_START;
+            GridModel sgm_base;
+            build_grid_model(tree, styles, gi.box, cell_w, cell_h, opts, false, sgm_base);
+            for (const GridPlacedItem& sgi : sgm_base.placed) {
+                const BoxRecord& sb = tree->boxes[sgi.box];
+                const GravityComputedStyleExt* sex = box_ext(tree, sgi.box);
+                const GravityCssAlign s_raw_a =
+                    sb.style.has_align_self ? sb.style.align_self : b.style.align_items;
+                const uint8_t s_a_flags =
+                    sb.style.has_align_self ? (sex != nullptr ? sex->align_self_flags : 0U)
+                                            : (iex != nullptr ? iex->align_items_flags : 0U);
+                if (s_raw_a != GRAVITY_ALIGN_BASELINE) continue;
+                const bool s_last = ((s_a_flags & GRAVITY_ALIGN_FLAG_LAST_BASELINE) != 0U);
+                const size_t sr = s_last ? std::min(gi.row_span - 1U, sgi.row + sgi.row_span - 1U)
+                                         : std::min(gi.row_span - 1U, sgi.row);
+                const size_t pr = gi.row + sr;
+                if (pr >= num_rows) continue;
+                const bool s_vert = (sex != nullptr && is_vertical_writing_mode(sex->writing_mode));
+                if (s_vert) continue;
+                const float sb_base =
+                    (sb.border_box.y - (row_y[pr] - row_y[gi.row])) + sb.margin.top +
+                    compute_box_baseline_offset(tree, sgi.box, s_last, nullptr);
+                auto& max_arr = s_last ? last_row_max_base : first_row_max_base;
+                auto& has_arr = s_last ? last_row_has_base : first_row_has_base;
+                max_arr[pr] = has_arr[pr] ? std::max(max_arr[pr], sb_base) : sb_base;
+                has_arr[pr] = true;
+            }
+        } else if (a_align == GRAVITY_ALIGN_BASELINE && num_rows > 0U) {
             const bool item_vert = (iex != nullptr && is_vertical_writing_mode(iex->writing_mode));
             const bool cont_vert = (cex != nullptr && is_vertical_writing_mode(cex->writing_mode));
             ac.is_baseline = true;
@@ -2978,46 +3966,90 @@ void layout_grid_container(GravityLayoutTree* tree,
             ac.is_orth_baseline = (item_vert != cont_vert);
             ac.share_row = ac.is_last_baseline ? std::min(num_rows - 1U, gi.row + gi.row_span - 1U)
                                                : std::min(num_rows - 1U, gi.row);
-            ac.baseline_from_item_top =
-                b.margin.top +
-                (ac.is_orth_baseline
-                     ? (b.border_box.height * kHalf)
-                     : compute_box_baseline_offset(tree, gi.box, ac.is_last_baseline, nullptr));
-            const float base_in_share_row =
-                (row_y[gi.row] - row_y[ac.share_row]) + ac.baseline_from_item_top;
-            auto& max_arr = ac.is_orth_baseline
-                                ? (ac.is_last_baseline ? last_orth_max_base : first_orth_max_base)
-                                : (ac.is_last_baseline ? last_row_max_base : first_row_max_base);
-            auto& has_arr = ac.is_orth_baseline
-                                ? (ac.is_last_baseline ? last_orth_has_base : first_orth_has_base)
-                                : (ac.is_last_baseline ? last_row_has_base : first_row_has_base);
+            if (vert_wm) {
+                const float m_start = row_rev ? b.margin.right : b.margin.left;
+                ac.baseline_from_item_top =
+                    m_start + compute_vert_baseline_x(gi.box, row_rev, ac.is_last_baseline,
+                                                      ac.is_orth_baseline);
+            } else {
+                ac.baseline_from_item_top =
+                    b.margin.top +
+                    (ac.is_orth_baseline
+                         ? b.border_box.height
+                         : compute_box_baseline_offset(tree, gi.box, ac.is_last_baseline, nullptr));
+            }
+            const float row_delta = row_rev ? (row_y[ac.share_row] - row_y[gi.row])
+                                            : (row_y[gi.row] - row_y[ac.share_row]);
+            const float base_in_share_row = row_delta + ac.baseline_from_item_top;
+            auto& max_arr = ac.is_last_baseline ? last_row_max_base : first_row_max_base;
+            auto& has_arr = ac.is_last_baseline ? last_row_has_base : first_row_has_base;
             max_arr[ac.share_row] = has_arr[ac.share_row]
                                         ? std::max(max_arr[ac.share_row], base_in_share_row)
                                         : base_in_share_row;
             has_arr[ac.share_row] = true;
         }
+
+        if (j_align == GRAVITY_ALIGN_BASELINE && num_cols > 0U) {
+            const bool item_vert = (iex != nullptr && is_vertical_writing_mode(iex->writing_mode));
+            const bool cont_vert = (cex != nullptr && is_vertical_writing_mode(cex->writing_mode));
+            const bool parallel_to_col_axis = (item_vert != cont_vert);
+            ColBaselineCache& cc = col_aligns[gi_idx];
+            cc.is_col_base = true;
+            cc.is_last = ((j_flags & GRAVITY_ALIGN_FLAG_LAST_BASELINE) != 0U);
+            cc.is_orth = !parallel_to_col_axis;
+            cc.share_col = cc.is_last ? std::min(num_cols - 1U, gi.col + gi.col_span - 1U)
+                                      : std::min(num_cols - 1U, gi.col);
+            if (!vert_wm) {
+                cc.from_end =
+                    parallel_to_col_axis
+                        ? (iex != nullptr && is_vertical_rl_order(iex->writing_mode))
+                        : p_col_rev_sg;
+                const float m_edge = cc.from_end ? b.margin.right : b.margin.left;
+                cc.base_from_edge =
+                    m_edge + compute_vert_baseline_x(gi.box, cc.from_end, cc.is_last, cc.is_orth);
+            } else {
+                cc.from_end = false;
+                cc.base_from_edge =
+                    b.margin.top +
+                    (cc.is_orth
+                         ? b.border_box.height
+                         : compute_box_baseline_offset(tree, gi.box, cc.is_last, nullptr));
+            }
+            const float c_delta =
+                vert_wm ? 0.0F
+                        : (p_col_rev_sg ? (col_x[cc.share_col] - col_x[gi.col])
+                                        : (col_x[gi.col] - col_x[cc.share_col]));
+            const float base_in_col = c_delta + cc.base_from_edge;
+            auto& mx_arr = cc.is_last ? (cc.from_end ? col_last_end_max_base : col_last_start_max_base)
+                                      : (cc.from_end ? col_end_max_base : col_start_max_base);
+            auto& hs_arr = cc.is_last ? (cc.from_end ? col_last_end_has_base : col_last_start_has_base)
+                                      : (cc.from_end ? col_end_has_base : col_start_has_base);
+            mx_arr[cc.share_col] = hs_arr[cc.share_col] ? std::max(mx_arr[cc.share_col], base_in_col) : base_in_col;
+            hs_arr[cc.share_col] = true;
+        }
     }
 
+    bool row_base_grew = false;
     for (size_t gi_idx = 0U; gi_idx < model.placed.size(); ++gi_idx) {
         const GridPlacedItem& gi = model.placed[gi_idx];
         const BoxRecord& b = tree->boxes[gi.box];
         const GridAlignCache& ac = item_aligns[gi_idx];
         if (!ac.is_baseline) continue;
-        const float base_in_share_row =
-            (row_y[gi.row] - row_y[ac.share_row]) + ac.baseline_from_item_top;
+        const float row_delta = row_rev ? (row_y[ac.share_row] - row_y[gi.row])
+                                        : (row_y[gi.row] - row_y[ac.share_row]);
+        const float base_in_share_row = row_delta + ac.baseline_from_item_top;
         const float group_max =
-            ac.is_orth_baseline
-                ? (ac.is_last_baseline ? last_orth_max_base[ac.share_row]
-                                       : first_orth_max_base[ac.share_row])
-                : (ac.is_last_baseline ? last_row_max_base[ac.share_row]
-                                       : first_row_max_base[ac.share_row]);
-        const float dy_cell = std::max(0.0F, group_max - base_in_share_row);
+            ac.is_last_baseline ? last_row_max_base[ac.share_row] : first_row_max_base[ac.share_row];
+        const float d_base = std::max(0.0F, group_max - base_in_share_row);
         if (gi.row_span == 1U && !row_track_is_definite(ac.share_row)) {
-            const float item_h = b.border_box.height + b.margin.top + b.margin.bottom;
-            const float req_h = dy_cell + item_h;
+            const float item_blk = vert_wm
+                                       ? (b.border_box.width + b.margin.left + b.margin.right)
+                                       : (b.border_box.height + b.margin.top + b.margin.bottom);
+            const float req_h = d_base + item_blk;
             if (req_h > row_heights[ac.share_row]) {
                 float extra_need = req_h - row_heights[ac.share_row];
                 row_heights[ac.share_row] = req_h;
+                row_base_grew = true;
                 for (const GridPlacedItem& sp : pass1_spanners) {
                     if (extra_need <= kEps) break;
                     if (ac.share_row < sp.row || ac.share_row >= sp.row + sp.row_span) continue;
@@ -3032,53 +4064,200 @@ void layout_grid_container(GravityLayoutTree* tree,
             }
         }
     }
+    const bool is_shrink_wrap_grid =
+        (cbox.style.width.unit == GRAVITY_LEN_AUTO || cbox.style.width.unit == GRAVITY_LEN_NONE) &&
+        !cbox.is_stretched_grid_item &&
+        (cbox.style.float_mode != GRAVITY_FLOAT_NONE || is_inline_display(cbox.style.display) ||
+         cbox.style.position == GRAVITY_POSITION_ABSOLUTE || cbox.style.position == GRAVITY_POSITION_FIXED ||
+         (cbox.parent != GRAVITY_BOX_INVALID && cbox.parent < tree->boxes.size() &&
+          (tree->boxes[cbox.parent].kind == GRAVITY_BOX_FLEX ||
+           tree->boxes[cbox.parent].kind == GRAVITY_BOX_GRID)));
+    if (vert_wm && row_base_grew && is_shrink_wrap_grid) {
+        size_t act_r = 0U;
+        float used_rw = 0.0F;
+        for (size_t r = 0U; r < num_rows; ++r) {
+            if (row_collapsed[r]) continue;
+            used_rw += row_heights[r];
+            ++act_r;
+        }
+        if (act_r > 1U) used_rw += model.row_gap * static_cast<float>(act_r - 1U);
+        if (cbox.style.max_width.unit == GRAVITY_LEN_PX) {
+            const GravityEdgeSizes c_pad = resolve_edges_px(cbox.style.padding, content_width);
+            const GravityEdgeSizes c_brd = resolve_edges_px(cbox.style.border_width, content_width);
+            const float hchr = (cbox.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                                   ? (c_pad.left + c_pad.right + c_brd.left + c_brd.right)
+                                   : 0.0F;
+            used_rw = std::min(used_rw, std::max(0.0F, cbox.style.max_width.value - hchr));
+        }
+        if (used_rw > content_width + kEps) {
+            content_width = used_rw;
+            block_avail = used_rw;
+            tree->boxes[container].content_box.width = used_rw;
+        }
+    }
     recompute_row_y();
 
+    bool col_base_grew = false;
+    for (size_t gi_idx = 0U; gi_idx < model.placed.size(); ++gi_idx) {
+        const GridPlacedItem& gi = model.placed[gi_idx];
+        const BoxRecord& b = tree->boxes[gi.box];
+        const ColBaselineCache& cc = col_aligns[gi_idx];
+        if (!cc.is_col_base || gi.col_span != 1U || col_track_is_definite(cc.share_col)) continue;
+        const auto& mx_arr = cc.is_last ? (cc.from_end ? col_last_end_max_base : col_last_start_max_base)
+                                        : (cc.from_end ? col_end_max_base : col_start_max_base);
+        const float group_max = mx_arr[cc.share_col];
+        const float d_base = std::max(0.0F, group_max - cc.base_from_edge);
+        const float item_il =
+            vert_wm ? (b.border_box.height + b.margin.top + b.margin.bottom)
+                    : (b.border_box.width + b.margin.left + b.margin.right);
+        if (d_base + item_il > col_widths[cc.share_col]) {
+            col_widths[cc.share_col] = d_base + item_il;
+            col_base_grew = true;
+        }
+    }
+    if (col_base_grew) {
+        if (!vert_wm && is_shrink_wrap_grid) {
+            size_t act_c = 0U;
+            float used_cw = 0.0F;
+            for (size_t c = 0U; c < num_cols; ++c) {
+                if (col_collapsed[c]) continue;
+                used_cw += col_widths[c];
+                ++act_c;
+            }
+            if (act_c > 1U) used_cw += model.col_gap * static_cast<float>(act_c - 1U);
+            if (cbox.style.max_width.unit == GRAVITY_LEN_PX) {
+                const GravityEdgeSizes c_pad = resolve_edges_px(cbox.style.padding, content_width);
+                const GravityEdgeSizes c_brd = resolve_edges_px(cbox.style.border_width, content_width);
+                const float hchr = (cbox.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                                       ? (c_pad.left + c_pad.right + c_brd.left + c_brd.right)
+                                       : 0.0F;
+                used_cw = std::min(used_cw, std::max(0.0F, cbox.style.max_width.value - hchr));
+            }
+            if (used_cw > content_width + kEps) {
+                content_width = used_cw;
+                tree->boxes[container].content_box.width = used_cw;
+            }
+        }
+        finalize_col_positions(col_x);
+    }
+
+    const bool col_rev_for_items = is_physical_axis_reversed(c_wm, cbox.style.direction, !vert_wm);
+    auto compute_cell_axis_offset = [](float cell_span,
+                                       float item_span,
+                                       GravityCssAlign align,
+                                       uint8_t flags,
+                                       bool axis_rev) noexcept -> float {
+        GravityCssAlign eff = align;
+        if (eff == GRAVITY_ALIGN_CENTER) return (cell_span - item_span) * kHalf;
+        if (eff == GRAVITY_ALIGN_STRETCH) eff = GRAVITY_ALIGN_FLEX_START;
+        const bool use_rev = (flags & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) ? false : axis_rev;
+        if (use_rev) {
+            if (eff == GRAVITY_ALIGN_FLEX_START) eff = GRAVITY_ALIGN_FLEX_END;
+            else if (eff == GRAVITY_ALIGN_FLEX_END) eff = GRAVITY_ALIGN_FLEX_START;
+        }
+        float off = 0.0F;
+        if (eff == GRAVITY_ALIGN_FLEX_END) off = cell_span - item_span;
+        if ((flags & GRAVITY_ALIGN_FLAG_SAFE) != 0U && item_span > cell_span) {
+            off = use_rev ? (cell_span - item_span) : 0.0F;
+        }
+        return off;
+    };
     for (size_t gi_idx = 0U; gi_idx < model.placed.size(); ++gi_idx) {
         const GridPlacedItem& gi = model.placed[gi_idx];
         BoxRecord& b = tree->boxes[gi.box];
+        const GravityComputedStyleExt* iex = box_ext(tree, gi.box);
         const GridAlignCache& ac = item_aligns[gi_idx];
-        const float cell_w = ac.cell_w;
-        float cell_h = extra_row_step * static_cast<float>(gi.row_span > 0U ? gi.row_span - 1U : 0U);
-        for (size_t r = gi.row; r < gi.row + gi.row_span && r < num_rows; ++r) cell_h += row_heights[r];
+        const ColBaselineCache& cc = col_aligns[gi_idx];
+        float col_pos_start = 0.0F, col_pos_w = 0.0F;
+        span_col_bounds(gi.col, gi.col_span, col_pos_start, col_pos_w);
+        float row_pos_start = 0.0F, row_pos_w = 0.0F;
+        span_row_bounds(gi.row, gi.row_span, row_pos_start, row_pos_w);
+        const float cell_w = vert_wm ? row_pos_w : col_pos_w;
+        const float cell_h = vert_wm ? col_pos_w : row_pos_w;
+        const GravityCssWritingMode item_wm = (iex != nullptr) ? iex->writing_mode : c_wm;
+        const bool x_self_rev = is_physical_axis_reversed(item_wm, b.style.direction, true);
+        const bool y_self_rev = is_physical_axis_reversed(item_wm, b.style.direction, false);
+        const bool x_axis_rev = vert_wm ? ((ac.a_flags & GRAVITY_ALIGN_FLAG_SELF_DIR) ? x_self_rev : row_rev)
+                                        : ((ac.j_flags & GRAVITY_ALIGN_FLAG_SELF_DIR) ? x_self_rev : col_rev_for_items);
+        const bool y_axis_rev = vert_wm ? ((ac.j_flags & GRAVITY_ALIGN_FLAG_SELF_DIR) ? y_self_rev : col_rev_for_items)
+                                        : ((ac.a_flags & GRAVITY_ALIGN_FLAG_SELF_DIR) ? y_self_rev : false);
 
         const float item_w = b.border_box.width + b.margin.left + b.margin.right;
         const float item_h = b.border_box.height + b.margin.top + b.margin.bottom;
+        const GravityCssAlign x_align = vert_wm ? ac.a_align : ac.j_align;
+        const uint8_t x_flags = vert_wm ? ac.a_flags : ac.j_flags;
+        const GravityCssAlign y_align = vert_wm ? ac.j_align : ac.a_align;
+        const uint8_t y_flags = vert_wm ? ac.j_flags : ac.a_flags;
+
         float dx_cell = 0.0F;
-        if (ac.j_align == GRAVITY_ALIGN_CENTER) dx_cell = std::max(0.0F, cell_w - item_w) * kHalf;
-        else if (ac.j_align == GRAVITY_ALIGN_FLEX_END) dx_cell = std::max(0.0F, cell_w - item_w);
+        if (b.style.margin.left.unit == GRAVITY_LEN_AUTO && b.style.margin.right.unit == GRAVITY_LEN_AUTO) {
+            dx_cell = std::max(0.0F, (cell_w - item_w) * kHalf);
+        } else if (b.style.margin.left.unit == GRAVITY_LEN_AUTO) {
+            dx_cell = std::max(0.0F, cell_w - item_w);
+        } else if (b.style.margin.right.unit == GRAVITY_LEN_AUTO) {
+            dx_cell = 0.0F;
+        } else if (vert_wm && ac.is_baseline) {
+            const float row_delta = row_rev ? (row_y[ac.share_row] - row_y[gi.row])
+                                            : (row_y[gi.row] - row_y[ac.share_row]);
+            const float base_in_share_row = row_delta + ac.baseline_from_item_top;
+            const float group_max =
+                ac.is_last_baseline ? last_row_max_base[ac.share_row]
+                                    : first_row_max_base[ac.share_row];
+            const float d_base = std::max(0.0F, group_max - base_in_share_row);
+            dx_cell = row_rev ? std::max(0.0F, (cell_w - item_w) - d_base) : d_base;
+        } else if (!vert_wm && cc.is_col_base) {
+            const float c_delta = p_col_rev_sg ? (col_x[cc.share_col] - col_x[gi.col])
+                                               : (col_x[gi.col] - col_x[cc.share_col]);
+            const float base_in_col = c_delta + cc.base_from_edge;
+            const auto& mx_arr = cc.is_last ? (cc.from_end ? col_last_end_max_base : col_last_start_max_base)
+                                            : (cc.from_end ? col_end_max_base : col_start_max_base);
+            const float d_base = std::max(0.0F, mx_arr[cc.share_col] - base_in_col);
+            dx_cell = cc.from_end ? std::max(0.0F, (cell_w - item_w) - d_base) : d_base;
+        } else {
+            dx_cell = compute_cell_axis_offset(cell_w, item_w, x_align, x_flags, x_axis_rev);
+        }
 
         float dy_cell = 0.0F;
-        if (ac.a_align == GRAVITY_ALIGN_CENTER) {
-            dy_cell = std::max(0.0F, cell_h - item_h) * kHalf;
-        } else if (ac.a_align == GRAVITY_ALIGN_FLEX_END) {
+        if (b.style.margin.top.unit == GRAVITY_LEN_AUTO && b.style.margin.bottom.unit == GRAVITY_LEN_AUTO) {
+            dy_cell = std::max(0.0F, (cell_h - item_h) * kHalf);
+        } else if (b.style.margin.top.unit == GRAVITY_LEN_AUTO) {
             dy_cell = std::max(0.0F, cell_h - item_h);
-        } else if (ac.is_baseline) {
+        } else if (b.style.margin.bottom.unit == GRAVITY_LEN_AUTO) {
+            dy_cell = 0.0F;
+        } else if (!vert_wm && ac.is_baseline) {
             const float base_in_share_row =
                 (row_y[gi.row] - row_y[ac.share_row]) + ac.baseline_from_item_top;
             const float group_max =
-                ac.is_orth_baseline
-                    ? (ac.is_last_baseline ? last_orth_max_base[ac.share_row]
-                                           : first_orth_max_base[ac.share_row])
-                    : (ac.is_last_baseline ? last_row_max_base[ac.share_row]
-                                           : first_row_max_base[ac.share_row]);
+                ac.is_last_baseline ? last_row_max_base[ac.share_row]
+                                    : first_row_max_base[ac.share_row];
             dy_cell = std::max(0.0F, group_max - base_in_share_row);
+        } else if (vert_wm && cc.is_col_base) {
+            const float base_in_col = cc.base_from_edge;
+            const auto& mx_arr = cc.is_last ? col_last_start_max_base : col_start_max_base;
+            dy_cell = std::max(0.0F, mx_arr[cc.share_col] - base_in_col);
+        } else {
+            dy_cell = compute_cell_axis_offset(cell_h, item_h, y_align, y_flags, y_axis_rev);
         }
 
-        float placed_x = col_x[gi.col];
-        float placed_w = 0.0F;
-        span_col_bounds(gi.col, gi.col_span, placed_x, placed_w);
+        const float placed_x = vert_wm ? row_pos_start : col_pos_start;
+        const float placed_y = vert_wm ? col_pos_start : row_pos_start;
         const float dst_x = placed_x + dx_cell + b.margin.left;
-        const float dst_y = row_y[gi.row] + dy_cell + b.margin.top;
+        const float dst_y = placed_y + dy_cell + b.margin.top;
         shift_box_subtree(tree, gi.box, dst_x - b.border_box.x, dst_y - b.border_box.y);
     }
 
-    out_used_height =
-        indef_pct_row_gap
-            ? total_tracks_h
-            : (row_y.empty() ? 0.0F : (row_y.back() + row_heights.back() - cbox.content_box.y));
-    if (!has_definite_height && indef_resolved_total_h > 0.0F) {
-        out_used_height = std::max(out_used_height, indef_resolved_total_h);
+    if (vert_wm) {
+        float used_col_h = model.col_gap * static_cast<float>(active_col_gaps);
+        for (const float cw : col_widths) used_col_h += cw;
+        out_used_height = used_col_h;
+    } else {
+        out_used_height =
+            indef_pct_row_gap
+                ? total_tracks_h
+                : (row_y.empty() ? 0.0F : (row_y.back() + row_heights.back() - cbox.content_box.y));
+        if (!has_def_rows && indef_resolved_total_h > 0.0F) {
+            out_used_height = std::max(out_used_height, indef_resolved_total_h);
+        }
     }
 
     /* Direct abspos children of the grid container (CSS Grid §10.1 & §10.2) */
@@ -3099,8 +4278,15 @@ void layout_grid_container(GravityLayoutTree* tree,
         for (const GravityBoxId och : tree->deferred_oof_boxes) {
             const BoxRecord& ob = tree->boxes[och];
             if (ob.style.position != GRAVITY_POSITION_ABSOLUTE || ob.parent == container) continue;
+            auto has_named_placement = [&](bool is_col, bool is_end) noexcept -> bool {
+                GravityCssGridPlacementToken tok{};
+                return gravity_css_grid_placement_spec(styles, ob.dom_node, is_col, is_end, &tok) &&
+                       tok.ident_len > 0U;
+            };
             const bool has_placement = (ob.style.grid_col_start != 0 || ob.style.grid_col_end != 0 ||
-                                        ob.style.grid_row_start != 0 || ob.style.grid_row_end != 0);
+                                        ob.style.grid_row_start != 0 || ob.style.grid_row_end != 0 ||
+                                        has_named_placement(true, false) || has_named_placement(true, true) ||
+                                        has_named_placement(false, false) || has_named_placement(false, true));
             if (!has_placement) continue;
             GravityBoxId cb_anc = GRAVITY_BOX_INVALID;
             for (GravityBoxId p = ob.parent; p != GRAVITY_BOX_INVALID; p = tree->boxes[p].parent) {
@@ -3131,8 +4317,6 @@ void layout_grid_container(GravityLayoutTree* tree,
             continue;
         }
         const GravityComputedStyleExt* oex = box_ext(tree, och);
-        const bool has_c = (ob.style.grid_col_start != 0 || ob.style.grid_col_end != 0);
-        const bool has_r = (ob.style.grid_row_start != 0 || ob.style.grid_row_end != 0);
 
         auto resolve_oof_range = [](int32_t raw_start, int32_t raw_end, bool end_is_span,
                                     size_t raw_explicit_count, int32_t explicit_offset,
@@ -3161,93 +4345,113 @@ void layout_grid_container(GravityLayoutTree* tree,
                 out_ve = to_shifted_idx(raw_end, out_e);
             }
         };
-        float area_x = pad_box_x;
-        float area_w = pad_box_w;
-        if (has_c && num_cols > 0U) {
+        const bool grid_col_rev = is_physical_axis_reversed(c_wm, cbox.style.direction, !vert_wm);
+        auto resolve_oof_axis = [&](int32_t raw_start, int32_t raw_end, bool end_is_span,
+                                    size_t explicit_cnt, int32_t explicit_off,
+                                    size_t track_cnt, const std::vector<float>& t_pos,
+                                    const std::vector<float>& t_sizes, bool t_rev,
+                                    float c_orig, float c_span,
+                                    float p_orig, float p_span,
+                                    bool has_track_spec,
+                                    float& out_s, float& out_len) {
+            out_s = p_orig;
+            out_len = p_span;
+            if (!has_track_spec || track_cnt == 0U) return;
             size_t s = 0U;
-            size_t e = num_cols;
+            size_t e = track_cnt;
             bool valid_s = false;
             bool valid_e = false;
-            const bool c_span = oex != nullptr ? oex->grid_col_end_is_span : (ob.style.grid_col_end < 0);
-            resolve_oof_range(ob.style.grid_col_start, ob.style.grid_col_end, c_span,
-                              model.explicit_col_count, model.explicit_col_offset, num_cols, s, valid_s,
-                              e, valid_e);
-            if (!valid_s && !valid_e) {
-                area_x = pad_box_x;
-                area_w = pad_box_w;
-            } else if (valid_s && valid_e && e > s) {
-                span_col_bounds(std::min(s, num_cols - 1U), e - s, area_x, area_w);
+            resolve_oof_range(raw_start, raw_end, end_is_span, explicit_cnt, explicit_off,
+                              track_cnt, s, valid_s, e, valid_e);
+            if (!valid_s && !valid_e) return;
+            if (valid_s && valid_e && e > s) {
+                const size_t i0 = std::min(s, track_cnt - 1U);
+                const size_t i1 = std::min(track_cnt - 1U, e - 1U);
+                const float lo = std::min(t_pos[i0], t_pos[i1]);
+                const float hi = std::max(t_pos[i0] + t_sizes[i0], t_pos[i1] + t_sizes[i1]);
+                out_s = lo;
+                out_len = std::max(0.0F, hi - lo);
             } else if (valid_s && !valid_e) {
-                const size_t c0 = std::min(s, num_cols - 1U);
-                if (s == num_cols) {
-                    area_x = grid_rtl ? pad_box_x : (pad_box_x + pad_box_w);
-                    area_w = 0.0F;
-                } else if (grid_rtl) {
-                    const float line_right = col_x[c0] + col_widths[c0];
-                    area_x = pad_box_x;
-                    area_w = line_right - pad_box_x;
+                const size_t i0 = std::min(s, track_cnt - 1U);
+                if (s == track_cnt) {
+                    if (t_rev) {
+                        out_s = p_orig;
+                        out_len = std::max(0.0F, c_orig - p_orig);
+                    } else {
+                        out_s = c_orig + c_span;
+                        out_len = std::max(0.0F, (p_orig + p_span) - out_s);
+                    }
+                } else if (t_rev) {
+                    const float line_end = t_pos[i0] + t_sizes[i0];
+                    out_s = p_orig;
+                    out_len = std::max(0.0F, line_end - p_orig);
                 } else {
-                    area_x = col_x[c0];
-                    area_w = (pad_box_x + pad_box_w) - col_x[c0];
+                    out_s = t_pos[i0];
+                    out_len = std::max(0.0F, (p_orig + p_span) - t_pos[i0]);
                 }
             } else if (!valid_s && valid_e) {
-                const size_t c_end = std::min(e, num_cols);
-                if (grid_rtl) {
-                    const float line_right =
-                        (c_end < num_cols) ? (col_x[c_end] + col_widths[c_end]) : cbox.content_box.x;
-                    area_x = line_right;
-                    area_w = (pad_box_x + pad_box_w) - line_right;
+                if (e == 0U) {
+                    if (t_rev) {
+                        out_s = c_orig + c_span;
+                        out_len = std::max(0.0F, (p_orig + p_span) - out_s);
+                    } else {
+                        out_s = p_orig;
+                        out_len = std::max(0.0F, c_orig - p_orig);
+                    }
                 } else {
-                    const float line_left =
-                        (c_end < num_cols) ? col_x[c_end] : (cbox.content_box.x + content_width);
-                    area_x = pad_box_x;
-                    area_w = line_left - pad_box_x;
+                    const size_t i_end = std::min(e, track_cnt);
+                    if (t_rev) {
+                        const float line_end = (i_end < track_cnt) ? (t_pos[i_end] + t_sizes[i_end]) : c_orig;
+                        out_s = line_end;
+                        out_len = std::max(0.0F, (p_orig + p_span) - line_end);
+                    } else {
+                        const float line_start = (i_end < track_cnt) ? t_pos[i_end] : (c_orig + c_span);
+                        out_s = p_orig;
+                        out_len = std::max(0.0F, line_start - p_orig);
+                    }
                 }
             } else {
-                span_col_bounds(std::min(s, num_cols - 1U), 1U, area_x, area_w);
+                const size_t i0 = std::min(s, track_cnt - 1U);
+                out_s = t_pos[i0];
+                out_len = t_sizes[i0];
             }
-        }
-        float area_y = pad_box_y;
-        float area_h = pad_box_h;
-        if (has_r && num_rows > 0U) {
-            size_t s = 0U;
-            size_t e = num_rows;
-            bool valid_s = false;
-            bool valid_e = false;
-            const bool r_span = oex != nullptr ? oex->grid_row_end_is_span : (ob.style.grid_row_end < 0);
-            resolve_oof_range(ob.style.grid_row_start, ob.style.grid_row_end, r_span,
-                              model.explicit_row_count, model.explicit_row_offset, num_rows, s, valid_s,
-                              e, valid_e);
-            if (!valid_s && !valid_e) {
-                area_y = pad_box_y;
-                area_h = pad_box_h;
-            } else if (valid_s && valid_e && e > s) {
-                const size_t r0 = std::min(s, num_rows - 1U);
-                const size_t r1 = std::min(num_rows, e);
-                area_y = row_y[r0];
-                area_h = extra_row_step * static_cast<float>(r1 - r0 > 0U ? (r1 - r0 - 1U) : 0U);
-                for (size_t r = r0; r < r1; ++r) area_h += row_heights[r];
-            } else if (valid_s && !valid_e) {
-                const size_t r0 = std::min(s, num_rows - 1U);
-                if (s == num_rows) {
-                    area_y = pad_box_y + pad_box_h;
-                    area_h = 0.0F;
-                } else {
-                    area_y = row_y[r0];
-                    area_h = (pad_box_y + pad_box_h) - row_y[r0];
-                }
-            } else if (!valid_s && valid_e) {
-                const size_t r_end = std::min(e, num_rows);
-                const float line_top =
-                    (r_end < num_rows) ? row_y[r_end] : (pad_box_y + pad_box_h);
-                area_y = pad_box_y;
-                area_h = line_top - pad_box_y;
-            } else {
-                const size_t r0 = std::min(s, num_rows - 1U);
-                area_y = row_y[r0];
-                area_h = row_heights[r0];
-            }
-        }
+        };
+        int32_t oof_cs = ob.style.grid_col_start;
+        int32_t oof_ce = ob.style.grid_col_end;
+        bool oof_c_span = oex != nullptr ? oex->grid_col_end_is_span : (ob.style.grid_col_end < 0);
+        resolve_grid_axis_line_placement(styles, ob.dom_node, true, model.explicit_col_count,
+                                         model.col_line_names, oof_cs, oof_ce, oof_c_span,
+                                         oof_cs, oof_ce, oof_c_span);
+        int32_t oof_rs = ob.style.grid_row_start;
+        int32_t oof_re = ob.style.grid_row_end;
+        bool oof_r_span = oex != nullptr ? oex->grid_row_end_is_span : (ob.style.grid_row_end < 0);
+        resolve_grid_axis_line_placement(styles, ob.dom_node, false, model.explicit_row_count,
+                                         model.row_line_names, oof_rs, oof_re, oof_r_span,
+                                         oof_rs, oof_re, oof_r_span);
+        const bool oof_has_c = (oof_cs != 0 || oof_ce != 0);
+        const bool oof_has_r = (oof_rs != 0 || oof_re != 0);
+        float c_area_s = 0.0F, c_area_len = 0.0F;
+        resolve_oof_axis(oof_cs, oof_ce, oof_c_span,
+                         model.explicit_col_count, model.explicit_col_offset, num_cols,
+                         col_x, col_widths, grid_col_rev,
+                         vert_wm ? cbox.content_box.y : cbox.content_box.x,
+                         vert_wm ? grid_content_h : content_width,
+                         vert_wm ? pad_box_y : pad_box_x,
+                         vert_wm ? pad_box_h : pad_box_w,
+                         oof_has_c, c_area_s, c_area_len);
+        float r_area_s = 0.0F, r_area_len = 0.0F;
+        resolve_oof_axis(oof_rs, oof_re, oof_r_span,
+                         model.explicit_row_count, model.explicit_row_offset, num_rows,
+                         row_y, row_heights, row_rev,
+                         vert_wm ? cbox.content_box.x : cbox.content_box.y,
+                         vert_wm ? content_width : grid_content_h,
+                         vert_wm ? pad_box_x : pad_box_y,
+                         vert_wm ? pad_box_w : pad_box_h,
+                         oof_has_r, r_area_s, r_area_len);
+        const float area_x = vert_wm ? r_area_s : c_area_s;
+        const float area_w = vert_wm ? r_area_len : c_area_len;
+        const float area_y = vert_wm ? c_area_s : r_area_s;
+        const float area_h = vert_wm ? c_area_len : r_area_len;
         const GravityRect area_r{area_x, area_y, area_w, area_h};
         if (grid_is_oof_cb) {
             ob.oof_cb_rect = GravityRect{area_x, area_y, std::max(0.0F, area_w), std::max(0.0F, area_h)};

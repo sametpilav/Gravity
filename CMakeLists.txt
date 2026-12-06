@@ -168,6 +168,7 @@ endif()
 
 add_library(gravity_net STATIC
     src/net/fetch.cpp
+    src/net/h2_codec.cpp
     src/net/security_policy.cpp
     src/net/cookie_cache.cpp
 )
@@ -496,6 +497,16 @@ if(GRAVITY_BUILD_TESTS)
                 --report-json "${CMAKE_CURRENT_BINARY_DIR}/wpt_css_full_pool_report.json"
         DEPENDS gravity_test_css_layout_conformance
         COMMENT "Running full eligible WPT CSS Reftest pool with JSON/HTML/Markdown reports")
+    if(GRAVITY_ENABLE_QUICKJS)
+        add_executable(gravity_test_wpt_webplatform_conformance
+            tests/conformance/test_wpt_webplatform_conformance.cpp)
+        target_link_libraries(gravity_test_wpt_webplatform_conformance PRIVATE
+            gravity_engine gravity_adapters gravity_script_quickjs)
+        target_compile_definitions(gravity_test_wpt_webplatform_conformance PRIVATE
+            GRAVITY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        gravity_apply_strict_flags(gravity_test_wpt_webplatform_conformance)
+        add_test(NAME conformance_wpt_webplatform COMMAND gravity_test_wpt_webplatform_conformance)
+    endif()
 endif()
 
 if(GRAVITY_BUILD_BENCHMARKS)

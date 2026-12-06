@@ -238,6 +238,14 @@ GravityNodeId gravity_dom_attach_shadow(GravityDocument* doc,
 GravityNodeId gravity_dom_shadow_root(const GravityDocument* doc, GravityNodeId host);
 GravityNodeId gravity_dom_shadow_host(const GravityDocument* doc, GravityNodeId shadow_root);
 GravityShadowMode gravity_dom_shadow_mode(const GravityDocument* doc, GravityNodeId shadow_root);
+GravityNodeId gravity_dom_tree_root(const GravityDocument* doc, GravityNodeId node);
+GravityNodeId gravity_dom_flat_parent(const GravityDocument* doc, GravityNodeId node);
+GravityStatus gravity_dom_flat_children(const GravityDocument* doc,
+                                        GravityNodeId node,
+                                        const GravityAllocator* allocator,
+                                        GravityNodeId** out_nodes,
+                                        size_t* out_count);
+void gravity_dom_flat_children_free(const GravityAllocator* allocator, GravityNodeId* nodes);
 GravityNodeId gravity_dom_assigned_slot(const GravityDocument* doc, GravityNodeId child_node);
 GravityStatus gravity_dom_slot_assigned_nodes(const GravityDocument* doc,
                                             GravityNodeId slot_elem,

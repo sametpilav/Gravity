@@ -605,6 +605,57 @@ int test_phase15_storage_persistent_sse_and_idb() {
     return 0;
 }
 
+int test_phase25_http2_binary_frame_and_hpack() {
+    const GravityHttpHeaderView hdrs[] = {
+        {GravityStrSpan{":method", 7U}, GravityStrSpan{"GET", 3U}},
+        {GravityStrSpan{":scheme", 7U}, GravityStrSpan{"https", 5U}},
+        {GravityStrSpan{":path", 5U}, GravityStrSpan{"/index.html", 11U}},
+        {GravityStrSpan{"user-agent", 10U}, GravityStrSpan{"Gravity/1.0", 11U}},
+        {GravityStrSpan{"x-custom-id", 11U}, GravityStrSpan{"42", 2U}},
+    };
+    GravityOwnedBuffer hpack{};
+    GRAVITY_TEST_CHECK(gravity_net_h2_encode_headers(hdrs, 5U, nullptr, &hpack) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(hpack.data != nullptr && hpack.length > 0U && hpack.length < 48U);
+
+    GravityHttp2Frame frame{};
+    frame.length = static_cast<uint32_t>(hpack.length);
+    frame.type = static_cast<uint8_t>(GRAVITY_H2_FRAME_HEADERS);
+    frame.flags = static_cast<uint8_t>(GRAVITY_H2_FLAG_END_HEADERS | GRAVITY_H2_FLAG_END_STREAM);
+    frame.stream_id = 3U;
+    frame.payload = hpack.data;
+
+    GravityOwnedBuffer wire{};
+    GRAVITY_TEST_CHECK(gravity_net_h2_encode_frame(&frame, nullptr, &wire) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(wire.length == static_cast<size_t>(GRAVITY_HTTP2_FRAME_HEADER_LEN) + hpack.length);
+
+    GravityHttp2Frame dec{};
+    size_t consumed = 0U;
+    GRAVITY_TEST_CHECK(gravity_net_h2_decode_frame(wire.data, wire.length, &dec, &consumed) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(consumed == wire.length);
+    GRAVITY_TEST_CHECK(dec.type == static_cast<uint8_t>(GRAVITY_H2_FRAME_HEADERS));
+    GRAVITY_TEST_CHECK(dec.stream_id == 3U && dec.length == hpack.length);
+
+    GravityHttpHeaderView* dec_hdrs = nullptr;
+    size_t dec_cnt = 0U;
+    GravityOwnedBuffer arena{};
+    GRAVITY_TEST_CHECK(gravity_net_h2_decode_headers(dec.payload, dec.length, nullptr,
+                                                     &dec_hdrs, &dec_cnt, &arena) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(dec_cnt == 5U && dec_hdrs != nullptr);
+    GRAVITY_TEST_CHECK(std::string_view(dec_hdrs[0].value.data, dec_hdrs[0].value.length) == "GET");
+    GRAVITY_TEST_CHECK(std::string_view(dec_hdrs[1].value.data, dec_hdrs[1].value.length) == "https");
+    GRAVITY_TEST_CHECK(std::string_view(dec_hdrs[2].value.data, dec_hdrs[2].value.length) == "/index.html");
+    GRAVITY_TEST_CHECK(std::string_view(dec_hdrs[3].value.data, dec_hdrs[3].value.length) == "Gravity/1.0");
+    GRAVITY_TEST_CHECK(std::string_view(dec_hdrs[4].name.data, dec_hdrs[4].name.length) == "x-custom-id");
+    GRAVITY_TEST_CHECK(std::string_view(dec_hdrs[4].value.data, dec_hdrs[4].value.length) == "42");
+
+    gravity_free_aligned(gravity_default_allocator(), dec_hdrs,
+                         dec_cnt * sizeof(GravityHttpHeaderView), alignof(GravityHttpHeaderView));
+    gravity_owned_buffer_free(&arena);
+    gravity_owned_buffer_free(&wire);
+    gravity_owned_buffer_free(&hpack);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -615,5 +666,6 @@ int main() {
     GRAVITY_RUN_TEST(test_phase15_redirects_body_cors_preflight_cache);
     GRAVITY_RUN_TEST(test_phase15_rfc_cache_cookies_psl_sri_hsts_and_csp);
     GRAVITY_RUN_TEST(test_phase15_storage_persistent_sse_and_idb);
+    GRAVITY_RUN_TEST(test_phase25_http2_binary_frame_and_hpack);
     GRAVITY_TEST_SUMMARY();
 }

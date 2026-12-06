@@ -31,6 +31,7 @@ typedef struct GravityPageConfig {
     float root_font_px;
     bool prefers_dark_color_scheme;
     bool enable_scripting;
+    bool enable_scrollbar_chrome;
     const GravityAllocator* allocator;
     GravityTransportPort transport;
     GravityTextPort text_port;
@@ -45,6 +46,12 @@ typedef struct GravityPageConfig {
     GravityMediaPort media_port;
     GravityWasmPort wasm_port;
     GravityWebSocketPort websocket_port;
+    GravityWorkerPort worker_port;
+    GravityGpuCompositorPort gpu_compositor_port;
+    GravityWebGlPort webgl_port;
+    GravityMediaDecoderPort media_decoder_port;
+    GravityClipboardPort clipboard_port;
+    GravityImePort ime_port;
     GravityPreloadSink preload_sink;
     GravityDiagnosticSink diagnostic_sink;
 } GravityPageConfig;
@@ -183,6 +190,28 @@ bool gravity_accessibility_tree_node_at(const GravityAccessibilityTree* tree,
                                         size_t index,
                                         GravityAccessibilityNode* out_node);
 void gravity_accessibility_tree_destroy(GravityAccessibilityTree* tree);
+
+/* Phase 24: Session History & Multi-Document Browsing Contexts (<iframe>) */
+size_t gravity_page_history_length(const GravityPage* page);
+size_t gravity_page_history_index(const GravityPage* page);
+GravityStrSpan gravity_page_history_current_state(const GravityPage* page);
+GravityStatus gravity_page_history_push_state(GravityPage* page,
+                                              const char* state_json,
+                                              size_t state_len,
+                                              const char* url_utf8,
+                                              size_t url_len);
+GravityStatus gravity_page_history_replace_state(GravityPage* page,
+                                                 const char* state_json,
+                                                 size_t state_len,
+                                                 const char* url_utf8,
+                                                 size_t url_len);
+GravityStatus gravity_page_history_go(GravityPage* page, int32_t delta);
+
+size_t gravity_page_subframe_count(const GravityPage* page);
+GravityPage* gravity_page_subframe_at(const GravityPage* page,
+                                      size_t index,
+                                      GravityNodeId* out_iframe_node);
+GravityPage* gravity_page_subframe_for_node(const GravityPage* page, GravityNodeId iframe_node);
 
 #ifdef __cplusplus
 }

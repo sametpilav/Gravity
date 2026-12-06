@@ -1,5 +1,6 @@
 #include "gravity/adapters/reference_ports.h"
 #include "gravity/core/spec_constants.h"
+#include "gravity/script/script.h"
 
 #include <algorithm>
 #include <array>
@@ -1272,6 +1273,137 @@ GravityStatus wasm_call_export(void* inst,
     return GRAVITY_ERR_NOT_FOUND;
 }
 
+struct RefWorkerInstance {
+    GravityRefWorkerPoolPortState* port_state = nullptr;
+    uint32_t worker_id = 0U;
+    std::string script;
+    std::string name;
+    GravityWorkerMessageCallback on_message = nullptr;
+    void* user_ctx = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> inbox;
+    bool terminated = false;
+    std::thread worker_thread;
+};
+
+} /* namespace */
+
+struct GravityRefWorkerPoolPortState {
+    const GravityAllocator* allocator = nullptr;
+    GravityThreadPool* pool = nullptr;
+    GravityScriptRuntimePort runtime{};
+    bool has_runtime = false;
+    std::mutex instances_mu;
+    std::vector<RefWorkerInstance*> instances;
+};
+
+namespace {
+
+void ref_worker_thread_entry(RefWorkerInstance* inst) {
+    if (inst == nullptr || inst->port_state == nullptr) return;
+    void* vm = nullptr;
+    GravityScriptRuntimePort rt = inst->port_state->runtime;
+    GravityScriptHostCallbacks host{};
+    host.worker_post_to_parent = [](const char* msg_json, size_t msg_len, void* hctx) {
+        auto* wi = static_cast<RefWorkerInstance*>(hctx);
+        if (wi != nullptr && wi->on_message != nullptr && !wi->terminated) {
+            wi->on_message(wi->worker_id, msg_json != nullptr ? msg_json : "", msg_len, wi->user_ctx);
+        }
+    };
+    host.host_ctx = inst;
+
+    if (inst->port_state->has_runtime && rt.create_vm != nullptr) {
+        vm = rt.create_vm(&host, rt.port_ctx);
+        if (vm != nullptr && rt.eval_script != nullptr && !inst->script.empty()) {
+            (void)rt.eval_script(vm, inst->script.data(), inst->script.size(),
+                                 inst->name.empty() ? "worker.js" : inst->name.c_str(), rt.port_ctx);
+            if (rt.pump_microtasks != nullptr) rt.pump_microtasks(vm, rt.port_ctx);
+        }
+    }
+
+    for (;;) {
+        std::string next_msg;
+        {
+            std::unique_lock<std::mutex> lk(inst->mu);
+            inst->cv.wait(lk, [inst] { return inst->terminated || !inst->inbox.empty(); });
+            if (inst->terminated && inst->inbox.empty()) break;
+            next_msg = std::move(inst->inbox.front());
+            inst->inbox.erase(inst->inbox.begin());
+        }
+        if (vm != nullptr && rt.dispatch_message != nullptr) {
+            constexpr uint32_t kWorkerSelfChannel = 2U;
+            rt.dispatch_message(vm, kWorkerSelfChannel, 0U, next_msg.data(), next_msg.size(),
+                                nullptr, 0U, rt.port_ctx);
+            if (rt.pump_microtasks != nullptr) rt.pump_microtasks(vm, rt.port_ctx);
+        } else if (inst->on_message != nullptr && !inst->terminated) {
+            inst->on_message(inst->worker_id, next_msg.data(), next_msg.size(), inst->user_ctx);
+        }
+    }
+
+    if (vm != nullptr && rt.destroy_vm != nullptr) {
+        rt.destroy_vm(vm, rt.port_ctx);
+    }
+}
+
+void* ref_worker_spawn(const char* script_utf8,
+                       size_t script_len,
+                       const char* name_utf8,
+                       size_t name_len,
+                       uint32_t worker_id,
+                       GravityWorkerMessageCallback on_message,
+                       void* user_ctx,
+                       void* port_ctx) {
+    auto* state = static_cast<GravityRefWorkerPoolPortState*>(port_ctx);
+    if (state == nullptr || script_utf8 == nullptr || script_len == 0U) return nullptr;
+    auto* inst = new (std::nothrow) RefWorkerInstance();
+    if (inst == nullptr) return nullptr;
+    inst->port_state = state;
+    inst->worker_id = worker_id;
+    inst->script.assign(script_utf8, script_len);
+    if (name_utf8 != nullptr && name_len > 0U) inst->name.assign(name_utf8, name_len);
+    inst->on_message = on_message;
+    inst->user_ctx = user_ctx;
+    {
+        std::lock_guard<std::mutex> lk(state->instances_mu);
+        state->instances.push_back(inst);
+    }
+    inst->worker_thread = std::thread(&ref_worker_thread_entry, inst);
+    return inst;
+}
+
+void ref_worker_post_message(void* worker_handle,
+                             const char* msg_json_utf8,
+                             size_t msg_len,
+                             void*) {
+    auto* inst = static_cast<RefWorkerInstance*>(worker_handle);
+    if (inst == nullptr || inst->terminated) return;
+    {
+        std::lock_guard<std::mutex> lk(inst->mu);
+        inst->inbox.emplace_back(msg_json_utf8 != nullptr ? msg_json_utf8 : "", msg_len);
+    }
+    inst->cv.notify_one();
+}
+
+void ref_worker_terminate(void* worker_handle, void* port_ctx) {
+    auto* inst = static_cast<RefWorkerInstance*>(worker_handle);
+    if (inst == nullptr) return;
+    auto* state = static_cast<GravityRefWorkerPoolPortState*>(port_ctx);
+    if (state != nullptr) {
+        std::lock_guard<std::mutex> lk(state->instances_mu);
+        state->instances.erase(
+            std::remove(state->instances.begin(), state->instances.end(), inst),
+            state->instances.end());
+    }
+    {
+        std::lock_guard<std::mutex> lk(inst->mu);
+        inst->terminated = true;
+    }
+    inst->cv.notify_one();
+    if (inst->worker_thread.joinable()) inst->worker_thread.join();
+    delete inst;
+}
+
 } /* namespace */
 
 extern "C" {
@@ -1332,6 +1464,54 @@ GravityWasmPort gravity_ref_wasm_port(const GravityAllocator*) {
     p.export_count = &wasm_export_count;
     p.export_name_at = &wasm_export_name_at;
     p.call_export = &wasm_call_export;
+    return p;
+}
+
+GravityStatus gravity_ref_worker_port_create(GravityThreadPool* pool,
+                                             const GravityScriptRuntimePort* runtime_port,
+                                             const GravityAllocator* allocator,
+                                             GravityRefWorkerPoolPortState** out_state) {
+    if (out_state == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    *out_state = nullptr;
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    void* mem = gravity_alloc_aligned(alloc, sizeof(GravityRefWorkerPoolPortState),
+                                      alignof(GravityRefWorkerPoolPortState));
+    if (mem == nullptr) return GRAVITY_ERR_OOM;
+    auto* st = new (mem) GravityRefWorkerPoolPortState();
+    st->allocator = alloc;
+    st->pool = pool;
+    if (runtime_port != nullptr && runtime_port->create_vm != nullptr) {
+        st->runtime = *runtime_port;
+        st->has_runtime = true;
+    }
+    *out_state = st;
+    return GRAVITY_OK;
+}
+
+void gravity_ref_worker_port_destroy(GravityRefWorkerPoolPortState* state) {
+    if (state == nullptr) return;
+    std::vector<RefWorkerInstance*> remaining;
+    {
+        std::lock_guard<std::mutex> lk(state->instances_mu);
+        remaining = std::move(state->instances);
+        state->instances.clear();
+    }
+    for (RefWorkerInstance* wi : remaining) {
+        ref_worker_terminate(wi, nullptr);
+    }
+    const GravityAllocator* alloc = state->allocator;
+    state->~GravityRefWorkerPoolPortState();
+    gravity_free_aligned(alloc, state, sizeof(GravityRefWorkerPoolPortState),
+                         alignof(GravityRefWorkerPoolPortState));
+}
+
+GravityWorkerPort gravity_ref_worker_port(GravityRefWorkerPoolPortState* state) {
+    GravityWorkerPort p{};
+    p.spawn = &ref_worker_spawn;
+    p.post_message = &ref_worker_post_message;
+    p.terminate = &ref_worker_terminate;
+    p.port_ctx = state;
     return p;
 }
 

@@ -177,7 +177,7 @@ bool is_supported_css_property(std::string_view prop) noexcept {
         "border-spacing", "border-style", "border-top", "border-top-color",
         "border-top-left-radius", "border-top-right-radius", "border-top-style",
         "border-top-width", "border-width", "bottom", "box-shadow", "box-sizing",
-        "caption-side", "clear", "color", "column-count", "column-gap", "column-rule",
+        "caption-side", "clear", "color", "column-count", "column-fill", "column-gap", "column-rule",
         "column-rule-color", "column-rule-style", "column-rule-width", "column-width",
         "columns", "container", "container-name", "container-type", "content",
         "counter-increment", "counter-reset", "direction", "display", "flex",

@@ -1468,6 +1468,9 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
             const uint16_t lcnt = r_be16(gp + ll_off);
             for (uint16_t fi = 0U; fi < fcnt && fl_off + 2U + static_cast<size_t>(fi + 1U) * 6U <= gl; ++fi) {
                 const uint8_t* fr = gp + fl_off + 2U + static_cast<size_t>(fi) * 6U;
+                if (std::memcmp(fr, "mark", 4U) == 0 || std::memcmp(fr, "mkmk", 4U) == 0) {
+                    out_ctx.has_gpos_mark = true;
+                }
                 if (std::memcmp(fr, "kern", 4U) != 0) continue;
                 const size_t f_tbl = fl_off + r_be16(fr + 4U);
                 if (f_tbl + 4U > gl) continue;
@@ -1568,7 +1571,10 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
             const uint16_t lcnt = r_be16(sp + ll_off);
             for (uint16_t fi = 0U; fi < fcnt && fl_off + 2U + static_cast<size_t>(fi + 1U) * 6U <= sl; ++fi) {
                 const uint8_t* fr = sp + fl_off + 2U + static_cast<size_t>(fi) * 6U;
-                if (std::memcmp(fr, "liga", 4U) != 0) continue;
+                const bool is_liga = (std::memcmp(fr, "liga", 4U) == 0 || std::memcmp(fr, "rlig", 4U) == 0);
+                const bool is_ctx = (std::memcmp(fr, "init", 4U) == 0 || std::memcmp(fr, "medi", 4U) == 0 ||
+                                     std::memcmp(fr, "fina", 4U) == 0 || std::memcmp(fr, "isol", 4U) == 0);
+                if (!is_liga && !is_ctx) continue;
                 const size_t f_tbl = fl_off + r_be16(fr + 4U);
                 if (f_tbl + 4U > sl) continue;
                 const uint16_t lc = r_be16(sp + f_tbl + 2U);
@@ -1576,7 +1582,41 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                     const uint16_t lidx = r_be16(sp + f_tbl + 4U + static_cast<size_t>(li) * 2U);
                     if (lidx >= lcnt || ll_off + 2U + static_cast<size_t>(lidx + 1U) * 2U > sl) continue;
                     const size_t lk_off = ll_off + r_be16(sp + ll_off + 2U + static_cast<size_t>(lidx) * 2U);
-                    if (lk_off + 6U > sl || r_be16(sp + lk_off) != 4U) continue;
+                    if (lk_off + 6U > sl) continue;
+                    const uint16_t lk_type = r_be16(sp + lk_off);
+                    if (is_ctx && lk_type == 1U) {
+                        const uint16_t sc = r_be16(sp + lk_off + 4U);
+                        for (uint16_t si = 0U; si < sc && lk_off + 6U + static_cast<size_t>(si + 1U) * 2U <= sl; ++si) {
+                            const size_t sub = lk_off + r_be16(sp + lk_off + 6U + static_cast<size_t>(si) * 2U);
+                            if (sub + 6U > sl) continue;
+                            const uint16_t sfmt = r_be16(sp + sub);
+                            const uint16_t cov_off = r_be16(sp + sub + 2U);
+                            if (sub + cov_off >= sl) continue;
+                            const auto cov = read_coverage(sp + sub + cov_off, sl - (sub + cov_off));
+                            if (sfmt == 1U) {
+                                const int16_t delta = r_bes16(sp + sub + 4U);
+                                for (const uint16_t gid : cov) {
+                                    FontShapingContext::SingleSubst ss{};
+                                    ss.from_gid = gid;
+                                    ss.to_gid = static_cast<uint16_t>(static_cast<int32_t>(gid) + delta);
+                                    std::memcpy(ss.feature_tag, fr, 4U);
+                                    out_ctx.single_substs.push_back(ss);
+                                }
+                            } else if (sfmt == 2U && sub + 6U + cov.size() * 2U <= sl) {
+                                const uint16_t gc = r_be16(sp + sub + 4U);
+                                const size_t m = std::min<size_t>(gc, cov.size());
+                                for (size_t gi = 0U; gi < m; ++gi) {
+                                    FontShapingContext::SingleSubst ss{};
+                                    ss.from_gid = cov[gi];
+                                    ss.to_gid = r_be16(sp + sub + 6U + gi * 2U);
+                                    std::memcpy(ss.feature_tag, fr, 4U);
+                                    out_ctx.single_substs.push_back(ss);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (!is_liga || lk_type != 4U) continue;
                     const uint16_t sc = r_be16(sp + lk_off + 4U);
                     for (uint16_t si = 0U; si < sc && lk_off + 6U + static_cast<size_t>(si + 1U) * 2U <= sl; ++si) {
                         const size_t sub = lk_off + r_be16(sp + lk_off + 6U + static_cast<size_t>(si) * 2U);
@@ -1659,6 +1699,17 @@ void apply_gsub_ligatures(const FontShapingContext& ctx, std::vector<uint16_t>& 
         if (!matched) out.push_back(gids[i++]);
     }
     gids = std::move(out);
+}
+
+uint16_t lookup_gsub_feature_single(const FontShapingContext& ctx,
+                                    uint16_t gid,
+                                    const char tag[4]) noexcept {
+    for (const auto& ss : ctx.single_substs) {
+        if (ss.from_gid == gid && std::memcmp(ss.feature_tag, tag, 4U) == 0) {
+            return ss.to_gid;
+        }
+    }
+    return gid;
 }
 
 } /* namespace gravity::codecs_internal */

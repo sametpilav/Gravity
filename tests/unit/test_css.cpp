@@ -684,6 +684,115 @@ int test_phase22_webkit_box_and_flex_balance() {
     return 0;
 }
 
+int test_phase22b6_scope_grid_lines_and_content_url() {
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "@scope (.outer) { .inner p { color: #ff0000; } }"
+        "@scope (.inner) { .inner p { color: #008000; } }"
+        "@scope (.card) to (.donut-hole) { p { background-color: #0000ff; } }"
+        "#g { display: grid; grid-template-columns: [main-s] 50px [main-e]; }"
+        "#gi { grid-column: main-s / main-e; }"
+        "#imgbox { content: url('data:image/png;base64,iVBORw0KGgo='); }"
+        "</style></head><body>"
+        "<div class='outer'><div class='inner'><p id='p_prox'>X</p></div></div>"
+        "<div class='card'><div class='donut-hole'><p id='p_hole'>Y</p></div>"
+        "<p id='p_card'>Z</p></div>"
+        "<div id='g'><div id='gi'></div></div>"
+        "<div id='imgbox'></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    auto find_el = [&](const char* sel) -> GravityNodeId {
+        return gravity::CssSelector::parse(sel).query_first(doc);
+    };
+    const auto* p_prox = styles.style_for(find_el("#p_prox"));
+    const auto* p_hole = styles.style_for(find_el("#p_hole"));
+    const auto* p_card = styles.style_for(find_el("#p_card"));
+    GRAVITY_TEST_CHECK(p_prox != nullptr && p_prox->color.r == 0U && p_prox->color.g == 128U);
+    GRAVITY_TEST_CHECK(p_card != nullptr && p_card->background_color.b == 255U);
+    GRAVITY_TEST_CHECK(p_hole != nullptr && p_hole->background_color.a == 0U);
+
+    const GravityCssGridNamedLine* g_lines = nullptr;
+    size_t rep_len = 0U, pre_len = 0U;
+    const size_t n_gl = gravity_css_grid_named_lines(styles.handle(), find_el("#g"), true,
+                                                     &g_lines, &rep_len, &pre_len);
+    GRAVITY_TEST_CHECK(n_gl == 2U && g_lines != nullptr);
+    GravityCssGridPlacementToken tok{};
+    GRAVITY_TEST_CHECK(gravity_css_grid_placement_spec(styles.handle(), find_el("#gi"), true, false, &tok));
+    GRAVITY_TEST_CHECK(tok.ident != nullptr && std::string_view(tok.ident, tok.ident_len) == "main-s");
+
+    const auto* img_ext = styles.style_ext_for(find_el("#imgbox"));
+    GRAVITY_TEST_CHECK(img_ext != nullptr &&
+                       std::string_view(img_ext->content_url).starts_with("data:image/png"));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_phase23_shadow_dom_host_slotted_and_isolation() {
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; }"
+        ".inner-p { color: #ff0000; }" /* must NOT pierce into shadow root */
+        ".outer-slotted { border-left-width: 7px; }"
+        "</style></head><body class='theme'>"
+        "<div id='host' class='card'>"
+        "  <template shadowrootmode='open'>"
+        "    <style>"
+        "      :host(.card) { display: block; width: 120px; background-color: #112233; }"
+        "      :host-context(.theme) > .inner-p { color: #00aa00; height: 25px; }"
+        "      ::slotted(span.outer-slotted) { display: block; color: #0000cc; width: 90px; height: 30px; }"
+        "      .inner-p { margin-left: 5px; }"
+        "    </style>"
+        "    <p id='sp' class='inner-p'>Shadow</p>"
+        "    <slot name='badge'></slot>"
+        "  </template>"
+        "  <span id='sl' slot='badge' class='outer-slotted'>Slotted</span>"
+        "</div>"
+        "</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = 300U;
+    cfg.viewport_height = 200U;
+    GravityPage* page = gravity_page_create(&cfg);
+    GRAVITY_TEST_CHECK(page != nullptr);
+    GRAVITY_TEST_CHECK(gravity_page_load_html(page, reinterpret_cast<const uint8_t*>(html.data()),
+                                              html.size(), nullptr, 0U) == GRAVITY_OK);
+    const GravityDocument* doc = gravity_page_document(page);
+    const GravityStyleTree* st = gravity_page_styles(page);
+    const GravityLayoutTree* lyt = gravity_page_layout(page);
+    GRAVITY_TEST_CHECK(doc != nullptr && st != nullptr && lyt != nullptr);
+
+    const GravityNodeId host = gravity::CssSelector::parse("#host").query_first(doc);
+    const GravityNodeId sl = gravity::CssSelector::parse("#sl").query_first(doc);
+    GRAVITY_TEST_CHECK(host != GRAVITY_NODE_INVALID && sl != GRAVITY_NODE_INVALID);
+    const GravityNodeId sr = gravity_dom_shadow_root(doc, host);
+    GRAVITY_TEST_CHECK(sr != GRAVITY_NODE_INVALID);
+    const GravityNodeId sp = gravity::CssSelector::parse("#sp").query_first(doc, sr);
+    GRAVITY_TEST_CHECK(sp != GRAVITY_NODE_INVALID);
+
+    const GravityComputedStyle* host_st = gravity_css_style_for_node(st, host);
+    const GravityComputedStyle* sp_st = gravity_css_style_for_node(st, sp);
+    const GravityComputedStyle* sl_st = gravity_css_style_for_node(st, sl);
+    GRAVITY_TEST_CHECK(host_st != nullptr && host_st->background_color.r == 0x11U &&
+                       host_st->background_color.g == 0x22U);
+    GRAVITY_TEST_CHECK(sp_st != nullptr && sp_st->color.r == 0x00U && sp_st->color.g == 0xAAU);
+    GRAVITY_TEST_CHECK(sl_st != nullptr && sl_st->color.b == 0xCCU);
+
+    /* Verify flattened tree renders slotted child inside host bounds */
+    const GravityBoxId sl_box = gravity_layout_box_for_node(lyt, sl);
+    GravityLayoutBoxView bv{};
+    GRAVITY_TEST_CHECK(sl_box != GRAVITY_BOX_INVALID && gravity_layout_get_box(lyt, sl_box, &bv));
+    GRAVITY_TEST_CHECK(bv.border_box.height >= 29.0F && bv.border_box.width >= 89.0F);
+
+    gravity_page_destroy(page);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -697,5 +806,7 @@ int main() {
     GRAVITY_RUN_TEST(test_wpt_100_cascade_and_values_fixes);
     GRAVITY_RUN_TEST(test_phase21a_selectors_and_nesting);
     GRAVITY_RUN_TEST(test_phase22_webkit_box_and_flex_balance);
+    GRAVITY_RUN_TEST(test_phase22b6_scope_grid_lines_and_content_url);
+    GRAVITY_RUN_TEST(test_phase23_shadow_dom_host_slotted_and_isolation);
     GRAVITY_TEST_SUMMARY();
 }

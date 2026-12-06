@@ -6,10 +6,12 @@
 #include "test_harness.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -698,6 +700,117 @@ int test_quickjs_webapis_canvas_wasm_ws_and_observers() {
     GRAVITY_TEST_CHECK(ws_state.closed_code == 1000U && ws_state.closed_reason == "bye");
     return 0;
 }
+
+int test_phase24_observers_abort_fetch_worker_and_postmessage() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityThreadPool* pool = nullptr;
+    GRAVITY_TEST_CHECK(gravity_ref_thread_pool_create(4U, nullptr, &pool) == GRAVITY_OK);
+    const GravityScriptRuntimePort rt_port = qjs.port();
+    GravityRefWorkerPoolPortState* wport_state = nullptr;
+    GRAVITY_TEST_CHECK(gravity_ref_worker_port_create(pool, &rt_port, nullptr, &wport_state) == GRAVITY_OK);
+
+    static constexpr char kJsonBody[] = "{\"ok\":42}";
+    const GravityStaticRouteEntry routes[] = {
+        {"https://api.local/data", 22U, kHttpOk, "application/json", 16U,
+         reinterpret_cast<const uint8_t*>(kJsonBody), sizeof(kJsonBody) - 1U},
+    };
+    GravityStaticTransportState tr{};
+    GRAVITY_TEST_CHECK(gravity_ref_static_transport_init(&tr, routes, 1U, nullptr) == GRAVITY_OK);
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.script_port = rt_port;
+    cfg.transport = tr.port;
+    cfg.worker_port = gravity_ref_worker_port(wport_state);
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><body style='margin:0'>"
+        "<div id='target' style='width:100px;height:40px;background:blue'></div>"
+        "<iframe id='sub' width='120' height='60' "
+        "srcdoc='<script>window.onmessage=e=>{window.parent.postMessage({echo:e.data}, \"*\");};</script><body style=\"margin:0;width:120px;height:60px;background:rgb(0,220,0)\"></body>'></iframe>"
+        "<script>"
+        "const out = {};"
+        "const tgt = document.getElementById('target');"
+        "const ro = new ResizeObserver(es => { out.ro = Math.round(es[0].contentRect.width) + 'x' + Math.round(es[0].contentRect.height); });"
+        "ro.observe(tgt);"
+        "const io = new IntersectionObserver(es => { out.io = es[0].isIntersecting + ':' + (es[0].intersectionRatio > 0); });"
+        "io.observe(tgt);"
+        "const ac = new AbortController();"
+        "ac.abort('stop-now');"
+        "fetch('https://api.local/data', { signal: ac.signal }).catch(e => { out.aborted = (ac.signal.aborted && ac.signal.reason === 'stop-now' && !!e); });"
+        "const hdr = new Headers({'Content-Type': 'application/json'});"
+        "const fd = new FormData();"
+        "fd.append('k', 'v1');"
+        "out.fd = hdr.get('content-type') + ':' + fd.get('k');"
+        "const mc = new MessageChannel();"
+        "mc.port2.onmessage = e => { out.mc = e.data.msg; };"
+        "mc.port1.postMessage({ msg: 'chan-ok' });"
+        "let popped = null;"
+        "window.addEventListener('popstate', e => { popped = e.state ? e.state.step : -1; out.pop = popped; });"
+        "history.pushState({ step: 1 }, '', '/p1');"
+        "history.pushState({ step: 2 }, '', '/p2');"
+        "out.hist = history.length + ':' + location.pathname + ':' + history.state.step;"
+        "history.back();"
+        "out.backLoc = location.pathname;"
+        "window.addEventListener('message', e => { if (e.data && e.data.echo) out.frame = e.data.echo; });"
+        "document.getElementById('sub').contentWindow.postMessage('hi-sub', '*');"
+        "const w = new Worker('self.onmessage = e => { self.postMessage(e.data * 2); };');"
+        "w.onmessage = e => { out.worker = e.data; console.log(JSON.stringify(out)); w.terminate(); };"
+        "w.postMessage(21);"
+        "fetch(new Request('https://api.local/data')).then(r => r.body.getReader().read()).then(c => { out.stream = (!c.done && c.value.length > 0); });"
+        "</script></body>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://app.local/") == GRAVITY_OK);
+    for (int i = 0; i < 40; ++i) {
+        GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+        if (qjs.console_log().find("\"worker\":42") != std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!qjs.last_error().empty()) {
+        const std::string_view err = qjs.last_error();
+        std::printf("Phase 24 JS err: %.*s\n", static_cast<int>(err.size()), err.data());
+    }
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+
+    const std::string clog(qjs.console_log());
+    if (clog.find("\"worker\":42") == std::string::npos) {
+        std::printf("Phase 24 log: [%s]\n", clog.c_str());
+    }
+    GRAVITY_TEST_CHECK(clog.find("\"ro\":\"100x40\"") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"io\":\"true:true\"") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"aborted\":true") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"fd\":\"application/json:v1\"") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"mc\":\"chan-ok\"") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"hist\":\"3:/p2:2\"") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"backLoc\":\"/p1\"") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"pop\":1") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"frame\":\"hi-sub\"") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"worker\":42") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("\"stream\":true") != std::string::npos);
+
+    /* Verify multi-doc <iframe> green framebuffer composited into parent page */
+    GRAVITY_TEST_CHECK(gravity_page_subframe_count(page.handle()) == 1U);
+    GravityNodeId sub_nid = GRAVITY_NODE_INVALID;
+    GravityPage* sub_pg = gravity_page_subframe_at(page.handle(), 0U, &sub_nid);
+    GRAVITY_TEST_CHECK(sub_pg != nullptr && sub_nid != GRAVITY_NODE_INVALID);
+    size_t fb_bytes = 0U;
+    const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_bytes);
+    GRAVITY_TEST_CHECK(px != nullptr);
+    const size_t sub_px = (60U * kViewportW + 20U) * kRgbaBytesPerPixel;
+    GRAVITY_TEST_CHECK(px[sub_px + 0U] < kChannelThresholdLow &&
+                       px[sub_px + 1U] > kChannelThresholdHigh &&
+                       px[sub_px + 2U] < kChannelThresholdLow);
+
+    page = gravity::Page();
+    gravity_ref_worker_port_destroy(wport_state);
+    gravity_ref_thread_pool_destroy(pool);
+    return 0;
+}
 #endif
 
 } /* namespace */
@@ -710,6 +823,7 @@ int main() {
 #ifdef GRAVITY_HAVE_QUICKJS
     GRAVITY_RUN_TEST(test_event_loop_manual_clock_modules_and_async_apis);
     GRAVITY_RUN_TEST(test_quickjs_webapis_canvas_wasm_ws_and_observers);
+    GRAVITY_RUN_TEST(test_phase24_observers_abort_fetch_worker_and_postmessage);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

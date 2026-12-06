@@ -1240,7 +1240,9 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                 if (bmp.alpha_coverage != nullptr && bmp.width > 0U && bmp.height > 0U) {
                     PreparedGlyphQuad q{};
                     q.gx = cmd.vertical_text
-                               ? (cmd.rect.x + std::max(0.0F, (cmd.rect.width - static_cast<float>(bmp.width)) * kHalf))
+                               ? std::round(cmd.rect.x +
+                                            std::max(0.0F,
+                                                     (cmd.rect.width - static_cast<float>(bmp.width)) * kHalf))
                                : (std::round(cursor_x) + static_cast<float>(bmp.bearing_x));
                     q.gy = cmd.vertical_text
                                ? std::round(cursor_y)

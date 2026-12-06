@@ -175,6 +175,24 @@ bool gravity_layout_box_multicol_geometry(const GravityLayoutTree* tree,
                                           float* out_column_width_px,
                                           float* out_column_gap_px);
 
+typedef struct GravityMulticolProjectionView {
+    bool active;
+    bool is_vert;
+    bool vert_rl;
+    bool rtl;
+    uint32_t col_count;
+    uint32_t page_count;
+    float col_inline_size;
+    float col_gap;
+    float page_block_size;
+    float strip_origin_b;
+    GravityRect content_rect;
+} GravityMulticolProjectionView;
+
+bool gravity_layout_box_multicol_projection(const GravityLayoutTree* tree,
+                                            GravityBoxId box,
+                                            GravityMulticolProjectionView* out_proj);
+
 #ifdef __cplusplus
 }
 #endif

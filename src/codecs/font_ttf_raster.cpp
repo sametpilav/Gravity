@@ -649,6 +649,90 @@ GravityTextMetrics font_engine_measure(const GravityLoadedFont* f,
     return tm;
 }
 
+namespace {
+
+enum class ArabicJoinType : uint8_t { NONE = 0, TRANSPARENT, RIGHT_ONLY, DUAL };
+
+bool is_combining_mark_cp(uint32_t cp) noexcept {
+    return (cp >= 0x0300U && cp <= 0x036FU) || (cp >= 0x0591U && cp <= 0x05C7U) ||
+           (cp >= 0x064BU && cp <= 0x065FU) || cp == 0x0670U ||
+           (cp >= 0x0900U && cp <= 0x0902U) || (cp >= 0x093CU && cp <= 0x094DU);
+}
+
+ArabicJoinType arabic_join_type(uint32_t cp) noexcept {
+    if ((cp >= 0x064BU && cp <= 0x065FU) || cp == 0x0670U || cp == 0x200CU) {
+        if (cp == 0x200CU) return ArabicJoinType::NONE;
+        return ArabicJoinType::TRANSPARENT;
+    }
+    if (cp == 0x200DU) return ArabicJoinType::DUAL; /* ZWJ */
+    switch (cp) {
+        case 0x0622U: case 0x0623U: case 0x0624U: case 0x0625U:
+        case 0x0627U: case 0x0629U: case 0x062FU: case 0x0630U:
+        case 0x0631U: case 0x0632U: case 0x0648U: case 0x0649U:
+            return ArabicJoinType::RIGHT_ONLY;
+        default:
+            break;
+    }
+    if ((cp >= 0x0626U && cp <= 0x064AU) || cp == 0x067EU || cp == 0x0686U ||
+        cp == 0x0698U || cp == 0x06AFU || cp == 0x06CCU) {
+        return ArabicJoinType::DUAL;
+    }
+    return ArabicJoinType::NONE;
+}
+
+/* Presentation Form-B base mapping (isol, fina, init, medi) per Unicode Arabic Presentation Forms-B */
+uint32_t arabic_pres_b_form(uint32_t cp, int form_idx) noexcept {
+    struct Row { uint32_t base; uint32_t iso; uint32_t fin; uint32_t ini; uint32_t med; };
+    static constexpr Row kTable[] = {
+        {0x0622U, 0xFE81U, 0xFE82U, 0x0000U, 0x0000U},
+        {0x0623U, 0xFE83U, 0xFE84U, 0x0000U, 0x0000U},
+        {0x0624U, 0xFE85U, 0xFE86U, 0x0000U, 0x0000U},
+        {0x0625U, 0xFE87U, 0xFE88U, 0x0000U, 0x0000U},
+        {0x0626U, 0xFE89U, 0xFE8AU, 0xFE8BU, 0xFE8CU},
+        {0x0627U, 0xFE8DU, 0xFE8EU, 0x0000U, 0x0000U},
+        {0x0628U, 0xFE8FU, 0xFE90U, 0xFE91U, 0xFE92U},
+        {0x0629U, 0xFE93U, 0xFE94U, 0x0000U, 0x0000U},
+        {0x062AU, 0xFE95U, 0xFE96U, 0xFE97U, 0xFE98U},
+        {0x062BU, 0xFE99U, 0xFE9AU, 0xFE9BU, 0xFE9CU},
+        {0x062CU, 0xFE9DU, 0xFE9EU, 0xFE9FU, 0xFEA0U},
+        {0x062DU, 0xFEA1U, 0xFEA2U, 0xFEA3U, 0xFEA4U},
+        {0x062EU, 0xFEA5U, 0xFEA6U, 0xFEA7U, 0xFEA8U},
+        {0x062FU, 0xFEA9U, 0xFEAAU, 0x0000U, 0x0000U},
+        {0x0630U, 0xFEABU, 0xFEACU, 0x0000U, 0x0000U},
+        {0x0631U, 0xFEADU, 0xFEAEU, 0x0000U, 0x0000U},
+        {0x0632U, 0xFEAFU, 0xFEB0U, 0x0000U, 0x0000U},
+        {0x0633U, 0xFEB1U, 0xFEB2U, 0xFEB3U, 0xFEB4U},
+        {0x0634U, 0xFEB5U, 0xFEB6U, 0xFEB7U, 0xFEB8U},
+        {0x0635U, 0xFEB9U, 0xFEBAU, 0xFEBBU, 0xFEBCU},
+        {0x0636U, 0xFEBDU, 0xFEBEU, 0xFEBFU, 0xFEC0U},
+        {0x0637U, 0xFEC1U, 0xFEC2U, 0xFEC3U, 0xFEC4U},
+        {0x0638U, 0xFEC5U, 0xFEC6U, 0xFEC7U, 0xFEC8U},
+        {0x0639U, 0xFEC9U, 0xFECAU, 0xFECBU, 0xFECCU},
+        {0x063AU, 0xFECDU, 0xFECEU, 0xFECFU, 0xFED0U},
+        {0x0641U, 0xFED1U, 0xFED2U, 0xFED3U, 0xFED4U},
+        {0x0642U, 0xFED5U, 0xFED6U, 0xFED7U, 0xFED8U},
+        {0x0643U, 0xFED9U, 0xFEDAU, 0xFEDBU, 0xFEDCU},
+        {0x0644U, 0xFEDDU, 0xFEDEU, 0xFEDFU, 0xFEE0U},
+        {0x0645U, 0xFEE1U, 0xFEE2U, 0xFEE3U, 0xFEE4U},
+        {0x0646U, 0xFEE5U, 0xFEE6U, 0xFEE7U, 0xFEE8U},
+        {0x0647U, 0xFEE9U, 0xFEEAU, 0xFEEBU, 0xFEECU},
+        {0x0648U, 0xFEEDU, 0xFEEEU, 0x0000U, 0x0000U},
+        {0x0649U, 0xFEEFU, 0xFEF0U, 0x0000U, 0x0000U},
+        {0x064AU, 0xFEF1U, 0xFEF2U, 0xFEF3U, 0xFEF4U},
+    };
+    for (const auto& r : kTable) {
+        if (r.base == cp) {
+            if (form_idx == 1) return r.fin;
+            if (form_idx == 2) return r.ini;
+            if (form_idx == 3) return r.med;
+            return r.iso;
+        }
+    }
+    return 0U;
+}
+
+} /* namespace */
+
 void font_engine_shape_run(const GravityLoadedFont* f,
                            const char* utf8,
                            size_t len,
@@ -664,17 +748,105 @@ void font_engine_shape_run(const GravityLoadedFont* f,
                                          : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
     const float scale = fs / static_cast<float>(f->font.units_per_em);
 
-    std::vector<uint16_t> gids;
+    std::vector<uint32_t> cps;
     size_t i = 0U;
     while (i < len) {
-        const uint32_t cp = decode_utf8_step(utf8, len, i);
-        gids.push_back(lookup_glyph_index(f->font, cp));
+        cps.push_back(decode_utf8_step(utf8, len, i));
+    }
+
+    /* Indic (Devanagari) short-i (U+093F) visual reordering before Halant (U+094D) consonant cluster */
+    for (size_t k = 1U; k < cps.size(); ++k) {
+        if (cps[k] == 0x093FU) {
+            size_t base = k - 1U;
+            while (base >= 2U && cps[base - 1U] == 0x094DU) {
+                base -= 2U;
+            }
+            const uint32_t matra = cps[k];
+            for (size_t s = k; s > base; --s) cps[s] = cps[s - 1U];
+            cps[base] = matra;
+        }
+    }
+
+    /* Arabic contextual joining + Lam-Alef mandatory ligatures */
+    std::vector<uint16_t> gids;
+    std::vector<bool> is_mark;
+    gids.reserve(cps.size());
+    is_mark.reserve(cps.size());
+
+    for (size_t k = 0U; k < cps.size(); ++k) {
+        uint32_t cp = cps[k];
+        if (cp == 0x200CU || cp == 0x200DU) continue;
+        /* Mandatory Lam + Alef ligature check */
+        if (cp == 0x0644U && k + 1U < cps.size()) {
+            const uint32_t nxt = cps[k + 1U];
+            uint32_t lig_cp = 0U;
+            if (nxt == 0x0622U) lig_cp = 0xFEF5U;
+            else if (nxt == 0x0623U) lig_cp = 0xFEF7U;
+            else if (nxt == 0x0625U) lig_cp = 0xFEF9U;
+            else if (nxt == 0x0627U) lig_cp = 0xFEFBU;
+            if (lig_cp != 0U) {
+                bool join_prev = false;
+                for (size_t p = k; p > 0U; --p) {
+                    const ArabicJoinType jt = arabic_join_type(cps[p - 1U]);
+                    if (jt == ArabicJoinType::TRANSPARENT) continue;
+                    join_prev = (jt == ArabicJoinType::DUAL);
+                    break;
+                }
+                const uint32_t chosen_lig = join_prev ? (lig_cp + 1U) : lig_cp;
+                const uint16_t lgid = lookup_glyph_index(f->font, chosen_lig);
+                if (lgid != 0U) {
+                    gids.push_back(lgid);
+                    is_mark.push_back(false);
+                    ++k;
+                    continue;
+                }
+            }
+        }
+
+        uint16_t gid = lookup_glyph_index(f->font, cp);
+        const ArabicJoinType self_jt = arabic_join_type(cp);
+        if (self_jt == ArabicJoinType::DUAL || self_jt == ArabicJoinType::RIGHT_ONLY) {
+            bool join_prev = false;
+            for (size_t p = k; p > 0U; --p) {
+                const ArabicJoinType pjt = arabic_join_type(cps[p - 1U]);
+                if (pjt == ArabicJoinType::TRANSPARENT) continue;
+                join_prev = (pjt == ArabicJoinType::DUAL);
+                break;
+            }
+            bool join_next = false;
+            if (self_jt == ArabicJoinType::DUAL) {
+                for (size_t q = k + 1U; q < cps.size(); ++q) {
+                    const ArabicJoinType njt = arabic_join_type(cps[q]);
+                    if (njt == ArabicJoinType::TRANSPARENT) continue;
+                    join_next = (njt == ArabicJoinType::DUAL || njt == ArabicJoinType::RIGHT_ONLY);
+                    break;
+                }
+            }
+            const int form_idx = (join_prev && join_next) ? 3 : (join_prev ? 1 : (join_next ? 2 : 0));
+            const char* feat_tag =
+                (form_idx == 3) ? "medi" : (form_idx == 1 ? "fina" : (form_idx == 2 ? "init" : "isol"));
+            const uint16_t gsub_g = lookup_gsub_feature_single(f->font.shaping, gid, feat_tag);
+            if (gsub_g != gid && gsub_g != 0U) {
+                gid = gsub_g;
+            } else {
+                const uint32_t pres_cp = arabic_pres_b_form(cp, form_idx);
+                if (pres_cp != 0U) {
+                    const uint16_t pg = lookup_glyph_index(f->font, pres_cp);
+                    if (pg != 0U) gid = pg;
+                }
+            }
+        }
+        gids.push_back(gid);
+        is_mark.push_back(is_combining_mark_cp(cp));
     }
     apply_gsub_ligatures(f->font.shaping, gids);
 
     float total_w = 0.0F;
     for (size_t k = 0U; k < gids.size(); ++k) {
-        total_w += glyph_advance_units(f->font, gids[k]) * scale;
+        const bool suppress_mark_adv = (k > 0U && k < is_mark.size() && is_mark[k]);
+        if (!suppress_mark_adv) {
+            total_w += glyph_advance_units(f->font, gids[k]) * scale;
+        }
         if (k > 0U) {
             total_w += static_cast<float>(lookup_kern_delta(f->font.shaping, gids[k - 1U], gids[k])) * scale;
         }

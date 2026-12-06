@@ -433,6 +433,13 @@ typedef struct GravityCssGridTrack {
     bool is_minmax;
 } GravityCssGridTrack;
 
+typedef struct GravityCssAutoRepeat {
+    uint8_t mode;         /* 0=none, 1=auto-fill, 2=auto-fit */
+    uint8_t count;        /* number of tracks in pattern (<= GRAVITY_CSS_MAX_AUTO_REPEAT_TRACKS) */
+    uint8_t insert_index; /* explicit track index where repeat(...) expands */
+    GravityCssGridTrack tracks[GRAVITY_CSS_MAX_AUTO_REPEAT_TRACKS];
+} GravityCssAutoRepeat;
+
 typedef struct GravityComputedStyle {
     GravityCssDisplay display;
     GravityCssPosition position;
@@ -617,8 +624,8 @@ typedef struct GravityComputedStyleExt {
     bool has_explicit_min_height;
     bool grid_col_end_is_span;
     bool grid_row_end_is_span;
-    uint8_t grid_col_auto_repeat_mode; /* 0=none, 1=auto-fill, 2=auto-fit */
-    GravityCssGridTrack grid_col_auto_repeat_track;
+    GravityCssAutoRepeat grid_col_auto_repeat;
+    GravityCssAutoRepeat grid_row_auto_repeat;
     bool grid_is_subgrid_cols;
     bool grid_is_subgrid_rows;
     bool unicode_bidi_override;
@@ -662,6 +669,7 @@ typedef struct GravityComputedStyleExt {
     uint32_t column_count;
     GravityCssLength column_width;
     GravityCssLength column_gap;
+    bool column_fill_auto;
     GravityCssBorderStyle column_rule_style;
     GravityCssColor column_rule_color;
     float column_rule_width_px;
@@ -676,6 +684,7 @@ typedef struct GravityComputedStyleExt {
     bool has_starting_style;
     GravityCssTextOrientation text_orientation;
     uint32_t flex_line_count;
+    char content_url[GRAVITY_CSS_URL_MAX];
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -772,12 +781,50 @@ const GravityCssGridTrack* gravity_css_grid_auto_cols_for_node(const GravityStyl
 const GravityCssGridTrack* gravity_css_grid_auto_rows_for_node(const GravityStyleTree* tree,
                                                                 GravityNodeId node,
                                                                 size_t* out_count);
+
+typedef struct GravityCssGridNamedLine {
+    const char* name;
+    size_t name_len;
+    int32_t line_index;
+    bool is_in_repeat;
+    bool is_after_repeat;
+} GravityCssGridNamedLine;
+
+typedef struct GravityCssGridPlacementToken {
+    int32_t num;
+    bool is_span;
+    bool is_auto;
+    const char* ident;
+    size_t ident_len;
+} GravityCssGridPlacementToken;
+
+size_t gravity_css_grid_named_lines(const GravityStyleTree* tree,
+                                    GravityNodeId node,
+                                    bool is_col,
+                                    const GravityCssGridNamedLine** out_lines,
+                                    size_t* out_repeat_pattern_len,
+                                    size_t* out_explicit_before_repeat);
+bool gravity_css_grid_placement_spec(const GravityStyleTree* tree,
+                                     GravityNodeId node,
+                                     bool is_col,
+                                     bool is_end,
+                                     GravityCssGridPlacementToken* out_tok);
 bool gravity_css_page_rule_info(const GravityStyleTree* tree,
                                 GravityCssPageRuleInfo* out_info);
 bool gravity_css_has_container_queries(const GravityStyleTree* tree);
 GravityStatus gravity_css_resolve_styles_with_containers(
     const GravityDocument* doc,
     const GravityCssStylesheet* const* sheets,
+    size_t sheet_count,
+    const GravityCssResolveOptions* options,
+    const GravityCssContainerSizeEntry* container_sizes,
+    size_t container_size_count,
+    const GravityAllocator* allocator,
+    GravityStyleTree** out_styles);
+GravityStatus gravity_css_resolve_styles_scoped(
+    const GravityDocument* doc,
+    const GravityCssStylesheet* const* sheets,
+    const GravityNodeId* sheet_scopes,
     size_t sheet_count,
     const GravityCssResolveOptions* options,
     const GravityCssContainerSizeEntry* container_sizes,

@@ -90,8 +90,15 @@ struct FontShapingContext {
         uint32_t key = 0U; /* (left << 16) | right */
         int16_t value = 0;
     };
+    struct SingleSubst {
+        uint16_t from_gid = 0U;
+        uint16_t to_gid = 0U;
+        char feature_tag[4]{};
+    };
     std::vector<KernPair> kern_pairs;
     std::vector<LigatureEntry> ligatures;
+    std::vector<SingleSubst> single_substs;
+    bool has_gpos_mark = false;
     bool valid = false;
 };
 
@@ -103,6 +110,9 @@ int16_t lookup_kern_delta(const FontShapingContext& ctx,
                           uint16_t right_gid) noexcept;
 void apply_gsub_ligatures(const FontShapingContext& ctx,
                           std::vector<uint16_t>& gids);
+uint16_t lookup_gsub_feature_single(const FontShapingContext& ctx,
+                                    uint16_t gid,
+                                    const char tag[4]) noexcept;
 
 /* OTF CFF Type 2 glyph outline evaluator */
 struct CffContourSegment {

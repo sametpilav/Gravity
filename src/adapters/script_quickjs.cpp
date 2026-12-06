@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -109,6 +110,23 @@ struct JsWasmInstWrap {
     void* inst = nullptr;
 };
 
+struct JsCustomElementDef {
+    std::string tag_lower;
+    JSValue ctor = JS_UNDEFINED;
+    std::vector<std::string> observed_attributes;
+    std::vector<JSValue> when_defined_resolvers;
+};
+
+struct JsDetachedDocWrap {
+    QuickJsVmState* vm = nullptr;
+    GravityDocument* doc = nullptr;
+};
+
+struct JsDetachedElemWrap {
+    GravityDocument* doc = nullptr;
+    GravityNodeId node = GRAVITY_NODE_INVALID;
+};
+
 struct QuickJsVmState {
     GravityQuickJsAdapter* adapter = nullptr;
     GravityScriptHostCallbacks host{};
@@ -116,6 +134,8 @@ struct QuickJsVmState {
     JSContext* ctx = nullptr;
 
     JSClassID element_class_id = 0U;
+    JSClassID detached_doc_class_id = 0U;
+    JSClassID detached_elem_class_id = 0U;
     JSClassID canvas2d_class_id = 0U;
     JSClassID url_class_id = 0U;
     JSClassID params_class_id = 0U;
@@ -127,6 +147,12 @@ struct QuickJsVmState {
     std::unordered_map<uint32_t, JsCallbackEntry> callbacks;
     std::unordered_map<uint32_t, JsPendingFetch> pending_fetches;
     std::unordered_map<uintptr_t, JSValue> event_details;
+    std::unordered_map<std::string, JsCustomElementDef> custom_elements;
+    std::unordered_map<GravityNodeId, JSValue> custom_wrappers;
+    std::unordered_set<GravityNodeId> upgraded_custom_nodes;
+    std::unordered_map<uint32_t, JSValue> active_workers;
+    JSValue notify_observers_fn = JS_UNDEFINED;
+    JSValue dispatch_channel_fn = JS_UNDEFINED;
     std::vector<std::pair<std::string, std::string>> local_storage;
     std::vector<std::pair<std::string, std::string>> session_storage;
     std::vector<JsWebSocketWrap*> open_websockets;
@@ -150,13 +176,210 @@ GravityNodeId decode_node_opaque(JSValueConst val, JSClassID cls_id) noexcept {
     return static_cast<GravityNodeId>(reinterpret_cast<uintptr_t>(p) - 1U);
 }
 
+void record_js_exception(QuickJsVmState* vm);
+
 JSValue make_element_js(JSContext* ctx, GravityNodeId node) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
+    if (auto wit = vm->custom_wrappers.find(node); wit != vm->custom_wrappers.end()) {
+        return JS_DupValue(ctx, wit->second);
+    }
     JSValue obj = JS_NewObjectClass(ctx, vm->element_class_id);
     if (JS_IsException(obj)) return obj;
     JS_SetOpaque(obj, encode_node_opaque(node));
+    vm->custom_wrappers[node] = JS_DupValue(ctx, obj);
     return obj;
+}
+
+bool is_valid_custom_element_name(std::string_view name) noexcept {
+    if (name.size() < 2U) return false;
+    if (name[0] < 'a' || name[0] > 'z') return false;
+    bool has_hyphen = false;
+    for (const char ch : name) {
+        if (ch == '-') {
+            has_hyphen = true;
+        } else if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                     ch == '.' || ch == '_')) {
+            return false;
+        }
+    }
+    if (!has_hyphen) return false;
+    return name != "annotation-xml" && name != "color-profile" && name != "font-face" &&
+           name != "font-face-src" && name != "font-face-uri" && name != "font-face-format" &&
+           name != "font-face-name" && name != "missing-glyph";
+}
+
+bool is_valid_shadow_host_tag(std::string_view tag_low) noexcept {
+    if (is_valid_custom_element_name(tag_low)) return true;
+    return tag_low == "article" || tag_low == "aside" || tag_low == "blockquote" ||
+           tag_low == "body" || tag_low == "div" || tag_low == "footer" ||
+           tag_low == "h1" || tag_low == "h2" || tag_low == "h3" || tag_low == "h4" ||
+           tag_low == "h5" || tag_low == "h6" || tag_low == "header" || tag_low == "main" ||
+           tag_low == "nav" || tag_low == "p" || tag_low == "section" || tag_low == "span";
+}
+
+bool is_node_connected_doc(const GravityDocument* doc, GravityNodeId node) noexcept {
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return false;
+    const GravityNodeId root = gravity_document_root(doc);
+    GravityNodeId cur = node;
+    while (cur != GRAVITY_NODE_INVALID) {
+        if (cur == root) return true;
+        if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_SHADOW_ROOT) {
+            cur = gravity_dom_shadow_host(doc, cur);
+        } else {
+            cur = gravity_dom_node_parent(doc, cur);
+        }
+    }
+    return false;
+}
+
+void invoke_custom_reaction(QuickJsVmState* vm,
+                            GravityNodeId node,
+                            const char* method_name,
+                            int argc,
+                            JSValueConst* argv) {
+    if (vm == nullptr || vm->ctx == nullptr || vm->destroying) return;
+    auto wit = vm->custom_wrappers.find(node);
+    if (wit == vm->custom_wrappers.end()) return;
+    JSContext* ctx = vm->ctx;
+    JSValue fn = JS_GetPropertyStr(ctx, wit->second, method_name);
+    if (JS_IsFunction(ctx, fn)) {
+        JSValue r = JS_Call(ctx, fn, wit->second, argc, argv);
+        if (JS_IsException(r)) record_js_exception(vm);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+}
+
+void upgrade_node_if_custom(QuickJsVmState* vm, GravityDocument* doc, GravityNodeId node) {
+    if (vm == nullptr || vm->ctx == nullptr || doc == nullptr || node == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(doc, node) != GRAVITY_NODE_ELEMENT ||
+        vm->custom_elements.empty()) {
+        return;
+    }
+    if (vm->upgraded_custom_nodes.contains(node)) return;
+    const GravityStrSpan sp = gravity_dom_node_tag_name(doc, node);
+    if (sp.data == nullptr || sp.length == 0U) return;
+    std::string tag_low(sp.data, sp.length);
+    for (char& ch : tag_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    auto it = vm->custom_elements.find(tag_low);
+    if (it == vm->custom_elements.end()) return;
+
+    JSContext* ctx = vm->ctx;
+    JSValue raw = JS_UNDEFINED;
+    if (auto wit = vm->custom_wrappers.find(node); wit != vm->custom_wrappers.end()) {
+        raw = JS_DupValue(ctx, wit->second);
+    } else {
+        raw = JS_NewObjectClass(ctx, vm->element_class_id);
+        if (JS_IsException(raw)) {
+            record_js_exception(vm);
+            return;
+        }
+        JS_SetOpaque(raw, encode_node_opaque(node));
+        vm->custom_wrappers[node] = JS_DupValue(ctx, raw);
+    }
+    vm->upgraded_custom_nodes.insert(node);
+    JSValue proto = JS_GetPropertyStr(ctx, it->second.ctor, "prototype");
+    if (JS_IsObject(proto)) {
+        (void)JS_SetPrototype(ctx, raw, proto);
+    }
+    JS_FreeValue(ctx, proto);
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "_gravityPendingUpgrade", raw);
+    JSValue ctor_fn = JS_GetPropertyStr(ctx, global, "_gravityRunCustomCtor");
+    if (JS_IsFunction(ctx, ctor_fn)) {
+        JSValue c_arg = JS_DupValue(ctx, it->second.ctor);
+        JSValue res = JS_Call(ctx, ctor_fn, global, 1, &c_arg);
+        if (JS_IsException(res)) record_js_exception(vm);
+        JS_FreeValue(ctx, res);
+        JS_FreeValue(ctx, c_arg);
+    }
+    JS_FreeValue(ctx, ctor_fn);
+    JS_SetPropertyStr(ctx, global, "_gravityPendingUpgrade", JS_NULL);
+    JS_FreeValue(ctx, global);
+
+    for (const std::string& attr_name : it->second.observed_attributes) {
+        const GravityAtom a = gravity_atom_lookup(
+            gravity_document_atoms(doc), attr_name.data(), attr_name.size());
+        GravityStrSpan av{};
+        if (a != GRAVITY_ATOM_INVALID && gravity_dom_element_get_attr(doc, node, a, &av)) {
+            JSValueConst cargs[3] = {
+                JS_NewStringLen(ctx, attr_name.data(), attr_name.size()),
+                JS_NULL,
+                JS_NewStringLen(ctx, av.data != nullptr ? av.data : "", av.length),
+            };
+            invoke_custom_reaction(vm, node, "attributeChangedCallback", 3, const_cast<JSValue*>(cargs));
+            JS_FreeValue(ctx, const_cast<JSValue&>(cargs[0]));
+            JS_FreeValue(ctx, const_cast<JSValue&>(cargs[2]));
+        }
+    }
+}
+
+void notify_subtree_connection(QuickJsVmState* vm,
+                               GravityDocument* doc,
+                               GravityNodeId root_node,
+                               bool connected) {
+    if (vm == nullptr || doc == nullptr || root_node == GRAVITY_NODE_INVALID ||
+        vm->custom_elements.empty()) {
+        return;
+    }
+    std::vector<GravityNodeId> stk{root_node};
+    while (!stk.empty()) {
+        const GravityNodeId nid = stk.back();
+        stk.pop_back();
+        if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT) {
+            if (connected) upgrade_node_if_custom(vm, doc, nid);
+            invoke_custom_reaction(
+                vm, nid, connected ? "connectedCallback" : "disconnectedCallback", 0, nullptr);
+            const GravityNodeId sr = gravity_dom_shadow_root(doc, nid);
+            if (sr != GRAVITY_NODE_INVALID) stk.push_back(sr);
+        }
+        std::vector<GravityNodeId> kids;
+        for (GravityNodeId c = gravity_dom_node_first_child(doc, nid);
+             c != GRAVITY_NODE_INVALID;
+             c = gravity_dom_node_next_sibling(doc, c)) {
+            kids.push_back(c);
+        }
+        for (size_t i = kids.size(); i > 0U; --i) stk.push_back(kids[i - 1U]);
+    }
+}
+
+void maybe_notify_custom_attr_change(QuickJsVmState* vm,
+                                     GravityDocument* doc,
+                                     GravityNodeId node,
+                                     std::string_view attr_name,
+                                     bool had_old,
+                                     std::string_view old_val,
+                                     bool has_new,
+                                     std::string_view new_val) {
+    if (vm == nullptr || vm->ctx == nullptr || doc == nullptr ||
+        !vm->custom_wrappers.contains(node)) {
+        return;
+    }
+    const GravityStrSpan sp = gravity_dom_node_tag_name(doc, node);
+    if (sp.data == nullptr) return;
+    std::string tag_low(sp.data, sp.length);
+    for (char& ch : tag_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    auto it = vm->custom_elements.find(tag_low);
+    if (it == vm->custom_elements.end()) return;
+    std::string attr_low(attr_name);
+    for (char& ch : attr_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    bool obs = false;
+    for (const auto& oa : it->second.observed_attributes) {
+        if (oa == attr_low) { obs = true; break; }
+    }
+    if (!obs) return;
+    JSContext* ctx = vm->ctx;
+    JSValue args[3] = {
+        JS_NewStringLen(ctx, attr_low.data(), attr_low.size()),
+        had_old ? JS_NewStringLen(ctx, old_val.data(), old_val.size()) : JS_NULL,
+        has_new ? JS_NewStringLen(ctx, new_val.data(), new_val.size()) : JS_NULL,
+    };
+    invoke_custom_reaction(vm, node, "attributeChangedCallback", 3, args);
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, args[2]);
 }
 
 void record_js_exception(QuickJsVmState* vm) {
@@ -307,6 +530,20 @@ void on_dom_event_to_js(GravityDomEvent* ev, void* user_ctx) {
     JS_SetPropertyStr(ctx, ev_obj, "eventPhase", JS_NewInt32(ctx, static_cast<int32_t>(ev->phase)));
     JS_SetPropertyStr(ctx, ev_obj, "bubbles", JS_NewBool(ctx, ev->bubbles));
     JS_SetPropertyStr(ctx, ev_obj, "cancelable", JS_NewBool(ctx, ev->cancelable));
+    JS_SetPropertyStr(ctx, ev_obj, "composed", JS_NewBool(ctx, ev->composed));
+    JSValue cp_arr = JS_NewArray(ctx);
+    if (ev->composed_path != nullptr && ev->composed_path_len > 0U) {
+        for (size_t i = 0U; i < ev->composed_path_len; ++i) {
+            JS_SetPropertyUint32(ctx, cp_arr, static_cast<uint32_t>(i),
+                                 make_element_js(ctx, ev->composed_path[i]));
+        }
+    }
+    JS_SetPropertyStr(ctx, ev_obj, "_composedPathArr", cp_arr);
+    auto get_comp_path = [](JSContext* c, JSValueConst this_val, int, JSValueConst*) -> JSValue {
+        return JS_GetPropertyStr(c, this_val, "_composedPathArr");
+    };
+    JS_SetPropertyStr(ctx, ev_obj, "composedPath",
+                      JS_NewCFunction(ctx, get_comp_path, "composedPath", 0));
 
     if (ev->detail != nullptr) {
         const uintptr_t did = reinterpret_cast<uintptr_t>(ev->detail);
@@ -546,6 +783,13 @@ JSValue js_elem_set_inner_html(JSContext* ctx, JSValueConst this_val, int argc, 
         const std::string html = js_to_std_string(ctx, argv[0]);
         gravity_html_set_inner_html(doc, node, html.data(), html.size(), nullptr);
         gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_ALL);
+        if (is_node_connected_doc(doc, node)) {
+            for (GravityNodeId c = gravity_dom_node_first_child(doc, node);
+                 c != GRAVITY_NODE_INVALID;
+                 c = gravity_dom_node_next_sibling(doc, c)) {
+                notify_subtree_connection(vm, doc, c, true);
+            }
+        }
     }
     return JS_UNDEFINED;
 }
@@ -590,7 +834,8 @@ JSValue js_elem_get_node_type(JSContext* ctx, JSValueConst this_val, int, JSValu
         case GRAVITY_NODE_TEXT: return JS_NewInt32(ctx, kDomNodeTypeText);
         case GRAVITY_NODE_COMMENT: return JS_NewInt32(ctx, kDomNodeTypeComment);
         case GRAVITY_NODE_DOCUMENT: return JS_NewInt32(ctx, kDomNodeTypeDocument);
-        case GRAVITY_NODE_DOCUMENT_FRAGMENT: return JS_NewInt32(ctx, kDomNodeTypeFragment);
+        case GRAVITY_NODE_DOCUMENT_FRAGMENT:
+        case GRAVITY_NODE_SHADOW_ROOT: return JS_NewInt32(ctx, kDomNodeTypeFragment);
         default: return JS_NewInt32(ctx, kDomNodeTypeElement);
     }
 }
@@ -702,7 +947,14 @@ JSValue js_elem_set_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     GravityDocument* doc = get_host_doc(vm);
     const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
     if (doc != nullptr && node != GRAVITY_NODE_INVALID) {
-        elem_set_attr_ci(doc, node, js_to_std_string(ctx, argv[0]), js_to_std_string(ctx, argv[1]));
+        const std::string aname = js_to_std_string(ctx, argv[0]);
+        const std::string nval = js_to_std_string(ctx, argv[1]);
+        GravityStrSpan old_sp{};
+        const bool had_old = elem_get_attr_ci(doc, node, aname, &old_sp);
+        const std::string old_s =
+            had_old && old_sp.data != nullptr ? std::string(old_sp.data, old_sp.length) : std::string{};
+        elem_set_attr_ci(doc, node, aname, nval);
+        maybe_notify_custom_attr_change(vm, doc, node, aname, had_old, old_s, true, nval);
     }
     return JS_UNDEFINED;
 }
@@ -713,7 +965,15 @@ JSValue js_elem_remove_attribute(JSContext* ctx, JSValueConst this_val, int argc
     GravityDocument* doc = get_host_doc(vm);
     const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
     if (doc != nullptr && node != GRAVITY_NODE_INVALID) {
-        elem_remove_attr_ci(doc, node, js_to_std_string(ctx, argv[0]));
+        const std::string aname = js_to_std_string(ctx, argv[0]);
+        GravityStrSpan old_sp{};
+        const bool had_old = elem_get_attr_ci(doc, node, aname, &old_sp);
+        const std::string old_s =
+            had_old && old_sp.data != nullptr ? std::string(old_sp.data, old_sp.length) : std::string{};
+        elem_remove_attr_ci(doc, node, aname);
+        if (had_old) {
+            maybe_notify_custom_attr_change(vm, doc, node, aname, true, old_s, false, {});
+        }
     }
     return JS_UNDEFINED;
 }
@@ -735,7 +995,11 @@ JSValue js_elem_append_child(JSContext* ctx, JSValueConst this_val, int argc, JS
     const GravityNodeId parent = decode_node_opaque(this_val, vm->element_class_id);
     const GravityNodeId child = decode_node_opaque(argv[0], vm->element_class_id);
     if (doc != nullptr && parent != GRAVITY_NODE_INVALID && child != GRAVITY_NODE_INVALID) {
+        const bool was_conn = is_node_connected_doc(doc, child);
         if (gravity_dom_append_child(doc, parent, child) == GRAVITY_OK) {
+            if (!was_conn && is_node_connected_doc(doc, child)) {
+                notify_subtree_connection(vm, doc, child, true);
+            }
             return JS_DupValue(ctx, argv[0]);
         }
     }
@@ -748,9 +1012,12 @@ JSValue js_elem_remove_child(JSContext* ctx, JSValueConst this_val, int argc, JS
     QuickJsVmState* vm = vm_from_ctx(ctx);
     GravityDocument* doc = get_host_doc(vm);
     const GravityNodeId child = decode_node_opaque(argv[0], vm->element_class_id);
-    if (doc != nullptr && child != GRAVITY_NODE_INVALID &&
-        gravity_dom_remove_child(doc, child) == GRAVITY_OK) {
-        return JS_DupValue(ctx, argv[0]);
+    if (doc != nullptr && child != GRAVITY_NODE_INVALID) {
+        const bool was_conn = is_node_connected_doc(doc, child);
+        if (gravity_dom_remove_child(doc, child) == GRAVITY_OK) {
+            if (was_conn) notify_subtree_connection(vm, doc, child, false);
+            return JS_DupValue(ctx, argv[0]);
+        }
     }
     return JS_NULL;
 }
@@ -765,9 +1032,14 @@ JSValue js_elem_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
         (argc >= 2 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1]))
             ? decode_node_opaque(argv[1], vm->element_class_id)
             : GRAVITY_NODE_INVALID;
-    if (doc != nullptr && parent != GRAVITY_NODE_INVALID && child != GRAVITY_NODE_INVALID &&
-        gravity_dom_insert_before(doc, parent, child, ref) == GRAVITY_OK) {
-        return JS_DupValue(ctx, argv[0]);
+    if (doc != nullptr && parent != GRAVITY_NODE_INVALID && child != GRAVITY_NODE_INVALID) {
+        const bool was_conn = is_node_connected_doc(doc, child);
+        if (gravity_dom_insert_before(doc, parent, child, ref) == GRAVITY_OK) {
+            if (!was_conn && is_node_connected_doc(doc, child)) {
+                notify_subtree_connection(vm, doc, child, true);
+            }
+            return JS_DupValue(ctx, argv[0]);
+        }
     }
     return JS_NULL;
 }
@@ -780,8 +1052,16 @@ JSValue js_elem_replace_child(JSContext* ctx, JSValueConst this_val, int argc, J
     const GravityNodeId nc = decode_node_opaque(argv[0], vm->element_class_id);
     const GravityNodeId oc = decode_node_opaque(argv[1], vm->element_class_id);
     if (doc != nullptr && parent != GRAVITY_NODE_INVALID && nc != GRAVITY_NODE_INVALID &&
-        oc != GRAVITY_NODE_INVALID && gravity_dom_replace_child(doc, parent, nc, oc) == GRAVITY_OK) {
-        return JS_DupValue(ctx, argv[1]);
+        oc != GRAVITY_NODE_INVALID) {
+        const bool old_conn = is_node_connected_doc(doc, oc);
+        const bool new_conn = is_node_connected_doc(doc, nc);
+        if (gravity_dom_replace_child(doc, parent, nc, oc) == GRAVITY_OK) {
+            if (old_conn) notify_subtree_connection(vm, doc, oc, false);
+            if (!new_conn && is_node_connected_doc(doc, nc)) {
+                notify_subtree_connection(vm, doc, nc, true);
+            }
+            return JS_DupValue(ctx, argv[1]);
+        }
     }
     return JS_NULL;
 }
@@ -804,9 +1084,183 @@ JSValue js_elem_remove(JSContext* ctx, JSValueConst this_val, int, JSValueConst*
     GravityDocument* doc = get_host_doc(vm);
     const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
     if (doc != nullptr && node != GRAVITY_NODE_INVALID) {
-        (void)gravity_dom_remove_child(doc, node);
+        const bool was_conn = is_node_connected_doc(doc, node);
+        if (gravity_dom_remove_child(doc, node) == GRAVITY_OK && was_conn) {
+            notify_subtree_connection(vm, doc, node, false);
+        }
     }
     return JS_UNDEFINED;
+}
+
+JSValue js_elem_attach_shadow(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 1 || !JS_IsObject(argv[0])) {
+        return JS_ThrowTypeError(ctx, "attachShadow requires an init dictionary with mode");
+    }
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId host = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || host == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(doc, host) != GRAVITY_NODE_ELEMENT) {
+        return JS_ThrowTypeError(ctx, "attachShadow invalid host element");
+    }
+    const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, host);
+    std::string tag_low(tsp.data != nullptr ? tsp.data : "", tsp.length);
+    for (char& ch : tag_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!is_valid_shadow_host_tag(tag_low) ||
+        gravity_dom_shadow_root(doc, host) != GRAVITY_NODE_INVALID) {
+        return JS_ThrowTypeError(ctx, "NotSupportedError: element cannot attachShadow");
+    }
+    JSValue mv = JS_GetPropertyStr(ctx, argv[0], "mode");
+    const std::string mode_s = js_to_std_string(ctx, mv);
+    JS_FreeValue(ctx, mv);
+    if (mode_s != "open" && mode_s != "closed") {
+        return JS_ThrowTypeError(ctx, "attachShadow mode must be 'open' or 'closed'");
+    }
+    const GravityShadowMode mode =
+        (mode_s == "closed") ? GRAVITY_SHADOW_MODE_CLOSED : GRAVITY_SHADOW_MODE_OPEN;
+    const GravityNodeId sr = gravity_dom_attach_shadow(doc, host, mode);
+    if (sr == GRAVITY_NODE_INVALID) return JS_ThrowTypeError(ctx, "NotSupportedError");
+    return make_element_js(ctx, sr);
+}
+
+JSValue js_elem_get_shadow_root(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
+    const GravityNodeId sr = gravity_dom_shadow_root(doc, node);
+    if (sr == GRAVITY_NODE_INVALID ||
+        gravity_dom_shadow_mode(doc, sr) != GRAVITY_SHADOW_MODE_OPEN) {
+        return JS_NULL;
+    }
+    return make_element_js(ctx, sr);
+}
+
+JSValue js_elem_get_shadow_host(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
+    const GravityNodeId host = gravity_dom_shadow_host(doc, node);
+    return (host != GRAVITY_NODE_INVALID) ? make_element_js(ctx, host) : JS_UNDEFINED;
+}
+
+JSValue js_elem_get_shadow_mode(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(doc, node) != GRAVITY_NODE_SHADOW_ROOT) {
+        return JS_UNDEFINED;
+    }
+    return JS_NewString(
+        ctx, gravity_dom_shadow_mode(doc, node) == GRAVITY_SHADOW_MODE_CLOSED ? "closed" : "open");
+}
+
+JSValue js_elem_get_slot_attr(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NewString(ctx, "");
+    GravityStrSpan val{};
+    if (!gravity_dom_element_get_attr(doc, node, GRAVITY_ATOM_ATTR_SLOT, &val) ||
+        val.data == nullptr) {
+        return JS_NewString(ctx, "");
+    }
+    return JS_NewStringLen(ctx, val.data, val.length);
+}
+
+JSValue js_elem_set_slot_attr(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc != nullptr && node != GRAVITY_NODE_INVALID) {
+        const std::string v = js_to_std_string(ctx, argv[0]);
+        gravity_dom_element_set_attr(doc, node, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID,
+                                     GRAVITY_ATOM_ATTR_SLOT, v.data(), v.size());
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_elem_get_assigned_slot(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
+    return make_element_js(ctx, gravity_dom_assigned_slot(doc, node));
+}
+
+JSValue js_slot_assigned_impl(JSContext* ctx,
+                              JSValueConst this_val,
+                              int argc,
+                              JSValueConst* argv,
+                              bool elements_only) {
+    JSValue arr = JS_NewArray(ctx);
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return arr;
+    bool flatten = false;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue fv = JS_GetPropertyStr(ctx, argv[0], "flatten");
+        flatten = JS_ToBool(ctx, fv) > 0;
+        JS_FreeValue(ctx, fv);
+    }
+    GravityNodeId* nodes = nullptr;
+    size_t count = 0U;
+    const GravityAllocator* alloc = vm->adapter != nullptr ? vm->adapter->allocator : nullptr;
+    if (gravity_dom_slot_assigned_nodes(doc, node, flatten, alloc, &nodes, &count) == GRAVITY_OK &&
+        nodes != nullptr) {
+        uint32_t out_i = 0U;
+        for (size_t i = 0U; i < count; ++i) {
+            if (elements_only && gravity_dom_node_kind(doc, nodes[i]) != GRAVITY_NODE_ELEMENT) {
+                continue;
+            }
+            JS_SetPropertyUint32(ctx, arr, out_i++, make_element_js(ctx, nodes[i]));
+        }
+        gravity_dom_assigned_nodes_free(alloc, nodes);
+    }
+    return arr;
+}
+
+JSValue js_elem_assigned_nodes(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    return js_slot_assigned_impl(ctx, this_val, argc, argv, false);
+}
+
+JSValue js_elem_assigned_elements(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    return js_slot_assigned_impl(ctx, this_val, argc, argv, true);
+}
+
+JSValue js_elem_get_element_by_id(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NULL;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId root = decode_node_opaque(this_val, vm->element_class_id);
+    if (doc == nullptr || root == GRAVITY_NODE_INVALID) return JS_NULL;
+    const std::string target_id = js_to_std_string(ctx, argv[0]);
+    const GravityNodeId wanted_tree = gravity_dom_tree_root(doc, root);
+    std::vector<GravityNodeId> stk{root};
+    while (!stk.empty()) {
+        const GravityNodeId nid = stk.back();
+        stk.pop_back();
+        if (nid != root && gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT &&
+            gravity_dom_tree_root(doc, nid) == wanted_tree) {
+            GravityStrSpan idsp{};
+            if (gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_ID, &idsp) &&
+                std::string_view(idsp.data, idsp.length) == target_id) {
+                return make_element_js(ctx, nid);
+            }
+        }
+        std::vector<GravityNodeId> kids;
+        for (GravityNodeId ch = gravity_dom_node_first_child(doc, nid);
+             ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(doc, ch)) {
+            kids.push_back(ch);
+        }
+        for (size_t i = kids.size(); i > 0U; --i) stk.push_back(kids[i - 1U]);
+    }
+    return JS_NULL;
 }
 
 JSValue js_elem_query_selector(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -1035,6 +1489,9 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
         } else {
             JS_FreeValue(ctx, dv);
         }
+        JSValue cmp_v = JS_GetPropertyStr(ctx, argv[0], "composed");
+        ev.composed = JS_IsUndefined(cmp_v) ? false : (JS_ToBool(ctx, cmp_v) > 0);
+        JS_FreeValue(ctx, cmp_v);
     } else {
         return JS_FALSE;
     }
@@ -1374,10 +1831,12 @@ JSValue js_doc_get_element_by_id(JSContext* ctx, JSValueConst, int argc, JSValue
     GravityDocument* doc = get_host_doc(vm);
     if (doc == nullptr) return JS_NULL;
     const std::string target_id = js_to_std_string(ctx, argv[0]);
+    const GravityNodeId doc_root = gravity_document_root(doc);
     const size_t n = gravity_document_node_count(doc);
     for (size_t i = 1U; i <= n; ++i) {
         const GravityNodeId nid = static_cast<GravityNodeId>(i);
         if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
+        if (gravity_dom_tree_root(doc, nid) != doc_root) continue;
         GravityStrSpan idsp{};
         if (gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_ID, &idsp) &&
             std::string_view(idsp.data, idsp.length) == target_id) {
@@ -1394,7 +1853,281 @@ JSValue js_doc_create_element(JSContext* ctx, JSValueConst, int argc, JSValueCon
     if (doc == nullptr) return JS_NULL;
     const std::string tag = js_to_std_string(ctx, argv[0]);
     const GravityAtom a = gravity_atom_intern_ascii_lower(gravity_document_atoms(doc), tag.data(), tag.size());
-    return make_element_js(ctx, gravity_dom_create_element(doc, GRAVITY_NS_HTML, a));
+    const GravityNodeId el = gravity_dom_create_element(doc, GRAVITY_NS_HTML, a);
+    upgrade_node_if_custom(vm, doc, el);
+    return make_element_js(ctx, el);
+}
+
+/* ---------- CustomElementRegistry & DOMParser / XMLSerializer ---------- */
+JSValue js_custom_elements_define(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 2 || !JS_IsFunction(ctx, argv[1])) {
+        return JS_ThrowTypeError(ctx, "customElements.define(name, ctor) requires function ctor");
+    }
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr) return JS_UNDEFINED;
+    std::string name = js_to_std_string(ctx, argv[0]);
+    for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!is_valid_custom_element_name(name)) {
+        return JS_ThrowSyntaxError(ctx, "Invalid custom element name");
+    }
+    if (vm->custom_elements.contains(name)) {
+        return JS_ThrowTypeError(ctx, "NotSupportedError: custom element already defined");
+    }
+    JsCustomElementDef def;
+    def.tag_lower = name;
+    def.ctor = JS_DupValue(ctx, argv[1]);
+    JSValue obs_val = JS_GetPropertyStr(ctx, argv[1], "observedAttributes");
+    if (JS_IsArray(obs_val)) {
+        JSValue len_v = JS_GetPropertyStr(ctx, obs_val, "length");
+        uint32_t olen = 0U;
+        (void)JS_ToUint32(ctx, &olen, len_v);
+        JS_FreeValue(ctx, len_v);
+        for (uint32_t i = 0U; i < olen; ++i) {
+            JSValue item = JS_GetPropertyUint32(ctx, obs_val, i);
+            std::string s = js_to_std_string(ctx, item);
+            for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (!s.empty()) def.observed_attributes.push_back(std::move(s));
+            JS_FreeValue(ctx, item);
+        }
+    }
+    JS_FreeValue(ctx, obs_val);
+
+    auto existing = std::move(vm->custom_elements[name]);
+    def.when_defined_resolvers = std::move(existing.when_defined_resolvers);
+    vm->custom_elements[name] = std::move(def);
+
+    GravityDocument* doc = get_host_doc(vm);
+    if (doc != nullptr) {
+        const size_t n = gravity_document_node_count(doc);
+        for (size_t i = 1U; i <= n; ++i) {
+            const GravityNodeId nid = static_cast<GravityNodeId>(i);
+            if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
+            const GravityStrSpan sp = gravity_dom_node_tag_name(doc, nid);
+            if (sp.data == nullptr) continue;
+            std::string tl(sp.data, sp.length);
+            for (char& ch : tl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (tl == name && is_node_connected_doc(doc, nid)) {
+                upgrade_node_if_custom(vm, doc, nid);
+                invoke_custom_reaction(vm, nid, "connectedCallback", 0, nullptr);
+            }
+        }
+    }
+
+    auto& stored = vm->custom_elements[name];
+    for (JSValue res_fn : stored.when_defined_resolvers) {
+        JSValue arg = JS_DupValue(ctx, stored.ctor);
+        JSValue r = JS_Call(ctx, res_fn, JS_UNDEFINED, 1, &arg);
+        if (JS_IsException(r)) record_js_exception(vm);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, arg);
+        JS_FreeValue(ctx, res_fn);
+    }
+    stored.when_defined_resolvers.clear();
+    pump_microtasks(vm);
+    return JS_UNDEFINED;
+}
+
+JSValue js_custom_elements_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr) return JS_UNDEFINED;
+    std::string name = js_to_std_string(ctx, argv[0]);
+    for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    auto it = vm->custom_elements.find(name);
+    if (it == vm->custom_elements.end() || JS_IsUndefined(it->second.ctor)) return JS_UNDEFINED;
+    return JS_DupValue(ctx, it->second.ctor);
+}
+
+JSValue js_custom_elements_when_defined(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "whenDefined requires name");
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::string name = js_to_std_string(ctx, argv[0]);
+    for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    JSValue resolvers[2]{JS_UNDEFINED, JS_UNDEFINED};
+    JSValue p = JS_NewPromiseCapability(ctx, resolvers);
+    if (JS_IsException(p)) return p;
+    if (!is_valid_custom_element_name(name)) {
+        JSValue err = JS_NewError(ctx);
+        JSValue r = JS_Call(ctx, resolvers[1], JS_UNDEFINED, 1, &err);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, err);
+        JS_FreeValue(ctx, resolvers[0]);
+        JS_FreeValue(ctx, resolvers[1]);
+        return p;
+    }
+    auto it = vm->custom_elements.find(name);
+    if (it != vm->custom_elements.end() && !JS_IsUndefined(it->second.ctor)) {
+        JSValue arg = JS_DupValue(ctx, it->second.ctor);
+        JSValue r = JS_Call(ctx, resolvers[0], JS_UNDEFINED, 1, &arg);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, arg);
+        JS_FreeValue(ctx, resolvers[0]);
+    } else {
+        vm->custom_elements[name].when_defined_resolvers.push_back(resolvers[0]);
+    }
+    JS_FreeValue(ctx, resolvers[1]);
+    return p;
+}
+
+JSValue js_custom_el_alloc_for_tag(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NULL;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    if (doc == nullptr) return JS_NULL;
+    JSValue ctor = argv[0];
+    for (const auto& [tag_nm, def] : vm->custom_elements) {
+        if (JS_VALUE_GET_PTR(def.ctor) == JS_VALUE_GET_PTR(ctor)) {
+            const GravityAtom a = gravity_atom_intern_ascii_lower(
+                gravity_document_atoms(doc), tag_nm.data(), tag_nm.size());
+            const GravityNodeId el = gravity_dom_create_element(doc, GRAVITY_NS_HTML, a);
+            JSValue raw = JS_NewObjectClass(ctx, vm->element_class_id);
+            if (JS_IsException(raw)) return raw;
+            JS_SetOpaque(raw, encode_node_opaque(el));
+            JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+            if (JS_IsObject(proto)) (void)JS_SetPrototype(ctx, raw, proto);
+            JS_FreeValue(ctx, proto);
+            vm->custom_wrappers[el] = JS_DupValue(ctx, raw);
+            vm->upgraded_custom_nodes.insert(el);
+            return raw;
+        }
+    }
+    return JS_NULL;
+}
+
+void detached_doc_finalizer(JSRuntime*, JSValue val) {
+    JSClassID cid = 0U;
+    void* p = JS_GetAnyOpaque(val, &cid);
+    auto* w = static_cast<JsDetachedDocWrap*>(p);
+    if (w != nullptr) {
+        if (w->doc != nullptr) gravity_document_destroy(w->doc);
+        delete w;
+    }
+}
+
+void detached_elem_finalizer(JSRuntime*, JSValue val) {
+    JSClassID cid = 0U;
+    void* p = JS_GetAnyOpaque(val, &cid);
+    delete static_cast<JsDetachedElemWrap*>(p);
+}
+
+JSValue make_detached_elem_js(JSContext* ctx, GravityDocument* ddoc, GravityNodeId node) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr || ddoc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
+    JSValue obj = JS_NewObjectClass(ctx, vm->detached_elem_class_id);
+    if (JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, new JsDetachedElemWrap{ddoc, node});
+    return obj;
+}
+
+JSValue js_detached_elem_tag(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    auto* w = static_cast<JsDetachedElemWrap*>(JS_GetOpaque(this_val, vm->detached_elem_class_id));
+    if (w == nullptr || w->doc == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_dom_node_tag_name(w->doc, w->node);
+    std::string up(sp.data != nullptr ? sp.data : "", sp.length);
+    for (char& ch : up) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return JS_NewStringLen(ctx, up.data(), up.size());
+}
+
+JSValue js_detached_elem_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    auto* w = static_cast<JsDetachedElemWrap*>(JS_GetOpaque(this_val, vm->detached_elem_class_id));
+    if (w == nullptr || w->doc == nullptr) return JS_NewString(ctx, "");
+    const std::string t = collect_node_text(w->doc, w->node);
+    return JS_NewStringLen(ctx, t.data(), t.size());
+}
+
+JSValue js_detached_elem_get_attr(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NULL;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    auto* w = static_cast<JsDetachedElemWrap*>(JS_GetOpaque(this_val, vm->detached_elem_class_id));
+    if (w == nullptr || w->doc == nullptr) return JS_NULL;
+    GravityStrSpan val{};
+    if (!elem_get_attr_ci(w->doc, w->node, js_to_std_string(ctx, argv[0]), &val)) return JS_NULL;
+    return JS_NewStringLen(ctx, val.data != nullptr ? val.data : "", val.length);
+}
+
+JSValue js_detached_doc_qs(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NULL;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    auto* w = static_cast<JsDetachedDocWrap*>(JS_GetOpaque(this_val, vm->detached_doc_class_id));
+    if (w == nullptr || w->doc == nullptr) return JS_NULL;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    GravityCssSelectorList* sel = nullptr;
+    if (gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel) != GRAVITY_OK || sel == nullptr) {
+        return JS_NULL;
+    }
+    const GravityNodeId found = gravity_css_query_selector(sel, w->doc, gravity_document_root(w->doc));
+    gravity_css_selector_destroy(sel);
+    return make_detached_elem_js(ctx, w->doc, found);
+}
+
+JSValue js_detached_doc_el(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    auto* w = static_cast<JsDetachedDocWrap*>(JS_GetOpaque(this_val, vm->detached_doc_class_id));
+    return (w != nullptr && w->doc != nullptr)
+               ? make_detached_elem_js(ctx, w->doc, gravity_document_element(w->doc))
+               : JS_NULL;
+}
+
+JSValue js_dom_parser_ctor(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    JSValue obj = JS_NewObject(ctx);
+    auto parse_fn = [](JSContext* c, JSValueConst, int argc, JSValueConst* argv) -> JSValue {
+        if (argc < 2) return JS_ThrowTypeError(c, "DOMParser.parseFromString requires (str, type)");
+        QuickJsVmState* vm = vm_from_ctx(c);
+        const std::string src = js_to_std_string(c, argv[0]);
+        const std::string mime = js_to_std_string(c, argv[1]);
+        if (mime != "text/html" && mime != "text/xml" && mime != "application/xml" &&
+            mime != "application/xhtml+xml" && mime != "image/svg+xml") {
+            return JS_ThrowTypeError(c, "Unsupported DOMParser MIME type");
+        }
+        GravityDocument* parsed = nullptr;
+        if (gravity_html_parse_utf8(src.data(), src.size(), nullptr, &parsed) != GRAVITY_OK ||
+            parsed == nullptr) {
+            return JS_NULL;
+        }
+        JSValue d = JS_NewObjectClass(c, vm->detached_doc_class_id);
+        JS_SetOpaque(d, new JsDetachedDocWrap{vm, parsed});
+        return d;
+    };
+    JS_SetPropertyStr(ctx, obj, "parseFromString",
+                      JS_NewCFunction(ctx, parse_fn, "parseFromString", 2));
+    return obj;
+}
+
+JSValue js_xml_serializer_ctor(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    JSValue obj = JS_NewObject(ctx);
+    auto ser_fn = [](JSContext* c, JSValueConst, int argc, JSValueConst* argv) -> JSValue {
+        if (argc < 1) return JS_NewString(c, "");
+        QuickJsVmState* vm = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        GravityNodeId node = GRAVITY_NODE_INVALID;
+        if (auto* dw = static_cast<JsDetachedDocWrap*>(
+                JS_GetOpaque(argv[0], vm->detached_doc_class_id))) {
+            doc = dw->doc;
+            node = gravity_document_root(doc);
+        } else if (auto* ew = static_cast<JsDetachedElemWrap*>(
+                       JS_GetOpaque(argv[0], vm->detached_elem_class_id))) {
+            doc = ew->doc;
+            node = ew->node;
+        } else {
+            doc = get_host_doc(vm);
+            node = decode_node_opaque(argv[0], vm->element_class_id);
+        }
+        if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NewString(c, "");
+        GravityOwnedBuffer buf{};
+        if (gravity_html_serialize(doc, node, nullptr, &buf) != GRAVITY_OK) {
+            gravity_owned_buffer_free(&buf);
+            return JS_NewString(c, "");
+        }
+        JSValue res = JS_NewStringLen(
+            c, buf.data != nullptr ? reinterpret_cast<const char*>(buf.data) : "", buf.length);
+        gravity_owned_buffer_free(&buf);
+        return res;
+    };
+    JS_SetPropertyStr(ctx, obj, "serializeToString",
+                      JS_NewCFunction(ctx, ser_fn, "serializeToString", 1));
+    return obj;
 }
 
 JSValue js_doc_create_text_node(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -2313,6 +3046,14 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JSClassDef elem_def{"Element", nullptr, nullptr, nullptr, nullptr};
     JS_NewClass(vm->rt, vm->element_class_id, &elem_def);
 
+    JS_NewClassID(vm->rt, &vm->detached_doc_class_id);
+    JSClassDef ddoc_def{"DOMParserDocument", &detached_doc_finalizer, nullptr, nullptr, nullptr};
+    JS_NewClass(vm->rt, vm->detached_doc_class_id, &ddoc_def);
+
+    JS_NewClassID(vm->rt, &vm->detached_elem_class_id);
+    JSClassDef delem_def{"DOMParserElement", &detached_elem_finalizer, nullptr, nullptr, nullptr};
+    JS_NewClass(vm->rt, vm->detached_elem_class_id, &delem_def);
+
     JS_NewClassID(vm->rt, &vm->canvas2d_class_id);
     JSClassDef c2d_def{"CanvasRenderingContext2D", &canvas2d_finalizer, nullptr, nullptr, nullptr};
     JS_NewClass(vm->rt, vm->canvas2d_class_id, &c2d_def);
@@ -2377,6 +3118,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, proto, "blur", JS_NewCFunction(ctx, &js_elem_blur, "blur", 0));
     JS_SetPropertyStr(ctx, proto, "click", JS_NewCFunction(ctx, &js_elem_click, "click", 0));
     JS_SetPropertyStr(ctx, proto, "getContext", JS_NewCFunction(ctx, &js_elem_get_context, "getContext", 1));
+    JS_SetPropertyStr(ctx, proto, "attachShadow", JS_NewCFunction(ctx, &js_elem_attach_shadow, "attachShadow", 1));
+    JS_SetPropertyStr(ctx, proto, "assignedNodes", JS_NewCFunction(ctx, &js_elem_assigned_nodes, "assignedNodes", 1));
+    JS_SetPropertyStr(ctx, proto, "assignedElements", JS_NewCFunction(ctx, &js_elem_assigned_elements, "assignedElements", 1));
+    JS_SetPropertyStr(ctx, proto, "getElementById", JS_NewCFunction(ctx, &js_elem_get_element_by_id, "getElementById", 1));
 
     const auto def_prop = [&](JSValue obj, const char* name, JSCFunction* getter, JSCFunction* setter) {
         JSAtom a = JS_NewAtom(ctx, name);
@@ -2413,7 +3158,23 @@ void setup_dom_globals(QuickJsVmState* vm) {
     def_prop(proto, "offsetHeight", &js_elem_offset_height, nullptr);
     def_prop(proto, "clientWidth", &js_elem_offset_width, nullptr);
     def_prop(proto, "clientHeight", &js_elem_offset_height, nullptr);
+    def_prop(proto, "shadowRoot", &js_elem_get_shadow_root, nullptr);
+    def_prop(proto, "host", &js_elem_get_shadow_host, nullptr);
+    def_prop(proto, "mode", &js_elem_get_shadow_mode, nullptr);
+    def_prop(proto, "slot", &js_elem_get_slot_attr, &js_elem_set_slot_attr);
+    def_prop(proto, "assignedSlot", &js_elem_get_assigned_slot, nullptr);
     JS_SetClassProto(ctx, vm->element_class_id, proto);
+
+    JSValue dd_proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, dd_proto, "querySelector", JS_NewCFunction(ctx, &js_detached_doc_qs, "querySelector", 1));
+    def_prop(dd_proto, "documentElement", &js_detached_doc_el, nullptr);
+    JS_SetClassProto(ctx, vm->detached_doc_class_id, dd_proto);
+
+    JSValue de_proto = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, de_proto, "getAttribute", JS_NewCFunction(ctx, &js_detached_elem_get_attr, "getAttribute", 1));
+    def_prop(de_proto, "tagName", &js_detached_elem_tag, nullptr);
+    def_prop(de_proto, "textContent", &js_detached_elem_text, nullptr);
+    JS_SetClassProto(ctx, vm->detached_elem_class_id, de_proto);
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue doc_obj = JS_NewObject(ctx);
@@ -2475,7 +3236,225 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "URL", JS_NewCFunction2(ctx, &js_url_ctor, "URL", 2, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "URLSearchParams", JS_NewCFunction2(ctx, &js_params_ctor, "URLSearchParams", 1, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "MutationObserver", JS_NewCFunction2(ctx, &js_mo_ctor, "MutationObserver", 1, JS_CFUNC_constructor, 0));
+    JSValue ce_obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ce_obj, "define", JS_NewCFunction(ctx, &js_custom_elements_define, "define", 3));
+    JS_SetPropertyStr(ctx, ce_obj, "get", JS_NewCFunction(ctx, &js_custom_elements_get, "get", 1));
+    JS_SetPropertyStr(ctx, ce_obj, "whenDefined", JS_NewCFunction(ctx, &js_custom_elements_when_defined, "whenDefined", 1));
+    JS_SetPropertyStr(ctx, global, "customElements", ce_obj);
+    JS_SetPropertyStr(ctx, global, "_gravityAllocCustom", JS_NewCFunction(ctx, &js_custom_el_alloc_for_tag, "_gravityAllocCustom", 1));
+    JS_SetPropertyStr(ctx, global, "DOMParser", JS_NewCFunction2(ctx, &js_dom_parser_ctor, "DOMParser", 0, JS_CFUNC_constructor, 0));
+    JS_SetPropertyStr(ctx, global, "XMLSerializer", JS_NewCFunction2(ctx, &js_xml_serializer_ctor, "XMLSerializer", 0, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "WebSocket", JS_NewCFunction2(ctx, &js_ws_ctor, "WebSocket", 1, JS_CFUNC_constructor, 0));
+
+    /* Phase 24 Native Bridges (Observers, History, Iframe PostMessage, Workers) */
+    auto native_node_rect = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_NULL;
+        QuickJsVmState* v = vm_from_ctx(c);
+        const GravityNodeId nid = decode_node_opaque(av[0], v->element_class_id);
+        float r[4]{};
+        if (v == nullptr || nid == GRAVITY_NODE_INVALID || v->host.get_bounding_rect == nullptr ||
+            !v->host.get_bounding_rect(nid, r, v->host.host_ctx)) {
+            return JS_NULL;
+        }
+        JSValue arr = JS_NewArray(c);
+        for (uint32_t i = 0U; i < 4U; ++i) JS_SetPropertyUint32(c, arr, i, JS_NewFloat64(c, r[i]));
+        return arr;
+    };
+    auto native_viewport = [](JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        uint32_t vw = 0U, vh = 0U;
+        float sx = 0.0F, sy = 0.0F;
+        if (v != nullptr && v->host.get_viewport_size != nullptr) {
+            v->host.get_viewport_size(&vw, &vh, v->host.host_ctx);
+        }
+        if (v != nullptr && v->host.get_scroll_offset != nullptr) {
+            v->host.get_scroll_offset(&sx, &sy, v->host.host_ctx);
+        }
+        JSValue arr = JS_NewArray(c);
+        JS_SetPropertyUint32(c, arr, 0, JS_NewFloat64(c, vw));
+        JS_SetPropertyUint32(c, arr, 1, JS_NewFloat64(c, vh));
+        JS_SetPropertyUint32(c, arr, 2, JS_NewFloat64(c, sx));
+        JS_SetPropertyUint32(c, arr, 3, JS_NewFloat64(c, sy));
+        return arr;
+    };
+    auto native_set_hooks = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr) return JS_UNDEFINED;
+        if (ac >= 1 && JS_IsFunction(c, av[0])) {
+            JS_FreeValue(c, v->notify_observers_fn);
+            v->notify_observers_fn = JS_DupValue(c, av[0]);
+        }
+        if (ac >= 2 && JS_IsFunction(c, av[1])) {
+            JS_FreeValue(c, v->dispatch_channel_fn);
+            v->dispatch_channel_fn = JS_DupValue(c, av[1]);
+        }
+        return JS_UNDEFINED;
+    };
+    auto native_hist_len = [](JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        const size_t len = (v != nullptr && v->host.history_length != nullptr)
+                               ? v->host.history_length(v->host.host_ctx)
+                               : 1U;
+        return JS_NewUint32(c, static_cast<uint32_t>(len));
+    };
+    auto native_hist_state = [](JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.history_state == nullptr) return JS_NULL;
+        const GravityStrSpan sp = v->host.history_state(v->host.host_ctx);
+        if (sp.data == nullptr || sp.length == 0U) return JS_NULL;
+        JSValue val = JS_ParseJSON(c, sp.data, sp.length, "<history-state>");
+        if (JS_IsException(val)) {
+            JSValue exc = JS_GetException(c);
+            JS_FreeValue(c, exc);
+            return JS_NULL;
+        }
+        return val;
+    };
+    auto native_hist_push = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.history_push_state == nullptr) return JS_UNDEFINED;
+        std::string sjson = "null";
+        if (ac >= 1 && !JS_IsUndefined(av[0])) {
+            JSValue js = JS_JSONStringify(c, av[0], JS_UNDEFINED, JS_UNDEFINED);
+            if (!JS_IsException(js) && !JS_IsUndefined(js)) sjson = js_to_std_string(c, js);
+            JS_FreeValue(c, js);
+        }
+        std::string ustr;
+        if (ac >= 3 && !JS_IsUndefined(av[2]) && !JS_IsNull(av[2])) ustr = js_to_std_string(c, av[2]);
+        (void)v->host.history_push_state(sjson.data(), sjson.size(),
+                                          ustr.empty() ? nullptr : ustr.data(), ustr.size(),
+                                          v->host.host_ctx);
+        return JS_UNDEFINED;
+    };
+    auto native_hist_replace = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.history_replace_state == nullptr) return JS_UNDEFINED;
+        std::string sjson = "null";
+        if (ac >= 1 && !JS_IsUndefined(av[0])) {
+            JSValue js = JS_JSONStringify(c, av[0], JS_UNDEFINED, JS_UNDEFINED);
+            if (!JS_IsException(js) && !JS_IsUndefined(js)) sjson = js_to_std_string(c, js);
+            JS_FreeValue(c, js);
+        }
+        std::string ustr;
+        if (ac >= 3 && !JS_IsUndefined(av[2]) && !JS_IsNull(av[2])) ustr = js_to_std_string(c, av[2]);
+        (void)v->host.history_replace_state(sjson.data(), sjson.size(),
+                                             ustr.empty() ? nullptr : ustr.data(), ustr.size(),
+                                             v->host.host_ctx);
+        return JS_UNDEFINED;
+    };
+    auto native_hist_go = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        int32_t d = 0;
+        if (ac >= 1) (void)JS_ToInt32(c, &d, av[0]);
+        if (v != nullptr && v->host.history_go != nullptr) {
+            (void)v->host.history_go(d, v->host.host_ctx);
+        }
+        return JS_UNDEFINED;
+    };
+    auto native_frame_post = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 3) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.post_frame_message == nullptr) return JS_UNDEFINED;
+        const bool to_parent = JS_ToBool(c, av[1]) > 0;
+        const GravityNodeId if_node =
+            to_parent ? GRAVITY_NODE_INVALID : decode_node_opaque(av[0], v->element_class_id);
+        JSValue js = JS_JSONStringify(c, av[2], JS_UNDEFINED, JS_UNDEFINED);
+        std::string mjson = "null";
+        if (!JS_IsException(js) && !JS_IsUndefined(js)) mjson = js_to_std_string(c, js);
+        JS_FreeValue(c, js);
+        const std::string origin = (ac >= 4 && !JS_IsUndefined(av[3]) && !JS_IsNull(av[3]))
+                                       ? js_to_std_string(c, av[3])
+                                       : std::string("*");
+        (void)v->host.post_frame_message(if_node, to_parent, mjson.data(), mjson.size(),
+                                          origin.data(), origin.size(), v->host.host_ctx);
+        return JS_UNDEFINED;
+    };
+    auto native_frame_url = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_NewString(c, "about:blank");
+        QuickJsVmState* v = vm_from_ctx(c);
+        const GravityNodeId nid = decode_node_opaque(av[0], v->element_class_id);
+        if (v == nullptr || v->host.iframe_url == nullptr || nid == GRAVITY_NODE_INVALID) {
+            return JS_NewString(c, "about:blank");
+        }
+        const GravityStrSpan sp = v->host.iframe_url(nid, v->host.host_ctx);
+        return JS_NewStringLen(c, sp.data ? sp.data : "about:blank", sp.length);
+    };
+    auto native_frame_set_srcdoc = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        const GravityNodeId nid = decode_node_opaque(av[0], v->element_class_id);
+        const std::string html = js_to_std_string(c, av[1]);
+        if (v != nullptr && v->host.iframe_set_srcdoc != nullptr && nid != GRAVITY_NODE_INVALID) {
+            (void)v->host.iframe_set_srcdoc(nid, html.data(), html.size(), v->host.host_ctx);
+        }
+        return JS_UNDEFINED;
+    };
+    auto native_worker_spawn = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2 || !JS_IsObject(av[0])) return JS_NewUint32(c, 0U);
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.spawn_worker == nullptr) return JS_NewUint32(c, 0U);
+        const std::string src = js_to_std_string(c, av[1]);
+        const std::string nm = ac >= 3 && !JS_IsUndefined(av[2]) ? js_to_std_string(c, av[2]) : std::string{};
+        const uint32_t wid = v->host.spawn_worker(
+            src.data(), src.size(), nm.data(), nm.size(), v->host.host_ctx);
+        if (wid > 0U) v->active_workers[wid] = JS_DupValue(c, av[0]);
+        return JS_NewUint32(c, wid);
+    };
+    auto native_worker_post = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        uint32_t wid = 0U;
+        if (JS_ToUint32(c, &wid, av[0]) != 0 || wid == 0U || v == nullptr) return JS_UNDEFINED;
+        JSValue js = JS_JSONStringify(c, av[1], JS_UNDEFINED, JS_UNDEFINED);
+        std::string mjson = "null";
+        if (!JS_IsException(js) && !JS_IsUndefined(js)) mjson = js_to_std_string(c, js);
+        JS_FreeValue(c, js);
+        if (v->host.post_worker_message != nullptr) {
+            (void)v->host.post_worker_message(wid, mjson.data(), mjson.size(), v->host.host_ctx);
+        }
+        return JS_UNDEFINED;
+    };
+    auto native_worker_term = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        uint32_t wid = 0U;
+        if (JS_ToUint32(c, &wid, av[0]) != 0 || wid == 0U || v == nullptr) return JS_UNDEFINED;
+        if (v->host.terminate_worker != nullptr) v->host.terminate_worker(wid, v->host.host_ctx);
+        if (auto wit = v->active_workers.find(wid); wit != v->active_workers.end()) {
+            JS_FreeValue(c, wit->second);
+            v->active_workers.erase(wit);
+        }
+        return JS_UNDEFINED;
+    };
+    auto native_worker_self_post = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.worker_post_to_parent == nullptr) return JS_UNDEFINED;
+        std::string mjson = "null";
+        if (ac >= 1) {
+            JSValue js = JS_JSONStringify(c, av[0], JS_UNDEFINED, JS_UNDEFINED);
+            if (!JS_IsException(js) && !JS_IsUndefined(js)) mjson = js_to_std_string(c, js);
+            JS_FreeValue(c, js);
+        }
+        v->host.worker_post_to_parent(mjson.data(), mjson.size(), v->host.host_ctx);
+        return JS_UNDEFINED;
+    };
+
+    JS_SetPropertyStr(ctx, global, "_gravityNodeRect", JS_NewCFunction(ctx, native_node_rect, "_gravityNodeRect", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityViewport", JS_NewCFunction(ctx, native_viewport, "_gravityViewport", 0));
+    JS_SetPropertyStr(ctx, global, "_gravitySetHooks", JS_NewCFunction(ctx, native_set_hooks, "_gravitySetHooks", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityHistoryLen", JS_NewCFunction(ctx, native_hist_len, "_gravityHistoryLen", 0));
+    JS_SetPropertyStr(ctx, global, "_gravityHistoryState", JS_NewCFunction(ctx, native_hist_state, "_gravityHistoryState", 0));
+    JS_SetPropertyStr(ctx, global, "_gravityHistoryPush", JS_NewCFunction(ctx, native_hist_push, "_gravityHistoryPush", 3));
+    JS_SetPropertyStr(ctx, global, "_gravityHistoryReplace", JS_NewCFunction(ctx, native_hist_replace, "_gravityHistoryReplace", 3));
+    JS_SetPropertyStr(ctx, global, "_gravityHistoryGo", JS_NewCFunction(ctx, native_hist_go, "_gravityHistoryGo", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityFramePost", JS_NewCFunction(ctx, native_frame_post, "_gravityFramePost", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityFrameUrl", JS_NewCFunction(ctx, native_frame_url, "_gravityFrameUrl", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityFrameSetSrcdoc", JS_NewCFunction(ctx, native_frame_set_srcdoc, "_gravityFrameSetSrcdoc", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityWorkerSpawn", JS_NewCFunction(ctx, native_worker_spawn, "_gravityWorkerSpawn", 3));
+    JS_SetPropertyStr(ctx, global, "_gravityWorkerPost", JS_NewCFunction(ctx, native_worker_post, "_gravityWorkerPost", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityWorkerTerminate", JS_NewCFunction(ctx, native_worker_term, "_gravityWorkerTerminate", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityWorkerSelfPost", JS_NewCFunction(ctx, native_worker_self_post, "_gravityWorkerSelfPost", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityIsWorkerCtx", JS_NewBool(ctx, vm->host.worker_post_to_parent != nullptr));
 
     if (vm->host.get_page_url != nullptr) {
         const GravityStrSpan pu = vm->host.get_page_url(vm->host.host_ctx);
@@ -2512,8 +3491,12 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (want && !has) a.push(c); else if (!want && has) a.splice(a.indexOf(c), 1);\n"
         "        el.className = a.join(' '); return want; }\n"
         "    }; }, configurable: true });\n"
-        "  globalThis.Event = class Event { constructor(t, o){ this.type=String(t); this.bubbles=!!(o&&o.bubbles); this.cancelable=!!(o&&o.cancelable); } };\n"
+        "  globalThis.Event = class Event { constructor(t, o){ this.type=String(t); this.bubbles=!!(o&&o.bubbles); this.cancelable=!!(o&&o.cancelable); this.composed=!!(o&&o.composed); } };\n"
         "  globalThis.CustomEvent = class CustomEvent extends globalThis.Event { constructor(t, o){ super(t, o); this.detail=(o&&o.detail!==undefined)?o.detail:null; } };\n"
+        "  globalThis._gravityPendingUpgrade = null;\n"
+        "  globalThis._gravityRunCustomCtor = function(C){ return Reflect.construct(C, [], C); };\n"
+        "  globalThis.HTMLElement = class HTMLElement { constructor(){ if (globalThis._gravityPendingUpgrade) { const u = globalThis._gravityPendingUpgrade; globalThis._gravityPendingUpgrade = null; return u; } return globalThis._gravityAllocCustom(new.target); } };\n"
+        "  Object.setPrototypeOf(globalThis.HTMLElement.prototype, ep);\n"
         "  globalThis.TextEncoder = class TextEncoder { encode(s){ return te(String(s)); } };\n"
         "  globalThis.TextDecoder = class TextDecoder { constructor(l){ this.encoding=l||'utf-8'; } decode(u){ return td.call(this, u); } };\n"
         "  globalThis.navigator = { userAgent: 'Gravity/0.1', language: 'en-US' };\n"
@@ -2524,6 +3507,151 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JSValue br = JS_Eval(ctx, kBootJs.data(), kBootJs.size(), "<gravity-boot>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(br)) record_js_exception(vm);
     JS_FreeValue(ctx, br);
+
+    static constexpr std::string_view kPhase24BootJs =
+        "(function(ep){\n"
+        "  class DOMRectReadOnly { constructor(x=0,y=0,w=0,h=0){ this.x=x; this.y=y; this.width=w; this.height=h; this.top=y; this.left=x; this.right=x+w; this.bottom=y+h; } }\n"
+        "  globalThis.DOMRectReadOnly = DOMRectReadOnly;\n"
+        "  class MessageEvent extends globalThis.Event { constructor(t, o){ super(t, o); this.data=(o&&o.data!==undefined)?o.data:null; this.origin=(o&&o.origin)||''; this.ports=(o&&o.ports)||[]; } }\n"
+        "  class PopStateEvent extends globalThis.Event { constructor(t, o){ super(t, o); this.state=(o&&o.state!==undefined)?o.state:null; } }\n"
+        "  globalThis.MessageEvent = MessageEvent;\n"
+        "  globalThis.PopStateEvent = PopStateEvent;\n"
+        "  class AbortSignal {\n"
+        "    constructor(){ this.aborted=false; this.reason=undefined; this._ls=[]; this.onabort=null; }\n"
+        "    addEventListener(t, fn){ if(t==='abort'&&typeof fn==='function') this._ls.push(fn); }\n"
+        "    removeEventListener(t, fn){ if(t==='abort') this._ls = this._ls.filter(x => x !== fn); }\n"
+        "    throwIfAborted(){ if(this.aborted) throw (this.reason !== undefined ? this.reason : new Error('AbortError')); }\n"
+        "    _fireAbort(reason){ if(this.aborted) return; this.aborted=true; this.reason=(reason!==undefined)?reason:Object.assign(new Error('The operation was aborted'), {name:'AbortError'}); const ev=new globalThis.Event('abort'); if(typeof this.onabort==='function') this.onabort(ev); for(const fn of this._ls.slice()) fn(ev); }\n"
+        "    static abort(reason){ const s=new AbortSignal(); s._fireAbort(reason); return s; }\n"
+        "    static any(sigs){ const out=new AbortSignal(); for(const sg of (sigs||[])){ if(sg&&sg.aborted){ out._fireAbort(sg.reason); break; } if(sg&&sg.addEventListener) sg.addEventListener('abort', ()=>out._fireAbort(sg.reason)); } return out; }\n"
+        "  }\n"
+        "  class AbortController { constructor(){ this.signal = new AbortSignal(); } abort(reason){ this.signal._fireAbort(reason); } }\n"
+        "  globalThis.AbortSignal = AbortSignal;\n"
+        "  globalThis.AbortController = AbortController;\n"
+        "  class Headers {\n"
+        "    constructor(init){ this._m=new Map(); if(init){ const entries = (init instanceof Headers) ? Array.from(init._m.entries()) : (Array.isArray(init) ? init : Object.entries(init)); for(const [k,v] of entries) this.set(k, v); } }\n"
+        "    _n(k){ return String(k).toLowerCase(); }\n"
+        "    set(k,v){ this._m.set(this._n(k), String(v)); }\n"
+        "    append(k,v){ const nk=this._n(k); const cur=this._m.get(nk); this._m.set(nk, cur!==undefined ? cur+', '+v : String(v)); }\n"
+        "    get(k){ const v=this._m.get(this._n(k)); return v!==undefined ? v : null; }\n"
+        "    has(k){ return this._m.has(this._n(k)); }\n"
+        "    delete(k){ this._m.delete(this._n(k)); }\n"
+        "    entries(){ return this._m.entries(); }\n"
+        "    [Symbol.iterator](){ return this._m.entries(); }\n"
+        "  }\n"
+        "  class FormData {\n"
+        "    constructor(form){ this._e=[]; if(form && form.querySelectorAll){ for(const el of form.querySelectorAll('input,select,textarea')){ const n=el.getAttribute&&el.getAttribute('name'); if(n) this.append(n, el.value||''); } } }\n"
+        "    append(k,v){ this._e.push([String(k), String(v)]); }\n"
+        "    set(k,v){ this.delete(k); this.append(k,v); }\n"
+        "    get(k){ const s=String(k); const f=this._e.find(x=>x[0]===s); return f?f[1]:null; }\n"
+        "    getAll(k){ const s=String(k); return this._e.filter(x=>x[0]===s).map(x=>x[1]); }\n"
+        "    has(k){ const s=String(k); return this._e.some(x=>x[0]===s); }\n"
+        "    delete(k){ const s=String(k); this._e=this._e.filter(x=>x[0]!==s); }\n"
+        "    entries(){ return this._e[Symbol.iterator](); }\n"
+        "    [Symbol.iterator](){ return this._e[Symbol.iterator](); }\n"
+        "  }\n"
+        "  class ReadableStream {\n"
+        "    constructor(src){ this._q=[]; this._closed=false; const ctrl={ enqueue: c=>this._q.push(c), close: ()=>{ this._closed=true; } }; if(src&&src.start) src.start(ctrl); }\n"
+        "    getReader(){ const rs=this; return { read(){ if(rs._q.length>0) return Promise.resolve({done:false, value:rs._q.shift()}); return Promise.resolve({done:true, value:undefined}); } }; }\n"
+        "  }\n"
+        "  class Response {\n"
+        "    constructor(body='', init={}){ this._bodyText = (body===null||body===undefined)?'':String(body); this.status=(init.status!==undefined)?Number(init.status):200; this.statusText=init.statusText||''; this.ok=this.status>=200&&this.status<=299; this.headers=new Headers(init.headers); this.body=new ReadableStream({start:c=>{ if(this._bodyText.length>0) c.enqueue(new globalThis.TextEncoder().encode(this._bodyText)); c.close(); }}); }\n"
+        "    text(){ return Promise.resolve(this._bodyText); }\n"
+        "    json(){ try { return Promise.resolve(JSON.parse(this._bodyText)); } catch(e) { return Promise.reject(e); } }\n"
+        "    arrayBuffer(){ return Promise.resolve(new globalThis.TextEncoder().encode(this._bodyText).buffer); }\n"
+        "    clone(){ return new Response(this._bodyText, {status:this.status, statusText:this.statusText, headers:this.headers}); }\n"
+        "  }\n"
+        "  class Request {\n"
+        "    constructor(input, init={}){ const base=(input instanceof Request)?input:null; this.url=base?base.url:String(input); this.method=String(init.method||(base&&base.method)||'GET').toUpperCase(); this.headers=new Headers(init.headers||(base&&base.headers)); this.body=(init.body!==undefined)?init.body:(base?base.body:undefined); this.signal=init.signal||(base?base.signal:null); }\n"
+        "  }\n"
+        "  globalThis.Headers=Headers; globalThis.FormData=FormData; globalThis.ReadableStream=ReadableStream; globalThis.Response=Response; globalThis.Request=Request;\n"
+        "  const nativeFetch = globalThis.fetch;\n"
+        "  globalThis.fetch = function(input, init){\n"
+        "    const req = (input instanceof Request) ? input : new Request(input, init);\n"
+        "    const sig = (init&&init.signal) || req.signal;\n"
+        "    if (sig && sig.aborted) return Promise.reject(sig.reason || Object.assign(new Error('Aborted'), {name:'AbortError'}));\n"
+        "    return new Promise((resolve, reject) => {\n"
+        "      let aborted = false;\n"
+        "      if (sig) sig.addEventListener('abort', () => { aborted = true; reject(sig.reason || Object.assign(new Error('Aborted'), {name:'AbortError'})); });\n"
+        "      nativeFetch(req.url, { method: req.method, body: req.body }).then(raw => {\n"
+        "        if (aborted) return;\n"
+        "        raw.text().then(t => { if(!aborted) resolve(new Response(t, { status: raw.status })); }, reject);\n"
+        "      }, err => { if(!aborted) reject(err); });\n"
+        "    });\n"
+        "  };\n"
+        "  const origAdd = globalThis.addEventListener;\n"
+        "  const winChLs = { message: [], popstate: [] };\n"
+        "  globalThis.addEventListener = function(t, fn, o){ if(t==='message'||t==='popstate'){ if(typeof fn==='function') winChLs[t].push(fn); return; } return origAdd(t, fn, o); };\n"
+        "  let curUrlStr = (globalThis.location && globalThis.location.href) ? String(globalThis.location.href) : 'about:blank';\n"
+        "  globalThis._gravityCurHref = () => curUrlStr;\n"
+        "  const syncLoc = u => { if(!u) return; try { const resolved = new URL(String(u), curUrlStr); curUrlStr = resolved.href; if(globalThis.location) Object.assign(globalThis.location, { href: resolved.href, pathname: resolved.pathname, search: resolved.search, hash: resolved.hash }); }catch(_){} };\n"
+        "  globalThis.history = {\n"
+        "    get length(){ return globalThis._gravityHistoryLen(); },\n"
+        "    get state(){ return globalThis._gravityHistoryState(); },\n"
+        "    pushState(s, _, u){ globalThis._gravityHistoryPush(s, _, u); syncLoc(u); },\n"
+        "    replaceState(s, _, u){ globalThis._gravityHistoryReplace(s, _, u); syncLoc(u); },\n"
+        "    go(d){ globalThis._gravityHistoryGo(d|0); },\n"
+        "    back(){ globalThis._gravityHistoryGo(-1); },\n"
+        "    forward(){ globalThis._gravityHistoryGo(1); }\n"
+        "  };\n"
+        "  Object.defineProperty(ep, 'contentWindow', { get(){ const el=this; return { postMessage(msg, to){ globalThis._gravityFramePost(el, false, msg, to); }, get location(){ return { href: globalThis._gravityFrameUrl(el) }; } }; }, configurable: true });\n"
+        "  Object.defineProperty(ep, 'srcdoc', { get(){ return this.getAttribute('srcdoc')||''; }, set(v){ globalThis._gravityFrameSetSrcdoc(this, String(v)); }, configurable: true });\n"
+        "  globalThis.parent = { postMessage(msg, to){ globalThis._gravityFramePost(null, true, msg, to); } };\n"
+        "  class MessagePort {\n"
+        "    constructor(){ this._peer=null; this._ls=[]; this.onmessage=null; }\n"
+        "    addEventListener(t, fn){ if(t==='message'&&typeof fn==='function') this._ls.push(fn); }\n"
+        "    removeEventListener(t, fn){ if(t==='message') this._ls = this._ls.filter(x=>x!==fn); }\n"
+        "    _deliver(data){ const ev = new MessageEvent('message', {data}); if(typeof this.onmessage==='function') this.onmessage(ev); for(const fn of this._ls.slice()) fn(ev); }\n"
+        "    postMessage(msg){ if(!this._peer) return; let cloned=msg; try{ cloned=JSON.parse(JSON.stringify(msg)); }catch(_){} const peer=this._peer; globalThis.queueMicrotask(()=>peer._deliver(cloned)); }\n"
+        "    start(){}\n"
+        "    close(){ this._peer=null; }\n"
+        "  }\n"
+        "  class MessageChannel { constructor(){ this.port1=new MessagePort(); this.port2=new MessagePort(); this.port1._peer=this.port2; this.port2._peer=this.port1; } }\n"
+        "  globalThis.MessagePort=MessagePort; globalThis.MessageChannel=MessageChannel;\n"
+        "  class Worker {\n"
+        "    constructor(url, opts){ this._ls=[]; this.onmessage=null; this._wid = globalThis._gravityWorkerSpawn(this, String(url), opts&&opts.name?String(opts.name):''); }\n"
+        "    addEventListener(t, fn){ if(t==='message'&&typeof fn==='function') this._ls.push(fn); }\n"
+        "    _deliver(data){ const ev = new MessageEvent('message', {data}); if(typeof this.onmessage==='function') this.onmessage(ev); for(const fn of this._ls.slice()) fn(ev); }\n"
+        "    postMessage(msg){ if(this._wid>0) globalThis._gravityWorkerPost(this._wid, msg); }\n"
+        "    terminate(){ if(this._wid>0){ globalThis._gravityWorkerTerminate(this._wid); this._wid=0; } }\n"
+        "  }\n"
+        "  globalThis.Worker = Worker;\n"
+        "  if (globalThis._gravityIsWorkerCtx) {\n"
+        "    globalThis._workerMsgLs = [];\n"
+        "    globalThis.postMessage = m => globalThis._gravityWorkerSelfPost(m);\n"
+        "    globalThis.addEventListener = (t, fn) => { if(t==='message'&&typeof fn==='function') globalThis._workerMsgLs.push(fn); };\n"
+        "  }\n"
+        "  const resizeObsSet = new Set(); const interObsSet = new Set();\n"
+        "  class ResizeObserver {\n"
+        "    constructor(cb){ this._cb=cb; this._targets=new Map(); }\n"
+        "    observe(el){ if(!el) return; if(!this._targets.has(el)) this._targets.set(el, {w:-1,h:-1}); resizeObsSet.add(this); globalThis.queueMicrotask(()=>this._check()); }\n"
+        "    unobserve(el){ this._targets.delete(el); if(this._targets.size===0) resizeObsSet.delete(this); }\n"
+        "    disconnect(){ this._targets.clear(); resizeObsSet.delete(this); }\n"
+        "    _check(){ const entries=[]; for(const [el, prev] of this._targets.entries()){ const r=globalThis._gravityNodeRect(el); if(!r) continue; if(r[2]!==prev.w||r[3]!==prev.h){ prev.w=r[2]; prev.h=r[3]; entries.push({ target:el, contentRect:new DOMRectReadOnly(0,0,r[2],r[3]), borderBoxSize:[{inlineSize:r[2],blockSize:r[3]}], contentBoxSize:[{inlineSize:r[2],blockSize:r[3]}] }); } } if(entries.length>0) this._cb(entries, this); }\n"
+        "  }\n"
+        "  class IntersectionObserver {\n"
+        "    constructor(cb, opts={}){ this._cb=cb; this._root=opts.root||null; const th=opts.threshold!==undefined?opts.threshold:[0]; this._th=Array.isArray(th)?th:[th]; this._targets=new Map(); }\n"
+        "    observe(el){ if(!el) return; if(!this._targets.has(el)) this._targets.set(el, {lastRatio:-1,lastInt:null}); interObsSet.add(this); globalThis.queueMicrotask(()=>this._check()); }\n"
+        "    unobserve(el){ this._targets.delete(el); if(this._targets.size===0) interObsSet.delete(this); }\n"
+        "    disconnect(){ this._targets.clear(); interObsSet.delete(this); }\n"
+        "    _check(){ const vp=globalThis._gravityViewport(); let rx=0,ry=0,rw=vp[0],rh=vp[1]; if(this._root){ const rr=globalThis._gravityNodeRect(this._root); if(rr){ rx=rr[0]; ry=rr[1]; rw=rr[2]; rh=rr[3]; } } const rootRect=new DOMRectReadOnly(rx,ry,rw,rh); const entries=[]; for(const [el, prev] of this._targets.entries()){ const r=globalThis._gravityNodeRect(el); if(!r) continue; const elRect=new DOMRectReadOnly(r[0],r[1],r[2],r[3]); const ix0=Math.max(elRect.left, rootRect.left); const iy0=Math.max(elRect.top, rootRect.top); const ix1=Math.min(elRect.right, rootRect.right); const iy1=Math.min(elRect.bottom, rootRect.bottom); const iw=Math.max(0, ix1-ix0), ih=Math.max(0, iy1-iy0); const area=r[2]*r[3]; const ratio = area>0 ? (iw*ih)/area : ((ix1>=ix0&&iy1>=iy0)?1:0); const isInt = iw>0 && ih>0 && ratio >= Math.min(...this._th); let crossed = (prev.lastInt !== isInt); if(!crossed){ for(const t of this._th){ if((prev.lastRatio<t&&ratio>=t)||(prev.lastRatio>=t&&ratio<t)) crossed=true; } } if(crossed || prev.lastRatio<0){ prev.lastRatio=ratio; prev.lastInt=isInt; entries.push({ target:el, boundingClientRect:elRect, intersectionRect:new DOMRectReadOnly(ix0,iy0,iw,ih), rootBounds:rootRect, isIntersecting:isInt, intersectionRatio:ratio }); } } if(entries.length>0) this._cb(entries, this); }\n"
+        "  }\n"
+        "  globalThis.ResizeObserver=ResizeObserver; globalThis.IntersectionObserver=IntersectionObserver;\n"
+        "  globalThis._gravitySetHooks(\n"
+        "    ()=>{ for(const ro of resizeObsSet) ro._check(); for(const io of interObsSet) io._check(); },\n"
+        "    (kind, workerObj, jsonStr, originStr)=>{\n"
+        "      let payload=null; try{ payload = jsonStr ? JSON.parse(jsonStr) : null; }catch(_){ payload = jsonStr; }\n"
+        "      if (kind===0) { const ev=new MessageEvent('message', {data:payload, origin:originStr||''}); if(typeof globalThis.onmessage==='function') globalThis.onmessage(ev); for(const fn of winChLs.message.slice()) fn(ev); }\n"
+        "      else if (kind===1 && workerObj) { workerObj._deliver(payload); }\n"
+        "      else if (kind===2) { const ev=new MessageEvent('message', {data:payload}); if(typeof globalThis.onmessage==='function') globalThis.onmessage(ev); if(globalThis._workerMsgLs){ for(const fn of globalThis._workerMsgLs.slice()) fn(ev); } }\n"
+        "      else if (kind===3) { if(originStr) syncLoc(originStr); const ev=new PopStateEvent('popstate', {state:payload}); if(typeof globalThis.onpopstate==='function') globalThis.onpopstate(ev); for(const fn of winChLs.popstate.slice()) fn(ev); }\n"
+        "    }\n"
+        "  );\n"
+        "})(_gravityElProto);";
+    JSValue br24 = JS_Eval(ctx, kPhase24BootJs.data(), kPhase24BootJs.size(),
+                           "<gravity-boot-p24>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(br24)) record_js_exception(vm);
+    JS_FreeValue(ctx, br24);
 }
 
 /* ======================== GravityScriptRuntimePort Thunks ======================== */
@@ -2587,6 +3715,19 @@ void port_destroy_vm(void* raw_vm, void* port_ctx) {
         vm->pending_fetches.clear();
         for (auto& kv : vm->event_details) JS_FreeValue(vm->ctx, kv.second);
         vm->event_details.clear();
+        for (auto& kv : vm->custom_wrappers) JS_FreeValue(vm->ctx, kv.second);
+        vm->custom_wrappers.clear();
+        for (auto& kv : vm->custom_elements) {
+            JS_FreeValue(vm->ctx, kv.second.ctor);
+            for (JSValue r : kv.second.when_defined_resolvers) JS_FreeValue(vm->ctx, r);
+        }
+        vm->custom_elements.clear();
+        for (auto& kv : vm->active_workers) JS_FreeValue(vm->ctx, kv.second);
+        vm->active_workers.clear();
+        JS_FreeValue(vm->ctx, vm->notify_observers_fn);
+        vm->notify_observers_fn = JS_UNDEFINED;
+        JS_FreeValue(vm->ctx, vm->dispatch_channel_fn);
+        vm->dispatch_channel_fn = JS_UNDEFINED;
         JS_FreeContext(vm->ctx);
         vm->ctx = nullptr;
     }
@@ -2712,6 +3853,53 @@ void port_pump_microtasks(void* raw_vm, void*) {
     pump_microtasks(static_cast<QuickJsVmState*>(raw_vm));
 }
 
+void port_notify_layout_observers(void* raw_vm, void*) {
+    auto* vm = static_cast<QuickJsVmState*>(raw_vm);
+    if (vm == nullptr || vm->ctx == nullptr || vm->destroying ||
+        !JS_IsFunction(vm->ctx, vm->notify_observers_fn)) {
+        return;
+    }
+    JSValue r = JS_Call(vm->ctx, vm->notify_observers_fn, JS_UNDEFINED, 0, nullptr);
+    if (JS_IsException(r)) record_js_exception(vm);
+    JS_FreeValue(vm->ctx, r);
+    pump_microtasks(vm);
+}
+
+void port_dispatch_message(void* raw_vm,
+                           uint32_t channel_kind,
+                           uint32_t worker_id,
+                           const char* msg_json,
+                           size_t msg_len,
+                           const char* origin_utf8,
+                           size_t origin_len,
+                           void*) {
+    auto* vm = static_cast<QuickJsVmState*>(raw_vm);
+    if (vm == nullptr || vm->ctx == nullptr || vm->destroying ||
+        !JS_IsFunction(vm->ctx, vm->dispatch_channel_fn)) {
+        return;
+    }
+    JSValue wobj = JS_NULL;
+    if (channel_kind == 1U) {
+        if (auto wit = vm->active_workers.find(worker_id); wit != vm->active_workers.end()) {
+            wobj = JS_DupValue(vm->ctx, wit->second);
+        }
+    }
+    JSValueConst args[4] = {
+        JS_NewUint32(vm->ctx, channel_kind),
+        wobj,
+        JS_NewStringLen(vm->ctx, msg_json != nullptr ? msg_json : "null",
+                        msg_json != nullptr ? msg_len : 4U),
+        JS_NewStringLen(vm->ctx, origin_utf8 != nullptr ? origin_utf8 : "",
+                        origin_utf8 != nullptr ? origin_len : 0U),
+    };
+    JSValue r = JS_Call(vm->ctx, vm->dispatch_channel_fn, JS_UNDEFINED, 4,
+                        const_cast<JSValue*>(args));
+    if (JS_IsException(r)) record_js_exception(vm);
+    JS_FreeValue(vm->ctx, r);
+    for (int i = 0; i < 4; ++i) JS_FreeValue(vm->ctx, const_cast<JSValue&>(args[i]));
+    pump_microtasks(vm);
+}
+
 } /* namespace */
 
 extern "C" {
@@ -2761,6 +3949,8 @@ GravityScriptRuntimePort gravity_script_quickjs_runtime_port(GravityQuickJsAdapt
     port.invoke_callback = &port_invoke_callback;
     port.resolve_fetch = &port_resolve_fetch;
     port.pump_microtasks = &port_pump_microtasks;
+    port.notify_layout_observers = &port_notify_layout_observers;
+    port.dispatch_message = &port_dispatch_message;
     port.port_ctx = adapter;
     return port;
 }

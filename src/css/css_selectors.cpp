@@ -170,13 +170,22 @@ GravityCssSpecificity compute_compound_specificity(const CompoundSelector& c) no
         if (p.kind == PseudoKind::Where) {
             continue;
         }
-        if (p.kind == PseudoKind::Is || p.kind == PseudoKind::Not || p.kind == PseudoKind::Has) {
+        if (p.kind == PseudoKind::Is || p.kind == PseudoKind::Not || p.kind == PseudoKind::Has ||
+            p.kind == PseudoKind::SlottedArg) {
             GravityCssSpecificity best{};
             for (const ComplexSelector& sub : p.sub_selectors) {
                 best = max_spec(best, sub.specificity);
             }
             spec.a = static_cast<uint16_t>(spec.a + best.a);
             spec.b = static_cast<uint16_t>(spec.b + best.b);
+            spec.c = static_cast<uint16_t>(spec.c + best.c);
+        } else if (p.kind == PseudoKind::HostFn || p.kind == PseudoKind::HostContext) {
+            GravityCssSpecificity best{};
+            for (const ComplexSelector& sub : p.sub_selectors) {
+                best = max_spec(best, sub.specificity);
+            }
+            spec.a = static_cast<uint16_t>(spec.a + best.a);
+            spec.b = static_cast<uint16_t>(spec.b + 1U + best.b);
             spec.c = static_cast<uint16_t>(spec.c + best.c);
         } else if ((p.kind == PseudoKind::NthChild || p.kind == PseudoKind::NthLastChild) &&
                    !p.of_selectors.empty()) {
@@ -207,11 +216,18 @@ void finalize_complex_selector(ComplexSelector& sel) {
 
     GravityCssSpecificity total{};
     uint64_t bloom = 0ULL;
+    bool has_shadow_sc = (sel.pseudo_element == PseudoElementKind::Slotted);
     for (size_t i = 0U; i < sel.parts.size(); ++i) {
         const GravityCssSpecificity cs = compute_compound_specificity(sel.parts[i].compound);
         total.a = static_cast<uint16_t>(total.a + cs.a);
         total.b = static_cast<uint16_t>(total.b + cs.b);
         total.c = static_cast<uint16_t>(total.c + cs.c);
+        for (const PseudoMatcher& pm : sel.parts[i].compound.pseudos) {
+            if (pm.kind == PseudoKind::Host || pm.kind == PseudoKind::HostFn ||
+                pm.kind == PseudoKind::HostContext || pm.kind == PseudoKind::SlottedArg) {
+                has_shadow_sc = true;
+            }
+        }
 
         if (i > 0U && (sel.parts[i - 1U].combinator == Combinator::Descendant ||
                        sel.parts[i - 1U].combinator == Combinator::Child)) {
@@ -227,7 +243,8 @@ void finalize_complex_selector(ComplexSelector& sel) {
         }
     }
     sel.specificity = total;
-    sel.required_ancestor_bloom_mask = bloom;
+    sel.has_shadow_scoping_pseudo = has_shadow_sc;
+    sel.required_ancestor_bloom_mask = has_shadow_sc ? 0ULL : bloom;
 }
 
 bool parse_complex_list_ex(const std::vector<Token>& tokens,
@@ -335,8 +352,39 @@ bool parse_compound(const std::vector<Token>& tokens,
         } else if (t.kind == TokenKind::Colon) {
             ++pos;
             if (pos < end && tokens[pos].kind == TokenKind::Colon) {
-                /* Pseudo-element (::before / ::after / ::first-line / ::first-letter / ::placeholder / ::marker / ::selection) */
+                /* Pseudo-element (::before / ::after / ::first-line / ::first-letter / ::placeholder / ::marker / ::selection / ::slotted(...)) */
                 ++pos;
+                if (pos < end && tokens[pos].kind == TokenKind::Function &&
+                    ascii_lower(tokens[pos].text) == "slotted") {
+                    ++pos;
+                    size_t pd = 1U;
+                    const size_t s_start = pos;
+                    while (pos < end && pd > 0U) {
+                        if (tokens[pos].kind == TokenKind::Function ||
+                            tokens[pos].kind == TokenKind::LeftParen) {
+                            ++pd;
+                        } else if (tokens[pos].kind == TokenKind::RightParen) {
+                            --pd;
+                            if (pd == 0U) break;
+                        }
+                        ++pos;
+                    }
+                    if (pd != 0U || depth + 1U > max_depth) return false;
+                    const size_t s_end = pos;
+                    ++pos;
+                    PseudoMatcher pm;
+                    pm.kind = PseudoKind::SlottedArg;
+                    size_t sub_p = s_start;
+                    if (!parse_complex_list_ex(tokens, sub_p, s_end, depth + 1U, max_depth,
+                                               false, in_has, false, pm.sub_selectors) ||
+                        pm.sub_selectors.size() != 1U || pm.sub_selectors[0].parts.size() != 1U) {
+                        return false;
+                    }
+                    out.pseudo_element = PseudoElementKind::Slotted;
+                    out.pseudos.push_back(std::move(pm));
+                    matched_any = true;
+                    continue;
+                }
                 if (pos < end && tokens[pos].kind == TokenKind::Ident) {
                     const std::string pe = ascii_lower(tokens[pos].text);
                     ++pos;
@@ -405,6 +453,7 @@ bool parse_compound(const std::vector<Token>& tokens,
                 else if (name == "target") pm.kind = PseudoKind::Target;
                 else if (name == "open") pm.kind = PseudoKind::Open;
                 else if (name == "scope") pm.kind = PseudoKind::Scope;
+                else if (name == "host") pm.kind = PseudoKind::Host;
                 else {
                     /* Unknown dynamic pseudo invalidates selector safely */
                     return false;
@@ -527,6 +576,15 @@ bool parse_compound(const std::vector<Token>& tokens,
                         return false;
                     }
                     if (!is_forgiving && pm.sub_selectors.empty()) {
+                        return false;
+                    }
+                } else if (fn == "host" || fn == "host-context") {
+                    if (depth + 1U > max_depth) return false;
+                    pm.kind = (fn == "host") ? PseudoKind::HostFn : PseudoKind::HostContext;
+                    size_t sub_pos = arg_start;
+                    if (!parse_complex_list_ex(tokens, sub_pos, arg_end, depth + 1U, max_depth,
+                                               false, in_has, false, pm.sub_selectors) ||
+                        pm.sub_selectors.size() != 1U || pm.sub_selectors[0].parts.size() != 1U) {
                         return false;
                     }
                 } else {
@@ -683,6 +741,7 @@ struct SelectorMatchCtx {
     Combinator has_leading = Combinator::Descendant;
     bool in_has_eval = false;
     GravityNodeId scope_root = GRAVITY_NODE_INVALID;
+    GravityNodeId stylesheet_shadow_root = GRAVITY_NODE_INVALID;
 };
 
 bool match_complex_at_ctx(const ComplexSelector& sel,
@@ -1076,6 +1135,53 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 if (element != expected_scope) return false;
                 break;
             }
+            case PseudoKind::Host:
+            case PseudoKind::HostFn:
+            case PseudoKind::HostContext: {
+                if (mctx.stylesheet_shadow_root == GRAVITY_NODE_INVALID ||
+                    gravity_dom_shadow_host(doc, mctx.stylesheet_shadow_root) != element) {
+                    return false;
+                }
+                if (pm.kind == PseudoKind::HostFn) {
+                    SelectorMatchCtx inner = mctx;
+                    inner.has_anchor = GRAVITY_NODE_INVALID;
+                    if (pm.sub_selectors.empty() ||
+                        !match_complex_at_ctx(pm.sub_selectors[0], 0U, doc, element, inner)) {
+                        return false;
+                    }
+                } else if (pm.kind == PseudoKind::HostContext) {
+                    SelectorMatchCtx inner = mctx;
+                    inner.has_anchor = GRAVITY_NODE_INVALID;
+                    bool matched_anc = false;
+                    for (GravityNodeId anc = element; anc != GRAVITY_NODE_INVALID;
+                         anc = gravity_dom_flat_parent(doc, anc)) {
+                        if (gravity_dom_node_kind(doc, anc) == GRAVITY_NODE_ELEMENT &&
+                            !pm.sub_selectors.empty() &&
+                            match_complex_at_ctx(pm.sub_selectors[0], 0U, doc, anc, inner)) {
+                            matched_anc = true;
+                            break;
+                        }
+                    }
+                    if (!matched_anc) return false;
+                }
+                break;
+            }
+            case PseudoKind::SlottedArg: {
+                if (mctx.stylesheet_shadow_root == GRAVITY_NODE_INVALID) return false;
+                const GravityNodeId slot = gravity_dom_flat_parent(doc, element);
+                if (slot == GRAVITY_NODE_INVALID ||
+                    gravity_dom_node_local_name(doc, slot) != GRAVITY_ATOM_SLOT ||
+                    gravity_dom_tree_root(doc, slot) != mctx.stylesheet_shadow_root) {
+                    return false;
+                }
+                SelectorMatchCtx inner = mctx;
+                inner.has_anchor = GRAVITY_NODE_INVALID;
+                if (pm.sub_selectors.empty() ||
+                    !match_complex_at_ctx(pm.sub_selectors[0], 0U, doc, element, inner)) {
+                    return false;
+                }
+                break;
+            }
             case PseudoKind::Empty: {
                 for (GravityNodeId ch = gravity_dom_node_first_child(doc, element);
                      ch != GRAVITY_NODE_INVALID;
@@ -1449,7 +1555,11 @@ bool match_complex_at_ctx(const ComplexSelector& sel,
             }
             return true;
         case Combinator::Child: {
-            const GravityNodeId p = gravity_dom_node_parent(doc, elem);
+            GravityNodeId p = gravity_dom_node_parent(doc, elem);
+            if (mctx.stylesheet_shadow_root != GRAVITY_NODE_INVALID &&
+                p == mctx.stylesheet_shadow_root) {
+                p = gravity_dom_shadow_host(doc, p);
+            }
             return p != GRAVITY_NODE_INVALID &&
                    match_complex_at_ctx(sel, part_idx + 1U, doc, p, mctx);
         }
@@ -1457,7 +1567,16 @@ bool match_complex_at_ctx(const ComplexSelector& sel,
             for (GravityNodeId p = gravity_dom_node_parent(doc, elem);
                  p != GRAVITY_NODE_INVALID;
                  p = gravity_dom_node_parent(doc, p)) {
-                if (match_complex_at_ctx(sel, part_idx + 1U, doc, p, mctx)) {
+                GravityNodeId eval_p = p;
+                if (mctx.stylesheet_shadow_root != GRAVITY_NODE_INVALID &&
+                    p == mctx.stylesheet_shadow_root) {
+                    eval_p = gravity_dom_shadow_host(doc, p);
+                    if (match_complex_at_ctx(sel, part_idx + 1U, doc, eval_p, mctx)) {
+                        return true;
+                    }
+                    break;
+                }
+                if (match_complex_at_ctx(sel, part_idx + 1U, doc, eval_p, mctx)) {
                     return true;
                 }
             }
@@ -1494,16 +1613,23 @@ void collect_query_all(const GravityCssSelectorList* sel,
                        std::vector<GravityNodeId>& out,
                        bool stop_first) {
     if (cur == GRAVITY_NODE_INVALID) return;
-    if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT &&
-        gravity_css_selector_matches(sel, doc, cur)) {
-        out.push_back(cur);
-        if (stop_first) return;
-    }
-    for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
-         ch != GRAVITY_NODE_INVALID;
-         ch = gravity_dom_node_next_sibling(doc, ch)) {
-        collect_query_all(sel, doc, ch, out, stop_first);
-        if (stop_first && !out.empty()) return;
+    std::vector<GravityNodeId> stk;
+    stk.push_back(cur);
+    while (!stk.empty()) {
+        const GravityNodeId n = stk.back();
+        stk.pop_back();
+        if (gravity_dom_node_kind(doc, n) == GRAVITY_NODE_ELEMENT &&
+            gravity_css_selector_matches(sel, doc, n)) {
+            out.push_back(n);
+            if (stop_first) return;
+        }
+        std::vector<GravityNodeId> kids;
+        for (GravityNodeId ch = gravity_dom_node_first_child(doc, n);
+             ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(doc, ch)) {
+            kids.push_back(ch);
+        }
+        for (size_t i = kids.size(); i > 0U; --i) stk.push_back(kids[i - 1U]);
     }
 }
 
@@ -1589,6 +1715,17 @@ bool selector_contains_visited(const ComplexSelector& sel) noexcept {
     return complex_contains_visited(sel);
 }
 
+bool selector_targets_shadow_host(const ComplexSelector& sel) noexcept {
+    if (sel.parts.empty()) return false;
+    for (const PseudoMatcher& pm : sel.parts[0].compound.pseudos) {
+        if (pm.kind == PseudoKind::Host || pm.kind == PseudoKind::HostFn ||
+            pm.kind == PseudoKind::HostContext) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          const GravityDocument* doc,
                                          GravityNodeId element,
@@ -1597,14 +1734,30 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          const GravityNodeInteractionState* states,
                                          size_t state_count,
                                          std::string_view target_fragment,
-                                         GravityNodeId scope_root) {
-    if (sel.pseudo_element != target_pseudo) return false;
+                                         GravityNodeId scope_root,
+                                         GravityNodeId stylesheet_shadow_root) {
+    const bool is_slotted_rule =
+        (target_pseudo == PseudoElementKind::None &&
+         sel.pseudo_element == PseudoElementKind::Slotted);
+    if (!is_slotted_rule && sel.pseudo_element != target_pseudo) return false;
+    if (sel.parts.empty()) return false;
+
+    if (!sel.has_shadow_scoping_pseudo) {
+        if (stylesheet_shadow_root != GRAVITY_NODE_INVALID) {
+            if (gravity_dom_tree_root(doc, element) != stylesheet_shadow_root) return false;
+        } else {
+            const GravityNodeId tr = gravity_dom_tree_root(doc, element);
+            if (tr != GRAVITY_NODE_INVALID &&
+                gravity_dom_node_kind(doc, tr) == GRAVITY_NODE_SHADOW_ROOT) {
+                return false;
+            }
+        }
+    }
     if ((ancestor_bloom & sel.required_ancestor_bloom_mask) != sel.required_ancestor_bloom_mask) {
         return false;
     }
-    if (sel.parts.empty()) return false;
     SelectorMatchCtx mctx{states, state_count, target_fragment, GRAVITY_NODE_INVALID,
-                           Combinator::Descendant, false, scope_root};
+                           Combinator::Descendant, false, scope_root, stylesheet_shadow_root};
     return match_complex_at_ctx(sel, 0U, doc, element, mctx);
 }
 
@@ -1680,9 +1833,16 @@ bool gravity_css_selector_matches(const GravityCssSelectorList* selector,
     if (selector == nullptr || doc == nullptr || element == GRAVITY_NODE_INVALID) {
         return false;
     }
+    const GravityNodeId tr = gravity_dom_tree_root(doc, element);
+    const GravityNodeId sr_scope =
+        (tr != GRAVITY_NODE_INVALID && gravity_dom_node_kind(doc, tr) == GRAVITY_NODE_SHADOW_ROOT)
+            ? tr
+            : GRAVITY_NODE_INVALID;
     const uint64_t bloom = gravity::css_internal::compute_ancestor_bloom(doc, element);
     for (const auto& s : selector->selectors) {
-        if (gravity::css_internal::selector_matches_element(s, doc, element, bloom)) {
+        if (gravity::css_internal::selector_matches_element_with_state(
+                s, doc, element, bloom, gravity::css_internal::PseudoElementKind::None, nullptr,
+                0U, {}, GRAVITY_NODE_INVALID, sr_scope)) {
             return true;
         }
     }

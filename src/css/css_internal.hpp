@@ -121,7 +121,11 @@ enum class PseudoKind {
     Lang,
     Dir,
     Open,
-    Scope
+    Scope,
+    Host,
+    HostFn,
+    HostContext,
+    SlottedArg
 };
 
 enum class PseudoElementKind {
@@ -132,7 +136,8 @@ enum class PseudoElementKind {
     FirstLetter,
     Placeholder,
     Marker,
-    Selection
+    Selection,
+    Slotted
 };
 
 struct ComplexSelector;
@@ -169,6 +174,7 @@ struct ComplexSelector {
     PseudoElementKind pseudo_element = PseudoElementKind::None;
     Combinator leading_combinator = Combinator::Descendant;
     bool has_leading_combinator = false;
+    bool has_shadow_scoping_pseudo = false;
 };
 
 struct KeyframeStop {
@@ -275,7 +281,9 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          const GravityNodeInteractionState* states,
                                          size_t state_count,
                                          std::string_view target_fragment = {},
-                                         GravityNodeId scope_root = GRAVITY_NODE_INVALID);
+                                         GravityNodeId scope_root = GRAVITY_NODE_INVALID,
+                                         GravityNodeId stylesheet_shadow_root = GRAVITY_NODE_INVALID);
+bool selector_targets_shadow_host(const ComplexSelector& sel) noexcept;
 bool complex_selector_matches_raw(const ComplexSelector& sel,
                                   const GravityDocument* doc,
                                   GravityNodeId element);
@@ -367,16 +375,29 @@ bool parse_filter_from_tokens(const std::vector<Token>& tokens,
                               const GravityCssCalcContext& ctx,
                               GravityCssFilter& out_filter);
 GravityCssBorderStyle parse_border_style_kw(std::string_view kw) noexcept;
+struct GridParsedNamedLine {
+    std::string name;
+    int32_t line_index = 0;
+    bool is_in_repeat = false;
+    bool is_after_repeat = false;
+};
+
+struct GridParsedLineNames {
+    std::vector<GridParsedNamedLine> lines;
+    size_t repeat_pattern_len = 0U;
+    size_t explicit_before_repeat = 0U;
+};
+
 void parse_grid_track_list(const std::vector<Token>& tokens,
                            const GravityCssCalcContext& ctx,
                            std::vector<GravityCssGridTrack>& out_tracks);
 void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                               const GravityCssCalcContext& ctx,
                               std::vector<GravityCssGridTrack>& out_tracks,
-                              uint8_t& out_auto_repeat_mode,
-                              GravityCssGridTrack& out_auto_repeat_track,
+                              GravityCssAutoRepeat& out_auto_repeat,
                               bool& out_is_subgrid,
-                              bool* out_is_masonry = nullptr);
+                              bool* out_is_masonry = nullptr,
+                              GridParsedLineNames* out_line_names = nullptr);
 bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
                                   const GravityCssCalcContext& ctx,
                                   bool is_size_fn,
@@ -439,6 +460,28 @@ struct GravityStyleTree {
     bool has_container_queries = false;
     std::unordered_map<GravityNodeId, GravityComputedStyle> starting_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyleExt> starting_ext_styles;
+
+    struct NodeGridAxisNamedLines {
+        std::vector<std::string> owned_names;
+        std::vector<GravityCssGridNamedLine> abi_lines;
+        size_t repeat_pattern_len = 0U;
+        size_t explicit_before_repeat = 0U;
+    };
+    struct NodeGridPlacementSide {
+        int32_t num = 0;
+        bool is_span = false;
+        bool is_auto = true;
+        std::string ident;
+    };
+    struct NodeGridExtras {
+        NodeGridAxisNamedLines col_lines;
+        NodeGridAxisNamedLines row_lines;
+        NodeGridPlacementSide col_start;
+        NodeGridPlacementSide col_end;
+        NodeGridPlacementSide row_start;
+        NodeGridPlacementSide row_end;
+    };
+    std::unordered_map<GravityNodeId, NodeGridExtras> node_grid_extras;
 };
 
 #endif /* GRAVITY_CSS_INTERNAL_HPP */

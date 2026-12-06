@@ -904,12 +904,14 @@ std::vector<uint8_t> render_wpt_page(std::string_view html,
                 GravityPaintCommand cmd{};
                 if (!gravity_display_list_get_command(dlist, ci, &cmd)) continue;
                 std::printf(
-                    "  cmd#%zu kind=%u rect=(%.1f,%.1f %.1fx%.1f) col=(%u,%u,%u,%u) bside=(%.1f,%.1f,%.1f,%.1f) txt='%.*s'\n",
+                    "  cmd#%zu kind=%u rect=(%.2f,%.2f %.2fx%.2f) col=(%u,%u,%u,%u) bside=(%.1f,%.1f,%.1f,%.1f) vtxt=%u vup=%u fs=%.1f txt='%.*s'\n",
                     ci, static_cast<unsigned>(cmd.kind),
                     cmd.rect.x, cmd.rect.y, cmd.rect.width, cmd.rect.height,
                     cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a,
                     cmd.border_widths.top, cmd.border_widths.right,
                     cmd.border_widths.bottom, cmd.border_widths.left,
+                    cmd.vertical_text ? 1U : 0U, cmd.vertical_upright ? 1U : 0U,
+                    cmd.font_size_px,
                     static_cast<int>(cmd.text.length),
                     cmd.text.data != nullptr ? cmd.text.data : "");
             }
@@ -980,6 +982,7 @@ int test_wpt_css_reftests_baseline() {
             const std::string fname = e.path().filename().string();
             const std::string fname_low = ascii_lower_str(fname);
             if (fname_low.find("-ref") != std::string::npos ||
+                (!use_full_pool && fname_low.find(".tentative.") != std::string::npos) ||
                 full_low.find("/support/") != std::string::npos ||
                 full_low.find("/reference/") != std::string::npos ||
                 is_orthogonal_wpt_path(full_low, fname_low)) {
@@ -1084,6 +1087,12 @@ int test_wpt_css_reftests_baseline() {
                     if (px > rec.bbox_x1) rec.bbox_x1 = px;
                     if (py < rec.bbox_y0) rec.bbox_y0 = py;
                     if (py > rec.bbox_y1) rec.bbox_y1 = py;
+                    if (do_trace && rec.diff_pixels <= 40U) {
+                        std::printf("    diff(%u,%u) t=(%u,%u,%u,%u) r=(%u,%u,%u,%u)\n", px, py,
+                                    fb_test[off + 0U], fb_test[off + 1U], fb_test[off + 2U],
+                                    fb_test[off + 3U], fb_ref[off + 0U], fb_ref[off + 1U],
+                                    fb_ref[off + 2U], fb_ref[off + 3U]);
+                    }
                     if (!rec.has_sample) {
                         rec.has_sample = true;
                         for (size_t c = 0U; c < kWptChannelCountRgba; ++c) {

@@ -1152,6 +1152,47 @@ int test_woff1_woff2_otf_cff_shaping_and_page_font_face() {
     return 0;
 }
 
+int test_phase25_arabic_contextual_indic_and_mark_shaping() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    GravityFontLoaderPort loader = codecs.font_loader_port();
+
+    const std::vector<uint8_t> otf = build_minimal_otf_cff_for_A();
+    GravityFontFaceData face{};
+    GRAVITY_TEST_CHECK(loader.load_font(otf.data(), otf.size(), &face, loader.user_ctx) == GRAVITY_OK);
+
+    /* Base 'A' vs 'A' + combining acute accent U+0301 -> combining mark advance suppressed */
+    const std::string plain_a = "A";
+    const std::string accented_a = "A\xCC\x81";
+    float w_plain = 0.0F;
+    float w_acc = 0.0F;
+    face.shaping_port.shape_run(plain_a.data(), plain_a.size(), 20.0F, 400U,
+                                GRAVITY_DIRECTION_LTR, &w_plain, face.shaping_port.user_ctx);
+    face.shaping_port.shape_run(accented_a.data(), accented_a.size(), 20.0F, 400U,
+                                GRAVITY_DIRECTION_LTR, &w_acc, face.shaping_port.user_ctx);
+    GRAVITY_TEST_CHECK(w_plain > 10.0F && std::fabs(w_plain - w_acc) < 0.01F);
+
+    /* Arabic text with ZWNJ + combining Fatha mark (U+064E): zero extra advance for combining mark/ZWNJ */
+    const std::string ar_base = "\xD8\xA8\xD8\xA7";
+    const std::string ar_marked = "\xD8\xA8\xD9\x8E\xD8\xA7\xE2\x80\x8C";
+    float w_ar1 = 0.0F, w_ar2 = 0.0F;
+    face.shaping_port.shape_run(ar_base.data(), ar_base.size(), 20.0F, 400U,
+                                GRAVITY_DIRECTION_RTL, &w_ar1, face.shaping_port.user_ctx);
+    face.shaping_port.shape_run(ar_marked.data(), ar_marked.size(), 20.0F, 400U,
+                                GRAVITY_DIRECTION_RTL, &w_ar2, face.shaping_port.user_ctx);
+    GRAVITY_TEST_CHECK(w_ar1 > 0.0F && std::fabs(w_ar1 - w_ar2) < 0.01F);
+
+    /* Devanagari consonant cluster + Halant (U+094D) + short-i matra (U+093F) cluster shaping */
+    const std::string dev_run = "\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7\xE0\xA4\xBF";
+    float w_dev = 0.0F;
+    face.shaping_port.shape_run(dev_run.data(), dev_run.size(), 20.0F, 400U,
+                                GRAVITY_DIRECTION_LTR, &w_dev, face.shaping_port.user_ctx);
+    GRAVITY_TEST_CHECK(w_dev > 0.0F);
+
+    loader.unload_font(&face, loader.user_ctx);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1160,5 +1201,6 @@ int main() {
     GRAVITY_RUN_TEST(test_compositing_gradients_shadows_transform_and_svg_page);
     GRAVITY_RUN_TEST(test_decoupled_codec_registry_apng_animgif_webp_and_prog_jpeg);
     GRAVITY_RUN_TEST(test_woff1_woff2_otf_cff_shaping_and_page_font_face);
+    GRAVITY_RUN_TEST(test_phase25_arabic_contextual_indic_and_mark_shaping);
     GRAVITY_TEST_SUMMARY();
 }

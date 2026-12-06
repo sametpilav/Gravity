@@ -425,6 +425,55 @@ bool gravity_csp_allows_inline_ex(const GravityCspPolicy* policy,
 bool gravity_csp_allows_eval(const GravityCspPolicy* policy);
 bool gravity_csp_has_upgrade_insecure_requests(const GravityCspPolicy* policy);
 
+/* Phase 25: RFC 9113 HTTP/2 Binary Framing & RFC 7541 HPACK Static-Table Codec */
+typedef enum GravityHttp2FrameType {
+    GRAVITY_H2_FRAME_DATA = 0x00,
+    GRAVITY_H2_FRAME_HEADERS = 0x01,
+    GRAVITY_H2_FRAME_PRIORITY = 0x02,
+    GRAVITY_H2_FRAME_RST_STREAM = 0x03,
+    GRAVITY_H2_FRAME_SETTINGS = 0x04,
+    GRAVITY_H2_FRAME_PUSH_PROMISE = 0x05,
+    GRAVITY_H2_FRAME_PING = 0x06,
+    GRAVITY_H2_FRAME_GOAWAY = 0x07,
+    GRAVITY_H2_FRAME_WINDOW_UPDATE = 0x08,
+    GRAVITY_H2_FRAME_CONTINUATION = 0x09
+} GravityHttp2FrameType;
+
+enum GravityHttp2FrameFlags {
+    GRAVITY_H2_FLAG_NONE = 0x00,
+    GRAVITY_H2_FLAG_ACK = 0x01,
+    GRAVITY_H2_FLAG_END_STREAM = 0x01,
+    GRAVITY_H2_FLAG_END_HEADERS = 0x04,
+    GRAVITY_H2_FLAG_PADDED = 0x08,
+    GRAVITY_H2_FLAG_PRIORITY = 0x20
+};
+
+typedef struct GravityHttp2Frame {
+    uint32_t length;
+    uint8_t type;
+    uint8_t flags;
+    uint32_t stream_id;
+    const uint8_t* payload;
+} GravityHttp2Frame;
+
+GravityStatus gravity_net_h2_encode_frame(const GravityHttp2Frame* frame,
+                                          const GravityAllocator* allocator,
+                                          GravityOwnedBuffer* out_bytes);
+GravityStatus gravity_net_h2_decode_frame(const uint8_t* bytes,
+                                          size_t len,
+                                          GravityHttp2Frame* out_frame,
+                                          size_t* out_consumed);
+GravityStatus gravity_net_h2_encode_headers(const GravityHttpHeaderView* headers,
+                                            size_t header_count,
+                                            const GravityAllocator* allocator,
+                                            GravityOwnedBuffer* out_hpack);
+GravityStatus gravity_net_h2_decode_headers(const uint8_t* hpack_bytes,
+                                            size_t len,
+                                            const GravityAllocator* allocator,
+                                            GravityHttpHeaderView** out_headers,
+                                            size_t* out_count,
+                                            GravityOwnedBuffer* out_backing_arena);
+
 #ifdef __cplusplus
 }
 #endif

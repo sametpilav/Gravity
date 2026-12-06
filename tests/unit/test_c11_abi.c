@@ -206,6 +206,26 @@ static int test_c11_full_page_pipeline(void) {
     GRAVITY_TEST_CHECK(gravity_css_first_line_style_for_node(st, hit) == NULL);
     GRAVITY_TEST_CHECK(gravity_css_first_letter_style_for_node(st, hit) == NULL);
 
+    /* Phase 24 & 25 Pure C11 DIP Port & History/Subframe Checks */
+    GRAVITY_TEST_CHECK(gravity_page_history_length(page) == 1u);
+    GRAVITY_TEST_CHECK(gravity_page_history_push_state(page, "{\"k\":1}", 7u, "/c11", 4u) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_page_history_length(page) == 2u);
+    GRAVITY_TEST_CHECK(gravity_page_history_go(page, -1) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_page_history_index(page) == 0u);
+    GRAVITY_TEST_CHECK(gravity_page_subframe_count(page) == 0u);
+    GravityGpuCompositorPort gpu_p = {0};
+    GravityWebGlPort wgl_p = {0};
+    GravityMediaDecoderPort mdec_p = {0};
+    GravityClipboardPort clip_p = {0};
+    GravityImePort ime_p = {0};
+    GravityTlsPinningPort pin_p = {0};
+    GravityWorkerPort wrk_p = {0};
+    GRAVITY_TEST_CHECK(gpu_p.create_surface == NULL && wgl_p.draw_arrays == NULL &&
+                       mdec_p.decode_packet == NULL && clip_p.read_text_utf8 == NULL &&
+                       ime_p.set_cursor_rect == NULL && pin_p.verify_spki_sha256 == NULL &&
+                       wrk_p.spawn == NULL);
+    GRAVITY_TEST_CHECK(GRAVITY_BIDI_MAX_DEPTH == 125u && GRAVITY_HTTP2_FRAME_HEADER_LEN == 9u);
+
     gravity_page_destroy(page);
     return 0;
 }
