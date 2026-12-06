@@ -445,6 +445,8 @@ struct GravityStyleTree {
     std::vector<bool> has_after;
     std::vector<std::string> before_texts;
     std::vector<std::string> after_texts;
+    std::vector<std::string> before_content_urls;
+    std::vector<std::string> after_content_urls;
     std::vector<GravityCssFontFaceRule> font_faces;
     std::unordered_map<GravityNodeId, GravityComputedStyle> marker_styles;
     std::unordered_map<GravityNodeId, std::string> marker_texts;

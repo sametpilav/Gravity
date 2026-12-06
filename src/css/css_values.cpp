@@ -1413,6 +1413,10 @@ bool parse_length_or_deferred_calc(const std::vector<Token>& tokens,
                 out_len = GravityCssLength{GRAVITY_LEN_FIT_CONTENT, 0.0F, 0.0F};
                 return true;
             }
+            if (kw == "stretch" || kw == "-webkit-fill-available" || kw == "-moz-available") {
+                out_len = GravityCssLength{GRAVITY_LEN_STRETCH, 0.0F, 0.0F};
+                return true;
+            }
             return false;
         }
         if (t.kind == TokenKind::Number && std::fabs(t.number_value) < kZeroEpsilon) {

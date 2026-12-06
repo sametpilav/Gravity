@@ -153,6 +153,7 @@ typedef struct GravityNodeImageBinding {
     uint32_t height;
     const uint8_t* rgba;
     size_t rgba_len;
+    uint8_t pseudo_kind;
 } GravityNodeImageBinding;
 
 typedef struct GravityGlyphBitmap {

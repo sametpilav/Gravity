@@ -9,6 +9,7 @@
 
 struct StoredNodeImage {
     GravityNodeId dom_node = GRAVITY_NODE_INVALID;
+    uint8_t pseudo_kind = 0U;
     uint32_t width = 0U;
     uint32_t height = 0U;
     std::vector<uint8_t> rgba;
@@ -27,10 +28,13 @@ namespace {
 
 constexpr float kUnionEpsilon = 0.05F;
 
-const StoredNodeImage* find_node_image(const GravityDisplayList* list, GravityNodeId node) noexcept {
+const StoredNodeImage* find_node_image(const GravityDisplayList* list,
+                                       GravityNodeId node,
+                                       uint8_t pseudo_kind) noexcept {
     if (list == nullptr || node == GRAVITY_NODE_INVALID) return nullptr;
     for (const auto& img : list->images) {
-        if (img.dom_node == node && !img.rgba.empty() && img.width > 0U && img.height > 0U) {
+        if (img.dom_node == node && img.pseudo_kind == pseudo_kind && !img.rgba.empty() &&
+            img.width > 0U && img.height > 0U) {
             return &img;
         }
     }
@@ -702,9 +706,149 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 ? compute_padding_box(v)
                 : bg_rect;
         emit_box_background_commands(bg_rect, bg_radii, v, ext, out_cmds, nullptr, &grad_origin);
+        if (v.pseudo_kind == 0U && v.dom_node != GRAVITY_NODE_INVALID && bg_rect.width > 0.0F &&
+            bg_rect.height > 0.0F) {
+            if (const StoredNodeImage* bg_img = find_node_image(
+                    list, v.dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND))) {
+                const GravityCssBackgroundLayer* bl =
+                    (ext != nullptr && ext->extra_bg_layer_count > 0U) ? &ext->bg_layers[0] : nullptr;
+                const float nat_w = static_cast<float>(bg_img->width);
+                const float nat_h = static_cast<float>(bg_img->height);
+                const float nat_ratio = nat_w / nat_h;
+                float draw_w = nat_w;
+                float draw_h = nat_h;
+                bool visible = true;
+                if (bl != nullptr && bl->size_kind != GRAVITY_BG_SIZE_AUTO) {
+                    if (bl->size_kind == GRAVITY_BG_SIZE_CONTAIN ||
+                        bl->size_kind == GRAVITY_BG_SIZE_COVER) {
+                        const float sx = grad_origin.width / nat_w;
+                        const float sy = grad_origin.height / nat_h;
+                        const float s = (bl->size_kind == GRAVITY_BG_SIZE_CONTAIN)
+                                            ? std::min(sx, sy)
+                                            : std::max(sx, sy);
+                        draw_w = std::max(0.0F, nat_w * s);
+                        draw_h = std::max(0.0F, nat_h * s);
+                    } else if (bl->size_kind == GRAVITY_BG_SIZE_EXPLICIT) {
+                        auto eval_bg_dim = [](GravityCssLength len, float basis, bool& is_auto) noexcept {
+                            if (len.unit == GRAVITY_LEN_PX) {
+                                is_auto = false;
+                                return std::max(0.0F, len.value);
+                            }
+                            if (len.unit == GRAVITY_LEN_PERCENT) {
+                                is_auto = false;
+                                return std::max(0.0F, (len.value / 100.0F) * basis);
+                            }
+                            if (len.unit == GRAVITY_LEN_CALC) {
+                                is_auto = false;
+                                return std::max(0.0F, len.value + (len.percent / 100.0F) * basis);
+                            }
+                            is_auto = true;
+                            return 0.0F;
+                        };
+                        bool w_auto = true;
+                        bool h_auto = true;
+                        const float rw = eval_bg_dim(bl->size_w, grad_origin.width, w_auto);
+                        const float rh = eval_bg_dim(bl->size_h, grad_origin.height, h_auto);
+                        if ((!w_auto && rw <= 0.0F) || (!h_auto && rh <= 0.0F)) {
+                            visible = false;
+                        } else if (!w_auto && !h_auto) {
+                            draw_w = rw;
+                            draw_h = rh;
+                        } else if (!w_auto && h_auto) {
+                            draw_w = rw;
+                            draw_h = rw / nat_ratio;
+                        } else if (w_auto && !h_auto) {
+                            draw_h = rh;
+                            draw_w = rh * nat_ratio;
+                        }
+                    }
+                }
+                if (visible && draw_w > 0.0F && draw_h > 0.0F) {
+                    auto eval_bg_pos = [](const GravityCssLength& l,
+                                          float pct_fallback,
+                                          float px_fallback,
+                                          bool is_px_fallback,
+                                          float avail_delta) noexcept -> float {
+                        if (l.unit == GRAVITY_LEN_PERCENT) {
+                            return (l.value / 100.0F) * avail_delta;
+                        }
+                        if (l.unit == GRAVITY_LEN_PX) return l.value;
+                        if (l.unit == GRAVITY_LEN_CALC) {
+                            return l.value + (l.percent / 100.0F) * avail_delta;
+                        }
+                        return is_px_fallback ? px_fallback : (pct_fallback / 100.0F) * avail_delta;
+                    };
+                    const float ox = grad_origin.x +
+                                     ((bl != nullptr)
+                                          ? eval_bg_pos(bl->pos_x, bl->pos_x_pct, bl->pos_x_px,
+                                                        bl->pos_x_is_px, grad_origin.width - draw_w)
+                                          : 0.0F);
+                    const float oy = grad_origin.y +
+                                     ((bl != nullptr)
+                                          ? eval_bg_pos(bl->pos_y, bl->pos_y_pct, bl->pos_y_px,
+                                                        bl->pos_y_is_px, grad_origin.height - draw_h)
+                                          : 0.0F);
+                    const GravityCssBgRepeat rep = (bl != nullptr) ? bl->repeat : GRAVITY_BG_REPEAT;
+                    const bool rep_x =
+                        (rep == GRAVITY_BG_REPEAT || rep == GRAVITY_BG_REPEAT_X);
+                    const bool rep_y =
+                        (rep == GRAVITY_BG_REPEAT || rep == GRAVITY_BG_REPEAT_Y);
+                    const bool fits_single =
+                        !rep_x && !rep_y && ox >= bg_rect.x - 0.01F && oy >= bg_rect.y - 0.01F &&
+                        ox + draw_w <= bg_rect.x + bg_rect.width + 0.01F &&
+                        oy + draw_h <= bg_rect.y + bg_rect.height + 0.01F;
+                    if (fits_single) {
+                        GravityPaintCommand im{};
+                        im.kind = GRAVITY_PAINT_DRAW_IMAGE;
+                        im.rect = GravityRect{ox, oy, draw_w, draw_h};
+                        im.radii = bg_radii;
+                        im.image_rgba = bg_img->rgba.data();
+                        im.image_width = bg_img->width;
+                        im.image_height = bg_img->height;
+                        im.dom_node = v.dom_node;
+                        out_cmds.push_back(im);
+                    } else {
+                        GravityPaintCommand cl{};
+                        cl.kind = GRAVITY_PAINT_PUSH_CLIP;
+                        cl.rect = bg_rect;
+                        cl.radii = bg_radii;
+                        cl.dom_node = v.dom_node;
+                        out_cmds.push_back(cl);
+                        constexpr uint32_t kMaxBgTiles = 4096U;
+                        uint32_t tile_count = 0U;
+                        const float x_start = rep_x
+                                                  ? (ox - std::ceil((ox - bg_rect.x) / draw_w) * draw_w)
+                                                  : ox;
+                        const float y_start = rep_y
+                                                  ? (oy - std::ceil((oy - bg_rect.y) / draw_h) * draw_h)
+                                                  : oy;
+                        const float x_end = rep_x ? (bg_rect.x + bg_rect.width) : (ox + 0.01F);
+                        const float y_end = rep_y ? (bg_rect.y + bg_rect.height) : (oy + 0.01F);
+                        for (float ty = y_start; ty < y_end && tile_count < kMaxBgTiles; ty += draw_h) {
+                            for (float tx = x_start; tx < x_end && tile_count < kMaxBgTiles; tx += draw_w) {
+                                GravityPaintCommand im{};
+                                im.kind = GRAVITY_PAINT_DRAW_IMAGE;
+                                im.rect = GravityRect{tx, ty, draw_w, draw_h};
+                                im.image_rgba = bg_img->rgba.data();
+                                im.image_width = bg_img->width;
+                                im.image_height = bg_img->height;
+                                im.dom_node = v.dom_node;
+                                out_cmds.push_back(im);
+                                ++tile_count;
+                            }
+                        }
+                        GravityPaintCommand popc{};
+                        popc.kind = GRAVITY_PAINT_POP_CLIP;
+                        popc.dom_node = v.dom_node;
+                        out_cmds.push_back(popc);
+                    }
+                }
+            }
+        }
     }
 
-    if (const StoredNodeImage* img = find_node_image(list, v.dom_node)) {
+    const GravityNodeId img_node = (v.pseudo_kind != 0U) ? v.pseudo_host_node : v.dom_node;
+    if (const StoredNodeImage* img = find_node_image(list, img_node, v.pseudo_kind)) {
         GravityPaintCommand im{};
         im.kind = GRAVITY_PAINT_DRAW_IMAGE;
         im.rect = v.content_box.width > 0.0F && v.content_box.height > 0.0F ? v.content_box
@@ -1603,6 +1747,7 @@ GravityStatus gravity_paint_build_display_list_chrome(const GravityLayoutTree* l
         }
         StoredNodeImage st;
         st.dom_node = b.dom_node;
+        st.pseudo_kind = b.pseudo_kind;
         st.width = b.width;
         st.height = b.height;
         st.rgba.assign(b.rgba, b.rgba + need);
@@ -1647,7 +1792,10 @@ GravityStatus gravity_paint_build_display_list_chrome(const GravityLayoutTree* l
                     const float ax1 = a.rect.x + a.rect.width;
                     const float bx0 = b.rect.x;
                     const float bx1 = b.rect.x + b.rect.width;
-                    if (bx0 <= ax1 + kBgMergeEps && ax0 <= bx1 + kBgMergeEps) {
+                    const bool contiguous_edges =
+                        std::fabs(bx0 - ax1) <= kBgMergeEps || std::fabs(ax0 - bx1) <= kBgMergeEps;
+                    if ((a.dom_node == b.dom_node && bx0 <= ax1 + kBgMergeEps && ax0 <= bx1 + kBgMergeEps) ||
+                        contiguous_edges) {
                         const float mx0 = std::min(ax0, bx0);
                         const float mx1 = std::max(ax1, bx1);
                         a.rect.x = mx0;

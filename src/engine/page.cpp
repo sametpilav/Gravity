@@ -21,6 +21,8 @@ struct PageScriptHostState {
 
 struct PageDecodedImage {
     GravityNodeId dom_node = GRAVITY_NODE_INVALID;
+    uint8_t pseudo_kind = 0U;
+    std::string url_override;
     uint32_t width = 0U;
     uint32_t height = 0U;
     std::vector<uint8_t> rgba;
@@ -577,12 +579,14 @@ void collect_page_image_bindings(const GravityPage* page,
     out_img_bindings->reserve(total);
 
     for (const auto& di : page->decoded_images) {
-        if (out_intr_sizes != nullptr) {
+        if (out_intr_sizes != nullptr &&
+            di.pseudo_kind != static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND)) {
             out_intr_sizes->push_back(GravityNodeIntrinsicSize{
-                di.dom_node, static_cast<float>(di.width), static_cast<float>(di.height)});
+                di.dom_node, static_cast<float>(di.width), static_cast<float>(di.height),
+                di.pseudo_kind});
         }
         out_img_bindings->push_back(GravityNodeImageBinding{
-            di.dom_node, di.width, di.height, di.rgba.data(), di.rgba.size()});
+            di.dom_node, di.width, di.height, di.rgba.data(), di.rgba.size(), di.pseudo_kind});
     }
     if (page->config.canvas2d_port.read_rgba != nullptr) {
         for (const auto& cb : page->canvas_bindings) {
@@ -593,9 +597,12 @@ void collect_page_image_bindings(const GravityPage* page,
             if (crgba != nullptr && cw > 0U && ch > 0U && clen >= static_cast<size_t>(cw) * ch * 4U) {
                 if (out_intr_sizes != nullptr) {
                     out_intr_sizes->push_back(GravityNodeIntrinsicSize{
-                        cb.dom_node, static_cast<float>(cw), static_cast<float>(ch)});
+                        cb.dom_node, static_cast<float>(cw), static_cast<float>(ch),
+                        static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)});
                 }
-                out_img_bindings->push_back(GravityNodeImageBinding{cb.dom_node, cw, ch, crgba, clen});
+                out_img_bindings->push_back(GravityNodeImageBinding{
+                    cb.dom_node, cw, ch, crgba, clen,
+                    static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)});
             }
         }
     }
@@ -603,10 +610,12 @@ void collect_page_image_bindings(const GravityPage* page,
         if (!mb.last_frame_rgba.empty() && mb.width > 0U && mb.height > 0U) {
             if (out_intr_sizes != nullptr) {
                 out_intr_sizes->push_back(GravityNodeIntrinsicSize{
-                    mb.dom_node, static_cast<float>(mb.width), static_cast<float>(mb.height)});
+                    mb.dom_node, static_cast<float>(mb.width), static_cast<float>(mb.height),
+                    static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)});
             }
             out_img_bindings->push_back(GravityNodeImageBinding{
-                mb.dom_node, mb.width, mb.height, mb.last_frame_rgba.data(), mb.last_frame_rgba.size()});
+                mb.dom_node, mb.width, mb.height, mb.last_frame_rgba.data(),
+                mb.last_frame_rgba.size(), static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)});
         }
     }
     for (const auto& sf : page->subframes) {
@@ -619,10 +628,12 @@ void collect_page_image_bindings(const GravityPage* page,
             sblen >= static_cast<size_t>(sw) * sh * 4U) {
             if (out_intr_sizes != nullptr) {
                 out_intr_sizes->push_back(GravityNodeIntrinsicSize{
-                    sf.iframe_node, static_cast<float>(sw), static_cast<float>(sh)});
+                    sf.iframe_node, static_cast<float>(sw), static_cast<float>(sh),
+                    static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)});
             }
-            out_img_bindings->push_back(
-                GravityNodeImageBinding{sf.iframe_node, sw, sh, spx, sblen});
+            out_img_bindings->push_back(GravityNodeImageBinding{
+                sf.iframe_node, sw, sh, spx, sblen,
+                static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)});
         }
     }
 }
@@ -963,7 +974,22 @@ GravityStatus rebuild_style_and_layout(GravityPage* page) {
     }
 
     if (page->config.image_port.decode_image != nullptr && page->styles != nullptr) {
-        std::vector<GravityNodeId> content_url_nodes;
+        struct StyledImgTarget {
+            GravityNodeId nid;
+            uint8_t role;
+            std::string url;
+        };
+        std::vector<StyledImgTarget> styled_targets;
+        auto push_styled_target = [&](GravityNodeId nid, uint8_t role, const char* u) {
+            if (u == nullptr || u[0] == '\0') return;
+            for (const auto& ex_img : page->decoded_images) {
+                if (ex_img.dom_node == nid && ex_img.pseudo_kind == role &&
+                    ex_img.url_override == u) {
+                    return;
+                }
+            }
+            styled_targets.push_back(StyledImgTarget{nid, role, std::string(u)});
+        };
         std::vector<GravityNodeId> img_scan_stk;
         const GravityNodeId root_id = gravity_document_root(page->document);
         if (root_id != GRAVITY_NODE_INVALID) img_scan_stk.push_back(root_id);
@@ -973,16 +999,16 @@ GravityStatus rebuild_style_and_layout(GravityPage* page) {
             if (gravity_dom_node_kind(page->document, nid) == GRAVITY_NODE_ELEMENT) {
                 const GravityComputedStyleExt* cext =
                     gravity_css_style_ext_for_node(page->styles, nid);
-                if (cext != nullptr && cext->content_url[0] != '\0') {
-                    bool already = false;
-                    for (const auto& existing : page->decoded_images) {
-                        if (existing.dom_node == nid) {
-                            already = true;
-                            break;
-                        }
-                    }
-                    if (!already) content_url_nodes.push_back(nid);
+                if (cext != nullptr) {
+                    push_styled_target(nid, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT),
+                                       cext->content_url);
+                    push_styled_target(nid, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND),
+                                       cext->background_image_url);
                 }
+                push_styled_target(nid, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE),
+                                   gravity_css_before_content_url_for_node(page->styles, nid));
+                push_styled_target(nid, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER),
+                                   gravity_css_after_content_url_for_node(page->styles, nid));
             }
             for (GravityNodeId ch = gravity_dom_node_first_child(page->document, nid);
                  ch != GRAVITY_NODE_INVALID;
@@ -990,8 +1016,69 @@ GravityStatus rebuild_style_and_layout(GravityPage* page) {
                 img_scan_stk.push_back(ch);
             }
         }
-        if (!content_url_nodes.empty()) {
-            fetch_and_decode_page_images(page, content_url_nodes);
+        for (const auto& tgt : styled_targets) {
+            std::vector<uint8_t> enc;
+            if (!try_extract_data_uri(tgt.url, enc)) {
+                if (page->config.transport.execute == nullptr) continue;
+                GravityUrl* resolved = nullptr;
+                if (gravity_url_parse(tgt.url.data(), tgt.url.size(), page->url, page->allocator,
+                                      &resolved) != GRAVITY_OK) {
+                    continue;
+                }
+                const bool allowed =
+                    (page->csp == nullptr ||
+                     gravity_csp_allows_url(page->csp, GRAVITY_CSP_IMG_SRC, resolved));
+                if (allowed) {
+                    const GravityStrSpan href = gravity_url_href(resolved);
+                    GravityHttpRequest* req = nullptr;
+                    if (gravity_net_request_create(GRAVITY_HTTP_GET, href.data, href.length,
+                                                   page->allocator, &req) == GRAVITY_OK) {
+                        if (page->url != nullptr) {
+                            gravity_net_request_set_origin(req, page->url);
+                            gravity_net_request_set_referrer_url(req, page->url);
+                            gravity_net_request_set_referrer_policy(req, page->referrer_policy);
+                        }
+                        gravity_net_request_set_mode(
+                            req, GRAVITY_FETCH_MODE_NO_CORS, GRAVITY_CREDENTIALS_SAME_ORIGIN);
+                        gravity_net_request_set_security_policies(
+                            req, nullptr, true, nullptr, 0U);
+                        GravityHttpResponse* resp = nullptr;
+                        if (gravity_net_fetch(req, &page->config.transport, page->allocator, &resp) ==
+                            GRAVITY_OK) {
+                            if (gravity_net_response_status(resp) >= GRAVITY_HTTP_STATUS_OK &&
+                                gravity_net_response_status(resp) < 300U) {
+                                size_t bl = 0U;
+                                const uint8_t* bd = gravity_net_response_body(resp, &bl);
+                                if (bd != nullptr && bl > 0U) enc.assign(bd, bd + bl);
+                            }
+                            gravity_net_response_destroy(resp);
+                        }
+                        gravity_net_request_destroy(req);
+                    }
+                }
+                gravity_url_destroy(resolved);
+            }
+            if (enc.empty()) continue;
+            uint32_t iw = 0U, ih = 0U;
+            uint8_t* rgba = nullptr;
+            size_t rgba_len = 0U;
+            if (page->config.image_port.decode_image(
+                    enc.data(), enc.size(), &iw, &ih, &rgba, &rgba_len,
+                    page->config.image_port.user_ctx) == GRAVITY_OK &&
+                rgba != nullptr && iw > 0U && ih > 0U &&
+                rgba_len >= static_cast<size_t>(iw) * ih * kRgbaStride) {
+                PageDecodedImage pdi;
+                pdi.dom_node = tgt.nid;
+                pdi.pseudo_kind = tgt.role;
+                pdi.url_override = tgt.url;
+                pdi.width = iw;
+                pdi.height = ih;
+                pdi.rgba.assign(rgba, rgba + static_cast<size_t>(iw) * ih * kRgbaStride);
+                page->decoded_images.push_back(std::move(pdi));
+            }
+            if (rgba != nullptr && page->config.image_port.free_image != nullptr) {
+                page->config.image_port.free_image(rgba, rgba_len, page->config.image_port.user_ctx);
+            }
         }
         for (auto& pdi : page->decoded_images) {
             if (gravity_dom_node_local_name(page->document, pdi.dom_node) != GRAVITY_ATOM_SVG) continue;

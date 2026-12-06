@@ -51,6 +51,8 @@ struct BoxRecord {
     uint32_t multicol_count = 0U;
     float multicol_col_w = 0.0F;
     float multicol_gap = 0.0F;
+    uint8_t pseudo_kind = 0U;
+    GravityNodeId pseudo_host_node = GRAVITY_NODE_INVALID;
 };
 
 inline bool is_vertical_writing_mode(GravityCssWritingMode wm) noexcept {

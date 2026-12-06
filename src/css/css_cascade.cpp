@@ -20,6 +20,9 @@ html, body, div, p, section, article, header, footer, main, nav, aside,
 h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre, form, fieldset, figure, figcaption, hr {
     display: block;
 }
+button, marquee {
+    display: inline-block;
+}
 [hidden], head, style, script, meta, link, title, template, noscript {
     display: none;
 }
@@ -528,6 +531,24 @@ bool is_visited_allowed_color_prop(std::string_view p) noexcept {
            p == "outline-color" || p == "text-decoration-color";
 }
 
+std::string extract_first_url_token(const std::vector<Token>& toks) {
+    for (size_t ti = 0U; ti < toks.size(); ++ti) {
+        const Token& tk = toks[ti];
+        if (tk.kind == TokenKind::Url && !tk.text.empty()) {
+            return tk.text;
+        }
+        if (tk.kind == TokenKind::Function && ascii_lower(tk.text) == "url") {
+            for (size_t k = ti + 1U; k < toks.size(); ++k) {
+                if (toks[k].kind == TokenKind::String || toks[k].kind == TokenKind::Ident) {
+                    return toks[k].text;
+                }
+                if (toks[k].kind == TokenKind::RightParen) break;
+            }
+        }
+    }
+    return {};
+}
+
 void push_candidate(PropMap& map,
                     const std::string& prop,
                     const CascadeKey& key,
@@ -925,8 +946,13 @@ void collect_expanded_declaration(PropMap& map,
         bool saw_repeat = false;
         bool saw_clip = false;
         bool saw_none = false;
+        std::vector<Token> bg_image_toks;
         for (const auto& grp : parts) {
             GravityCssColor dummy{};
+            if (!extract_first_url_token(grp).empty()) {
+                bg_image_toks = grp;
+                continue;
+            }
             if (!grp.empty() && grp[0].kind == TokenKind::Ident) {
                 const std::string lw = ascii_lower(grp[0].text);
                 if (lw == "none") {
@@ -949,9 +975,10 @@ void collect_expanded_declaration(PropMap& map,
                 saw_color = true;
             }
         }
-        if (saw_color || saw_repeat || saw_none || saw_clip) {
+        if (saw_color || saw_repeat || saw_none || saw_clip || !bg_image_toks.empty()) {
             if (!saw_color) push_candidate(map, "background-color", key, init_tok);
-            push_candidate(map, "background-image", key, init_tok);
+            push_candidate(map, "background-image", key,
+                           !bg_image_toks.empty() ? bg_image_toks : init_tok);
             if (!saw_repeat) push_candidate(map, "background-repeat", key, init_tok);
             if (!saw_clip) push_candidate(map, "background-clip", key, init_tok);
         }
@@ -1079,15 +1106,45 @@ void collect_expanded_declaration(PropMap& map,
     }
     if (name_lower == "place-content" || name_lower == "place-items" || name_lower == "place-self") {
         const auto parts = split_tokens_by_space(resolved_tokens);
-        std::string first_prop = (name_lower == "place-content")
-                                     ? "align-content"
-                                     : (name_lower == "place-items" ? "align-items" : "align-self");
-        std::string second_prop = (name_lower == "place-content")
-                                      ? "justify-content"
-                                      : (name_lower == "place-items" ? "justify-items" : "justify-self");
+        const std::string first_prop = (name_lower == "place-content")
+                                           ? "align-content"
+                                           : (name_lower == "place-items" ? "align-items" : "align-self");
+        const std::string second_prop = (name_lower == "place-content")
+                                            ? "justify-content"
+                                            : (name_lower == "place-items" ? "justify-items" : "justify-self");
         if (!parts.empty()) {
-            push_candidate(map, first_prop, key, parts[0]);
-            push_candidate(map, second_prop, key, (parts.size() >= 2U) ? parts[1] : parts[0]);
+            auto consume_align_part = [&](size_t start_idx, std::vector<Token>& out_toks, size_t& next_idx) {
+                out_toks.clear();
+                next_idx = start_idx;
+                if (start_idx >= parts.size() || parts[start_idx].empty()) return;
+                for (const Token& tk : parts[start_idx]) out_toks.push_back(tk);
+                next_idx = start_idx + 1U;
+                if (parts[start_idx][0].kind == TokenKind::Ident && next_idx < parts.size() &&
+                    !parts[next_idx].empty() && parts[next_idx][0].kind == TokenKind::Ident) {
+                    const std::string kw0 = ascii_lower(parts[start_idx][0].text);
+                    const std::string kw1 = ascii_lower(parts[next_idx][0].text);
+                    if (((kw0 == "first" || kw0 == "last") && kw1 == "baseline") ||
+                        (kw0 == "safe" || kw0 == "unsafe")) {
+                        for (const Token& tk : parts[next_idx]) out_toks.push_back(tk);
+                        ++next_idx;
+                    }
+                }
+            };
+            std::vector<Token> first_toks;
+            std::vector<Token> second_toks;
+            size_t idx2 = 0U;
+            size_t idx_end = 0U;
+            consume_align_part(0U, first_toks, idx2);
+            if (idx2 < parts.size()) {
+                consume_align_part(idx2, second_toks, idx_end);
+            } else {
+                second_toks = first_toks;
+                idx_end = idx2;
+            }
+            if (idx_end == parts.size() && !first_toks.empty() && !second_toks.empty()) {
+                push_candidate(map, first_prop, key, first_toks);
+                push_candidate(map, second_prop, key, second_toks);
+            }
         }
         return;
     }
@@ -2661,6 +2718,8 @@ void apply_resolved_properties(PropMap& prop_map,
             for (size_t li = 0U; li < static_cast<size_t>(GRAVITY_CSS_MAX_BG_LAYERS); ++li) {
                 ext.bg_layers[li] = parent_ext.bg_layers[li];
             }
+            std::memcpy(ext.background_image_url, parent_ext.background_image_url,
+                        sizeof(ext.background_image_url));
         } else if (mode == 2) {
             style.background_gradient = initial_style.background_gradient;
             ext.gradient_kind = initial_ext.gradient_kind;
@@ -2668,10 +2727,12 @@ void apply_resolved_properties(PropMap& prop_map,
             ext.gradient_cx_pct = initial_ext.gradient_cx_pct;
             ext.gradient_cy_pct = initial_ext.gradient_cy_pct;
             ext.extra_bg_layer_count = 0U;
+            ext.background_image_url[0] = '\0';
         } else {
             const auto layers = split_tokens_by_comma(w->tokens);
             bool set_primary = false;
             ext.extra_bg_layer_count = 0U;
+            ext.background_image_url[0] = '\0';
             for (const auto& layer_toks : layers) {
                 GravityCssGradient g{};
                 GravityCssGradientKind gk = GRAVITY_GRADIENT_LINEAR;
@@ -2679,6 +2740,28 @@ void apply_resolved_properties(PropMap& prop_map,
                 float cx = 50.0F, cy = 50.0F;
                 if (!parse_gradient_ex_from_tokens(layer_toks, style.color, g, gk, rep, cx, cy,
                                                    &elem_ctx)) {
+                    const std::string bg_url = extract_first_url_token(layer_toks);
+                    if (!bg_url.empty()) {
+                        if (ext.background_image_url[0] == '\0') {
+                            const size_t n = std::min(bg_url.size(),
+                                                      static_cast<size_t>(GRAVITY_CSS_URL_MAX - 1));
+                            std::memcpy(ext.background_image_url, bg_url.data(), n);
+                            ext.background_image_url[n] = '\0';
+                        }
+                        if (ext.extra_bg_layer_count <
+                            static_cast<uint8_t>(GRAVITY_CSS_MAX_BG_LAYERS)) {
+                            GravityCssBackgroundLayer& l =
+                                ext.bg_layers[ext.extra_bg_layer_count++];
+                            l = GravityCssBackgroundLayer{};
+                            l.active = true;
+                            l.pos_x = GravityCssLength{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                            l.pos_y = GravityCssLength{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                            l.size_w = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+                            l.size_h = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+                            l.size_kind = GRAVITY_BG_SIZE_AUTO;
+                            l.repeat = GRAVITY_BG_REPEAT;
+                        }
+                    }
                     continue;
                 }
                 if (!set_primary) {
@@ -2699,6 +2782,10 @@ void apply_resolved_properties(PropMap& prop_map,
                     l.grad_cy_pct = cy;
                     l.pos_x_pct = 0.0F;
                     l.pos_y_pct = 0.0F;
+                    l.pos_x = GravityCssLength{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                    l.pos_y = GravityCssLength{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                    l.size_w = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+                    l.size_h = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
                     l.size_kind = GRAVITY_BG_SIZE_AUTO;
                     l.repeat = GRAVITY_BG_REPEAT;
                 }
@@ -2720,22 +2807,26 @@ void apply_resolved_properties(PropMap& prop_map,
                                      bool horiz,
                                      float& out_pct,
                                      float& out_px,
-                                     bool& out_is_px) {
+                                     bool& out_is_px,
+                                     GravityCssLength& out_len) {
             if (vt.empty()) return;
             if (vt[0].kind == TokenKind::Percentage) {
                 out_pct = static_cast<float>(vt[0].number_value);
                 out_is_px = false;
+                out_len = GravityCssLength{GRAVITY_LEN_PERCENT, out_pct, 0.0F};
             } else if (vt[0].kind == TokenKind::Ident) {
                 const std::string kw = ascii_lower(vt[0].text);
                 if (kw == "center") out_pct = 50.0F;
                 else if ((horiz && kw == "right") || (!horiz && kw == "bottom")) out_pct = 100.0F;
                 else out_pct = 0.0F;
                 out_is_px = false;
+                out_len = GravityCssLength{GRAVITY_LEN_PERCENT, out_pct, 0.0F};
             } else {
                 GravityCssLength lv{};
                 if (parse_length_from_tokens(vt, elem_ctx, false, lv)) {
                     out_px = lv.value;
-                    out_is_px = true;
+                    out_is_px = (lv.unit != GRAVITY_LEN_PERCENT);
+                    out_len = lv;
                 }
             }
         };
@@ -2744,21 +2835,36 @@ void apply_resolved_properties(PropMap& prop_map,
                 const auto ws = split_tokens_by_space(w->tokens);
                 float px = 0.0F, py = 0.0F, px_px = 0.0F, py_px = 0.0F;
                 bool x_is_px = false, y_is_px = false;
-                if (!ws.empty()) parse_bg_pos_comp(ws[0], true, px, px_px, x_is_px);
-                if (ws.size() >= 2U) parse_bg_pos_comp(ws[1], false, py, py_px, y_is_px);
-                else if (!ws.empty() && ws[0].size() == 1U && ws[0][0].kind == TokenKind::Ident) {
+                GravityCssLength lx{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                GravityCssLength ly{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                if (!ws.empty()) parse_bg_pos_comp(ws[0], true, px, px_px, x_is_px, lx);
+                if (ws.size() >= 2U) {
+                    parse_bg_pos_comp(ws[1], false, py, py_px, y_is_px, ly);
+                } else if (!ws.empty() && ws[0].size() == 1U && ws[0][0].kind == TokenKind::Ident) {
                     const std::string kw = ascii_lower(ws[0][0].text);
-                    if (kw == "top") { py = 0.0F; px = 50.0F; }
-                    else if (kw == "bottom") { py = 100.0F; px = 50.0F; }
-                    else if (kw == "center") { py = 50.0F; }
+                    if (kw == "top") {
+                        py = 0.0F; px = 50.0F;
+                        lx = GravityCssLength{GRAVITY_LEN_PERCENT, 50.0F, 0.0F};
+                        ly = GravityCssLength{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                    } else if (kw == "bottom") {
+                        py = 100.0F; px = 50.0F;
+                        lx = GravityCssLength{GRAVITY_LEN_PERCENT, 50.0F, 0.0F};
+                        ly = GravityCssLength{GRAVITY_LEN_PERCENT, 100.0F, 0.0F};
+                    } else {
+                        py = 50.0F;
+                        ly = GravityCssLength{GRAVITY_LEN_PERCENT, 50.0F, 0.0F};
+                    }
                 } else {
                     py = 50.0F;
+                    ly = GravityCssLength{GRAVITY_LEN_PERCENT, 50.0F, 0.0F};
                 }
                 for (uint8_t li = 0U; li < ext.extra_bg_layer_count; ++li) {
                     ext.bg_layers[li].pos_x_pct = px;
                     ext.bg_layers[li].pos_y_pct = py;
                     ext.bg_layers[li].pos_x_px = px_px;
                     ext.bg_layers[li].pos_y_px = py_px;
+                    ext.bg_layers[li].pos_x = lx;
+                    ext.bg_layers[li].pos_y = ly;
                     ext.bg_layers[li].pos_x_is_px = x_is_px;
                     ext.bg_layers[li].pos_y_is_px = y_is_px;
                 }
@@ -2770,10 +2876,12 @@ void apply_resolved_properties(PropMap& prop_map,
                 if (!ws.empty()) {
                     float px = 0.0F, px_px = 0.0F;
                     bool x_is_px = false;
-                    parse_bg_pos_comp(ws[0], true, px, px_px, x_is_px);
+                    GravityCssLength lx{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                    parse_bg_pos_comp(ws[0], true, px, px_px, x_is_px, lx);
                     for (uint8_t li = 0U; li < ext.extra_bg_layer_count; ++li) {
                         ext.bg_layers[li].pos_x_pct = px;
                         ext.bg_layers[li].pos_x_px = px_px;
+                        ext.bg_layers[li].pos_x = lx;
                         ext.bg_layers[li].pos_x_is_px = x_is_px;
                     }
                 }
@@ -2785,10 +2893,12 @@ void apply_resolved_properties(PropMap& prop_map,
                 if (!ws.empty()) {
                     float py = 0.0F, py_px = 0.0F;
                     bool y_is_px = false;
-                    parse_bg_pos_comp(ws[0], false, py, py_px, y_is_px);
+                    GravityCssLength ly{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                    parse_bg_pos_comp(ws[0], false, py, py_px, y_is_px, ly);
                     for (uint8_t li = 0U; li < ext.extra_bg_layer_count; ++li) {
                         ext.bg_layers[li].pos_y_pct = py;
                         ext.bg_layers[li].pos_y_px = py_px;
+                        ext.bg_layers[li].pos_y = ly;
                         ext.bg_layers[li].pos_y_is_px = y_is_px;
                     }
                 }
@@ -2800,25 +2910,46 @@ void apply_resolved_properties(PropMap& prop_map,
             const auto ws = split_tokens_by_space(w->tokens);
             GravityCssBgSizeKind sk = GRAVITY_BG_SIZE_AUTO;
             float sw = 0.0F, sh = 0.0F;
-            if (!ws.empty() && ws[0].size() == 1U && ws[0][0].kind == TokenKind::Ident) {
+            GravityCssLength lw{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+            GravityCssLength lh{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+            bool valid_size = false;
+            if (ws.size() == 1U && ws[0].size() == 1U && ws[0][0].kind == TokenKind::Ident) {
                 const std::string kw = ascii_lower(ws[0][0].text);
-                if (kw == "cover") sk = GRAVITY_BG_SIZE_COVER;
-                else if (kw == "contain") sk = GRAVITY_BG_SIZE_CONTAIN;
-            } else if (!ws.empty()) {
-                GravityCssLength lw{}, lh{};
-                if (parse_length_from_tokens(ws[0], elem_ctx, false, lw)) {
-                    sk = GRAVITY_BG_SIZE_EXPLICIT;
-                    sw = lw.value;
-                    sh = lw.value;
-                    if (ws.size() >= 2U && parse_length_from_tokens(ws[1], elem_ctx, false, lh)) {
-                        sh = lh.value;
+                if (kw == "cover") { sk = GRAVITY_BG_SIZE_COVER; valid_size = true; }
+                else if (kw == "contain") { sk = GRAVITY_BG_SIZE_CONTAIN; valid_size = true; }
+                else if (kw == "auto") { sk = GRAVITY_BG_SIZE_AUTO; valid_size = true; }
+            } else if (!ws.empty() && ws.size() <= 2U) {
+                auto is_nonneg_bg_len = [](const GravityCssLength& l) noexcept {
+                    return l.unit == GRAVITY_LEN_AUTO || l.unit == GRAVITY_LEN_CALC ||
+                           ((l.unit == GRAVITY_LEN_PX || l.unit == GRAVITY_LEN_PERCENT) &&
+                            l.value >= 0.0F);
+                };
+                if (parse_length_from_tokens(ws[0], elem_ctx, true, lw) && is_nonneg_bg_len(lw)) {
+                    valid_size = true;
+                    if (ws.size() >= 2U) {
+                        if (!parse_length_from_tokens(ws[1], elem_ctx, true, lh) ||
+                            !is_nonneg_bg_len(lh)) {
+                            valid_size = false;
+                        }
+                    }
+                    if (valid_size) {
+                        sk = (lw.unit == GRAVITY_LEN_AUTO && lh.unit == GRAVITY_LEN_AUTO)
+                                 ? GRAVITY_BG_SIZE_AUTO
+                                 : GRAVITY_BG_SIZE_EXPLICIT;
+                        sw = (lw.unit == GRAVITY_LEN_PX) ? lw.value : 0.0F;
+                        sh = (lh.unit == GRAVITY_LEN_PX) ? lh.value
+                             : (ws.size() == 1U && lw.unit == GRAVITY_LEN_PX ? lw.value : 0.0F);
                     }
                 }
             }
-            for (uint8_t li = 0U; li < ext.extra_bg_layer_count; ++li) {
-                ext.bg_layers[li].size_kind = sk;
-                ext.bg_layers[li].size_w_px = sw;
-                ext.bg_layers[li].size_h_px = sh;
+            if (valid_size) {
+                for (uint8_t li = 0U; li < ext.extra_bg_layer_count; ++li) {
+                    ext.bg_layers[li].size_kind = sk;
+                    ext.bg_layers[li].size_w_px = sw;
+                    ext.bg_layers[li].size_h_px = sh;
+                    ext.bg_layers[li].size_w = lw;
+                    ext.bg_layers[li].size_h = lh;
+                }
             }
         }
     }
@@ -4019,25 +4150,7 @@ void apply_resolved_properties(PropMap& prop_map,
     }
     if (auto it = prop_map.find("content"); it != prop_map.end()) {
         if (const CandidateDecl* w = select_winning_candidate(it->second)) {
-            std::string url_val;
-            for (size_t ti = 0U; ti < w->tokens.size(); ++ti) {
-                const Token& tk = w->tokens[ti];
-                if (tk.kind == TokenKind::Url && !tk.text.empty()) {
-                    url_val = tk.text;
-                    break;
-                }
-                if (tk.kind == TokenKind::Function && ascii_lower(tk.text) == "url") {
-                    for (size_t k = ti + 1U; k < w->tokens.size(); ++k) {
-                        if (w->tokens[k].kind == TokenKind::String ||
-                            w->tokens[k].kind == TokenKind::Ident) {
-                            url_val = w->tokens[k].text;
-                            break;
-                        }
-                        if (w->tokens[k].kind == TokenKind::RightParen) break;
-                    }
-                    break;
-                }
-            }
+            const std::string url_val = extract_first_url_token(w->tokens);
             if (!url_val.empty()) {
                 const size_t n = std::min(url_val.size(), static_cast<size_t>(GRAVITY_CSS_URL_MAX - 1));
                 std::memcpy(ext.content_url, url_val.data(), n);
@@ -4498,13 +4611,22 @@ bool match_style_rule_on_node(
     if (!eval_container_queries_for_node(rule, doc, node, tree, container_sizes, opts)) {
         return false;
     }
+    GravityNodeId eff_shadow_scope = stylesheet_shadow_root;
+    if (eff_shadow_scope == GRAVITY_NODE_INVALID &&
+        rule.origin == GRAVITY_CSS_ORIGIN_USER_AGENT) {
+        const GravityNodeId tr = gravity_dom_tree_root(doc, node);
+        if (tr != GRAVITY_NODE_INVALID &&
+            gravity_dom_node_kind(doc, tr) == GRAVITY_NODE_SHADOW_ROOT) {
+            eff_shadow_scope = tr;
+        }
+    }
     if (rule.scopes.empty()) {
         bool matched = false;
         for (const ComplexSelector& sel : rule.selectors) {
             if (selector_matches_element_with_state(
                     sel, doc, node, parent_bloom, target_pseudo,
                     opts.interaction_states, opts.interaction_state_count, target_frag,
-                    GRAVITY_NODE_INVALID, stylesheet_shadow_root)) {
+                    GRAVITY_NODE_INVALID, eff_shadow_scope)) {
                 if (!matched || gravity_css_specificity_pack(sel.specificity) >
                                     gravity_css_specificity_pack(out_spec)) {
                     out_spec = sel.specificity;
@@ -4556,7 +4678,7 @@ bool match_style_rule_on_node(
             if (selector_matches_element_with_state(
                     sel, doc, node, parent_bloom, target_pseudo,
                     opts.interaction_states, opts.interaction_state_count, target_frag, s_node,
-                    stylesheet_shadow_root)) {
+                    eff_shadow_scope)) {
                 const uint64_t sp = gravity_css_specificity_pack(sel.specificity);
                 const uint64_t cur_best = gravity_css_specificity_pack(out_spec);
                 if (!matched_any || sp > cur_best || (sp == cur_best && dist < out_scope_prox)) {
@@ -4592,9 +4714,11 @@ void resolve_pseudo_element_for_node(const GravityDocument* doc,
                                      bool require_content,
                                      bool& out_has_pseudo,
                                      GravityComputedStyle& out_pseudo_style,
-                                     std::string& out_pseudo_text) {
+                                     std::string& out_pseudo_text,
+                                     std::string& out_pseudo_url) {
     out_has_pseudo = false;
     out_pseudo_text.clear();
+    out_pseudo_url.clear();
 
     PropMap prop_map;
     size_t total_expansions = 0U;
@@ -4668,13 +4792,13 @@ void resolve_pseudo_element_for_node(const GravityDocument* doc,
         for (size_t ti = 0U; ti < toks.size(); ++ti) {
             const Token& tk = toks[ti];
             if (tk.kind == TokenKind::Whitespace || tk.kind == TokenKind::Eof) continue;
-            if (tk.kind == TokenKind::String) {
+            if (tk.kind == TokenKind::String || (tk.kind == TokenKind::Url && !tk.text.empty())) {
                 saw_item = true;
                 continue;
             }
             if (tk.kind == TokenKind::Function) {
                 const std::string fn = ascii_lower(tk.text);
-                if (fn == "counter" || fn == "counters" || fn == "attr") {
+                if (fn == "counter" || fn == "counters" || fn == "attr" || fn == "url") {
                     size_t pd = 1U;
                     ++ti;
                     while (ti < toks.size() && pd > 0U) {
@@ -4709,6 +4833,7 @@ void resolve_pseudo_element_for_node(const GravityDocument* doc,
         }
         apply_counter_ops(prop_map, counters, scope_created);
         out_pseudo_text = eval_content_tokens(content_win->tokens, doc, node, counters);
+        out_pseudo_url = extract_first_url_token(content_win->tokens);
     } else {
         if (!any_rule_matched) return;
         if (auto content_it = prop_map.find("content"); content_it != prop_map.end()) {
@@ -4719,6 +4844,7 @@ void resolve_pseudo_element_for_node(const GravityDocument* doc,
                 !is_keyword_token(cw->tokens, "unset") &&
                 !is_keyword_token(cw->tokens, "initial")) {
                 out_pseudo_text = eval_content_tokens(cw->tokens, doc, node, counters);
+                out_pseudo_url = extract_first_url_token(cw->tokens);
             }
         }
     }
@@ -5201,7 +5327,8 @@ void resolve_node_recursive(const GravityDocument* doc,
                     doc, node, parent_bloom, PseudoElementKind::Before, style, ext, node_vars,
                     initial_style, initial_ext, opts, parent_grid_areas, layer_reg, counters,
                     child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, true, hb,
-                    out_tree->before_styles[node], out_tree->before_texts[node]);
+                    out_tree->before_styles[node], out_tree->before_texts[node],
+                    out_tree->before_content_urls[node]);
                 out_tree->has_before[node] = hb;
 
                 bool ha = false;
@@ -5209,16 +5336,18 @@ void resolve_node_recursive(const GravityDocument* doc,
                     doc, node, parent_bloom, PseudoElementKind::After, style, ext, node_vars,
                     initial_style, initial_ext, opts, parent_grid_areas, layer_reg, counters,
                     child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, true, ha,
-                    out_tree->after_styles[node], out_tree->after_texts[node]);
+                    out_tree->after_styles[node], out_tree->after_texts[node],
+                    out_tree->after_content_urls[node]);
                 out_tree->has_after[node] = ha;
 
                 bool hm = false;
                 GravityComputedStyle mstyle{};
                 std::string mtext;
+                std::string murl;
                 resolve_pseudo_element_for_node(
                     doc, node, parent_bloom, PseudoElementKind::Marker, style, ext, node_vars,
                     initial_style, initial_ext, opts, parent_grid_areas, layer_reg, counters,
-                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hm, mstyle, mtext);
+                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hm, mstyle, mtext, murl);
                 if (hm) {
                     out_tree->marker_styles[node] = mstyle;
                     if (!mtext.empty()) out_tree->marker_texts[node] = std::move(mtext);
@@ -5227,28 +5356,31 @@ void resolve_node_recursive(const GravityDocument* doc,
                 bool hp = false;
                 GravityComputedStyle pstyle{};
                 std::string ptext;
+                std::string purl;
                 resolve_pseudo_element_for_node(
                     doc, node, parent_bloom, PseudoElementKind::Placeholder, style, ext, node_vars,
                     initial_style, initial_ext, opts, parent_grid_areas, layer_reg, counters,
-                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hp, pstyle, ptext);
+                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hp, pstyle, ptext, purl);
                 if (hp) out_tree->placeholder_styles[node] = pstyle;
 
                 bool hfl = false;
                 GravityComputedStyle flstyle{};
                 std::string fltext;
+                std::string flurl;
                 resolve_pseudo_element_for_node(
                     doc, node, parent_bloom, PseudoElementKind::FirstLine, style, ext, node_vars,
                     initial_style, initial_ext, opts, parent_grid_areas, layer_reg, counters,
-                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hfl, flstyle, fltext);
+                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hfl, flstyle, fltext, flurl);
                 if (hfl) out_tree->first_line_styles[node] = flstyle;
 
                 bool hflet = false;
                 GravityComputedStyle fletstyle{};
                 std::string flettext;
+                std::string fleturl;
                 resolve_pseudo_element_for_node(
                     doc, node, parent_bloom, PseudoElementKind::FirstLetter, style, ext, node_vars,
                     initial_style, initial_ext, opts, parent_grid_areas, layer_reg, counters,
-                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hflet, fletstyle, flettext);
+                    child_created_counters, sheets, sheet_scopes, container_sizes, out_tree, false, hflet, fletstyle, flettext, fleturl);
                 if (hflet) out_tree->first_letter_styles[node] = fletstyle;
             }
         }
@@ -5463,6 +5595,8 @@ GravityStatus resolve_styles_core(
     tree->has_after.assign(node_cap, false);
     tree->before_texts.resize(node_cap);
     tree->after_texts.resize(node_cap);
+    tree->before_content_urls.resize(node_cap);
+    tree->after_content_urls.resize(node_cap);
 
     GravityCssStylesheet* ua_sheet = nullptr;
     std::vector<const GravityCssStylesheet*> merged_sheets;
@@ -5842,6 +5976,26 @@ const GravityComputedStyle* gravity_css_after_style_for_node(const GravityStyleT
         out_content->length = tree->after_texts[node].size();
     }
     return &tree->after_styles[node];
+}
+
+const char* gravity_css_before_content_url_for_node(const GravityStyleTree* tree,
+                                                    GravityNodeId node) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID || node >= tree->has_before.size() ||
+        !tree->has_before[node] || node >= tree->before_content_urls.size()) {
+        return nullptr;
+    }
+    const std::string& u = tree->before_content_urls[node];
+    return u.empty() ? nullptr : u.c_str();
+}
+
+const char* gravity_css_after_content_url_for_node(const GravityStyleTree* tree,
+                                                   GravityNodeId node) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID || node >= tree->has_after.size() ||
+        !tree->has_after[node] || node >= tree->after_content_urls.size()) {
+        return nullptr;
+    }
+    const std::string& u = tree->after_content_urls[node];
+    return u.empty() ? nullptr : u.c_str();
 }
 
 GravityStatus gravity_css_tick_animations(const GravityDocument* doc,

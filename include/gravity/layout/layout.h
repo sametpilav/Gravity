@@ -86,10 +86,18 @@ typedef struct GravityScrollOffsetEntry {
     float scroll_y_px;
 } GravityScrollOffsetEntry;
 
+typedef enum GravityNodeImageRole {
+    GRAVITY_NODE_IMAGE_CONTENT = 0,
+    GRAVITY_NODE_IMAGE_BEFORE = 1,
+    GRAVITY_NODE_IMAGE_AFTER = 2,
+    GRAVITY_NODE_IMAGE_BACKGROUND = 3
+} GravityNodeImageRole;
+
 typedef struct GravityNodeIntrinsicSize {
     GravityNodeId dom_node;
     float width_px;
     float height_px;
+    uint8_t pseudo_kind;
 } GravityNodeIntrinsicSize;
 
 typedef struct GravityLayoutOptions {
@@ -121,6 +129,8 @@ typedef struct GravityLayoutBoxView {
     GravityEdgeSizes border;
     GravityComputedStyle style;
     GravityStrSpan text;
+    uint8_t pseudo_kind;
+    GravityNodeId pseudo_host_node;
 } GravityLayoutBoxView;
 
 typedef struct GravityLayoutTree GravityLayoutTree;

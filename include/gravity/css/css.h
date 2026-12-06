@@ -244,6 +244,7 @@ typedef enum GravityCssLengthUnit {
     GRAVITY_LEN_MIN_CONTENT,
     GRAVITY_LEN_MAX_CONTENT,
     GRAVITY_LEN_FIT_CONTENT,
+    GRAVITY_LEN_STRETCH,
     GRAVITY_LEN_CALC
 } GravityCssLengthUnit;
 
@@ -405,10 +406,14 @@ typedef struct GravityCssBackgroundLayer {
     float pos_y_pct;
     float pos_x_px;
     float pos_y_px;
+    GravityCssLength pos_x;
+    GravityCssLength pos_y;
     bool pos_x_is_px;
     bool pos_y_is_px;
     float size_w_px;
     float size_h_px;
+    GravityCssLength size_w;
+    GravityCssLength size_h;
     GravityCssBgSizeKind size_kind;
     GravityCssBgRepeat repeat;
 } GravityCssBackgroundLayer;
@@ -685,6 +690,7 @@ typedef struct GravityComputedStyleExt {
     GravityCssTextOrientation text_orientation;
     uint32_t flex_line_count;
     char content_url[GRAVITY_CSS_URL_MAX];
+    char background_image_url[GRAVITY_CSS_URL_MAX];
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -759,6 +765,10 @@ const GravityComputedStyle* gravity_css_before_style_for_node(const GravityStyle
 const GravityComputedStyle* gravity_css_after_style_for_node(const GravityStyleTree* tree,
                                                              GravityNodeId node,
                                                              GravityStrSpan* out_content);
+const char* gravity_css_before_content_url_for_node(const GravityStyleTree* tree,
+                                                    GravityNodeId node);
+const char* gravity_css_after_content_url_for_node(const GravityStyleTree* tree,
+                                                   GravityNodeId node);
 GravityStatus gravity_css_tick_animations(const GravityDocument* doc,
                                           const GravityCssStylesheet* const* extra_sheets,
                                           size_t extra_sheet_count,
