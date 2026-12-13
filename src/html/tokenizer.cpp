@@ -573,13 +573,55 @@ void advance_n(GravityHtmlTokenizer* tok, size_t n) noexcept {
     }
 }
 
+size_t required_lookahead(const GravityHtmlTokenizer* tok) noexcept {
+    switch (tok->state) {
+        case GRAVITY_TOK_MARKUP_DECL_OPEN:
+            return 7U;
+        case GRAVITY_TOK_AFTER_DOCTYPE_NAME:
+            return 6U;
+        case GRAVITY_TOK_RCDATA_END_TAG_OPEN:
+        case GRAVITY_TOK_RAWTEXT_END_TAG_OPEN:
+        case GRAVITY_TOK_SCRIPT_DATA_END_TAG_OPEN:
+        case GRAVITY_TOK_SCRIPT_DATA_ESCAPED_END_TAG_OPEN:
+            return std::max<size_t>(1U, tok->last_start_tag.size() + 1U);
+        case GRAVITY_TOK_SCRIPT_DATA_ESCAPE_START:
+        case GRAVITY_TOK_SCRIPT_DATA_ESCAPE_START_DASH:
+        case GRAVITY_TOK_SCRIPT_DATA_ESCAPED_DASH:
+        case GRAVITY_TOK_SCRIPT_DATA_ESCAPED_DASH_DASH:
+        case GRAVITY_TOK_SCRIPT_DATA_DOUBLE_ESCAPE_START:
+        case GRAVITY_TOK_SCRIPT_DATA_DOUBLE_ESCAPED:
+        case GRAVITY_TOK_SCRIPT_DATA_DOUBLE_ESCAPED_DASH:
+        case GRAVITY_TOK_SCRIPT_DATA_DOUBLE_ESCAPED_DASH_DASH:
+        case GRAVITY_TOK_SCRIPT_DATA_DOUBLE_ESCAPE_END:
+        case GRAVITY_TOK_COMMENT_LT:
+        case GRAVITY_TOK_COMMENT_LT_BANG:
+        case GRAVITY_TOK_COMMENT_LT_BANG_DASH:
+        case GRAVITY_TOK_COMMENT_LT_BANG_DASH_DASH:
+            return 2U;
+        default:
+            return 1U;
+    }
+}
+
 bool can_process_next(const GravityHtmlTokenizer* tok) noexcept {
     if (tok->is_eof_feed) {
         return true;
     }
-    /* Keep lookahead for multi-char prefixes (DOCTYPE, [CDATA[, --, entities up to kEntityMaxNameLength) */
     const size_t remaining = tok->queue.size() - tok->queue_head;
-    return remaining > kEntityMaxNameLength + 8U;
+    if (remaining == 0U) {
+        return false;
+    }
+    if (tok->state == GRAVITY_TOK_NAMED_CHAR_REF) {
+        for (size_t k = 0U; k < remaining && k < kEntityMaxNameLength; ++k) {
+            const uint32_t cp = tok->queue[tok->queue_head + k].cp;
+            if (!((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+                  (cp >= '0' && cp <= '9'))) {
+                return true;
+            }
+        }
+        return remaining >= kEntityMaxNameLength + 1U;
+    }
+    return remaining >= required_lookahead(tok);
 }
 
 void compact_queue(GravityHtmlTokenizer* tok) {
@@ -2870,6 +2912,9 @@ GravityStatus gravity_html_tokenizer_feed_utf8_step(GravityHtmlTokenizer* tok,
     if (!tok->pause_requested) {
         tok->is_eof_feed = is_eof && (i == len);
         pump_tokenizer(tok);
+        if (!tok->pause_requested && !tok->is_eof_feed && !tok->char_accum.empty()) {
+            flush_chars(tok);
+        }
     }
 
     if (out_consumed != nullptr) *out_consumed = i;

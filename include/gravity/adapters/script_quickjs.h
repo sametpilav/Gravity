@@ -16,7 +16,8 @@ extern "C" {
 
 enum GravityQuickJsDefaults {
     GRAVITY_QUICKJS_DEFAULT_MEMORY_LIMIT_BYTES = 16U * 1024U * 1024U,
-    GRAVITY_QUICKJS_DEFAULT_MAX_STACK_BYTES = 512U * 1024U
+    GRAVITY_QUICKJS_DEFAULT_MAX_STACK_BYTES = 512U * 1024U,
+    GRAVITY_QUICKJS_DEFAULT_EVAL_TIMEOUT_MS = 2000U
 };
 
 typedef struct GravityQuickJsConfig {
@@ -24,6 +25,7 @@ typedef struct GravityQuickJsConfig {
     size_t memory_limit_bytes;
     size_t max_stack_size_bytes;
     bool enable_console_capture;
+    uint32_t eval_timeout_ms;
 } GravityQuickJsConfig;
 
 typedef struct GravityQuickJsAdapter GravityQuickJsAdapter;

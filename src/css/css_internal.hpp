@@ -77,10 +77,12 @@ enum class AttrOp {
 enum class AttrCaseMode { Default = 0, AsciiInsensitive, CaseSensitive };
 
 struct AttrMatcher {
+    std::string name_raw;
     std::string name_lower;
     std::string value;
     AttrOp op = AttrOp::Exists;
     AttrCaseMode case_mode = AttrCaseMode::Default;
+    bool allow_any_ns = false;
 };
 
 enum class PseudoKind {
@@ -116,6 +118,8 @@ enum class PseudoKind {
     Optional,
     Valid,
     Invalid,
+    PlaceholderShown,
+    Defined,
     FocusWithin,
     Target,
     Lang,
@@ -155,6 +159,7 @@ struct CompoundSelector {
     bool has_universal = false;
     PseudoElementKind pseudo_element = PseudoElementKind::None;
     std::string type_lower;
+    bool require_no_ns = false;
     std::vector<std::string> ids;
     std::vector<std::string> classes;
     std::vector<AttrMatcher> attrs;
@@ -273,6 +278,29 @@ bool selector_matches_element(const ComplexSelector& sel,
                               const GravityDocument* doc,
                               GravityNodeId element,
                               uint64_t ancestor_bloom);
+struct HasEvalCacheKey {
+    const PseudoMatcher* pm = nullptr;
+    GravityNodeId anchor = GRAVITY_NODE_INVALID;
+    GravityNodeId scope_root = GRAVITY_NODE_INVALID;
+    GravityNodeId shadow_root = GRAVITY_NODE_INVALID;
+    bool operator==(const HasEvalCacheKey& o) const noexcept = default;
+};
+
+struct HasEvalCacheHash {
+    static constexpr size_t kMixA = static_cast<size_t>(0x9E3779B97F4A7C15ULL);
+    static constexpr size_t kMixB = static_cast<size_t>(0xBF58476D1CE4E5B9ULL);
+    static constexpr size_t kMixC = static_cast<size_t>(0x94D049BB133111EBULL);
+    size_t operator()(const HasEvalCacheKey& k) const noexcept {
+        size_t h = reinterpret_cast<uintptr_t>(k.pm);
+        h ^= (static_cast<size_t>(k.anchor) * kMixA) + (h << 6U) + (h >> 2U);
+        h ^= (static_cast<size_t>(k.scope_root) * kMixB);
+        h ^= (static_cast<size_t>(k.shadow_root) * kMixC);
+        return h;
+    }
+};
+
+using HasEvalCache = std::unordered_map<HasEvalCacheKey, bool, HasEvalCacheHash>;
+
 bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          const GravityDocument* doc,
                                          GravityNodeId element,
@@ -282,7 +310,8 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          size_t state_count,
                                          std::string_view target_fragment = {},
                                          GravityNodeId scope_root = GRAVITY_NODE_INVALID,
-                                         GravityNodeId stylesheet_shadow_root = GRAVITY_NODE_INVALID);
+                                         GravityNodeId stylesheet_shadow_root = GRAVITY_NODE_INVALID,
+                                         HasEvalCache* has_cache = nullptr);
 bool selector_targets_shadow_host(const ComplexSelector& sel) noexcept;
 bool complex_selector_matches_raw(const ComplexSelector& sel,
                                   const GravityDocument* doc,
@@ -346,11 +375,13 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                                    const GravityCssCalcContext* calc_ctx = nullptr);
 bool parse_transform_from_tokens(const std::vector<Token>& tokens,
                                  float font_px,
-                                 GravityCssTransform2D& out_xf);
+                                 GravityCssTransform2D& out_xf,
+                                 const GravityCssCalcContext* calc_ctx = nullptr);
 bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
                                     float font_px,
                                     GravityCssTransform2D& out_xf2d,
-                                    GravityCssTransform3D& out_xf3d);
+                                    GravityCssTransform3D& out_xf3d,
+                                    const GravityCssCalcContext* calc_ctx = nullptr);
 bool parse_box_shadow_from_tokens(const std::vector<Token>& tokens,
                                   GravityCssColor current_color,
                                   const GravityCssCalcContext& ctx,
@@ -386,6 +417,8 @@ struct GridParsedLineNames {
     std::vector<GridParsedNamedLine> lines;
     size_t repeat_pattern_len = 0U;
     size_t explicit_before_repeat = 0U;
+    size_t subgrid_bracket_count = 0U;
+    size_t explicit_after_repeat = 0U;
 };
 
 void parse_grid_track_list(const std::vector<Token>& tokens,
@@ -404,6 +437,9 @@ bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
                                   GravityCssAnchorSpec& out_spec,
                                   GravityCssLength& out_fallback,
                                   bool& out_has_fallback);
+bool parse_scalar_number_from_tokens(const std::vector<Token>& tokens,
+                                     const GravityCssCalcContext& ctx,
+                                     double& out_val);
 
 struct ImportEntry {
     std::string url;
@@ -468,11 +504,14 @@ struct GravityStyleTree {
         std::vector<GravityCssGridNamedLine> abi_lines;
         size_t repeat_pattern_len = 0U;
         size_t explicit_before_repeat = 0U;
+        size_t explicit_after_repeat = 0U;
+        size_t area_lines_begin = 0U;
     };
     struct NodeGridPlacementSide {
         int32_t num = 0;
         bool is_span = false;
         bool is_auto = true;
+        bool has_explicit_num = false;
         std::string ident;
     };
     struct NodeGridExtras {
@@ -482,6 +521,11 @@ struct GravityStyleTree {
         NodeGridPlacementSide col_end;
         NodeGridPlacementSide row_start;
         NodeGridPlacementSide row_end;
+        size_t area_cols = 0U;
+        size_t area_rows = 0U;
+        std::string col_subgrid_spec;
+        std::string row_subgrid_spec;
+        std::string area_css_str;
     };
     std::unordered_map<GravityNodeId, NodeGridExtras> node_grid_extras;
 };

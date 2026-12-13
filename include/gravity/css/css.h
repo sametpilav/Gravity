@@ -164,6 +164,15 @@ typedef enum GravityCssContainerType {
     GRAVITY_CONTAINER_NORMAL = 1 << 2
 } GravityCssContainerType;
 
+typedef enum GravityCssContainFlags {
+    GRAVITY_CONTAIN_NONE = 0,
+    GRAVITY_CONTAIN_LAYOUT = 1 << 0,
+    GRAVITY_CONTAIN_PAINT = 1 << 1,
+    GRAVITY_CONTAIN_SIZE = 1 << 2,
+    GRAVITY_CONTAIN_STYLE = 1 << 3,
+    GRAVITY_CONTAIN_INLINE_SIZE = 1 << 4
+} GravityCssContainFlags;
+
 typedef enum GravityCssTextWrap {
     GRAVITY_TEXT_WRAP_WRAP = 0,
     GRAVITY_TEXT_WRAP_NOWRAP,
@@ -531,6 +540,8 @@ typedef struct GravityCssCalcContext {
     float percentage_basis_px;
     uint8_t vertical_writing_mode;
     uint8_t text_orientation_upright;
+    uint32_t sibling_index;
+    uint32_t sibling_count;
 } GravityCssCalcContext;
 
 typedef float (*GravityCssMeasureChFn)(float font_size_px,
@@ -663,6 +674,7 @@ typedef struct GravityComputedStyleExt {
     bool was_inline_display;
     GravityCssLength text_indent;
     bool caption_side_bottom;
+    bool empty_cells_hide;
     uint8_t vertical_align; /* 0=baseline, 1=top, 2=middle, 3=bottom */
     float line_height_number; /* > 0 when specified as unitless <number>, < 0 otherwise */
     GravityCssColor svg_fill;
@@ -680,17 +692,22 @@ typedef struct GravityComputedStyleExt {
     float column_rule_width_px;
     bool grid_rows_masonry;
     bool grid_cols_masonry;
+    bool is_grid_lanes;
     GravityCssTextWrap text_wrap;
     GravityCssFilter backdrop_filter;
     char anchor_name[GRAVITY_CSS_ANCHOR_NAME_MAX];
     char position_anchor[GRAVITY_CSS_ANCHOR_NAME_MAX];
     GravityCssAnchorSpec anchor_insets[4]; /* top, right, bottom, left */
+    uint8_t fit_tolerance_mode;            /* 0=normal, 1=infinite, 2=length */
+    GravityCssLength fit_tolerance;
     GravityCssAnchorSpec anchor_sizes[2];  /* width, height */
     bool has_starting_style;
     GravityCssTextOrientation text_orientation;
     uint32_t flex_line_count;
     char content_url[GRAVITY_CSS_URL_MAX];
     char background_image_url[GRAVITY_CSS_URL_MAX];
+    uint8_t contain_flags;
+    bool flex_basis_content;
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -722,6 +739,11 @@ GravityStatus gravity_css_parse_selector(const char* selector_text,
                                          size_t len,
                                          const GravityAllocator* allocator,
                                          GravityCssSelectorList** out_selector);
+GravityStatus gravity_css_canonicalize_selector(const char* selector_text,
+                                                size_t len,
+                                                char* out_buf,
+                                                size_t out_cap,
+                                                size_t* out_len);
 void gravity_css_selector_destroy(GravityCssSelectorList* selector);
 GravityCssSpecificity gravity_css_selector_specificity(const GravityCssSelectorList* selector);
 bool gravity_css_selector_matches(const GravityCssSelectorList* selector,
@@ -804,6 +826,7 @@ typedef struct GravityCssGridPlacementToken {
     int32_t num;
     bool is_span;
     bool is_auto;
+    bool has_explicit_num;
     const char* ident;
     size_t ident_len;
 } GravityCssGridPlacementToken;
@@ -819,6 +842,15 @@ bool gravity_css_grid_placement_spec(const GravityStyleTree* tree,
                                      bool is_col,
                                      bool is_end,
                                      GravityCssGridPlacementToken* out_tok);
+void gravity_css_grid_area_dimensions(const GravityStyleTree* tree,
+                                    GravityNodeId node,
+                                    size_t* out_cols,
+                                    size_t* out_rows);
+void gravity_css_grid_subgrid_meta(const GravityStyleTree* tree,
+                                   GravityNodeId node,
+                                   bool is_col,
+                                   size_t* out_after_repeat,
+                                   size_t* out_area_lines_begin);
 bool gravity_css_page_rule_info(const GravityStyleTree* tree,
                                 GravityCssPageRuleInfo* out_info);
 bool gravity_css_has_container_queries(const GravityStyleTree* tree);
@@ -872,6 +904,45 @@ GravityStatus gravity_css_serialize_computed_style(const GravityComputedStyle* s
                                                    char* out_buf,
                                                    size_t out_cap,
                                                    size_t* out_len);
+GravityStatus gravity_css_serialize_node_computed_style(const GravityStyleTree* tree,
+                                                        GravityNodeId node,
+                                                        char* out_buf,
+                                                        size_t out_cap,
+                                                        size_t* out_len);
+GravityStatus gravity_css_serialize_node_computed_style_ex(const GravityStyleTree* tree,
+                                                           GravityNodeId node,
+                                                           const float* resolved_cols_px,
+                                                           size_t resolved_col_count,
+                                                           const float* resolved_rows_px,
+                                                           size_t resolved_row_count,
+                                                           char* out_buf,
+                                                           size_t out_cap,
+                                                           size_t* out_len);
+GravityStatus gravity_css_serialize_node_computed_style_full(const GravityStyleTree* tree,
+                                                             GravityNodeId node,
+                                                             const float* resolved_cols_px,
+                                                             size_t resolved_col_count,
+                                                             const float* resolved_rows_px,
+                                                             size_t resolved_row_count,
+                                                             float used_width_px,
+                                                             float used_height_px,
+                                                             bool has_used_width,
+                                                             bool has_used_height,
+                                                             char* out_buf,
+                                                             size_t out_cap,
+                                                             size_t* out_len);
+bool gravity_css_supports_property_value(const char* prop_utf8,
+                                         size_t prop_len,
+                                         const char* val_utf8,
+                                         size_t val_len);
+bool gravity_css_supports_condition(const char* cond_utf8, size_t cond_len);
+bool gravity_css_validate_inline_property(const char* prop_utf8,
+                                          size_t prop_len,
+                                          const char* val_utf8,
+                                          size_t val_len,
+                                          char* out_buf,
+                                          size_t out_cap,
+                                          size_t* out_len);
 
 #ifdef __cplusplus
 }

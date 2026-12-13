@@ -713,7 +713,7 @@ int test_phase24_observers_abort_fetch_worker_and_postmessage() {
 
     static constexpr char kJsonBody[] = "{\"ok\":42}";
     const GravityStaticRouteEntry routes[] = {
-        {"https://api.local/data", 22U, kHttpOk, "application/json", 16U,
+        {"https://app.local/data", 22U, kHttpOk, "application/json", 16U,
          reinterpret_cast<const uint8_t*>(kJsonBody), sizeof(kJsonBody) - 1U},
     };
     GravityStaticTransportState tr{};
@@ -742,7 +742,7 @@ int test_phase24_observers_abort_fetch_worker_and_postmessage() {
         "io.observe(tgt);"
         "const ac = new AbortController();"
         "ac.abort('stop-now');"
-        "fetch('https://api.local/data', { signal: ac.signal }).catch(e => { out.aborted = (ac.signal.aborted && ac.signal.reason === 'stop-now' && !!e); });"
+        "fetch('https://app.local/data', { signal: ac.signal }).catch(e => { out.aborted = (ac.signal.aborted && ac.signal.reason === 'stop-now' && !!e); });"
         "const hdr = new Headers({'Content-Type': 'application/json'});"
         "const fd = new FormData();"
         "fd.append('k', 'v1');"
@@ -762,7 +762,7 @@ int test_phase24_observers_abort_fetch_worker_and_postmessage() {
         "const w = new Worker('self.onmessage = e => { self.postMessage(e.data * 2); };');"
         "w.onmessage = e => { out.worker = e.data; console.log(JSON.stringify(out)); w.terminate(); };"
         "w.postMessage(21);"
-        "fetch(new Request('https://api.local/data')).then(r => r.body.getReader().read()).then(c => { out.stream = (!c.done && c.value.length > 0); });"
+        "fetch(new Request('https://app.local/data')).then(r => r.body.getReader().read()).then(c => { out.stream = (!c.done && c.value.length > 0); });"
         "</script></body>";
 
     GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://app.local/") == GRAVITY_OK);

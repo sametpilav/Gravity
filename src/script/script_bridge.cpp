@@ -134,9 +134,7 @@ GravityStatus gravity_script_flush_deferred_and_dom_ready(GravityScriptCoordinat
     }
 
     if (coord->runtime.dispatch_event != nullptr && coord->vm != nullptr && doc != nullptr) {
-        const GravityNodeId doc_elem = gravity_document_element(doc);
-        const GravityNodeId target =
-            (doc_elem != GRAVITY_NODE_INVALID) ? doc_elem : gravity_document_root(doc);
+        const GravityNodeId target = gravity_document_root(doc);
         return coord->runtime.dispatch_event(coord->vm, "DOMContentLoaded", target,
                                              coord->runtime.port_ctx);
     }
@@ -192,6 +190,17 @@ void gravity_script_dispatch_message(GravityScriptCoordinator* coord,
     }
     coord->runtime.dispatch_message(coord->vm, channel_kind, worker_id, msg_json, msg_len,
                                     origin_utf8, origin_len, coord->runtime.port_ctx);
+}
+
+void gravity_script_upgrade_custom_element(GravityScriptCoordinator* coord,
+                                           GravityDocument* doc,
+                                           GravityNodeId node) {
+    if (coord == nullptr || coord->vm == nullptr ||
+        coord->runtime.upgrade_custom_element == nullptr ||
+        doc == nullptr || node == GRAVITY_NODE_INVALID) {
+        return;
+    }
+    coord->runtime.upgrade_custom_element(coord->vm, doc, node, coord->runtime.port_ctx);
 }
 
 size_t gravity_script_pending_async_count(const GravityScriptCoordinator* coord) {

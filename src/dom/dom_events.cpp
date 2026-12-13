@@ -508,7 +508,7 @@ GravityStatus gravity_dom_add_event_listener_ex(GravityDocument* doc,
                                                 GravityEventListenerFn listener,
                                                 void* user_ctx,
                                                 GravityEventListenerOptions opts) {
-    if (doc == nullptr || target == GRAVITY_NODE_INVALID || type == nullptr || type_len == 0U ||
+    if (doc == nullptr || target == GRAVITY_NODE_INVALID || type == nullptr ||
         listener == nullptr) {
         return GRAVITY_ERR_INVALID_ARG;
     }
@@ -561,8 +561,16 @@ void gravity_dom_remove_event_listener(GravityDocument* doc,
 bool gravity_dom_dispatch_event(GravityDocument* doc,
                                 GravityNodeId target,
                                 GravityDomEvent* event) {
+    return gravity_dom_dispatch_event_ex(doc, target, event, nullptr, nullptr);
+}
+
+bool gravity_dom_dispatch_event_ex(GravityDocument* doc,
+                                   GravityNodeId target,
+                                   GravityDomEvent* event,
+                                   GravityWindowDispatchPhaseFn window_cb,
+                                   void* window_ctx) {
     if (doc == nullptr || target == GRAVITY_NODE_INVALID || event == nullptr ||
-        event->type == nullptr || event->type_len == 0U) {
+        event->type == nullptr) {
         return true;
     }
     auto* rt = gravity::dom_internal::get_or_init_runtime(doc);
@@ -571,13 +579,11 @@ bool gravity_dom_dispatch_event(GravityDocument* doc,
 
     const GravityNodeId original_target = target;
     const GravityNodeId original_related = event->related_target;
-    event->propagation_stopped = false;
-    event->stop_immediate_propagation = false;
     event->default_prevented = false;
     event->in_passive_listener = false;
     const std::string_view ev_type(event->type, event->type_len);
 
-    /* Build full event path per WHATWG DOM §2.9 */
+    /* Build full event path per WHATWG DOM §2.9 BEFORE invoking any listener */
     std::vector<EventPathEntry> path;
     auto closed_root_for = [&](GravityNodeId n) -> GravityNodeId {
         const GravityNodeId r = root_of_tree(doc, n);
@@ -617,14 +623,23 @@ bool gravity_dom_dispatch_event(GravityDocument* doc,
         }
     }
 
+    const GravityNodeId doc_root = gravity_document_root(doc);
+    const bool has_window_target =
+        (window_cb != nullptr && !path.empty() && path.back().item == doc_root && ev_type != "load");
+
     std::vector<GravityNodeId> visible_comp_path;
     auto update_event_views_for_node = [&](GravityNodeId current_target) {
         event->current_target = current_target;
-        event->target = retarget_node(doc, original_target, current_target);
+        event->target = (current_target == GRAVITY_NODE_INVALID)
+                            ? retarget_node(doc, original_target, doc_root)
+                            : retarget_node(doc, original_target, current_target);
         if (original_related != GRAVITY_NODE_INVALID) {
-            event->related_target = retarget_node(doc, original_related, current_target);
+            event->related_target = (current_target == GRAVITY_NODE_INVALID)
+                                        ? retarget_node(doc, original_related, doc_root)
+                                        : retarget_node(doc, original_related, current_target);
         }
-        const GravityNodeId ct_root = root_of_tree(doc, current_target);
+        const GravityNodeId ct_root =
+            (current_target == GRAVITY_NODE_INVALID) ? doc_root : root_of_tree(doc, current_target);
         visible_comp_path.clear();
         for (const EventPathEntry& pe : path) {
             if (pe.root_closed_tree != GRAVITY_NODE_INVALID &&
@@ -637,6 +652,16 @@ bool gravity_dom_dispatch_event(GravityDocument* doc,
         event->composed_path_len = visible_comp_path.size();
     };
 
+    auto is_still_registered = [&](const gravity::dom_internal::EventListenerEntry& e) -> bool {
+        for (const auto& cur_e : rt->listeners) {
+            if (cur_e.target == e.target && cur_e.type == e.type && cur_e.fn == e.fn &&
+                cur_e.user_ctx == e.user_ctx && cur_e.use_capture == e.use_capture) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     auto invoke_for_node = [&](GravityNodeId node, GravityEventPhase phase, bool match_capture_only,
                                bool any_capture) {
         update_event_views_for_node(node);
@@ -644,7 +669,7 @@ bool gravity_dom_dispatch_event(GravityDocument* doc,
         for (const auto& e : snapshot) {
             if (event->stop_immediate_propagation) break;
             if (e.signal != nullptr && e.signal->aborted) continue;
-            if (e.target == node && e.type == ev_type) {
+            if (e.target == node && e.type == ev_type && is_still_registered(e)) {
                 if (any_capture || e.use_capture == match_capture_only) {
                     if (e.once) {
                         std::erase_if(rt->listeners, [&](const gravity::dom_internal::EventListenerEntry& cur_e) {
@@ -666,15 +691,23 @@ bool gravity_dom_dispatch_event(GravityDocument* doc,
         }
     };
 
-    /* 1. Capturing phase (outermost -> parent of target) */
-    for (size_t i = path.size();
-         i > 1U && !event->propagation_stopped && !event->stop_immediate_propagation; --i) {
-        invoke_for_node(path[i - 1U].item, GRAVITY_EVENT_CAPTURING, true, false);
+    /* 0. Window capture before node tree traversal (path already frozen) */
+    if (has_window_target && !event->propagation_stopped && !event->stop_immediate_propagation) {
+        update_event_views_for_node(GRAVITY_NODE_INVALID);
+        event->phase = GRAVITY_EVENT_CAPTURING;
+        window_cb(GRAVITY_EVENT_CAPTURING, event, window_ctx);
     }
 
-    /* 2. At target */
+    /* 1. Capturing phase (outermost -> target capturing listeners) */
+    for (size_t i = path.size();
+         i >= 1U && !event->propagation_stopped && !event->stop_immediate_propagation; --i) {
+        const GravityEventPhase ph = (i == 1U) ? GRAVITY_EVENT_AT_TARGET : GRAVITY_EVENT_CAPTURING;
+        invoke_for_node(path[i - 1U].item, ph, true, false);
+    }
+
+    /* 2. At target (non-capturing listeners) */
     if (!path.empty() && !event->propagation_stopped && !event->stop_immediate_propagation) {
-        invoke_for_node(path[0].item, GRAVITY_EVENT_AT_TARGET, false, true);
+        invoke_for_node(path[0].item, GRAVITY_EVENT_AT_TARGET, false, false);
     }
 
     /* 3. Bubbling phase */
@@ -684,8 +717,15 @@ bool gravity_dom_dispatch_event(GravityDocument* doc,
              ++i) {
             invoke_for_node(path[i].item, GRAVITY_EVENT_BUBBLING, false, false);
         }
+        if (has_window_target && !event->propagation_stopped && !event->stop_immediate_propagation) {
+            update_event_views_for_node(GRAVITY_NODE_INVALID);
+            event->phase = GRAVITY_EVENT_BUBBLING;
+            window_cb(GRAVITY_EVENT_BUBBLING, event, window_ctx);
+        }
     }
 
+    event->propagation_stopped = false;
+    event->stop_immediate_propagation = false;
     event->phase = GRAVITY_EVENT_NONE;
     event->current_target = GRAVITY_NODE_INVALID;
     event->target = original_target;
@@ -778,6 +818,10 @@ GravityMutationObserver* gravity_dom_mutation_observer_create_ex(GravityDocument
     obs->user_ctx = user_ctx;
     rt->observers.push_back(obs);
     return obs;
+}
+
+GravityDocument* gravity_dom_mutation_observer_document(const GravityMutationObserver* observer) {
+    return (observer != nullptr && observer->alive) ? observer->doc : nullptr;
 }
 
 void gravity_dom_mutation_observer_destroy(GravityMutationObserver* observer) {

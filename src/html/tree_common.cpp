@@ -213,6 +213,12 @@ GravityNodeId create_element_from_token(TreeBuilder* tb,
             }
         }
     }
+    if (ns == GRAVITY_NS_HTML && !tb->is_fragment &&
+        adjusted_tag.find('-') != std::string::npos &&
+        tb->opts.on_element_created != nullptr) {
+        tb->opts.on_element_created(
+            tb->doc, elem, adjusted_tag.data(), adjusted_tag.size(), tb->opts.script_ctx);
+    }
     return elem;
 }
 
@@ -420,17 +426,9 @@ void insert_character_span(TreeBuilder* tb, const char* data, size_t len) {
     }
     const GravityNodeId prev = gravity_dom_node_prev_sibling(tb->doc, loc.before_child);
     if (prev != GRAVITY_NODE_INVALID && gravity_dom_node_kind(tb->doc, prev) == GRAVITY_NODE_TEXT) {
-        /* Coalesce into adjacent text node immediately before ref_child */
-        const GravityStrSpan old_txt = gravity_dom_node_text(tb->doc, prev);
-        std::string combined;
-        combined.reserve(old_txt.length + len);
-        combined.append(old_txt.data, old_txt.length);
-        combined.append(data, len);
-        const GravityNodeId fresh = gravity_dom_create_text(tb->doc, combined.data(), combined.size());
-        if (fresh != GRAVITY_NODE_INVALID) {
-            gravity_dom_insert_before(tb->doc, loc.parent, fresh, loc.before_child);
-            gravity_dom_remove_child(tb->doc, prev);
-        }
+        /* WHATWG §13.2.6.1: coalesce directly into the adjacent text node so MutationObserver
+           receives characterData with oldValue instead of childList remove+insert. */
+        (void)gravity_dom_character_data_append(tb->doc, prev, data, len);
         return;
     }
     const GravityNodeId txt = gravity_dom_create_text(tb->doc, data, len);

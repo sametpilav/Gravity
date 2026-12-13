@@ -239,6 +239,7 @@ struct GravityHtmlParser {
     size_t reparse_attempts = 0U;
     bool stream_started = false;
     bool finished = false;
+    bool owns_doc = true;
     GravityEncodingId resolved_encoding = GRAVITY_ENC_UTF8;
     GravityEncodingConfidence confidence = GRAVITY_CONFIDENCE_TENTATIVE;
     GravityDecoder* decoder = nullptr;
@@ -282,7 +283,7 @@ void cleanup_streaming_session(GravityHtmlParser* parser, bool destroy_doc) {
                              alignof(gravity::html_internal::TreeBuilder));
         parser->tb = nullptr;
     }
-    if (destroy_doc && parser->doc != nullptr) {
+    if (destroy_doc && parser->owns_doc && parser->doc != nullptr) {
         gravity_document_destroy(parser->doc);
         parser->doc = nullptr;
     }
@@ -651,6 +652,74 @@ GravityHtmlParser* gravity_html_parser_create(const GravityHtmlParseOptions* opt
     p->opts = effective;
     p->opts.allocator = alloc;
     return p;
+}
+
+GravityHtmlParser* gravity_html_parser_create_for_document(GravityDocument* doc,
+                                                           const GravityHtmlParseOptions* opts) {
+    if (doc == nullptr) return nullptr;
+    const GravityHtmlParseOptions effective =
+        opts != nullptr ? *opts : gravity_html_default_options();
+    const GravityAllocator* alloc =
+        effective.allocator != nullptr ? effective.allocator : gravity_default_allocator();
+    void* mem = gravity_alloc_aligned(alloc, sizeof(GravityHtmlParser), alignof(GravityHtmlParser));
+    if (mem == nullptr) return nullptr;
+    auto* p = new (mem) GravityHtmlParser{};
+    p->opts = effective;
+    p->opts.allocator = alloc;
+    p->owns_doc = false;
+    p->doc = doc;
+    gravity_document_set_scripting_enabled(doc, effective.scripting_enabled);
+
+    void* tb_mem = gravity_alloc_aligned(alloc, sizeof(gravity::html_internal::TreeBuilder),
+                                         alignof(gravity::html_internal::TreeBuilder));
+    if (tb_mem == nullptr) {
+        gravity_html_parser_destroy(p);
+        return nullptr;
+    }
+    p->tb = new (tb_mem) gravity::html_internal::TreeBuilder{};
+    p->tb->doc = doc;
+    p->tb->atoms = gravity_document_atoms(doc);
+    p->tb->opts = p->opts;
+    p->tb->scripting_enabled = p->opts.scripting_enabled;
+    p->tb->active_encoding = GRAVITY_ENC_UTF8;
+    p->tb->encoding_confidence = GRAVITY_CONFIDENCE_CERTAIN;
+
+    GravityHtmlTokenizerConfig tcfg{};
+    tcfg.allocator = alloc;
+    tcfg.limits = p->opts.limits;
+    tcfg.on_token = &gravity::html_internal::on_tb_token;
+    tcfg.token_ctx = p->tb;
+    tcfg.on_error = p->opts.track_parse_errors ? &gravity::html_internal::on_tb_error : nullptr;
+    tcfg.error_ctx = p->tb;
+    tcfg.discard_bom = false;
+
+    p->tb->tokenizer = gravity_html_tokenizer_create(&tcfg);
+    GravityDecoderOptions dopts{};
+    dopts.mode = GRAVITY_DECODE_REPLACEMENT;
+    dopts.ignore_bom = true;
+    p->decoder = gravity_decoder_create_ex(GRAVITY_ENC_UTF8, &dopts, alloc);
+    if (p->tb->tokenizer == nullptr || p->decoder == nullptr) {
+        gravity_html_parser_destroy(p);
+        return nullptr;
+    }
+    p->resolved_encoding = GRAVITY_ENC_UTF8;
+    p->confidence = GRAVITY_CONFIDENCE_CERTAIN;
+    p->stream_started = true;
+    return p;
+}
+
+GravityStatus gravity_html_parser_finish_attached(GravityHtmlParser* parser) {
+    if (parser == nullptr || parser->doc == nullptr || parser->owns_doc) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    if (parser->finished) return GRAVITY_ERR_INVALID_STATE;
+    const GravityStatus pst = pump_streaming_bytes(parser, nullptr, 0U, true);
+    if (pst != GRAVITY_OK) return pst;
+    parser->doc = nullptr;
+    parser->finished = true;
+    cleanup_streaming_session(parser, false);
+    std::vector<uint8_t>().swap(parser->raw_buffer);
+    return GRAVITY_OK;
 }
 
 GravityStatus gravity_html_parser_feed(GravityHtmlParser* parser, const uint8_t* bytes, size_t len) {

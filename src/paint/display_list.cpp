@@ -555,44 +555,62 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
         const bool is_vert_txt = (ext != nullptr && ext->writing_mode != GRAVITY_WM_HORIZONTAL_TB);
         const bool is_vert_up =
             is_vert_txt && (ext->text_orientation == GRAVITY_TEXT_ORIENT_UPRIGHT);
-        if (resolved_ts.has_shadow && resolved_ts.color.a > 0U) {
-            GravityPaintCommand ts{};
-            ts.kind = GRAVITY_PAINT_TEXT_SHADOW;
-            ts.rect = v.content_box;
-            ts.font_size_px = v.style.font_size_px;
-            ts.font_weight = v.style.font_weight;
-            ts.color = resolved_ts.color;
-            ts.text = text_span;
-            ts.text_shadow = resolved_ts;
-            ts.vertical_text = is_vert_txt;
-            ts.vertical_upright = is_vert_up;
-            ts.dom_node = v.dom_node;
-            out_cmds.push_back(ts);
-        }
-
-        if (v.style.color.a > 0U) {
-            GravityPaintCommand cmd{};
-            cmd.kind = GRAVITY_PAINT_DRAW_TEXT;
-            cmd.rect = v.content_box;
-            GravityBoxId anc = v.parent;
-            constexpr size_t kMaxStickyWalk = 4U;
-            for (size_t s = 0U; s < kMaxStickyWalk && anc != GRAVITY_BOX_INVALID; ++s) {
-                GravityLayoutBoxView av{};
-                if (!gravity_layout_get_box(layout, anc, &av)) break;
-                if (av.style.position == GRAVITY_POSITION_STICKY) {
-                    cmd.rect.x = std::round(cmd.rect.x);
-                    break;
-                }
-                anc = av.parent;
+        const auto emit_text_fragment = [&](const GravityRect& frag_rect, const GravityStrSpan& frag_text) {
+            if (resolved_ts.has_shadow && resolved_ts.color.a > 0U) {
+                GravityPaintCommand ts{};
+                ts.kind = GRAVITY_PAINT_TEXT_SHADOW;
+                ts.rect = frag_rect;
+                ts.font_size_px = v.style.font_size_px;
+                ts.font_weight = v.style.font_weight;
+                ts.color = resolved_ts.color;
+                ts.text = frag_text;
+                ts.text_shadow = resolved_ts;
+                ts.vertical_text = is_vert_txt;
+                ts.vertical_upright = is_vert_up;
+                ts.dom_node = v.dom_node;
+                out_cmds.push_back(ts);
             }
-            cmd.font_size_px = v.style.font_size_px;
-            cmd.font_weight = v.style.font_weight;
-            cmd.color = v.style.color;
-            cmd.text = text_span;
-            cmd.vertical_text = is_vert_txt;
-            cmd.vertical_upright = is_vert_up;
-            cmd.dom_node = v.dom_node;
-            out_cmds.push_back(cmd);
+
+            if (v.style.color.a > 0U) {
+                GravityPaintCommand cmd{};
+                cmd.kind = GRAVITY_PAINT_DRAW_TEXT;
+                cmd.rect = frag_rect;
+                GravityBoxId anc = v.parent;
+                constexpr size_t kMaxStickyWalk = 4U;
+                for (size_t s = 0U; s < kMaxStickyWalk && anc != GRAVITY_BOX_INVALID; ++s) {
+                    GravityLayoutBoxView av{};
+                    if (!gravity_layout_get_box(layout, anc, &av)) break;
+                    if (av.style.position == GRAVITY_POSITION_STICKY) {
+                        cmd.rect.x = std::round(cmd.rect.x);
+                        break;
+                    }
+                    anc = av.parent;
+                }
+                cmd.font_size_px = v.style.font_size_px;
+                cmd.font_weight = v.style.font_weight;
+                cmd.color = v.style.color;
+                cmd.text = frag_text;
+                cmd.vertical_text = is_vert_txt;
+                cmd.vertical_upright = is_vert_up;
+                cmd.dom_node = v.dom_node;
+                out_cmds.push_back(cmd);
+            }
+        };
+
+        const size_t frag_count = gravity_layout_box_text_fragment_count(layout, box_id);
+        if (frag_count > 1U) {
+            for (size_t fi = 0U; fi < frag_count; ++fi) {
+                GravityTextLineFragmentView fv{};
+                if (!gravity_layout_box_text_fragment_at(layout, box_id, fi, &fv) ||
+                    fv.text.data == nullptr || fv.text.length == 0U) {
+                    continue;
+                }
+                list->text_storage.emplace_back(fv.text.data, fv.text.length);
+                const std::string& fstored = list->text_storage.back();
+                emit_text_fragment(fv.content_box, GravityStrSpan{fstored.data(), fstored.size()});
+            }
+        } else {
+            emit_text_fragment(v.content_box, text_span);
         }
 
         /* Collect CSS Text Decoration Level 3 propagating lines along in-flow ancestor boxes */
@@ -1012,7 +1030,9 @@ bool is_paint_stack_control_op(GravityPaintOpKind k) noexcept {
     }
 }
 
-void emit_multicol_sliced_commands(const GravityMulticolProjectionView& mp,
+void emit_multicol_sliced_commands(const GravityLayoutTree* layout,
+                                   GravityBoxId mc_box,
+                                   const GravityMulticolProjectionView& mp,
                                    const std::vector<GravityPaintCommand>& strip_cmds,
                                    std::vector<GravityPaintCommand>& out_cmds) {
     if (strip_cmds.empty() || !mp.active || mp.page_block_size <= 0.0F) return;
@@ -1033,12 +1053,15 @@ void emit_multicol_sliced_commands(const GravityMulticolProjectionView& mp,
         }
         if (b_end > max_b_extent) max_b_extent = b_end;
     }
-    const uint32_t computed_pages = static_cast<uint32_t>(
-        std::max(1.0F, std::ceil((max_b_extent - kClipEps) / mp.page_block_size)));
-    const uint32_t actual_pages =
-        std::min(kMaxOverflowPages, std::max(mp.page_count, computed_pages));
 
-    for (uint32_t pi = 0U; pi < actual_pages; ++pi) {
+    for (uint32_t pi = 0U; pi < kMaxOverflowPages; ++pi) {
+        float page_s = static_cast<float>(pi) * mp.page_block_size;
+        float page_e = page_s + mp.page_block_size;
+        gravity_layout_box_multicol_page_range(layout, mc_box, pi, &page_s, &page_e);
+        if (pi >= mp.page_count && page_s >= max_b_extent - kClipEps) {
+            break;
+        }
+        const float page_len = std::max(0.0F, std::min(mp.page_block_size, page_e - page_s));
         GravityRect col_clip{};
         float dx = 0.0F;
         float dy = 0.0F;
@@ -1048,18 +1071,19 @@ void emit_multicol_sliced_commands(const GravityMulticolProjectionView& mp,
                           static_cast<float>(pi + 1U) * mp.col_inline_size -
                           static_cast<float>(pi) * mp.col_gap)
                        : (mp.content_rect.x + static_cast<float>(pi) * (mp.col_inline_size + mp.col_gap));
-            col_clip = GravityRect{x_k, mp.content_rect.y, mp.col_inline_size, mp.page_block_size};
+            col_clip = GravityRect{x_k, mp.content_rect.y, mp.col_inline_size, page_len};
             dx = x_k - mp.content_rect.x;
-            dy = -static_cast<float>(pi) * mp.page_block_size;
+            dy = -page_s;
         } else {
             const float y_k =
                 mp.rtl ? (mp.content_rect.y + mp.content_rect.height -
                           static_cast<float>(pi + 1U) * mp.col_inline_size -
                           static_cast<float>(pi) * mp.col_gap)
                        : (mp.content_rect.y + static_cast<float>(pi) * (mp.col_inline_size + mp.col_gap));
-            col_clip = GravityRect{mp.content_rect.x, y_k, mp.page_block_size, mp.col_inline_size};
-            dx = mp.vert_rl ? (static_cast<float>(pi) * mp.page_block_size)
-                            : (-static_cast<float>(pi) * mp.page_block_size);
+            const float cx_k = mp.vert_rl ? (mp.content_rect.x + mp.content_rect.width - page_len)
+                                          : mp.content_rect.x;
+            col_clip = GravityRect{cx_k, y_k, page_len, mp.col_inline_size};
+            dx = mp.vert_rl ? page_s : (-page_s);
             dy = y_k - mp.content_rect.y;
         }
 
@@ -1676,7 +1700,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
         if (is_mc_proj) {
             std::vector<GravityPaintCommand> strip_cmds;
             run_paint_work_stack(layout, list, std::move(interior_tasks), strip_cmds);
-            emit_multicol_sliced_commands(mc_proj, strip_cmds, out_cmds);
+            emit_multicol_sliced_commands(layout, task.box, mc_proj, strip_cmds, out_cmds);
         }
     }
 }

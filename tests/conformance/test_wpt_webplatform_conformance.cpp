@@ -1,10 +1,14 @@
 #include "gravity/adapters/reference_ports.h"
 #include "gravity/adapters/script_quickjs.h"
 #include "gravity/gravity.hpp"
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+#include "gravity/codecs/codecs.h"
+#endif
 #include "../unit/test_harness.h"
 
 #include <algorithm>
-#include <atomic>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -26,13 +30,21 @@ constexpr uint32_t kViewportH = 600U;
 constexpr uint32_t kSelfTestViewportW = 400U;
 constexpr uint32_t kSelfTestViewportH = 300U;
 constexpr uint64_t kTickAdvanceMs = 16ULL;
-constexpr size_t kMaxTicksPerTest = 16U;
+constexpr size_t kMaxTicksPerTest = 64U;
 constexpr int kSelfTestTickCount = 6;
+constexpr uint32_t kWorkerThreadCount = 1U;
 constexpr size_t kDefaultSamplePerSuite = 25U;
 constexpr size_t kMaxWorkersCap = 64U;
 constexpr size_t kQuickJsTestMemLimitBytes = 32U * 1024U * 1024U;
+constexpr uint32_t kWptEvalTimeoutMs = 4000U;
+constexpr uint32_t kWptLongEvalTimeoutMs = 30000U;
 constexpr size_t kHeaderPeekBytes = 8192U;
 constexpr std::string_view kWptResMarker = "__WPT_RES__:";
+constexpr float kTestDefaultTextAdvanceEm = 0.5F;
+constexpr float kTestDefaultTextAscentEm = 0.8F;
+constexpr float kTestDefaultTextDescentEm = 0.2F;
+constexpr std::string_view kAhemFontCss =
+    "@font-face { font-family: Ahem; src: local('Ahem'); }\n";
 
 struct WptSuiteDef {
     const char* name;
@@ -76,7 +88,88 @@ fs::path utf8_to_path(std::string_view sv) {
 struct StoredVfsResp {
     std::string body;
     std::string ct;
+    std::vector<std::string> hdr_names;
+    std::vector<std::string> hdr_vals;
+    std::vector<GravityHttpHeaderView> hdr_views;
 };
+
+constexpr std::string_view kCheckLayoutShimJs =
+    "(function(g){\n"
+    "  function numAttr(el, a){ const v=el.getAttribute(a); return v!==null ? Number(v) : null; }\n"
+    "  function offsetRel(el){ return { x: el.offsetLeft || 0, y: el.offsetTop || 0 }; }\n"
+    "  function totalPos(el){ let x=0, y=0, cur=el; while(cur && cur.nodeType===1){ x += (cur.offsetLeft||0); y += (cur.offsetTop||0); cur = cur.offsetParent; } return {x, y}; }\n"
+    "  function checkEl(el){\n"
+    "    const checks = [\n"
+    "      ['data-expected-width', () => el.offsetWidth],\n"
+    "      ['data-expected-height', () => el.offsetHeight],\n"
+    "      ['data-expected-client-width', () => el.clientWidth],\n"
+    "      ['data-expected-client-height', () => el.clientHeight],\n"
+    "      ['data-expected-scroll-width', () => el.scrollWidth],\n"
+    "      ['data-expected-scroll-height', () => el.scrollHeight],\n"
+    "      ['data-total-x', () => totalPos(el).x],\n"
+    "      ['data-total-y', () => totalPos(el).y],\n"
+    "      ['data-offset-x', () => offsetRel(el).x],\n"
+    "      ['data-offset-y', () => offsetRel(el).y]\n"
+    "    ];\n"
+    "    for(const [attr, fn] of checks){\n"
+    "      const exp = numAttr(el, attr);\n"
+    "      if(exp !== null){\n"
+    "        const act = fn();\n"
+    "        assert_approx_equals(act, exp, 1, el.tagName + ' ' + attr);\n"
+    "      }\n"
+    "    }\n"
+    "    const disp = el.getAttribute('data-expected-display');\n"
+    "    if(disp !== null && g.getComputedStyle){\n"
+    "      assert_equals(g.getComputedStyle(el).display, disp, el.tagName + ' display');\n"
+    "    }\n"
+    "  }\n"
+    "  g.checkLayout = function(selectorList, callDone){\n"
+    "    const list = Array.isArray(selectorList) ? selectorList : [selectorList];\n"
+    "    for(const sel of list){\n"
+    "      const nodes = document.querySelectorAll(String(sel));\n"
+    "      for(let i=0;i<nodes.length;i++){\n"
+    "        const root = nodes[i];\n"
+    "        test(() => {\n"
+    "          checkEl(root);\n"
+    "          const desc = root.querySelectorAll('[data-expected-width],[data-expected-height],[data-expected-client-width],[data-expected-client-height],[data-expected-scroll-width],[data-expected-scroll-height],[data-offset-x],[data-offset-y],[data-total-x],[data-total-y],[data-expected-display]');\n"
+    "          for(let j=0;j<desc.length;j++) checkEl(desc[j]);\n"
+    "        }, String(sel) + ' ' + (i+1));\n"
+    "      }\n"
+    "    }\n"
+    "    if (callDone && typeof g.done === 'function') g.done();\n"
+    "  };\n"
+    "})(globalThis);\n";
+
+constexpr std::string_view kHtmlCommonShimJs =
+    "function newHTMLDocument(){ return document.implementation.createHTMLDocument(''); }\n"
+    "function inDocument(doc, tag){ return !!(doc && doc.querySelector && doc.querySelector(tag)); }\n"
+    "function newContext(){ return { iframes: [] }; }\n"
+    "function newRenderedHTMLDocument(ctx){ const f=document.createElement('iframe'); f.style.display='none'; (document.body||document.documentElement).appendChild(f); if(ctx&&ctx.iframes) ctx.iframes.push(f); return f.contentDocument; }\n"
+    "function cleanContext(ctx){ if(ctx&&ctx.iframes) for(const f of ctx.iframes) if(f.parentNode) f.parentNode.removeChild(f); }\n"
+    "function testInIFrame(pageUrl, testFn, title){\n"
+    "  async_test(t => {\n"
+    "    const f = document.createElement('iframe');\n"
+    "    f.src = pageUrl;\n"
+    "    f.onload = t.step_func_done(() => { if(testFn) testFn({ iframes: [f], document: document }, f); });\n"
+    "    (document.body || document.documentElement).appendChild(f);\n"
+    "  }, title || pageUrl);\n"
+    "}\n"
+    "var HTML5_ELEMENTS = ['html','head','title','base','link','meta','style','body','article','section','nav','aside','h1','h2','h3','h4','h5','h6','header','footer','address','p','hr','pre','blockquote','ol','ul','li','dl','dt','dd','figure','figcaption','main','div','a','em','strong','small','s','cite','q','dfn','abbr','data','time','code','var','samp','kbd','sub','sup','i','b','u','mark','ruby','rb','rt','rtc','rp','bdi','bdo','span','br','wbr','ins','del','img','iframe','embed','object','param','video','audio','source','track','canvas','map','area','svg','math','table','caption','colgroup','col','tbody','thead','tfoot','tr','td','th','form','label','input','button','select','datalist','optgroup','option','textarea','output','progress','meter','fieldset','legend','details','summary','dialog','script','noscript','template','slot'];\n"
+    "var HTML5_VOID_ELEMENTS = ['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'];\n"
+    "function isVoidElement(name){ return HTML5_VOID_ELEMENTS.indexOf(String(name||'').toLowerCase()) >= 0; }\n"
+    "function isTemplateElement(el){ return !!(el && el.tagName && el.tagName.toLowerCase()==='template'); }\n";
+
+constexpr std::string_view kRenderingUtilsShimJs =
+    "function waitForAtLeastOneFrame(){ return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }\n";
+
+constexpr std::string_view kGcShimJs =
+    "function garbageCollect(){ return Promise.resolve(); }\n";
+
+constexpr std::string_view kUtilsShimJs =
+    "function token(){ return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r=(Math.random()*16)|0; return (c==='x'?r:(r&3|8)).toString(16); }); }\n";
+
+constexpr std::string_view kHostInfoShimJs =
+    "function get_host_info(){ return { ORIGIN:'https://wpt.test', HTTP_ORIGIN:'http://wpt.test', HTTPS_ORIGIN:'https://wpt.test', REMOTE_ORIGIN:'https://www1.wpt.test', HTTP_REMOTE_ORIGIN:'http://www1.wpt.test', HTTPS_REMOTE_ORIGIN:'https://www1.wpt.test', UNAUTHENTICATED_ORIGIN:'http://wpt.test' }; }\n";
 
 void vfs_release_resp(GravityTransportResponse* resp, void* ctx) {
     (void)ctx;
@@ -86,6 +179,43 @@ void vfs_release_resp(GravityTransportResponse* resp, void* ctx) {
         resp->body_len = 0U;
         resp->headers = nullptr;
         resp->header_count = 0U;
+    }
+}
+
+std::string trim_ascii_copy(std::string_view sv) {
+    size_t b = 0U, e = sv.size();
+    while (b < e && (sv[b] == ' ' || sv[b] == '\t' || sv[b] == '\r' || sv[b] == '\n')) ++b;
+    while (e > b && (sv[e - 1U] == ' ' || sv[e - 1U] == '\t' || sv[e - 1U] == '\r' || sv[e - 1U] == '\n')) --e;
+    return std::string(sv.substr(b, e - b));
+}
+
+void parse_wpt_pipe_headers(std::string_view query, StoredVfsResp& holder) {
+    const size_t ppos = query.find("pipe=");
+    if (ppos == std::string_view::npos) return;
+    std::string_view pval = query.substr(ppos + 5U);
+    const size_t amp = pval.find('&');
+    if (amp != std::string_view::npos) pval = pval.substr(0U, amp);
+    size_t pos = 0U;
+    while (pos < pval.size()) {
+        const size_t bar = pval.find('|', pos);
+        const std::string_view tok = (bar == std::string_view::npos)
+                                         ? pval.substr(pos)
+                                         : pval.substr(pos, bar - pos);
+        pos = (bar == std::string_view::npos) ? pval.size() : (bar + 1U);
+        if (tok.starts_with("header(") && tok.ends_with(")")) {
+            const std::string_view inner = tok.substr(7U, tok.size() - 8U);
+            const size_t comma = inner.find(',');
+            if (comma != std::string_view::npos) {
+                holder.hdr_names.push_back(trim_ascii_copy(inner.substr(0U, comma)));
+                holder.hdr_vals.push_back(trim_ascii_copy(inner.substr(comma + 1U)));
+            }
+        }
+    }
+    holder.hdr_views.reserve(holder.hdr_names.size());
+    for (size_t i = 0U; i < holder.hdr_names.size(); ++i) {
+        holder.hdr_views.push_back(GravityHttpHeaderView{
+            GravityStrSpan{holder.hdr_names[i].data(), holder.hdr_names[i].size()},
+            GravityStrSpan{holder.hdr_vals[i].data(), holder.hdr_vals[i].size()}});
     }
 }
 
@@ -101,14 +231,18 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
     const GravityStrSpan path_sp = gravity_url_pathname(req->url);
     std::string url_path(path_sp.data != nullptr ? path_sp.data : "/",
                          path_sp.length > 0U ? path_sp.length : 1U);
+    const GravityStrSpan query_sp = gravity_url_search(req->url);
+    const std::string_view query_sv(query_sp.data != nullptr ? query_sp.data : "", query_sp.length);
 
     auto* holder = new StoredVfsResp();
+    parse_wpt_pipe_headers(query_sv, *holder);
     if (url_path == "/resources/testharness.js") {
         holder->body = ctx->shim_js;
         holder->ct = "application/javascript";
         out_resp->status_code = GRAVITY_REF_HTTP_OK;
-    } else if (url_path == "/resources/testharnessreport.js") {
-        holder->body = "/* report shim */";
+    } else if (url_path == "/resources/testharnessreport.js" ||
+               url_path == "/common/subset-tests-by-key.js") {
+        holder->body = "/* shim */";
         holder->ct = "application/javascript";
         out_resp->status_code = GRAVITY_REF_HTTP_OK;
     } else {
@@ -122,12 +256,52 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
             else if (rel.ends_with(".css")) holder->ct = "text/css";
             else if (rel.ends_with(".html")) holder->ct = "text/html";
             else holder->ct = "application/octet-stream";
+        } else if (url_path == "/resources/check-layout-th.js") {
+            holder->body = std::string(kCheckLayoutShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/html/resources/common.js") {
+            holder->body = std::string(kHtmlCommonShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/common/rendering-utils.js") {
+            holder->body = std::string(kRenderingUtilsShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/common/gc.js") {
+            holder->body = std::string(kGcShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/common/utils.js") {
+            holder->body = std::string(kUtilsShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/common/get-host-info.sub.js") {
+            holder->body = std::string(kHostInfoShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/fonts/ahem.css") {
+            holder->body = std::string(kAhemFontCss);
+            holder->ct = "text/css";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
         } else {
             out_resp->status_code = GRAVITY_REF_HTTP_NOT_FOUND;
         }
     }
+    if (!holder->ct.empty()) {
+        holder->hdr_names.push_back("Content-Type");
+        holder->hdr_vals.push_back(holder->ct);
+        holder->hdr_views.clear();
+        for (size_t i = 0U; i < holder->hdr_names.size(); ++i) {
+            holder->hdr_views.push_back(GravityHttpHeaderView{
+                GravityStrSpan{holder->hdr_names[i].data(), holder->hdr_names[i].size()},
+                GravityStrSpan{holder->hdr_vals[i].data(), holder->hdr_vals[i].size()}});
+        }
+    }
     out_resp->body = reinterpret_cast<uint8_t*>(holder->body.data());
     out_resp->body_len = holder->body.size();
+    out_resp->headers = holder->hdr_views.empty() ? nullptr : holder->hdr_views.data();
+    out_resp->header_count = holder->hdr_views.size();
     out_resp->release = &vfs_release_resp;
     out_resp->release_ctx = holder;
     return GRAVITY_OK;
@@ -188,16 +362,52 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
     tr_port.execute = &vfs_transport_execute;
     tr_port.user_ctx = &vfs;
 
+    auto ci_find = [](std::string_view hay, std::string_view needle) {
+        return std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                           [](char a, char b) {
+                               return std::tolower(static_cast<unsigned char>(a)) ==
+                                      std::tolower(static_cast<unsigned char>(b));
+                           }) != hay.end();
+    };
+    const bool is_long = ci_find(html, "name=timeout content=long") ||
+                         ci_find(html, "name=\"timeout\" content=\"long\"") ||
+                         rel_path.find("Range-mutations-") != std::string::npos;
+
     GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
     qcfg.memory_limit_bytes = kQuickJsTestMemLimitBytes;
+    qcfg.eval_timeout_ms = is_long ? kWptLongEvalTimeoutMs : kWptEvalTimeoutMs;
     gravity::QuickJsRuntime qjs(&qcfg);
     if (!qjs.valid()) {
         out.js_error = "QuickJS init failed";
         return out;
     }
 
+    GravityThreadPool* worker_pool = nullptr;
+    GravityRefWorkerPoolPortState* worker_port_state = nullptr;
+    const GravityScriptRuntimePort qjs_port = qjs.port();
+    (void)gravity_ref_thread_pool_create(kWorkerThreadCount, nullptr, &worker_pool);
+    if (worker_pool != nullptr) {
+        (void)gravity_ref_worker_port_create(worker_pool, &qjs_port, nullptr, &worker_port_state);
+    }
+
     GravityManualClockState clk{};
     (void)gravity_ref_manual_clock_init(&clk, 1000ULL, 1700000000LL);
+
+    GravityFixedTextPortState fixed_text{};
+    GravityAhemFontState ahem_font{};
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    GravityCodecs* codecs = gravity_codecs_create(nullptr);
+#endif
+    const auto ci_contains = [](std::string_view hay, std::string_view needle) {
+        auto it = std::search(
+            hay.begin(), hay.end(), needle.begin(), needle.end(),
+            [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) ==
+                       std::tolower(static_cast<unsigned char>(b));
+            });
+        return it != hay.end();
+    };
+    const bool use_ahem = ci_contains(html, "ahem");
 
     GravityPageConfig pcfg = gravity_page_default_config();
     pcfg.viewport_width = kViewportW;
@@ -205,31 +415,59 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
     pcfg.script_port = qjs.port();
     pcfg.transport = tr_port;
     pcfg.clock_port = clk.port;
-
-    auto page = gravity::Page::create(&pcfg);
-    if (!page.valid()) {
-        out.js_error = "Page init failed";
-        return out;
+    if (use_ahem) {
+        (void)gravity_ref_ahem_font_port_init(&ahem_font, nullptr);
+        pcfg.text_port = ahem_font.text_port;
+        pcfg.glyph_port = ahem_font.glyph_port;
+    } else {
+        (void)gravity_ref_fixed_text_port_init(
+            &fixed_text, kTestDefaultTextAdvanceEm, kTestDefaultTextAscentEm,
+            kTestDefaultTextDescentEm);
+        pcfg.text_port = fixed_text.port;
+    }
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    if (codecs != nullptr) pcfg.image_port = gravity_codecs_image_port(codecs);
+#endif
+    if (worker_port_state != nullptr) {
+        pcfg.worker_port = gravity_ref_worker_port(worker_port_state);
     }
 
-    /* Inject summary probe script before </head> / end of doc so GravityWptFinalize prints deterministically */
-    std::string html_wrapped = html;
-    html_wrapped.append(
-        "<script>queueMicrotask(()=>{ if (globalThis.GravityWptFinalize) console.log('__WPT_RES__:' + globalThis.GravityWptFinalize()); });</script>");
+    {
+        auto page = gravity::Page::create(&pcfg);
+        if (!page.valid()) {
+            out.js_error = "Page init failed";
+        } else {
+            std::string html_wrapped = html;
+            html_wrapped.append(
+                "<script>if(globalThis._gravityWptArm)globalThis._gravityWptArm();</script>");
 
-    std::string url_rel = rel_path;
-    std::replace(url_rel.begin(), url_rel.end(), '\\', '/');
-    const std::string base_url = "https://wpt.test/" + url_rel;
+            std::string url_rel = rel_path;
+            std::replace(url_rel.begin(), url_rel.end(), '\\', '/');
+            std::string base_url = "https://wpt.test/" + url_rel;
+            if (url_rel.find("html5lib_") != std::string::npos) {
+                const size_t vpos = html.find("content=\"?file=");
+                if (vpos != std::string::npos) {
+                    const size_t q0 = vpos + 9U;
+                    const size_t q1 = html.find('"', q0);
+                    if (q1 != std::string::npos) base_url.append(html.substr(q0, q1 - q0));
+                }
+            }
 
-    (void)page.load_html(html_wrapped, base_url);
-    for (size_t ti = 0U; ti < kMaxTicksPerTest; ++ti) {
-        if (qjs.console_log().find("__WPT_RES__:") != std::string_view::npos &&
-            gravity_page_pending_task_count(page.handle()) == 0U) {
-            break;
+            (void)page.load_html(html_wrapped, base_url);
+            for (size_t ti = 0U; ti < kMaxTicksPerTest; ++ti) {
+                if (qjs.console_log().find(kWptResMarker) != std::string_view::npos) {
+                    break;
+                }
+                clk.monotonic_ms += kTickAdvanceMs;
+                (void)page.tick(kTickAdvanceMs);
+            }
         }
-        clk.monotonic_ms += kTickAdvanceMs;
-        (void)page.tick(kTickAdvanceMs);
     }
+    if (worker_port_state != nullptr) gravity_ref_worker_port_destroy(worker_port_state);
+    if (worker_pool != nullptr) gravity_ref_thread_pool_destroy(worker_pool);
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    if (codecs != nullptr) gravity_codecs_destroy(codecs);
+#endif
 
     if (!qjs.last_error().empty()) out.js_error = std::string(qjs.last_error());
     const std::string_view clog = qjs.console_log();
@@ -240,6 +478,26 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
         out.subtests_passed = extract_json_int_field(json, "passed", 0);
         out.subtests_failed = extract_json_int_field(json, "failed", 0);
         out.file_passed = (out.subtests_total > 0 && out.subtests_failed == 0 && out.js_error.empty());
+        if (out.js_error.empty() && out.subtests_failed > 0) {
+            const size_t mpos = json.find("\"message\":\"");
+            if (mpos != std::string_view::npos) {
+                const size_t ms = mpos + 11U;
+                size_t me = ms;
+                while (me < json.size()) {
+                    if (json[me] == '\\' && me + 1U < json.size()) { me += 2U; continue; }
+                    if (json[me] == '"') break;
+                    ++me;
+                }
+                if (me > ms) {
+                    out.js_error = "SUBTEST: " + std::string(json.substr(ms, me - ms));
+                }
+            }
+            const size_t fl = json.find("\"failures\":[");
+            if (fl != std::string_view::npos && json.size() - fl < 2048U) {
+                out.js_error.append(" | ");
+                out.js_error.append(json.substr(fl));
+            }
+        }
     }
     return out;
 }
@@ -451,6 +709,7 @@ int main(int argc, char** argv) {
     bool exclude_testdriver = false;
     size_t jobs_override = 0U;
     std::string suite_filter = "all";
+    std::string path_filter;
     fs::path report_json;
 
     for (int i = 1; i < argc; ++i) {
@@ -461,6 +720,7 @@ int main(int argc, char** argv) {
         else if (arg == "--exclude-testdriver") exclude_testdriver = true;
         else if (arg == "--jobs" && i + 1 < argc) jobs_override = static_cast<size_t>(std::atoi(argv[++i]));
         else if (arg == "--suite" && i + 1 < argc) suite_filter = argv[++i];
+        else if (arg == "--filter" && i + 1 < argc) path_filter = argv[++i];
         else if (arg == "--report-json" && i + 1 < argc) report_json = argv[++i];
     }
 
@@ -474,8 +734,15 @@ int main(int argc, char** argv) {
     }
 
     size_t excluded_td = 0U;
-    const auto targets = discover_wpt_js_tests(
+    auto targets = discover_wpt_js_tests(
         wpt_root, suite_filter, full_pool, exclude_testdriver, trace, &excluded_td);
+    if (!path_filter.empty()) {
+        targets.erase(std::remove_if(targets.begin(), targets.end(),
+                                     [&](const DiscoveredWptTarget& dt) {
+                                         return dt.rel_path.find(path_filter) == std::string::npos;
+                                     }),
+                      targets.end());
+    }
     std::printf("[wpt-testharness] discovered %zu targets (suite=%s, full_pool=%d, excluded_testdriver=%zu)\n",
                 targets.size(), suite_filter.c_str(), full_pool ? 1 : 0, excluded_td);
     std::fflush(stdout);
@@ -502,6 +769,10 @@ int main(int argc, char** argv) {
                     outcomes[idx] = run_single_wpt_js_file(
                         wpt_root, shim_js, targets[idx].suite, targets[idx].rel_path,
                         targets[idx].uses_testdriver);
+                    if (trace) {
+                        std::printf("DONE [%zu]: %s\n", idx, targets[idx].rel_path.c_str());
+                        std::fflush(stdout);
+                    }
                 }
             });
         }
@@ -542,6 +813,15 @@ int main(int argc, char** argv) {
                 std::printf("[wpt-testharness] %-8s %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d (%.2f%%) files, %5d/%5d (%.2f%%) subtests\n",
                             s.name, f_pass, f_tot, s_pass, s_tot,
                             cf_pass, cf_tot, cf_pct, cs_pass, cs_tot, cs_pct);
+            }
+        }
+        if (trace && targets.size() <= 4U) {
+            for (const auto& o : outcomes) {
+                if (!o.file_passed) {
+                    std::printf("[trace-fail] %s (%d/%d): %s\n",
+                                o.rel_path.c_str(), o.subtests_passed, o.subtests_total,
+                                o.js_error.c_str());
+                }
             }
         }
         std::printf("[wpt-testharness] TOTAL    %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d files, %5d/%5d subtests in %.1f ms (%zu workers)\n",

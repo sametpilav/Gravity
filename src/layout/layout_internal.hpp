@@ -24,6 +24,11 @@ struct BoxRecord {
     GravityEdgeSizes border{};
     GravityComputedStyle style{};
     std::string text;
+    struct TextLineFragment {
+        GravityRect content_box{};
+        std::string text;
+    };
+    std::vector<TextLineFragment> text_line_frags;
     float scroll_width = 0.0F;
     float scroll_height = 0.0F;
     float static_pos_x = 0.0F;
@@ -53,6 +58,8 @@ struct BoxRecord {
     float multicol_gap = 0.0F;
     uint8_t pseudo_kind = 0U;
     GravityNodeId pseudo_host_node = GRAVITY_NODE_INVALID;
+    std::vector<float> resolved_grid_cols;
+    std::vector<float> resolved_grid_rows;
 };
 
 inline bool is_vertical_writing_mode(GravityCssWritingMode wm) noexcept {
@@ -257,6 +264,9 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
                               const GravityLayoutOptions& opts,
                               size_t depth);
 
+void apply_sticky_offsets_pass(GravityLayoutTree* tree,
+                               const GravityLayoutOptions& opts) noexcept;
+
 void layout_flex_container(GravityLayoutTree* tree,
                            const GravityStyleTree* styles,
                            GravityBoxId container,
@@ -312,6 +322,9 @@ struct SubgridAxisOverride {
     bool has_row_gap = false;
     std::vector<std::vector<std::string>> col_line_names;
     std::vector<std::vector<std::string>> row_line_names;
+    bool has_resolved = false;
+    std::vector<float> resolved_col_widths;
+    std::vector<float> resolved_row_heights;
 };
 
 struct MulticolProjection {
@@ -326,6 +339,8 @@ struct MulticolProjection {
     float page_block_size = 0.0F;
     float strip_origin_b = 0.0F;
     GravityRect content_rect{};
+    std::vector<float> page_starts;
+    std::vector<float> page_ends;
 };
 
 } /* namespace gravity::layout_internal */

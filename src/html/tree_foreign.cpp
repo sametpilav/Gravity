@@ -266,6 +266,13 @@ bool process_foreign_content(TreeBuilder* tb, const GravityHtmlToken* tok) {
         const GravityNodeId elem = insert_foreign_element(tb, tok, cur_ns, false);
         if (elem != GRAVITY_NODE_INVALID && tok->self_closing) {
             tb->open_elements.pop_back();
+            if (cur_ns == GRAVITY_NS_SVG &&
+                gravity_dom_node_local_name(tb->doc, elem) == GRAVITY_ATOM_SCRIPT &&
+                tb->scripting_enabled && tb->opts.on_script_end != nullptr) {
+                tb->paused_for_script = true;
+                tb->pending_script_node = elem;
+                gravity_html_tokenizer_request_pause(tb->tokenizer);
+            }
         }
         return true;
     }

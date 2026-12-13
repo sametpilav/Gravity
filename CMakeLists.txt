@@ -502,6 +502,9 @@ if(GRAVITY_BUILD_TESTS)
             tests/conformance/test_wpt_webplatform_conformance.cpp)
         target_link_libraries(gravity_test_wpt_webplatform_conformance PRIVATE
             gravity_engine gravity_adapters gravity_script_quickjs)
+        if(GRAVITY_ENABLE_BUILTIN_CODECS)
+            target_link_libraries(gravity_test_wpt_webplatform_conformance PRIVATE gravity_codecs)
+        endif()
         target_compile_definitions(gravity_test_wpt_webplatform_conformance PRIVATE
             GRAVITY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         gravity_apply_strict_flags(gravity_test_wpt_webplatform_conformance)

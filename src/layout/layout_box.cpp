@@ -1614,6 +1614,10 @@ void shift_box_subtree(GravityLayoutTree* tree, GravityBoxId box, float dx, floa
         b.oof_align_rect.x += dx;
         b.oof_align_rect.y += dy;
     }
+    for (auto& tf : b.text_line_frags) {
+        tf.content_box.x += dx;
+        tf.content_box.y += dy;
+    }
     if (!tree->multicol_projections.empty()) {
         auto mcit = tree->multicol_projections.find(box);
         if (mcit != tree->multicol_projections.end() && mcit->second.active) {
@@ -1801,9 +1805,6 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
     if (b.kind == GRAVITY_BOX_TABLE) {
         return compute_table_intrinsic_sizes(tree, box, opts);
     }
-    if (b.kind == GRAVITY_BOX_GRID) {
-        return compute_grid_intrinsic_sizes(tree, box, opts);
-    }
 
     const GravityEdgeSizes pad = resolve_edges_px(b.style.padding, 0.0F);
     const GravityEdgeSizes brd = resolve_edges_px(b.style.border_width, 0.0F);
@@ -1834,6 +1835,22 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                  : (b.style.width.value + chrome);
         const float bw = clamp_root_min_max ? std::max(min_bw, std::min(raw_bw, max_bw)) : raw_bw;
         return IntrinsicSizes{bw, bw};
+    }
+    if (b.kind == GRAVITY_BOX_GRID) {
+        IntrinsicSizes g_res = compute_grid_intrinsic_sizes(tree, box, opts);
+        if (!ignore_specified_width && clamp_root_min_max) {
+            float eff_min_bw = min_bw;
+            if (b.style.min_width.unit == GRAVITY_LEN_MIN_CONTENT) {
+                eff_min_bw = std::max(eff_min_bw, g_res.min_content_width);
+            } else if (b.style.min_width.unit == GRAVITY_LEN_MAX_CONTENT ||
+                       b.style.min_width.unit == GRAVITY_LEN_FIT_CONTENT) {
+                eff_min_bw = std::max(eff_min_bw, g_res.max_content_width);
+            }
+            const float eff_max_bw = std::max(eff_min_bw, max_bw);
+            g_res.min_content_width = std::max(eff_min_bw, std::min(g_res.min_content_width, eff_max_bw));
+            g_res.max_content_width = std::max(eff_min_bw, std::min(g_res.max_content_width, eff_max_bw));
+        }
+        return g_res;
     }
     if (b.has_intrinsic_hint) {
         float iw_c = b.intrinsic_hint_w;
@@ -2440,6 +2457,7 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
             }
         }
         gravity::layout_internal::position_all_out_of_flow(tree, styles, opts, 0U);
+        gravity::layout_internal::apply_sticky_offsets_pass(tree, opts);
     }
 
     *out_layout = tree;
@@ -2515,6 +2533,28 @@ bool gravity_layout_box_scroll_size(const GravityLayoutTree* tree,
     return true;
 }
 
+bool gravity_layout_grid_resolved_tracks(const GravityLayoutTree* tree,
+                                         GravityBoxId box,
+                                         const float** out_cols,
+                                         size_t* out_col_count,
+                                         const float** out_rows,
+                                         size_t* out_row_count) {
+    if (out_cols != nullptr) *out_cols = nullptr;
+    if (out_col_count != nullptr) *out_col_count = 0U;
+    if (out_rows != nullptr) *out_rows = nullptr;
+    if (out_row_count != nullptr) *out_row_count = 0U;
+    if (tree == nullptr || box == GRAVITY_BOX_INVALID || box >= tree->boxes.size()) {
+        return false;
+    }
+    const auto& b = tree->boxes[box];
+    if (b.kind != GRAVITY_BOX_GRID) return false;
+    if (out_cols != nullptr && !b.resolved_grid_cols.empty()) *out_cols = b.resolved_grid_cols.data();
+    if (out_col_count != nullptr) *out_col_count = b.resolved_grid_cols.size();
+    if (out_rows != nullptr && !b.resolved_grid_rows.empty()) *out_rows = b.resolved_grid_rows.data();
+    if (out_row_count != nullptr) *out_row_count = b.resolved_grid_rows.size();
+    return !b.resolved_grid_cols.empty() || !b.resolved_grid_rows.empty();
+}
+
 bool gravity_layout_viewport_size(const GravityLayoutTree* tree,
                                   float* out_width_px,
                                   float* out_height_px) {
@@ -2575,6 +2615,29 @@ bool gravity_layout_box_multicol_geometry(const GravityLayoutTree* tree,
     return true;
 }
 
+size_t gravity_layout_box_text_fragment_count(const GravityLayoutTree* tree,
+                                              GravityBoxId box) {
+    if (tree == nullptr || box == GRAVITY_BOX_INVALID || box >= tree->boxes.size()) {
+        return 0U;
+    }
+    return tree->boxes[box].text_line_frags.size();
+}
+
+bool gravity_layout_box_text_fragment_at(const GravityLayoutTree* tree,
+                                         GravityBoxId box,
+                                         size_t index,
+                                         GravityTextLineFragmentView* out_frag) {
+    if (tree == nullptr || out_frag == nullptr || box == GRAVITY_BOX_INVALID ||
+        box >= tree->boxes.size()) {
+        return false;
+    }
+    const auto& frags = tree->boxes[box].text_line_frags;
+    if (index >= frags.size()) return false;
+    out_frag->content_box = frags[index].content_box;
+    out_frag->text = GravityStrSpan{frags[index].text.data(), frags[index].text.size()};
+    return true;
+}
+
 bool gravity_layout_box_multicol_projection(const GravityLayoutTree* tree,
                                             GravityBoxId box,
                                             GravityMulticolProjectionView* out_proj) {
@@ -2598,6 +2661,30 @@ bool gravity_layout_box_multicol_projection(const GravityLayoutTree* tree,
     out_proj->page_block_size = src.page_block_size;
     out_proj->strip_origin_b = src.strip_origin_b;
     out_proj->content_rect = src.content_rect;
+    return true;
+}
+
+bool gravity_layout_box_multicol_page_range(const GravityLayoutTree* tree,
+                                            GravityBoxId box,
+                                            uint32_t page_index,
+                                            float* out_start_b,
+                                            float* out_end_b) {
+    if (tree == nullptr || box == GRAVITY_BOX_INVALID || box >= tree->boxes.size()) {
+        return false;
+    }
+    auto it = tree->multicol_projections.find(box);
+    if (it == tree->multicol_projections.end() || !it->second.active) {
+        return false;
+    }
+    const auto& src = it->second;
+    float start_b = static_cast<float>(page_index) * src.page_block_size;
+    float end_b = start_b + src.page_block_size;
+    if (page_index < src.page_starts.size() && page_index < src.page_ends.size()) {
+        start_b = src.page_starts[page_index];
+        end_b = src.page_ends[page_index];
+    }
+    if (out_start_b != nullptr) *out_start_b = start_b;
+    if (out_end_b != nullptr) *out_end_b = end_b;
     return true;
 }
 

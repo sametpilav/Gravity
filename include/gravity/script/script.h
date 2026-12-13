@@ -89,14 +89,25 @@ typedef struct GravityScriptHostCallbacks {
                                        uint32_t callback_id,
                                        void* host_ctx);
     bool (*get_bounding_rect)(GravityNodeId node, float out_xywh[4], void* host_ctx);
+    bool (*get_offset_metrics)(GravityNodeId node,
+                               GravityNodeId* out_offset_parent,
+                               float out_ltwh[4],
+                               void* host_ctx);
     bool (*get_computed_style_text)(GravityNodeId node,
                                     char* out_buf,
                                     size_t cap,
                                     size_t* out_len,
                                     void* host_ctx);
+    bool (*get_doc_computed_style_text)(GravityDocument* doc,
+                                        GravityNodeId node,
+                                        char* out_buf,
+                                        size_t cap,
+                                        size_t* out_len,
+                                        void* host_ctx);
     void (*get_viewport_size)(uint32_t* out_w, uint32_t* out_h, void* host_ctx);
     void (*get_scroll_offset)(float* out_x, float* out_y, void* host_ctx);
     void (*scroll_to)(float x_px, float y_px, void* host_ctx);
+    bool (*scroll_element)(GravityNodeId node, bool is_set, float* io_x, float* io_y, void* host_ctx);
     GravityStrSpan (*get_page_url)(void* host_ctx);
     void (*dispatch_form_submit)(GravityNodeId form_node, void* host_ctx);
     void (*set_focus_node)(GravityNodeId node, void* host_ctx);
@@ -151,6 +162,14 @@ typedef struct GravityScriptHostCallbacks {
                                          void* host_ctx);
     void (*terminate_worker)(uint32_t worker_id, void* host_ctx);
     void (*worker_post_to_parent)(const char* msg_json, size_t msg_len, void* host_ctx);
+    GravityNodeId (*get_current_script)(void* host_ctx);
+    GravityDocument* (*get_iframe_document)(GravityNodeId iframe_node, void* host_ctx);
+    GravityStatus (*iframe_doc_open)(GravityNodeId iframe_node, void* host_ctx);
+    GravityStatus (*iframe_doc_write)(GravityNodeId iframe_node,
+                                      const char* html_utf8,
+                                      size_t html_len,
+                                      void* host_ctx);
+    GravityStatus (*iframe_doc_close)(GravityNodeId iframe_node, void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 
@@ -190,6 +209,10 @@ typedef struct GravityScriptRuntimePort {
                              const char* origin_utf8,
                              size_t origin_len,
                              void* port_ctx);
+    void (*upgrade_custom_element)(void* vm,
+                                   GravityDocument* doc,
+                                   GravityNodeId node,
+                                   void* port_ctx);
     void* port_ctx;
 } GravityScriptRuntimePort;
 
@@ -235,6 +258,9 @@ void gravity_script_dispatch_message(GravityScriptCoordinator* coord,
                                      size_t msg_len,
                                      const char* origin_utf8,
                                      size_t origin_len);
+void gravity_script_upgrade_custom_element(GravityScriptCoordinator* coord,
+                                           GravityDocument* doc,
+                                           GravityNodeId node);
 size_t gravity_script_pending_async_count(const GravityScriptCoordinator* coord);
 size_t gravity_script_executed_count(const GravityScriptCoordinator* coord);
 

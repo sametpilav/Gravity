@@ -159,6 +159,12 @@ bool gravity_layout_box_scroll_size(const GravityLayoutTree* tree,
                                     GravityBoxId box,
                                     float* out_scroll_w,
                                     float* out_scroll_h);
+bool gravity_layout_grid_resolved_tracks(const GravityLayoutTree* tree,
+                                         GravityBoxId box,
+                                         const float** out_cols,
+                                         size_t* out_col_count,
+                                         const float** out_rows,
+                                         size_t* out_row_count);
 bool gravity_layout_viewport_size(const GravityLayoutTree* tree,
                                   float* out_width_px,
                                   float* out_height_px);
@@ -199,9 +205,28 @@ typedef struct GravityMulticolProjectionView {
     GravityRect content_rect;
 } GravityMulticolProjectionView;
 
+typedef struct GravityTextLineFragmentView {
+    GravityRect content_box;
+    GravityStrSpan text;
+} GravityTextLineFragmentView;
+
+size_t gravity_layout_box_text_fragment_count(const GravityLayoutTree* tree,
+                                              GravityBoxId box);
+
+bool gravity_layout_box_text_fragment_at(const GravityLayoutTree* tree,
+                                         GravityBoxId box,
+                                         size_t index,
+                                         GravityTextLineFragmentView* out_frag);
+
 bool gravity_layout_box_multicol_projection(const GravityLayoutTree* tree,
                                             GravityBoxId box,
                                             GravityMulticolProjectionView* out_proj);
+
+bool gravity_layout_box_multicol_page_range(const GravityLayoutTree* tree,
+                                            GravityBoxId box,
+                                            uint32_t page_index,
+                                            float* out_start_b,
+                                            float* out_end_b);
 
 #ifdef __cplusplus
 }

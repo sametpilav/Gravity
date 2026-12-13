@@ -445,27 +445,27 @@ bool dimension_unit_to_px(std::string_view u,
                  static_cast<double>(GRAVITY_CSS_Q_PER_INCH_NUM);
         return true;
     }
-    if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw") {
+    if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw" || u == "cqw") {
         out_px = val * vw / kPercentDivisor;
         return true;
     }
-    if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh") {
+    if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh" || u == "cqh") {
         out_px = val * vh / kPercentDivisor;
         return true;
     }
-    if (u == "vi") {
+    if (u == "vi" || u == "cqi") {
         out_px = val * ((ctx.vertical_writing_mode != 0U) ? vh : vw) / kPercentDivisor;
         return true;
     }
-    if (u == "vb") {
+    if (u == "vb" || u == "cqb") {
         out_px = val * ((ctx.vertical_writing_mode != 0U) ? vw : vh) / kPercentDivisor;
         return true;
     }
-    if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin") {
+    if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin" || u == "cqmin") {
         out_px = val * std::min(vw, vh) / kPercentDivisor;
         return true;
     }
-    if (u == "vmax" || u == "dvmax" || u == "svmax" || u == "lvmax") {
+    if (u == "vmax" || u == "dvmax" || u == "svmax" || u == "lvmax" || u == "cqmax") {
         out_px = val * std::max(vw, vh) / kPercentDivisor;
         return true;
     }
@@ -1023,6 +1023,15 @@ private:
         if (t.kind == TokenKind::Function) {
             const std::string fn = ascii_lower(t.text);
             ++pos_;
+            if (fn == "sibling-index" || fn == "sibling-count") {
+                skip_ws();
+                if (pos_ >= end_ || tokens_[pos_].kind != TokenKind::RightParen) return false;
+                ++pos_;
+                const uint32_t raw = (fn == "sibling-index") ? ctx_.sibling_index : ctx_.sibling_count;
+                const double val = static_cast<double>(raw > 0U ? raw : 1U);
+                out = CalcVal{val, 0.0, true, false, false};
+                return true;
+            }
             std::vector<CalcVal> args;
             std::string round_mode = "nearest";
             if (fn == "round") {
@@ -1299,7 +1308,8 @@ bool is_css_math_function_name(std::string_view fn_lower) noexcept {
            fn_lower == "sin" || fn_lower == "cos" || fn_lower == "tan" ||
            fn_lower == "asin" || fn_lower == "acos" || fn_lower == "atan" ||
            fn_lower == "atan2" || fn_lower == "sqrt" || fn_lower == "pow" ||
-           fn_lower == "hypot" || fn_lower == "log" || fn_lower == "exp";
+           fn_lower == "hypot" || fn_lower == "log" || fn_lower == "exp" ||
+           fn_lower == "sibling-index" || fn_lower == "sibling-count";
 }
 
 std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start, size_t end) {
@@ -1313,7 +1323,11 @@ std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start
             case TokenKind::Dimension: out.append(t.text); out.append(t.unit); break;
             case TokenKind::String: out.push_back('"'); out.append(t.text); out.push_back('"'); break;
             case TokenKind::Whitespace:
-                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                if (!out.empty() && out.back() != ' ' && out.back() != '(' &&
+                    !(i > 0U && tokens[i - 1U].kind == TokenKind::Function &&
+                      i + 1U < end && tokens[i + 1U].kind == TokenKind::RightParen)) {
+                    out.push_back(' ');
+                }
                 break;
             default: out.append(t.text); break;
         }
@@ -1327,8 +1341,12 @@ std::vector<std::vector<Token>> split_tokens_by_space(const std::vector<Token>& 
     size_t depth = 0U;
     for (const Token& t : tokens) {
         if (t.kind == TokenKind::Eof) break;
-        if (t.kind == TokenKind::Function || t.kind == TokenKind::LeftParen) ++depth;
-        else if (t.kind == TokenKind::RightParen && depth > 0U) --depth;
+        if (t.kind == TokenKind::Function || t.kind == TokenKind::LeftParen ||
+            t.kind == TokenKind::LeftSquare) {
+            ++depth;
+        } else if ((t.kind == TokenKind::RightParen || t.kind == TokenKind::RightSquare) && depth > 0U) {
+            --depth;
+        }
 
         if (depth == 0U && t.kind == TokenKind::Whitespace) {
             if (!cur.empty()) {
@@ -1349,8 +1367,12 @@ std::vector<std::vector<Token>> split_tokens_by_comma(const std::vector<Token>& 
     size_t depth = 0U;
     for (const Token& t : tokens) {
         if (t.kind == TokenKind::Eof) break;
-        if (t.kind == TokenKind::Function || t.kind == TokenKind::LeftParen) ++depth;
-        else if (t.kind == TokenKind::RightParen && depth > 0U) --depth;
+        if (t.kind == TokenKind::Function || t.kind == TokenKind::LeftParen ||
+            t.kind == TokenKind::LeftSquare) {
+            ++depth;
+        } else if ((t.kind == TokenKind::RightParen || t.kind == TokenKind::RightSquare) && depth > 0U) {
+            --depth;
+        }
 
         if (depth == 0U && t.kind == TokenKind::Comma) {
             groups.push_back(std::move(cur));
@@ -1854,7 +1876,8 @@ bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
 bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
                                     float font_px,
                                     GravityCssTransform2D& out_xf,
-                                    GravityCssTransform3D& out_xf3d) {
+                                    GravityCssTransform3D& out_xf3d,
+                                    const GravityCssCalcContext* calc_ctx) {
     out_xf = GravityCssTransform2D{false, kTransformIdentity, 0.0F, 0.0F, kTransformIdentity, 0.0F, 0.0F};
     out_xf3d = GravityCssTransform3D{};
     out_xf3d.m[0] = 1.0F; out_xf3d.m[5] = 1.0F; out_xf3d.m[10] = 1.0F; out_xf3d.m[15] = 1.0F;
@@ -1902,8 +1925,13 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
     };
 
     GravityCssCalcContext tctx{};
-    tctx.root_font_px = font_px > 0.0F ? font_px : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-    tctx.font_px = tctx.root_font_px;
+    if (calc_ctx != nullptr) {
+        tctx = *calc_ctx;
+        if (tctx.font_px <= 0.0F && font_px > 0.0F) tctx.font_px = font_px;
+    } else {
+        tctx.root_font_px = font_px > 0.0F ? font_px : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+        tctx.font_px = tctx.root_font_px;
+    }
 
     bool any_fn = false;
     for (size_t i = 0U; i < tokens.size(); ++i) {
@@ -2042,9 +2070,10 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
 
 bool parse_transform_from_tokens(const std::vector<Token>& tokens,
                                  float font_px,
-                                 GravityCssTransform2D& out_xf) {
+                                 GravityCssTransform2D& out_xf,
+                                 const GravityCssCalcContext* calc_ctx) {
     GravityCssTransform3D dummy3d{};
-    return parse_transform_ex_from_tokens(tokens, font_px, out_xf, dummy3d);
+    return parse_transform_ex_from_tokens(tokens, font_px, out_xf, dummy3d, calc_ctx);
 }
 
 bool parse_box_shadow_list_from_tokens(const std::vector<Token>& tokens,
@@ -2405,15 +2434,31 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
     for (size_t i = 0U; i < items.size(); ++i) {
         if (items[i].is_brackets) {
             if (seen_subgrid) {
-                emit_bracket_names(items[i].toks, static_cast<int32_t>(subgrid_line_idx), false, false,
-                                   out_line_names);
-                ++subgrid_line_idx;
+                if (seen_auto_repeat) {
+                    emit_bracket_names(items[i].toks, static_cast<int32_t>(track_count_since_rep), false, true,
+                                       out_line_names);
+                    ++track_count_since_rep;
+                    if (out_line_names != nullptr) {
+                        out_line_names->explicit_after_repeat = track_count_since_rep;
+                    }
+                } else {
+                    emit_bracket_names(items[i].toks, static_cast<int32_t>(subgrid_line_idx), false, false,
+                                       out_line_names);
+                    ++subgrid_line_idx;
+                    if (out_line_names != nullptr) {
+                        out_line_names->subgrid_bracket_count =
+                            std::max(out_line_names->subgrid_bracket_count, subgrid_line_idx);
+                    }
+                }
             } else if (seen_auto_repeat) {
                 emit_bracket_names(items[i].toks, static_cast<int32_t>(track_count_since_rep), false, true,
                                    out_line_names);
             } else {
                 emit_bracket_names(items[i].toks, static_cast<int32_t>(out_tracks.size()), false, false,
                                    out_line_names);
+                if (out_line_names != nullptr) {
+                    ++out_line_names->subgrid_bracket_count;
+                }
             }
             continue;
         }
@@ -2446,7 +2491,17 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                         GridParsedLineNames rep_ln{};
                         parse_grid_track_list_ex(comma_parts[1], ctx, rep, unused_rep, unused_sg, nullptr,
                                                  out_line_names != nullptr ? &rep_ln : nullptr);
-                        if (!rep.empty()) {
+                        if (seen_subgrid && !seen_auto_repeat && rep_ln.subgrid_bracket_count > 0U &&
+                            out_line_names != nullptr) {
+                            out_line_names->explicit_before_repeat = subgrid_line_idx;
+                            out_line_names->repeat_pattern_len = rep_ln.subgrid_bracket_count;
+                            for (const auto& rl : rep_ln.lines) {
+                                out_line_names->lines.push_back(
+                                    GridParsedNamedLine{rl.name, rl.line_index, true, false});
+                            }
+                            seen_auto_repeat = true;
+                            track_count_since_rep = 0U;
+                        } else if (!rep.empty()) {
                             out_auto_repeat.mode = (mode == "auto-fill") ? 1U : 2U;
                             out_auto_repeat.insert_index = static_cast<uint8_t>(
                                 std::min<size_t>(out_tracks.size(), UINT8_MAX));
@@ -2472,7 +2527,7 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                 }
                 if (comma_parts[0][0].kind == TokenKind::Number) {
                     const int reps = std::clamp(static_cast<int>(comma_parts[0][0].number_value), 1,
-                                                static_cast<int>(GRAVITY_CSS_MAX_INLINE_TRACKS));
+                                                static_cast<int>(GRAVITY_CSS_MAX_EXPLICIT_GRID_TRACKS));
                     std::vector<GravityCssGridTrack> repeated;
                     GravityCssAutoRepeat unused_rep{};
                     bool unused_sg = false;
@@ -2480,13 +2535,28 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                     parse_grid_track_list_ex(comma_parts[1], ctx, repeated, unused_rep, unused_sg, nullptr,
                                              out_line_names != nullptr ? &rep_ln : nullptr);
                     if (seen_subgrid) {
-                        const int32_t stride = std::max(1, static_cast<int32_t>(rep_ln.lines.size()));
+                        const int32_t stride = std::max(
+                            1, static_cast<int32_t>(rep_ln.subgrid_bracket_count));
                         for (int r = 0; r < reps; ++r) {
                             for (const auto& rl : rep_ln.lines) {
-                                out_line_names->lines.push_back(GridParsedNamedLine{
-                                    rl.name, static_cast<int32_t>(subgrid_line_idx) + rl.line_index, false, false});
+                                if (seen_auto_repeat) {
+                                    out_line_names->lines.push_back(GridParsedNamedLine{
+                                        rl.name, static_cast<int32_t>(track_count_since_rep) + rl.line_index,
+                                        false, true});
+                                } else {
+                                    out_line_names->lines.push_back(GridParsedNamedLine{
+                                        rl.name, static_cast<int32_t>(subgrid_line_idx) + rl.line_index,
+                                        false, false});
+                                }
                             }
-                            subgrid_line_idx += static_cast<size_t>(stride);
+                            if (seen_auto_repeat) {
+                                track_count_since_rep += static_cast<size_t>(stride);
+                                out_line_names->explicit_after_repeat = track_count_since_rep;
+                            } else {
+                                subgrid_line_idx += static_cast<size_t>(stride);
+                                out_line_names->subgrid_bracket_count =
+                                    std::max(out_line_names->subgrid_bracket_count, subgrid_line_idx);
+                            }
                         }
                     } else {
                         for (int r = 0; r < reps; ++r) {
@@ -2640,6 +2710,19 @@ bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
         out_spec.target_name[copy_n] = '\0';
     }
     return true;
+}
+
+bool parse_scalar_number_from_tokens(const std::vector<Token>& tokens,
+                                     const GravityCssCalcContext& ctx,
+                                     double& out_val) {
+    GravityCssLength cl{};
+    bool is_sc = false;
+    if (!evaluate_calc_tokens(tokens, 0U, tokens.size(), ctx, cl, nullptr, nullptr, &is_sc) ||
+        !is_sc) {
+        return false;
+    }
+    out_val = static_cast<double>(cl.value);
+    return std::isfinite(out_val);
 }
 
 } /* namespace gravity::css_internal */

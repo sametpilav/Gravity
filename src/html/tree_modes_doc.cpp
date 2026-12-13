@@ -96,6 +96,22 @@ bool handle_initial(TreeBuilder* tb, const GravityHtmlToken* tok) {
         return true;
     }
     if (tok->kind == GRAVITY_HTML_TOK_DOCTYPE) {
+        const GravityNodeId root = gravity_document_root(tb->doc);
+        bool has_doctype_or_elem = false;
+        for (GravityNodeId ch = gravity_dom_node_first_child(tb->doc, root);
+             ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(tb->doc, ch)) {
+            const GravityNodeKind ck = gravity_dom_node_kind(tb->doc, ch);
+            if (ck == GRAVITY_NODE_DOCUMENT_TYPE || ck == GRAVITY_NODE_ELEMENT) {
+                has_doctype_or_elem = true;
+                break;
+            }
+        }
+        if (has_doctype_or_elem) {
+            record_tree_error(tb);
+            tb->mode = InsertionMode::BeforeHtml;
+            return true;
+        }
         const GravityNodeId dt = gravity_dom_create_doctype(
             tb->doc,
             tok->has_doctype_name ? tok->doctype_name : GravityStrSpan{nullptr, 0U},

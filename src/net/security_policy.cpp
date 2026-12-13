@@ -707,8 +707,11 @@ GravityStatus gravity_net_validate_cors(const GravityOrigin* request_origin,
     if (acao == "*") {
         return GRAVITY_OK;
     }
-    if (request_origin == nullptr || request_origin->is_opaque) {
+    if (request_origin == nullptr) {
         return GRAVITY_ERR_SECURITY_BLOCKED;
+    }
+    if (request_origin->is_opaque) {
+        return (acao == "null") ? GRAVITY_OK : GRAVITY_ERR_SECURITY_BLOCKED;
     }
 
     GravityUrl* parsed_acao = nullptr;

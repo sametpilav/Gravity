@@ -265,6 +265,12 @@ typedef GravityStatus (*GravityHtmlScriptFn)(GravityDocument* doc,
                                            GravityOwnedBuffer* out_document_write,
                                            void* user_ctx);
 
+typedef void (*GravityHtmlElementHook)(GravityDocument* doc,
+                                       GravityNodeId elem,
+                                       const char* tag_utf8,
+                                       size_t tag_len,
+                                       void* user_ctx);
+
 typedef struct GravityHtmlParseOptions {
     const GravityAllocator* allocator;
     GravityStrSpan transport_encoding_label;
@@ -275,6 +281,7 @@ typedef struct GravityHtmlParseOptions {
     GravityDiagnosticSink diagnostic_sink;
     GravityHtmlLimits limits;
     GravityHtmlScriptFn on_script_end;
+    GravityHtmlElementHook on_element_created;
     void* script_ctx;
 } GravityHtmlParseOptions;
 
@@ -300,8 +307,11 @@ GravityStatus gravity_html_parse_fragment_utf8(GravityDocument* doc,
                                                GravityNodeId* out_fragment);
 
 GravityHtmlParser* gravity_html_parser_create(const GravityHtmlParseOptions* opts);
+GravityHtmlParser* gravity_html_parser_create_for_document(GravityDocument* doc,
+                                                           const GravityHtmlParseOptions* opts);
 GravityStatus gravity_html_parser_feed(GravityHtmlParser* parser, const uint8_t* bytes, size_t len);
 GravityStatus gravity_html_parser_finish(GravityHtmlParser* parser, GravityDocument** out_doc);
+GravityStatus gravity_html_parser_finish_attached(GravityHtmlParser* parser);
 void gravity_html_parser_destroy(GravityHtmlParser* parser);
 GravityEncodingId gravity_html_parser_encoding(const GravityHtmlParser* parser);
 
