@@ -47,6 +47,8 @@ struct BoxRecord {
     bool has_intrinsic_hint = false;
     bool has_intrinsic_ratio = false;
     bool is_stretched_grid_item = false;
+    bool oof_width_pre_resolved = false;
+    bool oof_height_pre_resolved = false;
     bool synthetic_clip = false;
     bool is_visual_first_flex_line = false;
     bool is_visual_last_flex_line = false;
@@ -56,6 +58,11 @@ struct BoxRecord {
     uint32_t multicol_count = 0U;
     float multicol_col_w = 0.0F;
     float multicol_gap = 0.0F;
+    float sticky_shift_x = 0.0F;
+    float sticky_shift_y = 0.0F;
+    float sticky_sp_w = 0.0F;
+    float sticky_sp_h = 0.0F;
+    bool has_sticky_sp = false;
     uint8_t pseudo_kind = 0U;
     GravityNodeId pseudo_host_node = GRAVITY_NODE_INVALID;
     std::vector<float> resolved_grid_cols;
@@ -285,7 +292,8 @@ void layout_grid_container(GravityLayoutTree* tree,
                            bool has_definite_height,
                            const GravityLayoutOptions& opts,
                            size_t depth,
-                           float& out_used_height);
+                           float& out_used_height,
+                           float indef_min_height = 0.0F);
 
 void layout_table_container(GravityLayoutTree* tree,
                             const GravityStyleTree* styles,

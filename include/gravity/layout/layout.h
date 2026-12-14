@@ -159,6 +159,12 @@ bool gravity_layout_box_scroll_size(const GravityLayoutTree* tree,
                                     GravityBoxId box,
                                     float* out_scroll_w,
                                     float* out_scroll_h);
+bool gravity_layout_box_sticky_metrics(const GravityLayoutTree* tree,
+                                       GravityBoxId box,
+                                       float* out_cum_shift_x,
+                                       float* out_cum_shift_y,
+                                       float* out_sp_w,
+                                       float* out_sp_h);
 bool gravity_layout_grid_resolved_tracks(const GravityLayoutTree* tree,
                                          GravityBoxId box,
                                          const float** out_cols,

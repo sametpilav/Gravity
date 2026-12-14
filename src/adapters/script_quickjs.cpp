@@ -61,7 +61,6 @@ constexpr uint32_t kDocPosFollowing = 4U;
 constexpr uint32_t kDocPosContains = 8U;
 constexpr uint32_t kDocPosContainedBy = 16U;
 constexpr uint32_t kDocPosImplSpecific = 32U;
-constexpr uint8_t kUtf8ContMask = 0xC0U;
 constexpr uint8_t kUtf8ContVal = 0x80U;
 constexpr uint8_t kUtf8TwoByteMin = 0xC0U;
 constexpr uint8_t kUtf8ThreeByteMin = 0xE0U;
@@ -79,6 +78,7 @@ struct JsListenerEntry {
     std::string type;
     bool use_capture = false;
     bool once = false;
+    bool passive = false;
     bool removed = false;
     JSValue fn = JS_UNDEFINED;
     QuickJsVmState* vm = nullptr;
@@ -149,6 +149,7 @@ struct DetachedDocRc {
     GravityDocument* doc = nullptr;
     bool owns = true;
     bool is_xml = false;
+    bool has_browsing_context = false;
     std::string content_type = "text/html";
     uint64_t cache_id = 0ULL;
     ~DetachedDocRc() {
@@ -205,6 +206,12 @@ struct QuickJsVmState {
     std::unordered_map<GravityNodeId, JSValue> custom_wrappers;
     std::unordered_map<DetachedNodeKey, JSValue, DetachedNodeKeyHash> detached_wrappers;
     std::unordered_map<GravityNodeId, JSValue> iframe_doc_wrappers;
+    std::unordered_set<GravityNodeId> pending_iframe_post_connect;
+    std::unordered_map<DetachedNodeKey, std::shared_ptr<DetachedDocRc>, DetachedNodeKeyHash> nested_iframe_docs;
+    std::unordered_map<uint64_t, JSValue> realm_wins_by_id;
+    std::unordered_map<const GravityDocument*, uint64_t> doc_default_realm_id;
+    std::unordered_map<DetachedNodeKey, uint64_t, DetachedNodeKeyHash> node_creation_realm_id;
+    std::unordered_map<uint64_t, std::unordered_map<std::string, JsCustomElementDef>> scoped_custom_elements;
     std::unordered_map<std::string, JSValue> html_tag_protos;
     std::unordered_set<DetachedNodeKey, DetachedNodeKeyHash> upgraded_custom_nodes;
     std::unordered_set<DetachedNodeKey, DetachedNodeKeyHash> started_scripts;
@@ -254,7 +261,9 @@ struct QuickJsVmState {
     uint32_t next_cb_id = 1U;
     uint32_t next_detail_id = 1U;
     uint32_t interrupt_ticks = 0U;
+    std::chrono::steady_clock::time_point perf_epoch = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point eval_deadline{};
+    uint64_t last_host_ms = 0ULL;
     bool has_eval_deadline = false;
     bool destroying = false;
 };
@@ -306,8 +315,6 @@ GravityNodeId decode_node_opaque(JSValueConst val, JSClassID cls_id) noexcept {
     if (p == nullptr) return GRAVITY_NODE_INVALID;
     return static_cast<GravityNodeId>(reinterpret_cast<uintptr_t>(p) - 1U);
 }
-
-constexpr size_t kUtf8ContShift = 6U;
 
 size_t utf8_to_utf16_len(std::string_view sv) noexcept {
     size_t u16 = 0U;
@@ -374,284 +381,126 @@ bool is_detached_doc_xml(const QuickJsVmState* vm, const GravityDocument* doc) n
     return vm != nullptr && doc != nullptr && vm->xml_docs.contains(doc);
 }
 
-std::string decode_xml_text_entities(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size());
-    for (size_t i = 0U; i < raw.size(); ++i) {
-        if (raw[i] == '&') {
-            const size_t semi = raw.find(';', i + 1U);
-            if (semi != std::string_view::npos && semi - i <= 12U) {
-                const std::string_view ent = raw.substr(i + 1U, semi - i - 1U);
-                if (ent == "amp") { out.push_back('&'); i = semi; continue; }
-                if (ent == "lt") { out.push_back('<'); i = semi; continue; }
-                if (ent == "gt") { out.push_back('>'); i = semi; continue; }
-                if (ent == "quot") { out.push_back('"'); i = semi; continue; }
-                if (ent == "apos") { out.push_back('\''); i = semi; continue; }
-                if (!ent.empty() && ent[0] == '#') {
-                    uint32_t cp = 0U;
-                    bool valid = false;
-                    if (ent.size() >= 2U && (ent[1] == 'x' || ent[1] == 'X')) {
-                        for (size_t k = 2U; k < ent.size(); ++k) {
-                            const char c = ent[k];
-                            cp <<= 4U;
-                            if (c >= '0' && c <= '9') cp |= static_cast<uint32_t>(c - '0');
-                            else if (c >= 'a' && c <= 'f') cp |= static_cast<uint32_t>(10 + c - 'a');
-                            else if (c >= 'A' && c <= 'F') cp |= static_cast<uint32_t>(10 + c - 'A');
-                            else { valid = false; break; }
-                            valid = true;
-                        }
-                    } else if (ent.size() >= 2U) {
-                        valid = true;
-                        for (size_t k = 1U; k < ent.size(); ++k) {
-                            const char c = ent[k];
-                            if (c < '0' || c > '9') { valid = false; break; }
-                            cp = cp * 10U + static_cast<uint32_t>(c - '0');
-                        }
-                    }
-                    if (valid && cp > 0U && cp <= 0x10FFFFU) {
-                        if (cp <= 0x7FU) {
-                            out.push_back(static_cast<char>(cp));
-                        } else if (cp <= 0x7FFU) {
-                            out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
-                            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-                        } else if (cp <= 0xFFFFU) {
-                            out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
-                            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-                            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-                        } else {
-                            out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
-                            out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
-                            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-                            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-                        }
-                        i = semi;
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push_back(raw[i]);
+bool decode_utf8_cp(std::string_view s, size_t pos, uint32_t* out_cp, size_t* out_adv) noexcept {
+    if (pos >= s.size()) return false;
+    const unsigned char b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 < 0x80U) { *out_cp = b0; *out_adv = 1U; return true; }
+    if ((b0 & 0xE0U) == 0xC0U && pos + 1U < s.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1U]);
+        if ((b1 & 0xC0U) != 0x80U) return false;
+        const uint32_t cp = (static_cast<uint32_t>(b0 & 0x1FU) << 6U) | static_cast<uint32_t>(b1 & 0x3FU);
+        if (cp < 0x80U) return false;
+        *out_cp = cp; *out_adv = 2U; return true;
     }
-    return out;
+    if ((b0 & 0xF0U) == 0xE0U && pos + 2U < s.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1U]);
+        const unsigned char b2 = static_cast<unsigned char>(s[pos + 2U]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return false;
+        const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0FU) << 12U) |
+                            (static_cast<uint32_t>(b1 & 0x3FU) << 6U) |
+                            static_cast<uint32_t>(b2 & 0x3FU);
+        if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) return false;
+        *out_cp = cp; *out_adv = 3U; return true;
+    }
+    if ((b0 & 0xF8U) == 0xF0U && pos + 3U < s.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1U]);
+        const unsigned char b2 = static_cast<unsigned char>(s[pos + 2U]);
+        const unsigned char b3 = static_cast<unsigned char>(s[pos + 3U]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return false;
+        const uint32_t cp = (static_cast<uint32_t>(b0 & 0x07U) << 18U) |
+                            (static_cast<uint32_t>(b1 & 0x3FU) << 12U) |
+                            (static_cast<uint32_t>(b2 & 0x3FU) << 6U) |
+                            static_cast<uint32_t>(b3 & 0x3FU);
+        if (cp < 0x10000U || cp > 0x10FFFFU) return false;
+        *out_cp = cp; *out_adv = 4U; return true;
+    }
+    return false;
 }
 
-GravityNamespace xml_ns_from_uri_sv(std::string_view uri) noexcept {
-    if (uri == "http://www.w3.org/1999/xhtml") return GRAVITY_NS_HTML;
-    if (uri == "http://www.w3.org/2000/svg") return GRAVITY_NS_SVG;
-    if (uri == "http://www.w3.org/1998/Math/MathML") return GRAVITY_NS_MATHML;
-    if (uri == "http://www.w3.org/1999/xlink") return GRAVITY_NS_XLINK;
-    if (uri == "http://www.w3.org/XML/1998/namespace") return GRAVITY_NS_XML;
-    if (uri == "http://www.w3.org/2000/xmlns/") return GRAVITY_NS_XMLNS;
-    return GRAVITY_NS_NONE;
+bool is_xml_name_start_cp(uint32_t cp) noexcept {
+    return cp == ':' || cp == '_' || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+           (cp >= 0xC0U && cp <= 0xD6U) || (cp >= 0xD8U && cp <= 0xF6U) ||
+           (cp >= 0xF8U && cp <= 0x2FFU) || (cp >= 0x370U && cp <= 0x37DU) ||
+           (cp >= 0x37FU && cp <= 0x1FFFU) || (cp >= 0x200CU && cp <= 0x200DU) ||
+           (cp >= 0x2070U && cp <= 0x218FU) || (cp >= 0x2C00U && cp <= 0x2FEFU) ||
+           (cp >= 0x3001U && cp <= 0xD7FFU) || (cp >= 0xF900U && cp <= 0xFDCFU) ||
+           (cp >= 0xFDF0U && cp <= 0xFFFDU) || (cp >= 0x10000U && cp <= 0xEFFFFU);
 }
 
-bool parse_xml_into_doc(QuickJsVmState* vm, GravityDocument* doc, std::string_view xml, std::string_view mime) {
-    if (doc == nullptr) return false;
-    GravityAtomTable* atoms = gravity_document_atoms(doc);
-    struct XmlOpenEl {
-        GravityNodeId node = GRAVITY_NODE_INVALID;
-        std::string tag;
-        GravityNamespace default_ns = GRAVITY_NS_NONE;
-        std::vector<std::pair<std::string, GravityNamespace>> ns_map;
-    };
-    std::vector<XmlOpenEl> stack;
-    GravityNamespace initial_ns = GRAVITY_NS_NONE;
-    if (mime == "image/svg+xml") initial_ns = GRAVITY_NS_SVG;
-    else if (mime == "application/xhtml+xml") initial_ns = GRAVITY_NS_HTML;
-    stack.push_back({gravity_document_root(doc), {}, initial_ns, {{"xml", GRAVITY_NS_XML}, {"xmlns", GRAVITY_NS_XMLNS}}});
+bool is_xml_name_char_cp(uint32_t cp) noexcept {
+    return is_xml_name_start_cp(cp) || cp == '-' || cp == '.' || (cp >= '0' && cp <= '9') ||
+           cp == 0xB7U || (cp >= 0x0300U && cp <= 0x036FU) || (cp >= 0x203FU && cp <= 0x2040U);
+}
 
-    auto lookup_pfx = [&](std::string_view pfx) -> GravityNamespace {
-        for (size_t si = stack.size(); si > 0U; --si) {
-            for (const auto& kv : stack[si - 1U].ns_map) {
-                if (kv.first == pfx) return kv.second;
-            }
-        }
-        return GRAVITY_NS_NONE;
-    };
-
+bool is_xml_name_utf8(std::string_view s) noexcept {
+    if (s.empty()) return false;
     size_t pos = 0U;
-    bool malformed = false;
-    while (pos < xml.size()) {
-        if (xml[pos] != '<') {
-            const size_t nxt = xml.find('<', pos);
-            const size_t end = (nxt == std::string_view::npos) ? xml.size() : nxt;
-            const std::string decoded = decode_xml_text_entities(xml.substr(pos, end - pos));
-            if (stack.size() > 1U) {
-                const GravityNodeId tn = gravity_dom_create_text(doc, decoded.data(), decoded.size());
-                if (tn != GRAVITY_NODE_INVALID) (void)gravity_dom_append_child(doc, stack.back().node, tn);
-            }
-            pos = end;
-            continue;
-        }
-        if (xml.substr(pos).starts_with("<!--")) {
-            const size_t end = xml.find("-->", pos + 4U);
-            if (end == std::string_view::npos) { malformed = true; break; }
-            const std::string_view ctxt = xml.substr(pos + 4U, end - pos - 4U);
-            const GravityNodeId cn = gravity_dom_create_comment(doc, ctxt.data(), ctxt.size());
-            if (cn != GRAVITY_NODE_INVALID) (void)gravity_dom_append_child(doc, stack.back().node, cn);
-            pos = end + 3U;
-            continue;
-        }
-        if (xml.substr(pos).starts_with("<![CDATA[")) {
-            const size_t end = xml.find("]]>", pos + 9U);
-            if (end == std::string_view::npos || stack.size() <= 1U) { malformed = true; break; }
-            const std::string_view cdata = xml.substr(pos + 9U, end - pos - 9U);
-            const GravityNodeId cn = gravity_dom_create_text(doc, cdata.data(), cdata.size());
-            if (cn != GRAVITY_NODE_INVALID) {
-                (void)gravity_dom_append_child(doc, stack.back().node, cn);
-                if (vm != nullptr) vm->cdata_nodes.insert(doc_node_key(doc, cn));
-            }
-            pos = end + 3U;
-            continue;
-        }
-        if (xml.substr(pos).starts_with("<?")) {
-            const size_t end = xml.find("?>", pos + 2U);
-            if (end == std::string_view::npos) { malformed = true; break; }
-            std::string_view body = xml.substr(pos + 2U, end - pos - 2U);
-            size_t sp = 0U;
-            while (sp < body.size() && body[sp] != ' ' && body[sp] != '\t' && body[sp] != '\r' && body[sp] != '\n') ++sp;
-            const std::string_view target = body.substr(0U, sp);
-            size_t dp = sp;
-            while (dp < body.size() && (body[dp] == ' ' || body[dp] == '\t' || body[dp] == '\r' || body[dp] == '\n')) ++dp;
-            const std::string_view dat = body.substr(dp);
-            if (target != "xml" && target != "XML") {
-                const GravityNodeId pin = gravity_dom_create_pi(doc, target.data(), target.size(), dat.data(), dat.size());
-                if (pin != GRAVITY_NODE_INVALID) (void)gravity_dom_append_child(doc, stack.back().node, pin);
-            }
-            pos = end + 2U;
-            continue;
-        }
-        if (xml.substr(pos).starts_with("<!DOCTYPE") || xml.substr(pos).starts_with("<!doctype")) {
-            const size_t end = xml.find('>', pos + 9U);
-            if (end == std::string_view::npos) { malformed = true; break; }
-            std::string_view dbody = xml.substr(pos + 9U, end - pos - 9U);
-            while (!dbody.empty() && (dbody.front() == ' ' || dbody.front() == '\t' || dbody.front() == '\r' || dbody.front() == '\n')) dbody.remove_prefix(1U);
-            size_t nm_end = 0U;
-            while (nm_end < dbody.size() && dbody[nm_end] != ' ' && dbody[nm_end] != '\t' && dbody[nm_end] != '[') ++nm_end;
-            const std::string_view dname = dbody.substr(0U, nm_end);
-            const GravityNodeId dn = gravity_dom_create_doctype(doc, {dname.data(), dname.size()}, {}, {}, false);
-            if (dn != GRAVITY_NODE_INVALID) (void)gravity_dom_append_child(doc, gravity_document_root(doc), dn);
-            pos = end + 1U;
-            continue;
-        }
-        if (pos + 1U < xml.size() && xml[pos + 1U] == '/') {
-            const size_t end = xml.find('>', pos + 2U);
-            if (end == std::string_view::npos) { malformed = true; break; }
-            std::string_view qn = xml.substr(pos + 2U, end - pos - 2U);
-            while (!qn.empty() && (qn.back() == ' ' || qn.back() == '\t' || qn.back() == '\r' || qn.back() == '\n')) qn.remove_suffix(1U);
-            if (stack.size() > 1U && stack.back().tag == qn) stack.pop_back();
-            else { malformed = true; break; }
-            pos = end + 1U;
-            continue;
-        }
-        /* Open tag */
-        size_t i = pos + 1U;
-        while (i < xml.size() && xml[i] != ' ' && xml[i] != '\t' && xml[i] != '\r' &&
-               xml[i] != '\n' && xml[i] != '/' && xml[i] != '>') {
-            ++i;
-        }
-        if (i == pos + 1U || i >= xml.size()) { malformed = true; break; }
-        const std::string_view qtag = xml.substr(pos + 1U, i - pos - 1U);
-        struct ParsedXmlAttr { std::string qname; std::string val; };
-        std::vector<ParsedXmlAttr> attrs;
-        bool self_closing = false;
-        while (i < xml.size()) {
-            while (i < xml.size() && (xml[i] == ' ' || xml[i] == '\t' || xml[i] == '\r' || xml[i] == '\n')) ++i;
-            if (i >= xml.size()) { malformed = true; break; }
-            if (xml[i] == '/') {
-                self_closing = true;
-                ++i;
-                while (i < xml.size() && xml[i] != '>') ++i;
-                if (i >= xml.size()) malformed = true;
-                else ++i;
-                break;
-            }
-            if (xml[i] == '>') { ++i; break; }
-            const size_t an_start = i;
-            while (i < xml.size() && xml[i] != '=' && xml[i] != ' ' && xml[i] != '>' && xml[i] != '/') ++i;
-            const std::string_view aname = xml.substr(an_start, i - an_start);
-            while (i < xml.size() && (xml[i] == ' ' || xml[i] == '\t')) ++i;
-            if (i < xml.size() && xml[i] == '=') {
-                ++i;
-                while (i < xml.size() && (xml[i] == ' ' || xml[i] == '\t')) ++i;
-                if (i < xml.size() && (xml[i] == '"' || xml[i] == '\'')) {
-                    const char q = xml[i++];
-                    const size_t av_start = i;
-                    while (i < xml.size() && xml[i] != q) ++i;
-                    if (i >= xml.size()) { malformed = true; break; }
-                    attrs.push_back({std::string(aname), decode_xml_text_entities(xml.substr(av_start, i - av_start))});
-                    ++i;
-                } else {
-                    malformed = true;
-                    break;
-                }
-            } else {
-                malformed = true;
-                break;
-            }
-        }
-        if (malformed) break;
-        GravityNamespace cur_def = stack.back().default_ns;
-        std::vector<std::pair<std::string, GravityNamespace>> ns_map;
-        for (const auto& pa : attrs) {
-            if (pa.qname == "xmlns") cur_def = xml_ns_from_uri_sv(pa.val);
-            else if (pa.qname.starts_with("xmlns:")) {
-                ns_map.push_back({pa.qname.substr(6U), xml_ns_from_uri_sv(pa.val)});
-            }
-        }
-        const size_t col = qtag.find(':');
-        const std::string_view tlocal = (col != std::string_view::npos) ? qtag.substr(col + 1U) : qtag;
-        GravityNamespace el_ns = cur_def;
-        if (col != std::string_view::npos) {
-            const std::string_view tpfx = qtag.substr(0U, col);
-            el_ns = GRAVITY_NS_NONE;
-            for (const auto& kv : ns_map) if (kv.first == tpfx) { el_ns = kv.second; break; }
-            if (el_ns == GRAVITY_NS_NONE) el_ns = lookup_pfx(tpfx);
-        }
-        const GravityAtom ta = gravity_atom_intern(atoms, tlocal.data(), tlocal.size());
-        const GravityNodeId el = gravity_dom_create_element(doc, el_ns, ta);
-        if (el == GRAVITY_NODE_INVALID) { malformed = true; break; }
-        for (const auto& pa : attrs) {
-            const size_t acol = pa.qname.find(':');
-            GravityNamespace ans = GRAVITY_NS_NONE;
-            GravityAtom apfx = GRAVITY_ATOM_INVALID;
-            std::string_view alocal = pa.qname;
-            if (pa.qname == "xmlns") {
-                ans = GRAVITY_NS_XMLNS;
-            } else if (acol != std::string_view::npos) {
-                const std::string_view p = pa.qname.substr(0U, acol);
-                alocal = pa.qname.substr(acol + 1U);
-                apfx = gravity_atom_intern(atoms, p.data(), p.size());
-                if (p == "xmlns") ans = GRAVITY_NS_XMLNS;
-                else if (p == "xml") ans = GRAVITY_NS_XML;
-                else {
-                    for (const auto& kv : ns_map) if (kv.first == p) { ans = kv.second; break; }
-                    if (ans == GRAVITY_NS_NONE) ans = lookup_pfx(p);
-                }
-            }
-            const GravityAtom aa = gravity_atom_intern(atoms, alocal.data(), alocal.size());
-            (void)gravity_dom_element_set_attr(doc, el, ans, apfx, aa, pa.val.data(), pa.val.size());
-        }
-        (void)gravity_dom_append_child(doc, stack.back().node, el);
-        if (!self_closing) {
-            stack.push_back({el, std::string(qtag), cur_def, std::move(ns_map)});
-        }
-        pos = i;
-    }
-    if (malformed || stack.size() != 1U) {
-        const GravityNodeId pe = gravity_dom_create_element(
-            doc, GRAVITY_NS_HTML, gravity_atom_intern(atoms, "parsererror", 11U));
-        if (pe != GRAVITY_NODE_INVALID) (void)gravity_dom_append_child(doc, gravity_document_root(doc), pe);
-        return false;
+    bool first = true;
+    while (pos < s.size()) {
+        uint32_t cp = 0U;
+        size_t adv = 0U;
+        if (!decode_utf8_cp(s, pos, &cp, &adv)) return false;
+        if (first ? !is_xml_name_start_cp(cp) : !is_xml_name_char_cp(cp)) return false;
+        first = false;
+        pos += adv;
     }
     return true;
+}
+
+bool is_dom_ascii_ws(unsigned char c) noexcept {
+    return c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == ' ';
+}
+
+bool is_valid_dom_ns_prefix(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    for (const unsigned char ch : s) {
+        if (ch == '\0' || is_dom_ascii_ws(ch) || ch == '/' || ch == '>') return false;
+    }
+    return true;
+}
+
+bool is_valid_dom_attr_local_name(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    for (const unsigned char ch : s) {
+        if (ch == '\0' || is_dom_ascii_ws(ch) || ch == '/' || ch == '=' || ch == '>') return false;
+    }
+    return true;
+}
+
+bool is_valid_dom_elem_local_name(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    const unsigned char c0 = static_cast<unsigned char>(s[0]);
+    if ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+        for (const unsigned char ch : s) {
+            if (ch == '\0' || is_dom_ascii_ws(ch) || ch == '/' || ch == '>') return false;
+        }
+        return true;
+    }
+    if (c0 == ':' || c0 == '_' || c0 >= 0x80U) {
+        size_t pos = 0U;
+        uint32_t cp = 0U;
+        size_t adv = 0U;
+        if (!decode_utf8_cp(s, pos, &cp, &adv)) return false;
+        pos += adv;
+        while (pos < s.size()) {
+            if (!decode_utf8_cp(s, pos, &cp, &adv)) return false;
+            const bool ascii_ok =
+                (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+                (cp >= '0' && cp <= '9') || cp == '-' || cp == '.' || cp == ':' || cp == '_';
+            if (cp < 0x80U && !ascii_ok) return false;
+            pos += adv;
+        }
+        return true;
+    }
+    return false;
 }
 
 GravityNodeId clone_subtree_into(QuickJsVmState* vm,
                                  const GravityDocument* src,
                                  GravityNodeId snode,
                                  GravityDocument* dst,
-                                 bool deep) {
+                                 bool deep,
+                                 std::vector<std::pair<GravityNodeId, GravityNodeId>>* out_map = nullptr) {
     if (src == nullptr || dst == nullptr || snode == GRAVITY_NODE_INVALID) return GRAVITY_NODE_INVALID;
     if (src == dst) {
         GravityNodeId out = GRAVITY_NODE_INVALID;
@@ -659,6 +508,7 @@ GravityNodeId clone_subtree_into(QuickJsVmState* vm,
             if (vm != nullptr && is_cdata_node(vm, src, snode)) {
                 vm->cdata_nodes.insert(doc_node_key(dst, out));
             }
+            if (out_map != nullptr) out_map->push_back({snode, out});
             return out;
         }
         return GRAVITY_NODE_INVALID;
@@ -739,7 +589,9 @@ GravityNodeId clone_subtree_into(QuickJsVmState* vm,
         return GRAVITY_NODE_INVALID;
     };
     const GravityNodeId root_copy = copy_single(snode);
-    if (root_copy == GRAVITY_NODE_INVALID || !deep) return root_copy;
+    if (root_copy == GRAVITY_NODE_INVALID) return GRAVITY_NODE_INVALID;
+    if (out_map != nullptr) out_map->push_back({snode, root_copy});
+    if (!deep) return root_copy;
     std::vector<std::pair<GravityNodeId, GravityNodeId>> stk;
     stk.push_back({snode, root_copy});
     while (!stk.empty()) {
@@ -751,6 +603,7 @@ GravityNodeId clone_subtree_into(QuickJsVmState* vm,
             const GravityNodeId cpy = copy_single(ch);
             if (cpy != GRAVITY_NODE_INVALID) {
                 (void)gravity_dom_append_child(dst, cur.second, cpy);
+                if (out_map != nullptr) out_map->push_back({ch, cpy});
                 stk.push_back({ch, cpy});
             }
         }
@@ -759,7 +612,7 @@ GravityNodeId clone_subtree_into(QuickJsVmState* vm,
 }
 
 void record_js_exception(QuickJsVmState* vm);
-void report_uncaught_js_exception(QuickJsVmState* vm);
+void report_uncaught_js_exception(QuickJsVmState* vm, JSValueConst origin_obj = JS_UNDEFINED);
 bool is_node_connected_doc(const GravityDocument* doc, GravityNodeId node) noexcept;
 GravityStatus eval_with_flags(void* raw_vm,
                               const char* source_utf8,
@@ -809,9 +662,12 @@ bool is_executable_inline_script(const GravityDocument* doc, GravityNodeId node)
     return true;
 }
 
+static uint64_t doc_realm_id(const QuickJsVmState* vm, const GravityDocument* doc) noexcept;
+
 void maybe_run_inline_script(QuickJsVmState* vm, GravityDocument* doc, GravityNodeId nid) {
     if (vm == nullptr || doc == nullptr || vm->destroying ||
-        !is_executable_inline_script(doc, nid) || !is_node_connected_doc(doc, nid)) {
+        !is_executable_inline_script(doc, nid) || !is_node_connected_doc(doc, nid) ||
+        gravity_dom_is_script_started(doc, nid)) {
         return;
     }
     const DetachedNodeKey sk = doc_node_key(doc, nid);
@@ -819,9 +675,116 @@ void maybe_run_inline_script(QuickJsVmState* vm, GravityDocument* doc, GravityNo
     const std::string code = collect_child_text_content(doc, nid);
     if (code.empty()) return;
     vm->started_scripts.insert(sk);
+    gravity_dom_mark_script_started(doc, nid);
     vm->script_exec_stack.push_back(nid);
+    const uint64_t rid = doc_realm_id(vm, doc);
+    if (rid != 0ULL) {
+        auto wit = vm->realm_wins_by_id.find(rid);
+        if (wit != vm->realm_wins_by_id.end() && !JS_IsUndefined(wit->second)) {
+            JSValue glob = JS_GetGlobalObject(vm->ctx);
+            JS_SetPropertyStr(vm->ctx, glob, "_gravityExecWin", JS_DupValue(vm->ctx, wit->second));
+            JS_FreeValue(vm->ctx, glob);
+            std::string wrapped = "(function(){ with(globalThis._gravityExecWin){ ";
+            wrapped.append(code);
+            wrapped.append("\n} }).call(globalThis._gravityExecWin);");
+            (void)eval_with_flags(vm, wrapped.data(), wrapped.size(), "<dynamic-frame-script>",
+                                  JS_EVAL_TYPE_GLOBAL);
+            JSValue g2 = JS_GetGlobalObject(vm->ctx);
+            JS_SetPropertyStr(vm->ctx, g2, "_gravityExecWin", JS_UNDEFINED);
+            JS_FreeValue(vm->ctx, g2);
+            vm->script_exec_stack.pop_back();
+            return;
+        }
+    }
     (void)eval_with_flags(vm, code.data(), code.size(), "<dynamic-script>", JS_EVAL_TYPE_GLOBAL);
     vm->script_exec_stack.pop_back();
+}
+
+static uint64_t doc_realm_id(const QuickJsVmState* vm, const GravityDocument* doc) noexcept {
+    if (vm == nullptr || doc == nullptr) return 0ULL;
+    auto it = vm->doc_default_realm_id.find(doc);
+    return (it != vm->doc_default_realm_id.end()) ? it->second : 0ULL;
+}
+
+static uint64_t node_realm_id(const QuickJsVmState* vm, const GravityDocument* doc, GravityNodeId node) noexcept {
+    if (vm == nullptr || doc == nullptr || node == GRAVITY_NODE_INVALID) return 0ULL;
+    auto it = vm->node_creation_realm_id.find(doc_node_key(doc, node));
+    if (it != vm->node_creation_realm_id.end()) return it->second;
+    return doc_realm_id(vm, doc);
+}
+
+static std::unordered_map<std::string, JsCustomElementDef>& custom_registry_for_realm(
+    QuickJsVmState* vm,
+    uint64_t realm_id) {
+    return (realm_id == 0ULL) ? vm->custom_elements : vm->scoped_custom_elements[realm_id];
+}
+
+static const char* html_iface_name_for_tag(std::string_view tag) noexcept {
+    struct TagIfaceMap { const char* tag; const char* iface; };
+    static constexpr TagIfaceMap kMap[] = {
+        {"a", "HTMLAnchorElement"},          {"area", "HTMLAreaElement"},
+        {"audio", "HTMLAudioElement"},       {"base", "HTMLBaseElement"},
+        {"blockquote", "HTMLQuoteElement"},  {"body", "HTMLBodyElement"},
+        {"br", "HTMLBRElement"},             {"button", "HTMLButtonElement"},
+        {"canvas", "HTMLCanvasElement"},     {"caption", "HTMLTableCaptionElement"},
+        {"col", "HTMLTableColElement"},      {"colgroup", "HTMLTableColElement"},
+        {"data", "HTMLDataElement"},         {"datalist", "HTMLDataListElement"},
+        {"del", "HTMLModElement"},           {"details", "HTMLDetailsElement"},
+        {"dialog", "HTMLDialogElement"},     {"dir", "HTMLDirectoryElement"},
+        {"div", "HTMLDivElement"},           {"dl", "HTMLDListElement"},
+        {"embed", "HTMLEmbedElement"},       {"fieldset", "HTMLFieldSetElement"},
+        {"font", "HTMLFontElement"},         {"form", "HTMLFormElement"},
+        {"frame", "HTMLFrameElement"},       {"frameset", "HTMLFrameSetElement"},
+        {"h1", "HTMLHeadingElement"},        {"h2", "HTMLHeadingElement"},
+        {"h3", "HTMLHeadingElement"},        {"h4", "HTMLHeadingElement"},
+        {"h5", "HTMLHeadingElement"},        {"h6", "HTMLHeadingElement"},
+        {"head", "HTMLHeadElement"},         {"hr", "HTMLHRElement"},
+        {"html", "HTMLHtmlElement"},         {"iframe", "HTMLIFrameElement"},
+        {"img", "HTMLImageElement"},         {"input", "HTMLInputElement"},
+        {"ins", "HTMLModElement"},           {"label", "HTMLLabelElement"},
+        {"legend", "HTMLLegendElement"},     {"li", "HTMLLIElement"},
+        {"link", "HTMLLinkElement"},         {"map", "HTMLMapElement"},
+        {"meta", "HTMLMetaElement"},         {"meter", "HTMLMeterElement"},
+        {"object", "HTMLObjectElement"},     {"ol", "HTMLOListElement"},
+        {"optgroup", "HTMLOptGroupElement"}, {"option", "HTMLOptionElement"},
+        {"output", "HTMLOutputElement"},     {"p", "HTMLParagraphElement"},
+        {"param", "HTMLParamElement"},       {"picture", "HTMLPictureElement"},
+        {"pre", "HTMLPreElement"},           {"progress", "HTMLProgressElement"},
+        {"q", "HTMLQuoteElement"},           {"script", "HTMLScriptElement"},
+        {"select", "HTMLSelectElement"},     {"slot", "HTMLSlotElement"},
+        {"source", "HTMLSourceElement"},     {"span", "HTMLSpanElement"},
+        {"style", "HTMLStyleElement"},       {"table", "HTMLTableElement"},
+        {"tbody", "HTMLTableSectionElement"},{"td", "HTMLTableCellElement"},
+        {"template", "HTMLTemplateElement"}, {"textarea", "HTMLTextAreaElement"},
+        {"tfoot", "HTMLTableSectionElement"},{"th", "HTMLTableCellElement"},
+        {"thead", "HTMLTableSectionElement"},{"time", "HTMLTimeElement"},
+        {"title", "HTMLTitleElement"},       {"tr", "HTMLTableRowElement"},
+        {"track", "HTMLTrackElement"},       {"ul", "HTMLUListElement"},
+        {"video", "HTMLVideoElement"},
+    };
+    for (const auto& e : kMap) {
+        if (tag == e.tag) return e.iface;
+    }
+    return nullptr;
+}
+
+static bool lookup_realm_proto(JSContext* ctx, QuickJsVmState* vm, uint64_t rid, const char* ctor_name, JSValue* out_proto) {
+    if (rid == 0ULL || vm == nullptr) return false;
+    auto it = vm->realm_wins_by_id.find(rid);
+    if (it == vm->realm_wins_by_id.end() || JS_IsUndefined(it->second)) return false;
+    JSValue ctor = JS_GetPropertyStr(ctx, it->second, ctor_name);
+    if (JS_IsUndefined(ctor) || JS_IsException(ctor)) {
+        JS_FreeValue(ctx, ctor);
+        return false;
+    }
+    JSValue pr = JS_GetPropertyStr(ctx, ctor, "prototype");
+    JS_FreeValue(ctx, ctor);
+    if (JS_IsObject(pr)) {
+        *out_proto = pr;
+        return true;
+    }
+    JS_FreeValue(ctx, pr);
+    return false;
 }
 
 void assign_element_proto(JSContext* ctx,
@@ -830,36 +793,76 @@ void assign_element_proto(JSContext* ctx,
                           GravityNodeId node,
                           JSValue obj) {
     if (vm == nullptr || doc == nullptr || node == GRAVITY_NODE_INVALID) return;
+    const uint64_t rid = node_realm_id(vm, doc, node);
     const GravityNodeKind nk = gravity_dom_node_kind(doc, node);
     if (nk != GRAVITY_NODE_ELEMENT) {
+        const char* rctor = nullptr;
         JSValue p = JS_UNDEFINED;
         if (nk == GRAVITY_NODE_TEXT) {
-            p = is_cdata_node(vm, doc, node) ? vm->cdata_proto : vm->text_proto;
+            const bool cd = is_cdata_node(vm, doc, node);
+            rctor = cd ? "CDATASection" : "Text";
+            p = cd ? vm->cdata_proto : vm->text_proto;
         } else if (nk == GRAVITY_NODE_COMMENT) {
+            rctor = "Comment";
             p = vm->comment_proto;
         } else if (nk == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
+            rctor = "DocumentFragment";
             p = vm->frag_proto;
         } else if (nk == GRAVITY_NODE_SHADOW_ROOT) {
+            rctor = "ShadowRoot";
             p = !JS_IsUndefined(vm->shadow_root_proto) ? vm->shadow_root_proto : vm->frag_proto;
         } else if (nk == GRAVITY_NODE_DOCUMENT_TYPE) {
+            rctor = "DocumentType";
             p = vm->doctype_proto;
         } else if (nk == GRAVITY_NODE_PROCESSING_INSTRUCTION) {
+            rctor = "ProcessingInstruction";
             p = vm->pi_proto;
+        }
+        JSValue rp = JS_UNDEFINED;
+        if (rid != 0ULL && rctor != nullptr && lookup_realm_proto(ctx, vm, rid, rctor, &rp)) {
+            (void)JS_SetPrototype(ctx, obj, rp);
+            JS_FreeValue(ctx, rp);
+            return;
         }
         if (!JS_IsUndefined(p)) (void)JS_SetPrototype(ctx, obj, p);
         return;
     }
     const GravityNamespace ns = gravity_dom_node_namespace(doc, node);
     if (ns == GRAVITY_NS_SVG) {
+        JSValue rp = JS_UNDEFINED;
+        if (rid != 0ULL && lookup_realm_proto(ctx, vm, rid, "SVGElement", &rp)) {
+            (void)JS_SetPrototype(ctx, obj, rp);
+            JS_FreeValue(ctx, rp);
+            return;
+        }
         if (!JS_IsUndefined(vm->svg_elem_proto)) (void)JS_SetPrototype(ctx, obj, vm->svg_elem_proto);
         return;
     }
     if (ns != GRAVITY_NS_HTML) {
+        if (rid != 0ULL) {
+            JSValue rp = JS_UNDEFINED;
+            if (lookup_realm_proto(ctx, vm, rid, "Element", &rp)) {
+                (void)JS_SetPrototype(ctx, obj, rp);
+                JS_FreeValue(ctx, rp);
+                return;
+            }
+        }
         if (!JS_IsUndefined(vm->elem_proto)) (void)JS_SetPrototype(ctx, obj, vm->elem_proto);
         return;
     }
     const GravityStrSpan sp = gravity_dom_node_tag_name(doc, node);
     const std::string_view tag(sp.data != nullptr ? sp.data : "", sp.length);
+    if (rid != 0ULL) {
+        const char* rctor = html_iface_name_for_tag(tag);
+        if (rctor != nullptr) {
+            JSValue rp = JS_UNDEFINED;
+            if (lookup_realm_proto(ctx, vm, rid, rctor, &rp)) {
+                (void)JS_SetPrototype(ctx, obj, rp);
+                JS_FreeValue(ctx, rp);
+                return;
+            }
+        }
+    }
     if (tag == "body" && !JS_IsUndefined(vm->html_body_proto)) {
         (void)JS_SetPrototype(ctx, obj, vm->html_body_proto);
         return;
@@ -875,14 +878,13 @@ void assign_element_proto(JSContext* ctx,
         "a",          "abbr",       "address",  "area",       "article",  "aside",    "audio",
         "b",          "base",       "bdi",      "bdo",        "blockquote","body",    "br",
         "button",     "canvas",     "caption",  "cite",       "code",     "col",      "colgroup",
-        "data",       "datalist",   "dd",       "del",        "details",  "dfn",      "dialog",
-        "div",        "dl",         "dt",       "em",         "embed",    "fieldset", "figcaption",
-        "figure",     "footer",     "form",     "h1",         "h2",       "h3",       "h4",
-        "h5",         "h6",         "head",     "header",     "hgroup",   "hr",       "html",
-        "i",          "iframe",     "img",      "input",      "ins",      "kbd",      "label",
-        "legend",     "li",         "link",     "main",       "map",      "mark",     "menu",
-        "meta",       "meter",      "nav",      "noscript",   "object",   "ol",       "optgroup",
-        "option",     "output",     "p",        "picture",    "pre",      "progress", "q",
+        "data",       "datalist",   "dd",       "del",        "details",  "dfn",      "dialog",   "dir",      "div",      "dl",       "dt",       "em",
+        "embed",    "fieldset", "figcaption","figure",  "font",     "footer",   "form",     "frame",
+        "h1",       "h2",       "h3",       "h4",       "h5",       "h6",       "head",     "header",
+        "hgroup",   "hr",       "html",     "i",        "iframe",   "img",      "input",    "ins",
+        "kbd",      "label",    "legend",   "li",       "link",     "main",     "map",      "mark",
+        "menu",     "meta",     "meter",    "nav",      "noscript", "object",   "ol",       "optgroup",
+        "option",   "output",   "p",        "param",    "picture",  "pre",      "progress", "q",
         "rp",         "rt",         "ruby",     "s",          "samp",     "script",   "search",
         "section",    "select",     "slot",     "small",      "source",   "span",     "strong",
         "style",      "sub",        "summary",  "sup",        "table",    "tbody",    "td",
@@ -891,6 +893,14 @@ void assign_element_proto(JSContext* ctx,
     };
     const bool known = std::binary_search(std::begin(kKnownHtmlTags), std::end(kKnownHtmlTags), tag);
     const bool maybe_custom = (!known && tag.find('-') != std::string_view::npos);
+    if (rid != 0ULL) {
+        JSValue rp = JS_UNDEFINED;
+        if (lookup_realm_proto(ctx, vm, rid, (known || maybe_custom) ? "HTMLElement" : "HTMLUnknownElement", &rp)) {
+            (void)JS_SetPrototype(ctx, obj, rp);
+            JS_FreeValue(ctx, rp);
+            return;
+        }
+    }
     JSValue target_proto =
         (known || maybe_custom) ? vm->html_elem_proto : vm->html_unknown_proto;
     if (!JS_IsUndefined(target_proto)) (void)JS_SetPrototype(ctx, obj, target_proto);
@@ -901,6 +911,10 @@ JSValue make_element_js(JSContext* ctx, GravityNodeId node) {
     if (vm == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
     if (auto wit = vm->custom_wrappers.find(node); wit != vm->custom_wrappers.end()) {
         return JS_DupValue(ctx, wit->second);
+    }
+    if (auto dit = vm->detached_wrappers.find(DetachedNodeKey{0ULL, node});
+        dit != vm->detached_wrappers.end()) {
+        return JS_DupValue(ctx, dit->second);
     }
     JSValue obj = JS_NewObjectClass(ctx, vm->element_class_id);
     if (JS_IsException(obj)) return obj;
@@ -952,22 +966,54 @@ bool is_node_connected_doc(const GravityDocument* doc, GravityNodeId node) noexc
     return false;
 }
 
+static bool invoke_custom_reaction_ex(QuickJsVmState* vm,
+                                      GravityDocument* doc,
+                                      GravityNodeId node,
+                                      const char* method_name,
+                                      int argc,
+                                      JSValueConst* argv) {
+    if (vm == nullptr || vm->ctx == nullptr || vm->destroying || node == GRAVITY_NODE_INVALID) {
+        return false;
+    }
+    JSContext* ctx = vm->ctx;
+    JSValue wrapper = JS_UNDEFINED;
+    if (doc == nullptr || doc == get_host_doc(vm)) {
+        if (auto wit = vm->custom_wrappers.find(node); wit != vm->custom_wrappers.end()) {
+            wrapper = JS_DupValue(ctx, wit->second);
+        } else if (auto dit = vm->detached_wrappers.find(DetachedNodeKey{0ULL, node});
+                   dit != vm->detached_wrappers.end()) {
+            wrapper = JS_DupValue(ctx, dit->second);
+        }
+    }
+    if (JS_IsUndefined(wrapper) && doc != nullptr) {
+        const uint64_t cid = doc_realm_id(vm, doc);
+        if (cid != 0ULL) {
+            if (auto dit = vm->detached_wrappers.find(DetachedNodeKey{cid, node});
+                dit != vm->detached_wrappers.end()) {
+                wrapper = JS_DupValue(ctx, dit->second);
+            }
+        }
+    }
+    if (JS_IsUndefined(wrapper)) return false;
+    JSValue fn = JS_GetPropertyStr(ctx, wrapper, method_name);
+    bool called = false;
+    if (JS_IsFunction(ctx, fn)) {
+        called = true;
+        JSValue r = JS_Call(ctx, fn, wrapper, argc, argv);
+        if (JS_IsException(r)) record_js_exception(vm);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, wrapper);
+    return called;
+}
+
 void invoke_custom_reaction(QuickJsVmState* vm,
                             GravityNodeId node,
                             const char* method_name,
                             int argc,
                             JSValueConst* argv) {
-    if (vm == nullptr || vm->ctx == nullptr || vm->destroying) return;
-    auto wit = vm->custom_wrappers.find(node);
-    if (wit == vm->custom_wrappers.end()) return;
-    JSContext* ctx = vm->ctx;
-    JSValue fn = JS_GetPropertyStr(ctx, wit->second, method_name);
-    if (JS_IsFunction(ctx, fn)) {
-        JSValue r = JS_Call(ctx, fn, wit->second, argc, argv);
-        if (JS_IsException(r)) record_js_exception(vm);
-        JS_FreeValue(ctx, r);
-    }
-    JS_FreeValue(ctx, fn);
+    (void)invoke_custom_reaction_ex(vm, get_host_doc(vm), node, method_name, argc, argv);
 }
 
 JSValue make_doc_node_js(JSContext* ctx,
@@ -977,18 +1023,20 @@ JSValue make_doc_node_js(JSContext* ctx,
 
 void upgrade_node_if_custom(QuickJsVmState* vm, GravityDocument* doc, GravityNodeId node) {
     if (vm == nullptr || vm->ctx == nullptr || doc == nullptr || node == GRAVITY_NODE_INVALID ||
-        gravity_dom_node_kind(doc, node) != GRAVITY_NODE_ELEMENT ||
-        vm->custom_elements.empty()) {
+        gravity_dom_node_kind(doc, node) != GRAVITY_NODE_ELEMENT) {
         return;
     }
+    const uint64_t reg_id = doc_realm_id(vm, doc);
+    auto& reg = custom_registry_for_realm(vm, reg_id);
+    if (reg.empty()) return;
     const DetachedNodeKey ukey{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(doc)), node};
     if (vm->upgraded_custom_nodes.contains(ukey)) return;
     const GravityStrSpan sp = gravity_dom_node_tag_name(doc, node);
     if (sp.data == nullptr || sp.length == 0U) return;
     std::string tag_low(sp.data, sp.length);
     for (char& ch : tag_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    auto it = vm->custom_elements.find(tag_low);
-    if (it == vm->custom_elements.end()) return;
+    auto it = reg.find(tag_low);
+    if (it == reg.end() || JS_IsUndefined(it->second.ctor)) return;
 
     JSContext* ctx = vm->ctx;
     std::shared_ptr<DetachedDocRc> rc;
@@ -1006,7 +1054,7 @@ void upgrade_node_if_custom(QuickJsVmState* vm, GravityDocument* doc, GravityNod
         raw = make_doc_node_js(ctx, doc, rc, node);
     } else if (auto wit = vm->custom_wrappers.find(node); wit != vm->custom_wrappers.end()) {
         raw = JS_DupValue(ctx, wit->second);
-    } else {
+    } else if (doc == get_host_doc(vm)) {
         raw = JS_NewObjectClass(ctx, vm->element_class_id);
         if (JS_IsException(raw)) {
             record_js_exception(vm);
@@ -1014,6 +1062,8 @@ void upgrade_node_if_custom(QuickJsVmState* vm, GravityDocument* doc, GravityNod
         }
         JS_SetOpaque(raw, encode_node_opaque(node));
         vm->custom_wrappers[node] = JS_DupValue(ctx, raw);
+    } else {
+        return;
     }
     vm->upgraded_custom_nodes.insert(ukey);
     gravity_dom_set_custom_defined(doc, node, true);
@@ -1054,27 +1104,29 @@ void upgrade_node_if_custom(QuickJsVmState* vm, GravityDocument* doc, GravityNod
     }
 }
 
-void notify_subtree_connection(QuickJsVmState* vm,
-                               GravityDocument* doc,
-                               GravityNodeId root_node,
-                               bool connected) {
-    if (vm == nullptr || doc == nullptr || root_node == GRAVITY_NODE_INVALID) {
-        return;
+void run_post_insertion_steps(QuickJsVmState* vm,
+                              GravityDocument* doc,
+                              const std::vector<GravityNodeId>& root_nodes,
+                              bool connected_tree) {
+    if (vm == nullptr || doc == nullptr || root_nodes.empty()) return;
+    std::vector<GravityNodeId> order;
+    std::vector<GravityNodeId> stk;
+    for (size_t i = root_nodes.size(); i > 0U; --i) {
+        if (root_nodes[i - 1U] != GRAVITY_NODE_INVALID) stk.push_back(root_nodes[i - 1U]);
     }
-    std::vector<GravityNodeId> stk{root_node};
-    std::vector<GravityNodeId> scripts_to_run;
     while (!stk.empty()) {
         const GravityNodeId nid = stk.back();
         stk.pop_back();
+        order.push_back(nid);
         if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT) {
-            if (!vm->custom_elements.empty()) {
-                if (connected) upgrade_node_if_custom(vm, doc, nid);
-                invoke_custom_reaction(
-                    vm, nid, connected ? "connectedCallback" : "disconnectedCallback", 0, nullptr);
-            }
-            if (connected && gravity_dom_node_namespace(doc, nid) == GRAVITY_NS_HTML &&
-                gravity_dom_node_local_name(doc, nid) == GRAVITY_ATOM_SCRIPT) {
-                scripts_to_run.push_back(nid);
+            if (connected_tree && gravity_dom_node_namespace(doc, nid) == GRAVITY_NS_HTML) {
+                const GravityAtom ln = gravity_dom_node_local_name(doc, nid);
+                if (ln == GRAVITY_ATOM_IFRAME ||
+                    gravity_str_eq_ascii_ci(gravity_dom_node_tag_name(doc, nid), {"frame", 5U})) {
+                    vm->pending_iframe_post_connect.insert(nid);
+                } else if (ln == GRAVITY_ATOM_META || ln == GRAVITY_ATOM_LINK) {
+                    gravity_dom_set_post_insert_deferred(doc, nid, true);
+                }
             }
             const GravityNodeId sr = gravity_dom_shadow_root(doc, nid);
             if (sr != GRAVITY_NODE_INVALID) stk.push_back(sr);
@@ -1087,9 +1139,44 @@ void notify_subtree_connection(QuickJsVmState* vm,
         }
         for (size_t i = kids.size(); i > 0U; --i) stk.push_back(kids[i - 1U]);
     }
-    for (const GravityNodeId sn : scripts_to_run) {
-        maybe_run_inline_script(vm, doc, sn);
+    for (const GravityNodeId nid : order) {
+        const bool still_conn = is_node_connected_doc(doc, nid);
+        if (connected_tree && !still_conn) {
+            vm->pending_iframe_post_connect.erase(nid);
+            gravity_dom_set_post_insert_deferred(doc, nid, false);
+            continue;
+        }
+        if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
+        if (!vm->custom_elements.empty() || !vm->scoped_custom_elements.empty()) {
+            if (connected_tree) upgrade_node_if_custom(vm, doc, nid);
+            (void)invoke_custom_reaction_ex(
+                vm, doc, nid, connected_tree ? "connectedCallback" : "disconnectedCallback", 0, nullptr);
+        }
+        if (connected_tree && gravity_dom_node_namespace(doc, nid) == GRAVITY_NS_HTML) {
+            const GravityAtom ln = gravity_dom_node_local_name(doc, nid);
+            if (ln == GRAVITY_ATOM_SCRIPT) {
+                maybe_run_inline_script(vm, doc, nid);
+            } else if (ln == GRAVITY_ATOM_IFRAME ||
+                       gravity_str_eq_ascii_ci(gravity_dom_node_tag_name(doc, nid), {"frame", 5U})) {
+                vm->pending_iframe_post_connect.erase(nid);
+                if (is_node_connected_doc(doc, nid) && vm->host.get_iframe_document != nullptr) {
+                    (void)vm->host.get_iframe_document(nid, vm->host.host_ctx);
+                }
+            } else if (ln == GRAVITY_ATOM_META || ln == GRAVITY_ATOM_LINK) {
+                gravity_dom_set_post_insert_deferred(doc, nid, false);
+                gravity_dom_mark_dirty(doc, gravity_document_root(doc),
+                                       GRAVITY_DIRTY_STYLE | GRAVITY_DIRTY_LAYOUT);
+            }
+        }
     }
+}
+
+void notify_subtree_connection(QuickJsVmState* vm,
+                               GravityDocument* doc,
+                               GravityNodeId root_node,
+                               bool connected) {
+    if (root_node == GRAVITY_NODE_INVALID) return;
+    run_post_insertion_steps(vm, doc, std::vector<GravityNodeId>{root_node}, connected);
 }
 
 void maybe_notify_custom_attr_change(QuickJsVmState* vm,
@@ -1140,7 +1227,7 @@ void record_js_exception(QuickJsVmState* vm) {
     JS_FreeValue(vm->ctx, exc);
 }
 
-void report_uncaught_js_exception(QuickJsVmState* vm) {
+void report_uncaught_js_exception(QuickJsVmState* vm, JSValueConst origin_obj) {
     if (vm == nullptr || vm->ctx == nullptr) return;
     JSContext* ctx = vm->ctx;
     JSValue exc = JS_GetException(ctx);
@@ -1150,8 +1237,11 @@ void report_uncaught_js_exception(QuickJsVmState* vm) {
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue rfn = JS_GetPropertyStr(ctx, g, "_gravityReportError");
     if (JS_IsFunction(ctx, rfn)) {
-        JSValueConst args[2] = {exc, JS_NewStringLen(ctx, msg_s.data(), msg_s.size())};
-        JSValue rr = JS_Call(ctx, rfn, g, 2, const_cast<JSValue*>(args));
+        JSValueConst args[3] = {
+            exc,
+            JS_NewStringLen(ctx, msg_s.data(), msg_s.size()),
+            JS_IsUndefined(origin_obj) ? JS_UNDEFINED : origin_obj};
+        JSValue rr = JS_Call(ctx, rfn, g, 3, const_cast<JSValue*>(args));
         JS_FreeValue(ctx, rr);
         JS_FreeValue(ctx, const_cast<JSValue&>(args[1]));
     }
@@ -1238,8 +1328,10 @@ JSValue make_doc_node_js(JSContext* ctx,
                          GravityNodeId node) {
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
     QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* const host_doc = get_host_doc(vm);
+    const bool is_host_doc = (doc == host_doc);
     if (node == gravity_document_root(doc) && vm != nullptr) {
-        if (!rc) {
+        if (!rc || is_host_doc) {
             return !JS_IsUndefined(vm->host_doc_obj) ? JS_DupValue(ctx, vm->host_doc_obj) : JS_NULL;
         }
         for (const auto& ikv : vm->iframe_doc_wrappers) {
@@ -1265,7 +1357,7 @@ JSValue make_doc_node_js(JSContext* ctx,
             return dw_js;
         }
     }
-    if (!rc) return make_element_js(ctx, node);
+    if (!rc || is_host_doc) return make_element_js(ctx, node);
     if (vm == nullptr) return JS_NULL;
     if (rc->cache_id != 0ULL) {
         const DetachedNodeKey key{rc->cache_id, node};
@@ -1375,7 +1467,13 @@ JSValue collect_by_tag_js(JSContext* ctx,
                           std::string_view qname) {
     JSValue arr = JS_NewArray(ctx);
     if (doc == nullptr || root == GRAVITY_NODE_INVALID) return arr;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
     const bool name_wildcard = (qname == "*");
+    std::string lower_qname(qname);
+    for (char& ch : lower_qname) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    const bool doc_is_xml = is_detached_doc_xml(vm, doc);
     std::vector<GravityNodeId> stk;
     for (GravityNodeId ch = gravity_dom_node_last_child(doc, root);
          ch != GRAVITY_NODE_INVALID;
@@ -1389,20 +1487,24 @@ JSValue collect_by_tag_js(JSContext* ctx,
         if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT) {
             const GravityNamespace nns = gravity_dom_node_namespace(doc, nid);
             const GravityStrSpan sp = gravity_dom_node_tag_name(doc, nid);
-            const std::string_view nm(sp.data != nullptr ? sp.data : "", sp.length);
+            const std::string_view local_sv(sp.data != nullptr ? sp.data : "", sp.length);
+            std::string qn_buf;
+            std::string_view nm = local_sv;
+            if (vm != nullptr) {
+                if (auto pit = vm->elem_prefixes.find(doc_node_key(doc, nid));
+                    pit != vm->elem_prefixes.end() && !pit->second.empty()) {
+                    qn_buf = pit->second + ":" + std::string(local_sv);
+                    nm = qn_buf;
+                }
+            }
             bool match = true;
             if (use_ns) {
                 if (!ns_wildcard && nns != target_ns) match = false;
-                if (match && !name_wildcard && nm != qname) match = false;
+                if (match && !name_wildcard && local_sv != qname) match = false;
             } else {
                 if (!name_wildcard) {
-                    if (nns == GRAVITY_NS_HTML) {
-                        match = (nm.size() == qname.size()) &&
-                                std::equal(nm.begin(), nm.end(), qname.begin(),
-                                           [](char a, char b) {
-                                               return std::tolower(static_cast<unsigned char>(a)) ==
-                                                      std::tolower(static_cast<unsigned char>(b));
-                                           });
+                    if (nns == GRAVITY_NS_HTML && !doc_is_xml) {
+                        match = (nm == lower_qname);
                     } else {
                         match = (nm == qname);
                     }
@@ -1547,13 +1649,6 @@ std::string ascii_lower_str(std::string_view s) {
     return out;
 }
 
-bool is_html_ci_elem(const QuickJsVmState* vm, const GravityDocument* doc, GravityNodeId node) {
-    return doc != nullptr && node != GRAVITY_NODE_INVALID &&
-           gravity_dom_node_kind(doc, node) == GRAVITY_NODE_ELEMENT &&
-           gravity_dom_node_namespace(doc, node) == GRAVITY_NS_HTML &&
-           (vm == nullptr || !is_detached_doc_xml(vm, doc));
-}
-
 bool elem_is_html_in_html_doc(const GravityDocument* doc, GravityNodeId node) noexcept {
     return doc != nullptr && node != GRAVITY_NODE_INVALID &&
            gravity_dom_node_kind(doc, node) == GRAVITY_NODE_ELEMENT &&
@@ -1628,7 +1723,7 @@ void elem_remove_attr_ci(GravityDocument* doc, GravityNodeId node, std::string_v
             if (psp.data != nullptr && psp.length > 0U) full_s = std::string(psp.data, psp.length) + ":" + full_s;
         }
         if (full_s == target) {
-            gravity_dom_element_remove_attr(doc, node, av.name);
+            gravity_dom_element_remove_attr_ns(doc, node, av.ns, av.name);
             return;
         }
     }
@@ -1722,6 +1817,13 @@ void on_dom_event_to_js(GravityDomEvent* ev, void* user_ctx) {
     JS_SetPropertyStr(ctx, ev_obj, "target", JS_DupValue(ctx, targ_js));
     JS_SetPropertyStr(ctx, ev_obj, "srcElement", JS_DupValue(ctx, targ_js));
     JS_SetPropertyStr(ctx, ev_obj, "currentTarget", JS_DupValue(ctx, cur_js));
+    JSValue rel_js = JS_NULL;
+    if (ev->related_target != GRAVITY_NODE_INVALID) {
+        rel_js = (doc_root != GRAVITY_NODE_INVALID && ev->related_target == doc_root)
+                     ? JS_GetPropertyStr(ctx, global, "document")
+                     : make_element_js(ctx, ev->related_target);
+    }
+    JS_SetPropertyStr(ctx, ev_obj, "relatedTarget", rel_js);
     JS_SetPropertyStr(ctx, ev_obj, "eventPhase", JS_NewInt32(ctx, static_cast<int32_t>(ev->phase)));
     JS_SetPropertyStr(ctx, ev_obj, "defaultPrevented", JS_NewBool(ctx, ev->default_prevented));
     JSValue cp_arr = JS_NewArray(ctx);
@@ -1750,33 +1852,73 @@ void on_dom_event_to_js(GravityDomEvent* ev, void* user_ctx) {
     if (entry->once) entry->removed = true;
 
     const bool target_in_shadow =
-        (doc != nullptr && ev->target != GRAVITY_NODE_INVALID &&
-         gravity_dom_node_kind(doc, gravity_dom_tree_root(doc, ev->target)) == GRAVITY_NODE_SHADOW_ROOT);
+        (doc != nullptr && ev->current_target != GRAVITY_NODE_INVALID &&
+         gravity_dom_node_kind(doc, gravity_dom_tree_root(doc, ev->current_target)) == GRAVITY_NODE_SHADOW_ROOT);
     JSValue g_ev_hold = JS_GetGlobalObject(ctx);
-    JSValue prev_cur_ev = JS_GetPropertyStr(ctx, g_ev_hold, "_gravityCurEv");
-    JS_SetPropertyStr(ctx, g_ev_hold, "_gravityCurEv",
+    JSValue realm_fn = JS_GetPropertyStr(ctx, g_ev_hold, "_gravityGetRealm");
+    JSValue realm_obj = JS_UNDEFINED;
+    if (JS_IsFunction(ctx, realm_fn)) {
+        JSValue r_arg = fn_dup;
+        realm_obj = JS_Call(ctx, realm_fn, g_ev_hold, 1, &r_arg);
+    }
+    JS_FreeValue(ctx, realm_fn);
+    if (!JS_IsObject(realm_obj)) {
+        JS_FreeValue(ctx, realm_obj);
+        realm_obj = JS_DupValue(ctx, g_ev_hold);
+    }
+    JSValue prev_cur_ev = JS_GetPropertyStr(ctx, realm_obj, "_gravityCurEv");
+    JS_SetPropertyStr(ctx, realm_obj, "_gravityCurEv",
                       target_in_shadow ? JS_UNDEFINED : JS_DupValue(ctx, ev_obj));
+    if (entry->passive) JS_SetPropertyStr(ctx, ev_obj, "_inPassive", JS_TRUE);
 
     JSValueConst argv[1] = {ev_obj};
     JSValue ret = JS_UNDEFINED;
     if (JS_IsFunction(ctx, fn_dup)) {
         ret = JS_Call(ctx, fn_dup, cur_js, 1, argv);
     } else if (JS_IsObject(fn_dup)) {
-        JSValue he = JS_GetPropertyStr(ctx, fn_dup, "handleEvent");
-        if (JS_IsException(he)) {
-            report_uncaught_js_exception(vm);
-        } else if (JS_IsFunction(ctx, he)) {
-            ret = JS_Call(ctx, he, fn_dup, 1, argv);
-        } else {
-            JSValue err_v = JS_ThrowTypeError(ctx, "EventListener.handleEvent is not a function");
-            JS_FreeValue(ctx, err_v);
-            report_uncaught_js_exception(vm);
+        JSValue chk_fn = JS_GetPropertyStr(ctx, g_ev_hold, "_gravityIsRevokedProxy");
+        bool is_revoked = false;
+        if (JS_IsFunction(ctx, chk_fn)) {
+            JSValue r_arg = fn_dup;
+            JSValue rv = JS_Call(ctx, chk_fn, g_ev_hold, 1, &r_arg);
+            is_revoked = JS_ToBool(ctx, rv) > 0;
+            JS_FreeValue(ctx, rv);
         }
-        JS_FreeValue(ctx, he);
+        JS_FreeValue(ctx, chk_fn);
+        if (is_revoked) {
+            JSValue err_v = JS_ThrowTypeError(ctx, "Cannot perform 'get' on a proxy that has been revoked");
+            JS_FreeValue(ctx, err_v);
+            report_uncaught_js_exception(vm, fn_dup);
+        } else {
+            JSValue he = JS_GetPropertyStr(ctx, fn_dup, "handleEvent");
+            bool he_revoked = false;
+            if (!JS_IsException(he) && JS_IsObject(he)) {
+                JSValue chk2 = JS_GetPropertyStr(ctx, g_ev_hold, "_gravityIsRevokedProxy");
+                if (JS_IsFunction(ctx, chk2)) {
+                    JSValue h_arg = he;
+                    JSValue rv = JS_Call(ctx, chk2, g_ev_hold, 1, &h_arg);
+                    he_revoked = JS_ToBool(ctx, rv) > 0;
+                    JS_FreeValue(ctx, rv);
+                }
+                JS_FreeValue(ctx, chk2);
+            }
+            if (JS_IsException(he)) {
+                report_uncaught_js_exception(vm, fn_dup);
+            } else if (!he_revoked && JS_IsFunction(ctx, he)) {
+                ret = JS_Call(ctx, he, fn_dup, 1, argv);
+            } else {
+                JSValue err_v = JS_ThrowTypeError(ctx, "EventListener.handleEvent is not a function");
+                JS_FreeValue(ctx, err_v);
+                report_uncaught_js_exception(vm, fn_dup);
+            }
+            JS_FreeValue(ctx, he);
+        }
     }
-    JS_SetPropertyStr(ctx, g_ev_hold, "_gravityCurEv", prev_cur_ev);
+    if (JS_IsException(ret)) report_uncaught_js_exception(vm, fn_dup);
+    if (entry->passive) JS_SetPropertyStr(ctx, ev_obj, "_inPassive", JS_FALSE);
+    JS_SetPropertyStr(ctx, realm_obj, "_gravityCurEv", prev_cur_ev);
+    JS_FreeValue(ctx, realm_obj);
     JS_FreeValue(ctx, g_ev_hold);
-    if (JS_IsException(ret)) report_uncaught_js_exception(vm);
     JS_FreeValue(ctx, ret);
     JS_FreeValue(ctx, fn_dup);
     JS_FreeValue(ctx, cur_js);
@@ -1999,11 +2141,27 @@ JSValue js_elem_set_inner_html(JSContext* ctx, JSValueConst this_val, int argc, 
         const std::string html = js_to_std_string(ctx, argv[0]);
         gravity_html_set_inner_html(doc, node, html.data(), html.size(), nullptr);
         gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_ALL);
-        if (!rc && is_node_connected_doc(doc, node)) {
+        if (vm != nullptr) {
+            const uint64_t drid = doc_realm_id(vm, doc);
+            std::vector<GravityNodeId> pstk;
             for (GravityNodeId c = gravity_dom_node_first_child(doc, node);
                  c != GRAVITY_NODE_INVALID;
                  c = gravity_dom_node_next_sibling(doc, c)) {
-                notify_subtree_connection(vm, doc, c, true);
+                pstk.push_back(c);
+            }
+            while (!pstk.empty()) {
+                const GravityNodeId cn = pstk.back();
+                pstk.pop_back();
+                vm->node_creation_realm_id[doc_node_key(doc, cn)] = drid;
+                if (is_node_connected_doc(doc, cn) && gravity_dom_node_kind(doc, cn) == GRAVITY_NODE_ELEMENT) {
+                    upgrade_node_if_custom(vm, doc, cn);
+                    (void)invoke_custom_reaction_ex(vm, doc, cn, "connectedCallback", 0, nullptr);
+                }
+                for (GravityNodeId ch = gravity_dom_node_first_child(doc, cn);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_next_sibling(doc, ch)) {
+                    pstk.push_back(ch);
+                }
             }
         }
     }
@@ -2443,64 +2601,82 @@ JSValue js_table_get_tfoot(JSContext* ctx, JSValueConst tv, int, JSValueConst*) 
     return js_table_section_find(ctx, tv, GRAVITY_ATOM_TFOOT);
 }
 
+static GravityNodeId find_form_owner_for_elem(const GravityDocument* doc,
+                                           GravityNodeId node,
+                                           bool allow_custom) {
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(doc, node) != GRAVITY_NODE_ELEMENT ||
+        gravity_dom_node_namespace(doc, node) != GRAVITY_NS_HTML) {
+        return GRAVITY_NODE_INVALID;
+    }
+    const GravityAtom ln = gravity_dom_node_local_name(doc, node);
+    bool is_ctrl =
+        (ln == GRAVITY_ATOM_BUTTON || ln == GRAVITY_ATOM_INPUT || ln == GRAVITY_ATOM_SELECT ||
+         ln == GRAVITY_ATOM_TEXTAREA || ln == GRAVITY_ATOM_FIELDSET || ln == GRAVITY_ATOM_OBJECT ||
+         ln == GRAVITY_ATOM_OUTPUT);
+    if (!is_ctrl && allow_custom) {
+        const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, node);
+        if (tsp.data != nullptr &&
+            std::string_view(tsp.data, tsp.length).find('-') != std::string_view::npos) {
+            is_ctrl = true;
+        }
+    }
+    if (!is_ctrl) return GRAVITY_NODE_INVALID;
+    GravityStrSpan fid{};
+    if (elem_get_attr_ci(doc, node, "form", &fid)) {
+        if (fid.data == nullptr || fid.length == 0U) return GRAVITY_NODE_INVALID;
+        const GravityNodeId tree_root = gravity_dom_tree_root(doc, node);
+        const std::string_view wanted_id(fid.data, fid.length);
+        if (gravity_dom_node_kind(doc, tree_root) == GRAVITY_NODE_DOCUMENT ||
+            gravity_dom_node_kind(doc, tree_root) == GRAVITY_NODE_SHADOW_ROOT) {
+            std::vector<GravityNodeId> stk{tree_root};
+            while (!stk.empty()) {
+                const GravityNodeId cand = stk.back();
+                stk.pop_back();
+                if (gravity_dom_node_kind(doc, cand) == GRAVITY_NODE_ELEMENT) {
+                    GravityStrSpan cid{};
+                    if (gravity_dom_element_get_attr(doc, cand, GRAVITY_ATOM_ATTR_ID, &cid) &&
+                        cid.data != nullptr &&
+                        std::string_view(cid.data, cid.length) == wanted_id) {
+                        if (gravity_dom_node_namespace(doc, cand) == GRAVITY_NS_HTML &&
+                            gravity_dom_node_local_name(doc, cand) == GRAVITY_ATOM_FORM) {
+                            return cand;
+                        }
+                        return GRAVITY_NODE_INVALID;
+                    }
+                }
+                std::vector<GravityNodeId> kids;
+                for (GravityNodeId ch = gravity_dom_node_first_child(doc, cand);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_next_sibling(doc, ch)) {
+                    kids.push_back(ch);
+                }
+                for (size_t i = kids.size(); i > 0U; --i) stk.push_back(kids[i - 1U]);
+            }
+        }
+        return GRAVITY_NODE_INVALID;
+    }
+    const GravityNodeId f = gravity_dom_form_owner(doc, node);
+    if (f != GRAVITY_NODE_INVALID) return f;
+    for (GravityNodeId anc = gravity_dom_node_parent(doc, node);
+         anc != GRAVITY_NODE_INVALID;
+         anc = gravity_dom_node_parent(doc, anc)) {
+        if (gravity_dom_node_kind(doc, anc) == GRAVITY_NODE_ELEMENT &&
+            gravity_dom_node_namespace(doc, anc) == GRAVITY_NS_HTML &&
+            gravity_dom_node_local_name(doc, anc) == GRAVITY_ATOM_FORM) {
+            return anc;
+        }
+    }
+    return GRAVITY_NODE_INVALID;
+}
+
 JSValue js_elem_get_form(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     GravityDocument* doc = nullptr;
     std::shared_ptr<DetachedDocRc> rc;
     const GravityNodeId node = resolve_doc_node(vm, this_val, &doc, &rc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
-    GravityNodeId f = gravity_dom_form_owner(doc, node);
-    if (f == GRAVITY_NODE_INVALID && gravity_dom_node_kind(doc, node) == GRAVITY_NODE_ELEMENT &&
-        gravity_dom_node_namespace(doc, node) == GRAVITY_NS_HTML) {
-        const GravityAtom ln = gravity_dom_node_local_name(doc, node);
-        const bool is_ctrl =
-            (ln == GRAVITY_ATOM_BUTTON || ln == GRAVITY_ATOM_INPUT || ln == GRAVITY_ATOM_SELECT ||
-             ln == GRAVITY_ATOM_TEXTAREA || ln == GRAVITY_ATOM_FIELDSET || ln == GRAVITY_ATOM_OBJECT ||
-             ln == GRAVITY_ATOM_OUTPUT);
-        if (is_ctrl) {
-            GravityStrSpan fid{};
-            if (elem_get_attr_ci(doc, node, "form", &fid) && fid.data != nullptr && fid.length > 0U) {
-                const GravityNodeId doc_root = gravity_document_root(doc);
-                const std::string_view wanted_id(fid.data, fid.length);
-                if (gravity_dom_tree_root(doc, node) == doc_root) {
-                    std::vector<GravityNodeId> stk{doc_root};
-                    while (!stk.empty()) {
-                        const GravityNodeId cand = stk.back();
-                        stk.pop_back();
-                        if (gravity_dom_node_kind(doc, cand) == GRAVITY_NODE_ELEMENT &&
-                            gravity_dom_node_namespace(doc, cand) == GRAVITY_NS_HTML &&
-                            gravity_dom_node_local_name(doc, cand) == GRAVITY_ATOM_FORM &&
-                            gravity_dom_tree_root(doc, cand) == doc_root) {
-                            GravityStrSpan cid{};
-                            if (gravity_dom_element_get_attr(doc, cand, GRAVITY_ATOM_ATTR_ID, &cid) &&
-                                std::string_view(cid.data, cid.length) == wanted_id) {
-                                f = cand;
-                                break;
-                            }
-                        }
-                        std::vector<GravityNodeId> kids;
-                        for (GravityNodeId ch = gravity_dom_node_first_child(doc, cand);
-                             ch != GRAVITY_NODE_INVALID;
-                             ch = gravity_dom_node_next_sibling(doc, ch)) {
-                            kids.push_back(ch);
-                        }
-                        for (size_t i = kids.size(); i > 0U; --i) stk.push_back(kids[i - 1U]);
-                    }
-                }
-            } else {
-                for (GravityNodeId anc = gravity_dom_node_parent(doc, node);
-                     anc != GRAVITY_NODE_INVALID;
-                     anc = gravity_dom_node_parent(doc, anc)) {
-                    if (gravity_dom_node_kind(doc, anc) == GRAVITY_NODE_ELEMENT &&
-                        gravity_dom_node_namespace(doc, anc) == GRAVITY_NS_HTML &&
-                        gravity_dom_node_local_name(doc, anc) == GRAVITY_ATOM_FORM) {
-                        f = anc;
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    const GravityNodeId f = find_form_owner_for_elem(doc, node, false);
     return (f != GRAVITY_NODE_INVALID) ? make_doc_node_js(ctx, doc, rc, f) : JS_NULL;
 }
 
@@ -2548,7 +2724,6 @@ JSValue make_attr_js(JSContext* ctx,
     JS_FreeValue(ctx, attr_ctor);
     JS_FreeValue(ctx, global);
     JS_SetPropertyStr(ctx, aobj, "name", JS_NewStringLen(ctx, full_s.data(), full_s.size()));
-    JS_SetPropertyStr(ctx, aobj, "nodeName", JS_NewStringLen(ctx, full_s.data(), full_s.size()));
     JS_SetPropertyStr(ctx, aobj, "localName", JS_NewStringLen(ctx, local_s.data(), local_s.size()));
     JS_SetPropertyStr(ctx, aobj, "prefix",
                       pfx_s.empty() ? JS_NULL : JS_NewStringLen(ctx, pfx_s.data(), pfx_s.size()));
@@ -3038,17 +3213,72 @@ JSValue js_pi_get_target(JSContext* ctx, JSValueConst this_val, int, JSValueCons
 
 JSValue js_elem_get_content_document(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    if (vm == nullptr || vm->host.get_iframe_document == nullptr) return JS_NULL;
-    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
-    GravityDocument* host_doc = get_host_doc(vm);
-    if (node == GRAVITY_NODE_INVALID || !is_node_connected_doc(host_doc, node)) return JS_NULL;
+    if (vm == nullptr) return JS_NULL;
+    GravityDocument* owner_doc = nullptr;
+    std::shared_ptr<DetachedDocRc> owner_rc;
+    const GravityNodeId node = resolve_doc_node(vm, this_val, &owner_doc, &owner_rc);
+    if (owner_doc == nullptr || node == GRAVITY_NODE_INVALID ||
+        !is_node_connected_doc(owner_doc, node) ||
+        vm->pending_iframe_post_connect.contains(node)) {
+        return JS_NULL;
+    }
+    if (owner_rc != nullptr) {
+        if (!owner_rc->has_browsing_context) return JS_NULL;
+        const DetachedNodeKey nkey = doc_node_key(owner_doc, node);
+        auto nit = vm->nested_iframe_docs.find(nkey);
+        std::shared_ptr<DetachedDocRc> sub_rc;
+        if (nit != vm->nested_iframe_docs.end() && nit->second != nullptr && nit->second->doc != nullptr) {
+            sub_rc = nit->second;
+        } else {
+            static constexpr std::string_view kNestedBlankHtml = "<!DOCTYPE html><body></body>";
+            GravityDocument* blank_doc = nullptr;
+            GravityHtmlParseOptions hopts = gravity_html_default_options();
+            hopts.allocator = vm->adapter != nullptr ? vm->adapter->allocator : nullptr;
+            hopts.scripting_enabled = false;
+            if (gravity_html_parse_utf8(kNestedBlankHtml.data(),
+                                        kNestedBlankHtml.size(), &hopts, &blank_doc) != GRAVITY_OK ||
+                blank_doc == nullptr) {
+                return JS_NULL;
+            }
+            sub_rc = std::make_shared<DetachedDocRc>();
+            sub_rc->doc = blank_doc;
+            sub_rc->owns = true;
+            sub_rc->has_browsing_context = true;
+            sub_rc->content_type = "text/html";
+            sub_rc->cache_id = ++vm->next_doc_cache_id;
+            vm->nested_iframe_docs.emplace(nkey, sub_rc);
+        }
+        if (auto dit = vm->detached_doc_wrappers.find(sub_rc->cache_id);
+            dit != vm->detached_doc_wrappers.end()) {
+            return JS_DupValue(ctx, dit->second);
+        }
+        JSValue d = JS_NewObjectClass(ctx, vm->detached_doc_class_id);
+        if (JS_IsException(d)) return d;
+        JS_SetOpaque(d, new JsDetachedDocWrap{vm, sub_rc, node});
+        vm->detached_doc_wrappers.emplace(sub_rc->cache_id, JS_DupValue(ctx, d));
+        return d;
+    }
+    if (vm->host.get_iframe_document == nullptr) return JS_NULL;
     GravityDocument* sub_doc = vm->host.get_iframe_document(node, vm->host.host_ctx);
     if (sub_doc == nullptr) return JS_NULL;
+    std::string ct = "text/html";
+    if (vm->host.iframe_content_type != nullptr) {
+        const GravityStrSpan ct_sp = vm->host.iframe_content_type(node, vm->host.host_ctx);
+        if (ct_sp.data != nullptr && ct_sp.length > 0U) ct.assign(ct_sp.data, ct_sp.length);
+    }
+    const bool is_xml = (ct == "application/xml" || ct == "text/xml" ||
+                         ct == "application/xhtml+xml" || ct == "image/svg+xml" ||
+                         ct.ends_with("+xml"));
+    if (is_xml) vm->xml_docs.insert(sub_doc);
     if (auto wit = vm->iframe_doc_wrappers.find(node); wit != vm->iframe_doc_wrappers.end()) {
         if (auto* dw = static_cast<JsDetachedDocWrap*>(JS_GetOpaque(wit->second, vm->detached_doc_class_id))) {
-            if (dw->rc != nullptr && dw->rc->doc != sub_doc) {
-                dw->rc->doc = sub_doc;
-                dw->rc->cache_id = ++vm->next_doc_cache_id;
+            if (dw->rc != nullptr) {
+                if (dw->rc->doc != sub_doc) {
+                    dw->rc->doc = sub_doc;
+                    dw->rc->cache_id = ++vm->next_doc_cache_id;
+                }
+                dw->rc->is_xml = is_xml;
+                dw->rc->content_type = ct;
             }
         }
         return JS_DupValue(ctx, wit->second);
@@ -3056,9 +3286,21 @@ JSValue js_elem_get_content_document(JSContext* ctx, JSValueConst this_val, int,
     auto rc = std::make_shared<DetachedDocRc>();
     rc->doc = sub_doc;
     rc->owns = false;
+    rc->has_browsing_context = true;
+    rc->is_xml = is_xml;
+    rc->content_type = std::move(ct);
     rc->cache_id = ++vm->next_doc_cache_id;
     JSValue d = JS_NewObjectClass(ctx, vm->detached_doc_class_id);
     if (JS_IsException(d)) return d;
+    if (is_xml) {
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue xc = JS_GetPropertyStr(ctx, g, "XMLDocument");
+        JSValue xp = JS_GetPropertyStr(ctx, xc, "prototype");
+        if (JS_IsObject(xp)) (void)JS_SetPrototype(ctx, d, xp);
+        JS_FreeValue(ctx, xp);
+        JS_FreeValue(ctx, xc);
+        JS_FreeValue(ctx, g);
+    }
     JS_SetOpaque(d, new JsDetachedDocWrap{vm, std::move(rc), node});
     vm->iframe_doc_wrappers.emplace(node, JS_DupValue(ctx, d));
     return d;
@@ -3081,15 +3323,6 @@ JSValue js_elem_get_attribute(JSContext* ctx, JSValueConst this_val, int argc, J
     const GravityNodeId node = resolve_doc_node(vm, this_val, &doc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
     const std::string name = js_to_std_string(ctx, argv[0]);
-    if (name.empty()) {
-        return throw_dom_exception(ctx, "InvalidCharacterError", "Empty attribute name");
-    }
-    for (const unsigned char ch : name) {
-        if (ch == '\0' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' ||
-            ch == '\f' || ch == '/' || ch == '>' || ch == '=') {
-            return throw_dom_exception(ctx, "InvalidCharacterError", "Invalid attribute name");
-        }
-    }
     GravityStrSpan val{};
     if (!elem_get_attr_ci(doc, node, name, &val)) return JS_NULL;
     return JS_NewStringLen(ctx, val.data != nullptr ? val.data : "", val.length);
@@ -3262,21 +3495,36 @@ JSValue js_elem_has_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc
                                              js_to_std_string(ctx, argv[1]), &av));
 }
 
+bool validate_qname_and_ns(JSContext* ctx,
+                           std::string_view ns_str,
+                           std::string_view qname,
+                           std::string* out_pfx,
+                           std::string* out_local,
+                           JSValue* out_err,
+                           bool is_attr = false);
+
 JSValue js_elem_set_attribute_ns(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc < 3) return JS_ThrowTypeError(ctx, "setAttributeNS requires 3 arguments");
     QuickJsVmState* vm = vm_from_ctx(ctx);
     GravityDocument* doc = nullptr;
     const GravityNodeId node = resolve_doc_node(vm, this_val, &doc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
-    const GravityNamespace ns = parse_ns_uri(ctx, argv[0]);
+    const GravityNamespace ns = parse_ns_uri_vm(vm, ctx, argv[0]);
     const std::string ns_str = (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) ? std::string{} : js_to_std_string(ctx, argv[0]);
     const std::string qname = js_to_std_string(ctx, argv[1]);
     const std::string val = js_to_std_string(ctx, argv[2]);
-    const size_t col = qname.find(':');
-    const std::string pfx = (col != std::string::npos) ? qname.substr(0U, col) : std::string{};
-    const std::string local = (col != std::string::npos) ? qname.substr(col + 1U) : qname;
+    std::string pfx;
+    std::string local;
+    JSValue qerr = JS_UNDEFINED;
+    if (!validate_qname_and_ns(ctx, ns_str, qname, &pfx, &local, &qerr, true)) {
+        return qerr;
+    }
     GravityAtomTable* atoms = gravity_document_atoms(doc);
-    const GravityAtom pfx_a = pfx.empty() ? GRAVITY_ATOM_INVALID : gravity_atom_intern(atoms, pfx.data(), pfx.size());
+    GravityAttrView old_av{};
+    GravityAtom pfx_a = pfx.empty() ? GRAVITY_ATOM_INVALID : gravity_atom_intern(atoms, pfx.data(), pfx.size());
+    if (find_attr_view_ns(doc, node, ns, local, &old_av)) {
+        pfx_a = old_av.prefix;
+    }
     const GravityAtom nm_a = gravity_atom_intern(atoms, local.data(), local.size());
     (void)gravity_dom_element_set_attr(doc, node, ns, pfx_a, nm_a, val.data(), val.size());
     if (vm != nullptr) {
@@ -3297,7 +3545,7 @@ JSValue js_elem_remove_attribute_ns(JSContext* ctx, JSValueConst this_val, int a
     const std::string local = js_to_std_string(ctx, argv[1]);
     GravityAttrView av{};
     if (find_attr_view_ns(doc, node, ns, local, &av)) {
-        (void)gravity_dom_element_remove_attr(doc, node, av.name);
+        (void)gravity_dom_element_remove_attr_ns(doc, node, av.ns, av.name);
     }
     return JS_UNDEFINED;
 }
@@ -3378,16 +3626,22 @@ JSValue js_elem_remove_attribute_node(JSContext* ctx, JSValueConst this_val, int
     GravityDocument* doc = nullptr;
     const GravityNodeId node = resolve_doc_node(vm, this_val, &doc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
+    JSValue owner_v = JS_GetPropertyStr(ctx, argv[0], "ownerElement");
+    const bool same_owner = JS_IsObject(owner_v) && (JS_VALUE_GET_PTR(owner_v) == JS_VALUE_GET_PTR(this_val));
+    JS_FreeValue(ctx, owner_v);
+    if (!same_owner) {
+        return throw_dom_exception(ctx, "NotFoundError", "Attr is not an attribute of this element");
+    }
     JSValue lnv = JS_GetPropertyStr(ctx, argv[0], "localName");
     JSValue nsv = JS_GetPropertyStr(ctx, argv[0], "namespaceURI");
     const std::string local = js_to_std_string(ctx, lnv);
-    const GravityNamespace ns = parse_ns_uri(ctx, nsv);
+    const GravityNamespace ns = parse_ns_uri_vm(vm, ctx, nsv);
     JS_FreeValue(ctx, lnv); JS_FreeValue(ctx, nsv);
     GravityAttrView av{};
     if (!find_attr_view_ns(doc, node, ns, local, &av)) {
         return throw_dom_exception(ctx, "NotFoundError", "Attr not found on element");
     }
-    (void)gravity_dom_element_remove_attr(doc, node, av.name);
+    (void)gravity_dom_element_remove_attr_ns(doc, node, av.ns, av.name);
     JS_SetPropertyStr(ctx, argv[0], "ownerElement", JS_NULL);
     return JS_DupValue(ctx, argv[0]);
 }
@@ -3396,6 +3650,7 @@ bool adopt_node_across_docs(QuickJsVmState* vm,
                             JSContext* ctx,
                             JSValueConst node_js,
                             GravityDocument* src_doc,
+                            const std::shared_ptr<DetachedDocRc>& src_rc,
                             GravityNodeId src_node,
                             GravityDocument* dst_doc,
                             const std::shared_ptr<DetachedDocRc>& dst_rc,
@@ -3409,32 +3664,78 @@ bool adopt_node_across_docs(QuickJsVmState* vm,
         return true;
     }
     (void)gravity_dom_remove_child(src_doc, src_node);
-    const GravityNodeId moved = clone_subtree_into(vm, src_doc, src_node, dst_doc, true);
+    std::vector<std::pair<GravityNodeId, GravityNodeId>> id_map;
+    const GravityNodeId moved = clone_subtree_into(vm, src_doc, src_node, dst_doc, true, &id_map);
     if (moved == GRAVITY_NODE_INVALID) return false;
-    if (auto* ew = static_cast<JsDetachedElemWrap*>(JS_GetOpaque(node_js, vm->detached_elem_class_id))) {
-        if (dst_rc != nullptr) {
-            ew->rc = dst_rc;
-        } else {
-            auto host_rc = std::make_shared<DetachedDocRc>();
-            host_rc->doc = dst_doc;
-            host_rc->owns = false;
-            host_rc->is_xml = false;
-            host_rc->cache_id = 0ULL;
-            ew->rc = std::move(host_rc);
-        }
-        ew->node = moved;
-    } else if (JS_GetOpaque(node_js, vm->element_class_id) != nullptr) {
-        std::shared_ptr<DetachedDocRc> target_rc = dst_rc;
-        if (!target_rc) {
-            target_rc = std::make_shared<DetachedDocRc>();
-            target_rc->doc = dst_doc;
-            target_rc->owns = false;
-            target_rc->is_xml = false;
-            target_rc->cache_id = 0ULL;
-        }
-        vm->adopted_host_elems[JS_VALUE_GET_PTR(node_js)] = {std::move(target_rc), moved};
+    GravityDocument* const host_doc = get_host_doc(vm);
+    const bool dst_is_host = (dst_doc == host_doc);
+    const uint64_t src_cid = (src_doc == host_doc) ? 0ULL : (src_rc ? src_rc->cache_id : 0ULL);
+    const uint64_t dst_cid = dst_is_host ? 0ULL : (dst_rc ? dst_rc->cache_id : 0ULL);
+    std::shared_ptr<DetachedDocRc> target_rc = dst_rc;
+    if (!target_rc && !dst_is_host) {
+        target_rc = std::make_shared<DetachedDocRc>();
+        target_rc->doc = dst_doc;
+        target_rc->owns = false;
+        target_rc->is_xml = is_detached_doc_xml(vm, dst_doc);
+        target_rc->cache_id = dst_cid;
     }
-    (void)ctx;
+
+    auto transfer_wrapper = [&](JSValue w_dup, GravityNodeId new_n) {
+        if (auto* ew = static_cast<JsDetachedElemWrap*>(JS_GetOpaque(w_dup, vm->detached_elem_class_id))) {
+            if (dst_is_host) {
+                auto host_rc = std::make_shared<DetachedDocRc>();
+                host_rc->doc = dst_doc;
+                host_rc->owns = false;
+                host_rc->is_xml = false;
+                host_rc->cache_id = 0ULL;
+                ew->rc = std::move(host_rc);
+            } else {
+                ew->rc = target_rc;
+            }
+            ew->node = new_n;
+            vm->detached_wrappers.emplace(DetachedNodeKey{dst_cid, new_n}, JS_DupValue(ctx, w_dup));
+        } else if (JS_GetOpaque(w_dup, vm->element_class_id) != nullptr) {
+            const void* ptr = JS_VALUE_GET_PTR(w_dup);
+            if (dst_is_host) {
+                vm->adopted_host_elems.erase(ptr);
+                JS_SetOpaque(w_dup, encode_node_opaque(new_n));
+                vm->custom_wrappers[new_n] = JS_DupValue(ctx, w_dup);
+            } else {
+                vm->adopted_host_elems[ptr] = {target_rc, new_n};
+                if (dst_cid != 0ULL) {
+                    vm->detached_wrappers.emplace(DetachedNodeKey{dst_cid, new_n}, JS_DupValue(ctx, w_dup));
+                }
+            }
+        }
+        JS_FreeValue(ctx, w_dup);
+    };
+
+    const uint64_t fallback_src_rid = doc_realm_id(vm, src_doc);
+    for (const auto& kv : id_map) {
+        const GravityNodeId old_n = kv.first;
+        const GravityNodeId new_n = kv.second;
+        const DetachedNodeKey ok = doc_node_key(src_doc, old_n);
+        const DetachedNodeKey nk = doc_node_key(dst_doc, new_n);
+        auto r_it = vm->node_creation_realm_id.find(ok);
+        vm->node_creation_realm_id[nk] =
+            (r_it != vm->node_creation_realm_id.end()) ? r_it->second : fallback_src_rid;
+        JSValue found = JS_UNDEFINED;
+        if (auto dit = vm->detached_wrappers.find(DetachedNodeKey{src_cid, old_n});
+            dit != vm->detached_wrappers.end()) {
+            found = dit->second;
+            vm->detached_wrappers.erase(dit);
+        } else if (src_doc == host_doc) {
+            if (auto cit = vm->custom_wrappers.find(old_n); cit != vm->custom_wrappers.end()) {
+                found = cit->second;
+                vm->custom_wrappers.erase(cit);
+            }
+        }
+        if (!JS_IsUndefined(found)) {
+            transfer_wrapper(found, new_n);
+        } else if (old_n == src_node && !JS_IsUndefined(node_js)) {
+            transfer_wrapper(JS_DupValue(ctx, node_js), new_n);
+        }
+    }
     *out_node = moved;
     return true;
 }
@@ -3453,30 +3754,29 @@ JSValue js_elem_append_child(JSContext* ctx, JSValueConst this_val, int argc, JS
     if (doc == nullptr || parent == GRAVITY_NODE_INVALID || cdoc == nullptr || child == GRAVITY_NODE_INVALID) {
         return JS_ThrowTypeError(ctx, "appendChild: argument is not a Node");
     }
-    if (doc != cdoc && !adopt_node_across_docs(vm, ctx, argv[0], cdoc, child, doc, rc, &child)) {
+    if (doc != cdoc && !adopt_node_across_docs(vm, ctx, argv[0], cdoc, crc, child, doc, rc, &child)) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Failed cross-document adopt");
     }
-    const bool was_conn = !rc && is_node_connected_doc(doc, child);
-    std::vector<GravityNodeId> frag_kids;
-    if (!rc && gravity_dom_node_kind(doc, child) == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
-        for (GravityNodeId fc = gravity_dom_node_first_child(doc, child);
-             fc != GRAVITY_NODE_INVALID;
-             fc = gravity_dom_node_next_sibling(doc, fc)) {
-            frag_kids.push_back(fc);
+    const bool has_bc = (!rc || rc->has_browsing_context);
+    const bool was_conn = has_bc && is_node_connected_doc(doc, child);
+    std::vector<GravityNodeId> post_roots;
+    if (has_bc && is_node_connected_doc(doc, parent) && !was_conn) {
+        if (gravity_dom_node_kind(doc, child) == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
+            for (GravityNodeId fc = gravity_dom_node_first_child(doc, child);
+                 fc != GRAVITY_NODE_INVALID;
+                 fc = gravity_dom_node_next_sibling(doc, fc)) {
+                post_roots.push_back(fc);
+            }
+        } else {
+            post_roots.push_back(child);
         }
     }
     if (gravity_dom_append_child(doc, parent, child) != GRAVITY_OK) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Invalid parent/child hierarchy");
     }
-    if (!rc) {
+    if (has_bc) {
         maybe_run_inline_script(vm, doc, parent);
-        if (!was_conn && is_node_connected_doc(doc, parent)) {
-            if (!frag_kids.empty()) {
-                for (const GravityNodeId fc : frag_kids) notify_subtree_connection(vm, doc, fc, true);
-            } else {
-                notify_subtree_connection(vm, doc, child, true);
-            }
-        }
+        run_post_insertion_steps(vm, doc, post_roots, true);
     }
     return JS_DupValue(ctx, argv[0]);
 }
@@ -3504,7 +3804,7 @@ JSValue js_elem_remove_child(JSContext* ctx, JSValueConst this_val, int argc, JS
 }
 
 JSValue js_elem_insert_before(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) return JS_ThrowTypeError(ctx, "insertBefore requires at least 1 argument");
+    if (argc < 2) return JS_ThrowTypeError(ctx, "insertBefore requires 2 arguments");
     QuickJsVmState* vm = vm_from_ctx(ctx);
     GravityDocument* doc = nullptr;
     GravityDocument* cdoc = nullptr;
@@ -3517,6 +3817,17 @@ JSValue js_elem_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
     if (doc == nullptr || parent == GRAVITY_NODE_INVALID || cdoc == nullptr || child == GRAVITY_NODE_INVALID) {
         return JS_ThrowTypeError(ctx, "insertBefore: node argument is not a Node");
     }
+    GravityNodeId ref = GRAVITY_NODE_INVALID;
+    GravityDocument* rdoc = nullptr;
+    if (!JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1])) {
+        if (is_attr_wrapper_js(ctx, argv[1])) {
+            return throw_dom_exception(ctx, "NotFoundError", "Reference Attr is not a child");
+        }
+        ref = resolve_doc_node(vm, argv[1], &rdoc);
+        if (rdoc == nullptr || ref == GRAVITY_NODE_INVALID) {
+            return JS_ThrowTypeError(ctx, "insertBefore: reference child is not a Node");
+        }
+    }
     const GravityNodeKind pk = gravity_dom_node_kind(doc, parent);
     if (pk != GRAVITY_NODE_DOCUMENT && pk != GRAVITY_NODE_DOCUMENT_FRAGMENT &&
         pk != GRAVITY_NODE_SHADOW_ROOT && pk != GRAVITY_NODE_ELEMENT) {
@@ -3525,38 +3836,32 @@ JSValue js_elem_insert_before(JSContext* ctx, JSValueConst this_val, int argc, J
     if (doc == cdoc && (child == parent || gravity_dom_contains(doc, child, parent))) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Ancestor cannot be inserted into descendant");
     }
-    GravityNodeId ref = GRAVITY_NODE_INVALID;
-    if (argc >= 2 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1])) {
-        GravityDocument* rdoc = nullptr;
-        ref = resolve_doc_node(vm, argv[1], &rdoc);
-        if (rdoc != doc || ref == GRAVITY_NODE_INVALID || gravity_dom_node_parent(doc, ref) != parent) {
-            return throw_dom_exception(ctx, "NotFoundError", "Reference node is not a child");
-        }
+    if (ref != GRAVITY_NODE_INVALID && (rdoc != doc || gravity_dom_node_parent(doc, ref) != parent)) {
+        return throw_dom_exception(ctx, "NotFoundError", "Reference node is not a child");
     }
-    if (doc != cdoc && !adopt_node_across_docs(vm, ctx, argv[0], cdoc, child, doc, rc, &child)) {
+    if (doc != cdoc && !adopt_node_across_docs(vm, ctx, argv[0], cdoc, crc, child, doc, rc, &child)) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Failed cross-document adopt");
     }
-    const bool was_conn = !rc && is_node_connected_doc(doc, child);
-    std::vector<GravityNodeId> frag_kids;
-    if (!rc && gravity_dom_node_kind(doc, child) == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
-        for (GravityNodeId fc = gravity_dom_node_first_child(doc, child);
-             fc != GRAVITY_NODE_INVALID;
-             fc = gravity_dom_node_next_sibling(doc, fc)) {
-            frag_kids.push_back(fc);
+    const bool has_bc = (!rc || rc->has_browsing_context);
+    const bool was_conn = has_bc && is_node_connected_doc(doc, child);
+    std::vector<GravityNodeId> post_roots;
+    if (has_bc && is_node_connected_doc(doc, parent) && !was_conn) {
+        if (gravity_dom_node_kind(doc, child) == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
+            for (GravityNodeId fc = gravity_dom_node_first_child(doc, child);
+                 fc != GRAVITY_NODE_INVALID;
+                 fc = gravity_dom_node_next_sibling(doc, fc)) {
+                post_roots.push_back(fc);
+            }
+        } else {
+            post_roots.push_back(child);
         }
     }
     if (gravity_dom_insert_before(doc, parent, child, ref) != GRAVITY_OK) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Invalid parent/child hierarchy");
     }
-    if (!rc) {
+    if (has_bc) {
         maybe_run_inline_script(vm, doc, parent);
-        if (!was_conn && is_node_connected_doc(doc, parent)) {
-            if (!frag_kids.empty()) {
-                for (const GravityNodeId fc : frag_kids) notify_subtree_connection(vm, doc, fc, true);
-            } else {
-                notify_subtree_connection(vm, doc, child, true);
-            }
-        }
+        run_post_insertion_steps(vm, doc, post_roots, true);
     }
     return JS_DupValue(ctx, argv[0]);
 }
@@ -3590,18 +3895,29 @@ JSValue js_elem_replace_child(JSContext* ctx, JSValueConst this_val, int argc, J
     if (doc != ocdoc || gravity_dom_node_parent(doc, oc) != parent) {
         return throw_dom_exception(ctx, "NotFoundError", "Old child is not a child of this node");
     }
-    if (doc != ncdoc && !adopt_node_across_docs(vm, ctx, argv[0], ncdoc, nc, doc, rc, &nc)) {
+    if (doc != ncdoc && !adopt_node_across_docs(vm, ctx, argv[0], ncdoc, ncrc, nc, doc, rc, &nc)) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Failed cross-document adopt");
     }
-    const bool old_conn = !rc && is_node_connected_doc(doc, oc);
-    const bool new_conn = !rc && is_node_connected_doc(doc, nc);
+    const bool has_bc = (!rc || rc->has_browsing_context);
+    const bool old_conn = has_bc && is_node_connected_doc(doc, oc);
+    const bool new_conn = has_bc && is_node_connected_doc(doc, nc);
+    std::vector<GravityNodeId> post_roots;
+    if (has_bc && !new_conn && is_node_connected_doc(doc, parent)) {
+        if (gravity_dom_node_kind(doc, nc) == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
+            for (GravityNodeId fc = gravity_dom_node_first_child(doc, nc);
+                 fc != GRAVITY_NODE_INVALID;
+                 fc = gravity_dom_node_next_sibling(doc, fc)) {
+                post_roots.push_back(fc);
+            }
+        } else {
+            post_roots.push_back(nc);
+        }
+    }
     if (gravity_dom_replace_child(doc, parent, nc, oc) != GRAVITY_OK) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Invalid parent/child hierarchy");
     }
     if (old_conn) notify_subtree_connection(vm, doc, oc, false);
-    if (!rc && !new_conn && is_node_connected_doc(doc, nc)) {
-        notify_subtree_connection(vm, doc, nc, true);
-    }
+    if (has_bc) run_post_insertion_steps(vm, doc, post_roots, true);
     return JS_DupValue(ctx, argv[1]);
 }
 
@@ -3633,7 +3949,7 @@ JSValue js_native_replace_children(JSContext* ctx, JSValueConst, int argc, JSVal
             JS_FreeValue(ctx, iv);
             return JS_ThrowTypeError(ctx, "replaceChildren: argument is not a Node");
         }
-        if (doc != ndoc && !adopt_node_across_docs(vm, ctx, iv, ndoc, nid, doc, rc, &nid)) {
+        if (doc != ndoc && !adopt_node_across_docs(vm, ctx, iv, ndoc, nrc, nid, doc, rc, &nid)) {
             JS_FreeValue(ctx, iv);
             return throw_dom_exception(ctx, "HierarchyRequestError", "Failed cross-document adopt");
         }
@@ -3646,11 +3962,13 @@ JSValue js_native_replace_children(JSContext* ctx, JSValueConst, int argc, JSVal
         return throw_dom_exception(ctx, "HierarchyRequestError", "Invalid parent/child hierarchy");
     }
     if (!rc && is_node_connected_doc(doc, parent)) {
+        std::vector<GravityNodeId> post_roots;
         for (GravityNodeId c = gravity_dom_node_first_child(doc, parent);
              c != GRAVITY_NODE_INVALID;
              c = gravity_dom_node_next_sibling(doc, c)) {
-            notify_subtree_connection(vm, doc, c, true);
+            post_roots.push_back(c);
         }
+        run_post_insertion_steps(vm, doc, post_roots, true);
         maybe_run_inline_script(vm, doc, parent);
     }
     return JS_UNDEFINED;
@@ -3686,6 +4004,29 @@ JSValue js_native_move_before(JSContext* ctx, JSValueConst, int argc, JSValueCon
     }
     if (st != GRAVITY_OK) {
         return throw_dom_exception(ctx, "HierarchyRequestError", "Invalid moveBefore hierarchy");
+    }
+    if (vm != nullptr && (!vm->custom_elements.empty() || !vm->scoped_custom_elements.empty()) &&
+        is_node_connected_doc(doc, node)) {
+        std::vector<GravityNodeId> mstk{node};
+        while (!mstk.empty()) {
+            const GravityNodeId mn = mstk.back();
+            mstk.pop_back();
+            if (gravity_dom_node_kind(doc, mn) == GRAVITY_NODE_ELEMENT) {
+                if (!invoke_custom_reaction_ex(vm, doc, mn, "connectedMoveCallback", 0, nullptr)) {
+                    (void)invoke_custom_reaction_ex(vm, doc, mn, "disconnectedCallback", 0, nullptr);
+                    (void)invoke_custom_reaction_ex(vm, doc, mn, "connectedCallback", 0, nullptr);
+                }
+                const GravityNodeId sr = gravity_dom_shadow_root(doc, mn);
+                if (sr != GRAVITY_NODE_INVALID) mstk.push_back(sr);
+            }
+            std::vector<GravityNodeId> kids;
+            for (GravityNodeId c = gravity_dom_node_first_child(doc, mn);
+                 c != GRAVITY_NODE_INVALID;
+                 c = gravity_dom_node_next_sibling(doc, c)) {
+                kids.push_back(c);
+            }
+            for (size_t i = kids.size(); i > 0U; --i) mstk.push_back(kids[i - 1U]);
+        }
     }
     return JS_UNDEFINED;
 }
@@ -3788,8 +4129,9 @@ JSValue js_elem_attach_shadow(JSContext* ctx, JSValueConst this_val, int argc, J
         return JS_ThrowTypeError(ctx, "attachShadow requires an init dictionary with mode");
     }
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    GravityDocument* doc = get_host_doc(vm);
-    const GravityNodeId host = decode_node_opaque(this_val, vm->element_class_id);
+    GravityDocument* doc = nullptr;
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId host = resolve_doc_node(vm, this_val, &doc, &rc);
     if (doc == nullptr || host == GRAVITY_NODE_INVALID ||
         gravity_dom_node_kind(doc, host) != GRAVITY_NODE_ELEMENT) {
         return JS_ThrowTypeError(ctx, "attachShadow invalid host element");
@@ -3807,39 +4149,57 @@ JSValue js_elem_attach_shadow(JSContext* ctx, JSValueConst this_val, int argc, J
     if (mode_s != "open" && mode_s != "closed") {
         return JS_ThrowTypeError(ctx, "attachShadow mode must be 'open' or 'closed'");
     }
+    JSValue sv = JS_GetPropertyStr(ctx, argv[0], "slotAssignment");
+    const std::string sa_s =
+        (!JS_IsUndefined(sv) && !JS_IsNull(sv)) ? js_to_std_string(ctx, sv) : std::string{};
+    JS_FreeValue(ctx, sv);
+    JSValue dfv = JS_GetPropertyStr(ctx, argv[0], "delegatesFocus");
+    const bool delegates_focus = (JS_ToBool(ctx, dfv) > 0);
+    JS_FreeValue(ctx, dfv);
     const GravityShadowMode mode =
         (mode_s == "closed") ? GRAVITY_SHADOW_MODE_CLOSED : GRAVITY_SHADOW_MODE_OPEN;
     const GravityNodeId sr = gravity_dom_attach_shadow(doc, host, mode);
     if (sr == GRAVITY_NODE_INVALID) return JS_ThrowTypeError(ctx, "NotSupportedError");
-    return make_element_js(ctx, sr);
+    if (sa_s == "manual") {
+        (void)gravity_dom_shadow_set_manual_slotting(doc, sr, true);
+    }
+    if (delegates_focus) {
+        gravity_dom_shadow_set_delegates_focus(doc, sr, true);
+    }
+    if (vm != nullptr) {
+        vm->node_creation_realm_id[doc_node_key(doc, sr)] = doc_realm_id(vm, doc);
+    }
+    return make_doc_node_js(ctx, doc, rc, sr);
 }
 
 JSValue js_elem_get_shadow_root(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    GravityDocument* doc = get_host_doc(vm);
-    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    GravityDocument* doc = nullptr;
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, this_val, &doc, &rc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
     const GravityNodeId sr = gravity_dom_shadow_root(doc, node);
     if (sr == GRAVITY_NODE_INVALID ||
         gravity_dom_shadow_mode(doc, sr) != GRAVITY_SHADOW_MODE_OPEN) {
         return JS_NULL;
     }
-    return make_element_js(ctx, sr);
+    return make_doc_node_js(ctx, doc, rc, sr);
 }
 
 JSValue js_elem_get_shadow_host(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    GravityDocument* doc = get_host_doc(vm);
-    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    GravityDocument* doc = nullptr;
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, this_val, &doc, &rc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
     const GravityNodeId host = gravity_dom_shadow_host(doc, node);
-    return (host != GRAVITY_NODE_INVALID) ? make_element_js(ctx, host) : JS_UNDEFINED;
+    return (host != GRAVITY_NODE_INVALID) ? make_doc_node_js(ctx, doc, rc, host) : JS_UNDEFINED;
 }
 
 JSValue js_elem_get_shadow_mode(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    GravityDocument* doc = get_host_doc(vm);
-    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    GravityDocument* doc = nullptr;
+    const GravityNodeId node = resolve_doc_node(vm, this_val, &doc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID ||
         gravity_dom_node_kind(doc, node) != GRAVITY_NODE_SHADOW_ROOT) {
         return JS_UNDEFINED;
@@ -4056,8 +4416,23 @@ JSValue js_elem_contains(JSContext* ctx, JSValueConst this_val, int argc, JSValu
 JSValue js_node_normalize(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     GravityDocument* doc = nullptr;
-    const GravityNodeId node = resolve_doc_node(vm, this_val, &doc);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, this_val, &doc, &rc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue on_norm_rm = JS_GetPropertyStr(ctx, g, "_gravityOnPreRemove");
+    JSValue on_norm_merge = JS_GetPropertyStr(ctx, g, "_gravityOnNormMerge");
+    JS_FreeValue(ctx, g);
+    auto child_idx_of = [&](GravityNodeId p, GravityNodeId t) -> uint32_t {
+        uint32_t idx = 0U;
+        for (GravityNodeId x = gravity_dom_node_first_child(doc, p);
+             x != GRAVITY_NODE_INVALID;
+             x = gravity_dom_node_next_sibling(doc, x)) {
+            if (x == t) return idx;
+            ++idx;
+        }
+        return idx;
+    };
     std::vector<GravityNodeId> stk{node};
     while (!stk.empty()) {
         const GravityNodeId cur = stk.back();
@@ -4068,6 +4443,14 @@ JSValue js_node_normalize(JSContext* ctx, JSValueConst this_val, int, JSValueCon
             if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_TEXT && !is_cdata_node(vm, doc, ch)) {
                 const GravityStrSpan sp = gravity_dom_node_text(doc, ch);
                 if (sp.length == 0U) {
+                    if (JS_IsFunction(ctx, on_norm_rm)) {
+                        JSValue pjs = make_doc_node_js(ctx, doc, rc, cur);
+                        JSValue cjs = make_doc_node_js(ctx, doc, rc, ch);
+                        JSValue ijs = JS_NewUint32(ctx, child_idx_of(cur, ch));
+                        JSValueConst a[3] = {pjs, cjs, ijs};
+                        JS_FreeValue(ctx, JS_Call(ctx, on_norm_rm, JS_UNDEFINED, 3, a));
+                        JS_FreeValue(ctx, pjs); JS_FreeValue(ctx, cjs); JS_FreeValue(ctx, ijs);
+                    }
                     (void)gravity_dom_remove_child(doc, ch);
                     ch = nxt;
                     continue;
@@ -4079,9 +4462,22 @@ JSValue js_node_normalize(JSContext* ctx, JSValueConst this_val, int, JSValueCon
                         is_cdata_node(vm, doc, adj)) {
                         break;
                     }
+                    const size_t prev_len = gravity_dom_node_text(doc, ch).length;
+                    const uint32_t adj_idx = child_idx_of(cur, adj);
                     const GravityStrSpan asp = gravity_dom_node_text(doc, adj);
                     if (asp.length > 0U && asp.data != nullptr) {
                         (void)gravity_dom_character_data_append(doc, ch, asp.data, asp.length);
+                    }
+                    if (JS_IsFunction(ctx, on_norm_merge)) {
+                        JSValue pjs = make_doc_node_js(ctx, doc, rc, cur);
+                        JSValue chjs = make_doc_node_js(ctx, doc, rc, ch);
+                        JSValue ljs = JS_NewUint32(ctx, static_cast<uint32_t>(prev_len));
+                        JSValue ajs = JS_NewUint32(ctx, adj_idx);
+                        JSValue adjjs = make_doc_node_js(ctx, doc, rc, adj);
+                        JSValueConst args5[5] = {pjs, chjs, ljs, adjjs, ajs};
+                        JS_FreeValue(ctx, JS_Call(ctx, on_norm_merge, JS_UNDEFINED, 5, args5));
+                        JS_FreeValue(ctx, pjs); JS_FreeValue(ctx, chjs); JS_FreeValue(ctx, ljs);
+                        JS_FreeValue(ctx, ajs); JS_FreeValue(ctx, adjjs);
                     }
                     (void)gravity_dom_remove_child(doc, adj);
                 }
@@ -4092,6 +4488,8 @@ JSValue js_node_normalize(JSContext* ctx, JSValueConst this_val, int, JSValueCon
             }
         }
     }
+    JS_FreeValue(ctx, on_norm_rm);
+    JS_FreeValue(ctx, on_norm_merge);
     return JS_UNDEFINED;
 }
 
@@ -4255,7 +4653,10 @@ JSValue js_node_get_owner_document(JSContext* ctx, JSValueConst this_val, int, J
     const GravityNodeId node = resolve_doc_node(vm, this_val, &doc, &rc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
     if (node == gravity_document_root(doc)) return JS_NULL;
-    if (!rc) {
+    if (!rc || doc == get_host_doc(vm)) {
+        if (vm != nullptr && !JS_IsUndefined(vm->host_doc_obj)) {
+            return JS_DupValue(ctx, vm->host_doc_obj);
+        }
         JSValue global = JS_GetGlobalObject(ctx);
         JSValue d = JS_GetPropertyStr(ctx, global, "document");
         JS_FreeValue(ctx, global);
@@ -4343,7 +4744,7 @@ JSValue js_elem_insert_adjacent_element(JSContext* ctx, JSValueConst this_val, i
     if (doc == nullptr || node == GRAVITY_NODE_INVALID || cdoc == nullptr || el == GRAVITY_NODE_INVALID) {
         return JS_ThrowTypeError(ctx, "insertAdjacentElement requires Element");
     }
-    if (doc != cdoc && !adopt_node_across_docs(vm, ctx, argv[1], cdoc, el, doc, rc, &el)) {
+    if (doc != cdoc && !adopt_node_across_docs(vm, ctx, argv[1], cdoc, crc, el, doc, rc, &el)) {
         return JS_NULL;
     }
     const std::string where = js_to_std_string(ctx, argv[0]);
@@ -4429,9 +4830,36 @@ JSValue js_elem_matches(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     if (gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel) != GRAVITY_OK || sel == nullptr) {
         return throw_dom_exception(ctx, "SyntaxError", "Invalid selector");
     }
-    const bool hit = gravity_css_selector_matches(sel, doc, node);
+    const bool hit = gravity_css_selector_matches_scoped(sel, doc, node, node);
     gravity_css_selector_destroy(sel);
     return JS_NewBool(ctx, hit);
+}
+
+JSValue js_elem_closest(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "closest requires 1 argument");
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = nullptr;
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId start_node = resolve_doc_node(vm, this_val, &doc, &rc);
+    if (doc == nullptr || start_node == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(doc, start_node) != GRAVITY_NODE_ELEMENT) {
+        return JS_NULL;
+    }
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    GravityCssSelectorList* sel = nullptr;
+    if (gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel) != GRAVITY_OK || sel == nullptr) {
+        return throw_dom_exception(ctx, "SyntaxError", "Invalid selector");
+    }
+    GravityNodeId hit = GRAVITY_NODE_INVALID;
+    for (GravityNodeId cur = start_node; cur != GRAVITY_NODE_INVALID; cur = gravity_dom_node_parent(doc, cur)) {
+        if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) break;
+        if (gravity_css_selector_matches_scoped(sel, doc, cur, start_node)) {
+            hit = cur;
+            break;
+        }
+    }
+    gravity_css_selector_destroy(sel);
+    return hit != GRAVITY_NODE_INVALID ? make_doc_node_js(ctx, doc, rc, hit) : JS_NULL;
 }
 
 JSValue js_elem_get_bounding_rect(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
@@ -4521,7 +4949,24 @@ JSValue js_elem_offset_top(JSContext* ctx, JSValueConst this_val, int, JSValueCo
     return JS_NewFloat64(ctx, r[1]);
 }
 
-JSValue js_elem_zero_metric(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+template <size_t kIdx>
+JSValue js_elem_scroll_client_metric(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    const GravityNodeId n = (vm != nullptr) ? decode_node_opaque(this_val, vm->element_class_id) : GRAVITY_NODE_INVALID;
+    if (vm != nullptr && n != GRAVITY_NODE_INVALID && vm->host.get_scroll_client_metrics != nullptr) {
+        float m[8]{};
+        if (vm->host.get_scroll_client_metrics(n, m, vm->host.host_ctx)) {
+            return JS_NewFloat64(ctx, m[kIdx]);
+        }
+    }
+    if constexpr (kIdx >= 2U) {
+        if (vm != nullptr && n != GRAVITY_NODE_INVALID && vm->host.get_bounding_rect != nullptr) {
+            float r[4]{};
+            if (vm->host.get_bounding_rect(n, r, vm->host.host_ctx)) {
+                return JS_NewFloat64(ctx, r[(kIdx % 2U == 0U) ? 2 : 3]);
+            }
+        }
+    }
     return JS_NewFloat64(ctx, 0.0);
 }
 
@@ -4575,36 +5020,146 @@ JSValue js_elem_set_scroll_top(JSContext* ctx, JSValueConst this_val, int argc, 
     return JS_UNDEFINED;
 }
 
-JSValue js_elem_scroll_into_view(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+JSValue js_elem_scroll_into_view(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     const GravityNodeId n = decode_node_opaque(this_val, vm->element_class_id);
+    bool align_top = true;
+    if (argc >= 1 && JS_IsBool(argv[0])) {
+        align_top = (JS_ToBool(ctx, argv[0]) != 0);
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue blk = JS_GetPropertyStr(ctx, argv[0], "block");
+        if (JS_IsString(blk)) {
+            const std::string bs = js_to_std_string(ctx, blk);
+            if (bs == "nearest" || bs == "center") align_top = false;
+        }
+        JS_FreeValue(ctx, blk);
+    }
+    if (vm != nullptr && n != GRAVITY_NODE_INVALID && vm->host.scroll_node_into_view != nullptr) {
+        (void)vm->host.scroll_node_into_view(n, align_top, vm->host.host_ctx);
+        return JS_UNDEFINED;
+    }
     if (vm != nullptr && n != GRAVITY_NODE_INVALID && vm->host.get_bounding_rect != nullptr &&
         vm->host.scroll_element != nullptr) {
         float r[4]{};
         if (vm->host.get_bounding_rect(n, r, vm->host.host_ctx)) {
-            float sx = 0.0F, sy = std::max(0.0F, r[1]);
+            float sx = 0.0F, sy = 0.0F;
+            (void)vm->host.scroll_element(GRAVITY_NODE_INVALID, false, &sx, &sy, vm->host.host_ctx);
+            sy = std::max(0.0F, sy + r[1]);
             (void)vm->host.scroll_element(GRAVITY_NODE_INVALID, true, &sx, &sy, vm->host.host_ctx);
         }
     }
     return JS_UNDEFINED;
 }
 
+bool is_area_element_focusable(const GravityDocument* doc, GravityNodeId area_node) {
+    if (doc == nullptr || area_node == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(doc, area_node) != GRAVITY_NODE_ELEMENT ||
+        gravity_dom_node_namespace(doc, area_node) != GRAVITY_NS_HTML ||
+        gravity_dom_node_local_name(doc, area_node) != GRAVITY_ATOM_AREA) {
+        return true;
+    }
+    GravityStrSpan href_sp{};
+    if (!elem_get_attr_ci(doc, area_node, "href", &href_sp)) return false;
+    const GravityNodeId tree_root = gravity_dom_tree_root(doc, area_node);
+    GravityNodeId map_node = GRAVITY_NODE_INVALID;
+    for (GravityNodeId cur = gravity_dom_node_parent(doc, area_node);
+         cur != GRAVITY_NODE_INVALID && gravity_dom_tree_root(doc, cur) == tree_root;
+         cur = gravity_dom_node_parent(doc, cur)) {
+        if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT &&
+            gravity_dom_node_namespace(doc, cur) == GRAVITY_NS_HTML &&
+            gravity_str_eq_ascii_ci(gravity_dom_node_tag_name(doc, cur), {"map", 3U})) {
+            map_node = cur;
+            break;
+        }
+    }
+    if (map_node == GRAVITY_NODE_INVALID) return false;
+    GravityStrSpan nm_sp{};
+    if (!elem_get_attr_ci(doc, map_node, "name", &nm_sp) || nm_sp.length == 0U) {
+        if (!elem_get_attr_ci(doc, map_node, "id", &nm_sp) || nm_sp.length == 0U) return false;
+    }
+    const std::string map_ref = "#" + std::string(nm_sp.data, nm_sp.length);
+    std::vector<GravityNodeId> stk{tree_root};
+    while (!stk.empty()) {
+        const GravityNodeId nid = stk.back();
+        stk.pop_back();
+        if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT &&
+            gravity_dom_node_namespace(doc, nid) == GRAVITY_NS_HTML &&
+            gravity_dom_node_local_name(doc, nid) == GRAVITY_ATOM_IMG) {
+            GravityStrSpan um_sp{};
+            if (elem_get_attr_ci(doc, nid, "usemap", &um_sp) && um_sp.data != nullptr &&
+                std::string_view(um_sp.data, um_sp.length) == map_ref) {
+                return true;
+            }
+        }
+        for (GravityNodeId c = gravity_dom_node_first_child(doc, nid);
+             c != GRAVITY_NODE_INVALID;
+             c = gravity_dom_node_next_sibling(doc, c)) {
+            stk.push_back(c);
+        }
+    }
+    return false;
+}
+
 JSValue js_elem_focus(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    const GravityNodeId n = decode_node_opaque(this_val, vm->element_class_id);
-    if (vm != nullptr && vm->host.set_focus_node != nullptr && n != GRAVITY_NODE_INVALID) {
-        vm->host.set_focus_node(n, vm->host.host_ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    GravityNodeId n = (vm != nullptr) ? decode_node_opaque(this_val, vm->element_class_id) : GRAVITY_NODE_INVALID;
+    if (vm != nullptr && doc != nullptr && n != GRAVITY_NODE_INVALID) {
+        const GravityNodeId sr = gravity_dom_shadow_root(doc, n);
+        if (sr != GRAVITY_NODE_INVALID && gravity_dom_shadow_delegates_focus(doc, sr)) {
+            std::vector<GravityNodeId> dfs{sr};
+            GravityNodeId delegated = GRAVITY_NODE_INVALID;
+            while (!dfs.empty()) {
+                const GravityNodeId cur = dfs.back();
+                dfs.pop_back();
+                if (cur != sr && gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT) {
+                    GravityStrSpan dis{};
+                    if (!elem_get_attr_ci(doc, cur, "disabled", &dis)) {
+                        const GravityAtom tag = gravity_dom_node_local_name(doc, cur);
+                        GravityStrSpan ti{};
+                        const bool is_ctrl =
+                            (tag == GRAVITY_ATOM_INPUT || tag == GRAVITY_ATOM_TEXTAREA ||
+                             tag == GRAVITY_ATOM_SELECT || tag == GRAVITY_ATOM_BUTTON) ||
+                            (elem_get_attr_ci(doc, cur, "tabindex", &ti) && ti.length > 0U);
+                        if (is_ctrl) {
+                            delegated = cur;
+                            break;
+                        }
+                    }
+                }
+                for (GravityNodeId c = gravity_dom_node_last_child(doc, cur);
+                     c != GRAVITY_NODE_INVALID;
+                     c = gravity_dom_node_prev_sibling(doc, c)) {
+                    dfs.push_back(c);
+                }
+            }
+            if (delegated == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
+            n = delegated;
+        }
+        if (is_node_connected_doc(doc, n) && is_area_element_focusable(doc, n)) {
+            const GravityNodeId cur =
+                (vm->host.get_focus_node != nullptr) ? vm->host.get_focus_node(vm->host.host_ctx)
+                                                     : gravity_dom_focused_node(doc);
+            if (cur != n) {
+                if (vm->host.set_focus_node != nullptr) vm->host.set_focus_node(n, vm->host.host_ctx);
+                else gravity_dom_set_focused_node(doc, n);
+            }
+        }
     }
     return JS_UNDEFINED;
 }
 
 JSValue js_elem_blur(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    const GravityNodeId n = decode_node_opaque(this_val, vm->element_class_id);
-    if (vm != nullptr && vm->host.get_focus_node != nullptr &&
-        vm->host.set_focus_node != nullptr &&
-        vm->host.get_focus_node(vm->host.host_ctx) == n) {
-        vm->host.set_focus_node(GRAVITY_NODE_INVALID, vm->host.host_ctx);
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId n = (vm != nullptr) ? decode_node_opaque(this_val, vm->element_class_id) : GRAVITY_NODE_INVALID;
+    if (vm != nullptr && doc != nullptr && n != GRAVITY_NODE_INVALID) {
+        const GravityNodeId cur =
+            (vm->host.get_focus_node != nullptr) ? vm->host.get_focus_node(vm->host.host_ctx) : gravity_dom_focused_node(doc);
+        if (cur == n) {
+            if (vm->host.set_focus_node != nullptr) vm->host.set_focus_node(GRAVITY_NODE_INVALID, vm->host.host_ctx);
+            else gravity_dom_set_focused_node(doc, GRAVITY_NODE_INVALID);
+        }
     }
     return JS_UNDEFINED;
 }
@@ -4648,7 +5203,8 @@ GravityStatus register_js_listener(QuickJsVmState* vm,
                                    const std::string& type,
                                    JSValueConst fn,
                                    bool use_capture,
-                                   bool once) {
+                                   bool once,
+                                   bool passive = false) {
     if (vm == nullptr || target == GRAVITY_NODE_INVALID ||
         (!JS_IsFunction(vm->ctx, fn) && !JS_IsObject(fn)) ||
         vm->listeners.size() >= static_cast<size_t>(GRAVITY_MAX_JS_LISTENERS)) {
@@ -4658,7 +5214,7 @@ GravityStatus register_js_listener(QuickJsVmState* vm,
     if (doc == nullptr) return GRAVITY_ERR_INVALID_STATE;
 
     vm->listeners.push_back(
-        JsListenerEntry{target, type, use_capture, once, false, JS_DupValue(vm->ctx, fn), vm});
+        JsListenerEntry{target, type, use_capture, once, passive, false, JS_DupValue(vm->ctx, fn), vm});
     JsListenerEntry& stored = vm->listeners.back();
     const GravityStatus st = gravity_dom_add_event_listener(
         doc, target, stored.type.data(), stored.type.size(), &on_dom_event_to_js, &stored,
@@ -4670,9 +5226,17 @@ GravityStatus register_js_listener(QuickJsVmState* vm,
     return st;
 }
 
-void parse_listener_opts(JSContext* ctx, int argc, JSValueConst* argv, bool& cap, bool& once) {
+void parse_listener_opts(JSContext* ctx,
+                         int argc,
+                         JSValueConst* argv,
+                         bool& cap,
+                         bool& once,
+                         bool& passive,
+                         bool& has_passive) {
     cap = false;
     once = false;
+    passive = false;
+    has_passive = false;
     if (argc < 3) return;
     if (JS_IsObject(argv[2])) {
         JSValue cv = JS_GetPropertyStr(ctx, argv[2], "capture");
@@ -4681,9 +5245,30 @@ void parse_listener_opts(JSContext* ctx, int argc, JSValueConst* argv, bool& cap
         JSValue ov = JS_GetPropertyStr(ctx, argv[2], "once");
         once = JS_ToBool(ctx, ov) > 0;
         JS_FreeValue(ctx, ov);
+        JSValue pv = JS_GetPropertyStr(ctx, argv[2], "passive");
+        if (!JS_IsUndefined(pv)) {
+            has_passive = true;
+            passive = JS_ToBool(ctx, pv) > 0;
+        }
+        JS_FreeValue(ctx, pv);
     } else {
         cap = JS_ToBool(ctx, argv[2]) > 0;
     }
+}
+
+bool is_passive_default_event_type(std::string_view t) noexcept {
+    return t == "wheel" || t == "mousewheel" || t == "touchstart" || t == "touchmove";
+}
+
+bool is_passive_default_dom_target(const GravityDocument* doc, GravityNodeId node) noexcept {
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return false;
+    if (node == gravity_document_root(doc) || node == gravity_document_element(doc)) return true;
+    if (gravity_dom_node_kind(doc, node) == GRAVITY_NODE_ELEMENT &&
+        gravity_dom_node_namespace(doc, node) == GRAVITY_NS_HTML &&
+        gravity_dom_node_local_name(doc, node) == GRAVITY_ATOM_BODY) {
+        return true;
+    }
+    return false;
 }
 
 JSValue js_elem_add_event_listener(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -4708,9 +5293,14 @@ JSValue js_elem_add_event_listener(JSContext* ctx, JSValueConst this_val, int ar
         JS_FreeValue(ctx, fn);
         return JS_UNDEFINED;
     }
-    bool cap = false, once = false;
-    parse_listener_opts(ctx, argc, argv, cap, once);
-    (void)register_js_listener(vm, node, js_to_std_string(ctx, argv[0]), argv[1], cap, once);
+    bool cap = false, once = false, passive = false, has_passive = false;
+    parse_listener_opts(ctx, argc, argv, cap, once, passive, has_passive);
+    const std::string ev_type = js_to_std_string(ctx, argv[0]);
+    if (!has_passive && is_passive_default_event_type(ev_type) &&
+        is_passive_default_dom_target(doc, node)) {
+        passive = true;
+    }
+    (void)register_js_listener(vm, node, ev_type, argv[1], cap, once, passive);
     return JS_UNDEFINED;
 }
 
@@ -4737,9 +5327,9 @@ JSValue js_elem_remove_event_listener(JSContext* ctx, JSValueConst this_val, int
         return JS_UNDEFINED;
     }
     const std::string t = js_to_std_string(ctx, argv[0]);
-    bool cap = false, once = false;
-    parse_listener_opts(ctx, argc, argv, cap, once);
-    (void)once;
+    bool cap = false, once = false, passive = false, has_passive = false;
+    parse_listener_opts(ctx, argc, argv, cap, once, passive, has_passive);
+    (void)once; (void)passive; (void)has_passive;
     for (JsListenerEntry& le : vm->listeners) {
         if (!le.removed && le.target == node && le.type == t && le.use_capture == cap &&
             JS_VALUE_GET_PTR(le.fn) == JS_VALUE_GET_PTR(argv[1])) {
@@ -4786,6 +5376,12 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
         if (already_dispatching) {
             return throw_dom_exception(ctx, "InvalidStateError", "Event is already being dispatched");
         }
+        JSValue init_flag = JS_GetPropertyStr(ctx, argv[0], "_initialized");
+        const bool not_init = JS_IsBool(init_flag) && (JS_ToBool(ctx, init_flag) == 0);
+        JS_FreeValue(ctx, init_flag);
+        if (not_init) {
+            return throw_dom_exception(ctx, "InvalidStateError", "Event is not initialized");
+        }
         JSValue tv = JS_GetPropertyStr(ctx, argv[0], "type");
         type_buf = js_to_std_string(ctx, tv);
         JS_FreeValue(ctx, tv);
@@ -4813,7 +5409,6 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
     ev.type_len = type_buf.size();
 
     JSValue global_obj = JS_GetGlobalObject(ctx);
-    JSValue prev_win_event = JS_GetPropertyStr(ctx, global_obj, "_gravityCurEv");
     if (ev_is_obj) {
         JSValue stv = JS_GetPropertyStr(ctx, argv[0], "_stopped");
         ev.propagation_stopped = JS_ToBool(ctx, stv) > 0;
@@ -4822,7 +5417,6 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
         ev.stop_immediate_propagation = JS_ToBool(ctx, siv) > 0;
         JS_FreeValue(ctx, siv);
         if (ev.stop_immediate_propagation) ev.propagation_stopped = true;
-        JS_SetPropertyStr(ctx, global_obj, "_gravityCurEv", JS_DupValue(ctx, argv[0]));
         JS_SetPropertyStr(ctx, argv[0], "_dispatching", JS_TRUE);
         JS_SetPropertyStr(ctx, argv[0], "target", JS_DupValue(ctx, this_val));
         JS_SetPropertyStr(ctx, argv[0], "srcElement", JS_DupValue(ctx, this_val));
@@ -4898,7 +5492,6 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
         JS_FreeValue(ctx, vm->active_dispatch_events.back());
         vm->active_dispatch_events.pop_back();
     }
-    JS_SetPropertyStr(ctx, global_obj, "_gravityCurEv", prev_win_event);
     JS_FreeValue(ctx, global_obj);
     if (detail_key != 0U) {
         if (auto it = vm->event_details.find(detail_key); it != vm->event_details.end()) {
@@ -5241,6 +5834,12 @@ JSValue js_native_css_supports_prop(JSContext* ctx, JSValueConst, int argc, JSVa
     return JS_NewBool(ctx, gravity_css_supports_property_value(p.data(), p.size(), v.data(), v.size()));
 }
 
+JSValue js_native_css_has_prop(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_FALSE;
+    const std::string p = js_to_std_string(ctx, argv[0]);
+    return JS_NewBool(ctx, gravity_css_is_supported_property(p.data(), p.size()));
+}
+
 JSValue js_native_css_supports_cond(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 1) return JS_FALSE;
     const std::string c = js_to_std_string(ctx, argv[0]);
@@ -5389,6 +5988,9 @@ JSValue js_doc_create_element(JSContext* ctx, JSValueConst this_val, int argc, J
     GravityDocument* doc = resolve_this_doc(vm, this_val, &rc);
     if (doc == nullptr) return JS_NULL;
     const std::string tag = js_to_std_string(ctx, argv[0]);
+    if (!is_valid_dom_elem_local_name(tag)) {
+        return throw_dom_exception(ctx, "InvalidCharacterError", "Invalid element localName");
+    }
     const bool is_xml = (rc != nullptr && rc->is_xml) || is_detached_doc_xml(vm, doc);
     const bool use_html_ns = (rc == nullptr)
                                  ? !is_xml
@@ -5399,10 +6001,13 @@ JSValue js_doc_create_element(JSContext* ctx, JSValueConst this_val, int argc, J
                               ? gravity_atom_intern(gravity_document_atoms(doc), tag.data(), tag.size())
                               : gravity_atom_intern_ascii_lower(gravity_document_atoms(doc), tag.data(), tag.size());
     const GravityNodeId el = gravity_dom_create_element(doc, el_ns, a);
+    if (el != GRAVITY_NODE_INVALID && vm != nullptr) {
+        vm->node_creation_realm_id[doc_node_key(doc, el)] = doc_realm_id(vm, doc);
+    }
     if (!is_xml && a == GRAVITY_ATOM_TEMPLATE && el != GRAVITY_NODE_INVALID) {
         (void)gravity_dom_set_template_content(doc, el, gravity_dom_create_fragment(doc));
     }
-    if (!rc) upgrade_node_if_custom(vm, doc, el);
+    if (el_ns == GRAVITY_NS_HTML) upgrade_node_if_custom(vm, doc, el);
     return make_doc_node_js(ctx, doc, rc, el);
 }
 
@@ -5414,6 +6019,9 @@ JSValue js_doc_create_pi(JSContext* ctx, JSValueConst this_val, int argc, JSValu
     if (doc == nullptr) return JS_NULL;
     const std::string tgt = js_to_std_string(ctx, argv[0]);
     const std::string dat = js_to_std_string(ctx, argv[1]);
+    if (!is_xml_name_utf8(tgt) || dat.find("?>") != std::string::npos) {
+        return throw_dom_exception(ctx, "InvalidCharacterError", "Invalid ProcessingInstruction target or data");
+    }
     return make_doc_node_js(
         ctx, doc, rc, gravity_dom_create_pi(doc, tgt.data(), tgt.size(), dat.data(), dat.size()));
 }
@@ -5478,8 +6086,20 @@ JSValue js_doc_adopt_node(JSContext* ctx, JSValueConst this_val, int argc, JSVal
     QuickJsVmState* vm = vm_from_ctx(ctx);
     std::shared_ptr<DetachedDocRc> dst_rc;
     GravityDocument* dst_doc = resolve_this_doc(vm, this_val, &dst_rc);
+    if (is_attr_wrapper_js(ctx, argv[0])) {
+        JSValue owner_el = JS_GetPropertyStr(ctx, argv[0], "ownerElement");
+        if (JS_IsObject(owner_el)) {
+            JSValue rem = js_elem_remove_attribute_node(ctx, owner_el, 1, argv);
+            if (JS_IsException(rem)) { JS_FreeValue(ctx, owner_el); return rem; }
+            JS_FreeValue(ctx, rem);
+        }
+        JS_FreeValue(ctx, owner_el);
+        JS_SetPropertyStr(ctx, argv[0], "_ownerDoc", JS_DupValue(ctx, this_val));
+        return JS_DupValue(ctx, argv[0]);
+    }
     GravityDocument* src_doc = nullptr;
-    const GravityNodeId src_node = resolve_doc_node(vm, argv[0], &src_doc);
+    std::shared_ptr<DetachedDocRc> src_rc;
+    const GravityNodeId src_node = resolve_doc_node(vm, argv[0], &src_doc, &src_rc);
     if (dst_doc == nullptr || src_doc == nullptr || src_node == GRAVITY_NODE_INVALID ||
         src_node == gravity_document_root(src_doc)) {
         return throw_dom_exception(ctx, "NotSupportedError", "Cannot adopt Document node");
@@ -5489,28 +6109,10 @@ JSValue js_doc_adopt_node(JSContext* ctx, JSValueConst this_val, int argc, JSVal
         return JS_DupValue(ctx, argv[0]);
     }
     GravityNodeId adopted = GRAVITY_NODE_INVALID;
-    if (!adopt_node_across_docs(vm, ctx, argv[0], src_doc, src_node, dst_doc, dst_rc, &adopted)) {
+    if (!adopt_node_across_docs(vm, ctx, argv[0], src_doc, src_rc, src_node, dst_doc, dst_rc, &adopted)) {
         return JS_NULL;
     }
     return make_doc_node_js(ctx, dst_doc, dst_rc, adopted);
-}
-
-bool validate_xml_ncname(std::string_view s) noexcept {
-    if (s.empty()) return false;
-    auto is_ascii_start = [](unsigned char c) noexcept {
-        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
-    };
-    auto is_ascii_cont = [&](unsigned char c) noexcept {
-        return is_ascii_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.';
-    };
-    for (size_t i = 0U; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c == ':' || c <= 0x20U) return false;
-        if (c < 0x80U) {
-            if (i == 0U ? !is_ascii_start(c) : !is_ascii_cont(c)) return false;
-        }
-    }
-    return true;
 }
 
 bool validate_qname_and_ns(JSContext* ctx,
@@ -5518,37 +6120,26 @@ bool validate_qname_and_ns(JSContext* ctx,
                            std::string_view qname,
                            std::string* out_pfx,
                            std::string* out_local,
-                           JSValue* out_err) {
+                           JSValue* out_err,
+                           bool is_attr) {
     if (qname.empty()) {
         *out_err = throw_dom_exception(ctx, "InvalidCharacterError", "Empty qualifiedName");
         return false;
     }
-    for (const unsigned char ch : qname) {
-        if (ch == '\0' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' ||
-            ch == '<' || ch == '>' || ch == '/' || ch == '=' || ch == '&' || ch == ';' ||
-            ch == '"' || ch == '\'' || ch == '@' || ch == '*' || ch == '[' || ch == ']') {
-            *out_err = throw_dom_exception(ctx, "InvalidCharacterError", "Invalid character in qualifiedName");
-            return false;
-        }
-    }
     const size_t colon = qname.find(':');
-    const size_t second_colon = (colon != std::string_view::npos) ? qname.find(':', colon + 1U) : std::string_view::npos;
-    if (second_colon != std::string_view::npos) {
-        *out_err = throw_dom_exception(ctx, "InvalidCharacterError", "Multiple colons in qualifiedName");
-        return false;
-    }
     std::string pfx;
     std::string local;
     if (colon != std::string_view::npos) {
         pfx = std::string(qname.substr(0U, colon));
         local = std::string(qname.substr(colon + 1U));
-        if (!validate_xml_ncname(pfx) || !validate_xml_ncname(local)) {
+        if (!is_valid_dom_ns_prefix(pfx) ||
+            !(is_attr ? is_valid_dom_attr_local_name(local) : is_valid_dom_elem_local_name(local))) {
             *out_err = throw_dom_exception(ctx, "InvalidCharacterError", "Invalid XML QName");
             return false;
         }
     } else {
         local = std::string(qname);
-        if (!validate_xml_ncname(local)) {
+        if (!(is_attr ? is_valid_dom_attr_local_name(local) : is_valid_dom_elem_local_name(local))) {
             *out_err = throw_dom_exception(ctx, "InvalidCharacterError", "Invalid XML Name");
             return false;
         }
@@ -5582,7 +6173,7 @@ JSValue js_doc_create_element_ns(JSContext* ctx, JSValueConst this_val, int argc
     if (doc == nullptr) return JS_NULL;
     const GravityNamespace ns = parse_ns_uri_vm(vm, ctx, argv[0]);
     const std::string ns_str = (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) ? std::string{} : js_to_std_string(ctx, argv[0]);
-    const std::string qname = JS_IsNull(argv[1]) ? std::string{} : js_to_std_string(ctx, argv[1]);
+    const std::string qname = js_to_std_string(ctx, argv[1]);
     std::string pfx;
     std::string local;
     JSValue qerr = JS_UNDEFINED;
@@ -5593,29 +6184,82 @@ JSValue js_doc_create_element_ns(JSContext* ctx, JSValueConst this_val, int argc
     const GravityNodeId el = gravity_dom_create_element(doc, ns, a);
     if (el != GRAVITY_NODE_INVALID && vm != nullptr) {
         const DetachedNodeKey dk = doc_node_key(doc, el);
+        vm->node_creation_realm_id[dk] = doc_realm_id(vm, doc);
         if (!pfx.empty()) vm->elem_prefixes.emplace(dk, pfx);
     }
     if (ns == GRAVITY_NS_HTML && a == GRAVITY_ATOM_TEMPLATE && el != GRAVITY_NODE_INVALID) {
         (void)gravity_dom_set_template_content(doc, el, gravity_dom_create_fragment(doc));
     }
-    if (!rc && ns == GRAVITY_NS_HTML) upgrade_node_if_custom(vm, doc, el);
+    if (ns == GRAVITY_NS_HTML) upgrade_node_if_custom(vm, doc, el);
     return make_doc_node_js(ctx, doc, rc, el);
 }
 
 /* ---------- CustomElementRegistry & DOMParser / XMLSerializer ---------- */
-JSValue js_custom_elements_define(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+static std::shared_ptr<DetachedDocRc> find_rc_for_doc(QuickJsVmState* vm, const GravityDocument* doc) {
+    if (vm == nullptr || doc == nullptr || doc == get_host_doc(vm)) return {};
+    for (const auto& ikv : vm->iframe_doc_wrappers) {
+        if (auto* dw = static_cast<JsDetachedDocWrap*>(
+                JS_GetOpaque(ikv.second, vm->detached_doc_class_id))) {
+            if (dw->rc != nullptr && dw->rc->doc == doc) return dw->rc;
+        }
+    }
+    for (const auto& dkv : vm->detached_doc_wrappers) {
+        if (auto* dw = static_cast<JsDetachedDocWrap*>(
+                JS_GetOpaque(dkv.second, vm->detached_doc_class_id))) {
+            if (dw->rc != nullptr && dw->rc->doc == doc) return dw->rc;
+        }
+    }
+    return {};
+}
+
+static GravityDocument* find_doc_for_realm(QuickJsVmState* vm, uint64_t rid) {
+    if (vm == nullptr) return nullptr;
+    if (rid == 0ULL) return get_host_doc(vm);
+    for (const auto& kv : vm->doc_default_realm_id) {
+        if (kv.second == rid) return const_cast<GravityDocument*>(kv.first);
+    }
+    return nullptr;
+}
+
+static void upgrade_subtree_custom(QuickJsVmState* vm, GravityDocument* doc, GravityNodeId root) {
+    if (vm == nullptr || doc == nullptr || root == GRAVITY_NODE_INVALID) return;
+    std::vector<GravityNodeId> stk{root};
+    while (!stk.empty()) {
+        const GravityNodeId nid = stk.back();
+        stk.pop_back();
+        if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT) {
+            upgrade_node_if_custom(vm, doc, nid);
+            const GravityNodeId sr = gravity_dom_shadow_root(doc, nid);
+            if (sr != GRAVITY_NODE_INVALID) stk.push_back(sr);
+        }
+        std::vector<GravityNodeId> kids;
+        for (GravityNodeId c = gravity_dom_node_first_child(doc, nid);
+             c != GRAVITY_NODE_INVALID;
+             c = gravity_dom_node_next_sibling(doc, c)) {
+            kids.push_back(c);
+        }
+        for (size_t i = kids.size(); i > 0U; --i) stk.push_back(kids[i - 1U]);
+    }
+}
+
+static JSValue ce_define_in_doc(QuickJsVmState* vm,
+                                JSContext* ctx,
+                                GravityDocument* target_doc,
+                                uint64_t reg_id,
+                                int argc,
+                                JSValueConst* argv) {
     if (argc < 2 || !JS_IsFunction(ctx, argv[1])) {
         return JS_ThrowTypeError(ctx, "customElements.define(name, ctor) requires function ctor");
     }
-    QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_UNDEFINED;
     std::string name = js_to_std_string(ctx, argv[0]);
     for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (!is_valid_custom_element_name(name)) {
         return JS_ThrowSyntaxError(ctx, "Invalid custom element name");
     }
-    if (vm->custom_elements.contains(name)) {
-        return JS_ThrowTypeError(ctx, "NotSupportedError: custom element already defined");
+    auto& reg = custom_registry_for_realm(vm, reg_id);
+    if (auto it = reg.find(name); it != reg.end() && !JS_IsUndefined(it->second.ctor)) {
+        return throw_dom_exception(ctx, "NotSupportedError", "custom element already defined");
     }
     JsCustomElementDef def;
     def.tag_lower = name;
@@ -5636,28 +6280,27 @@ JSValue js_custom_elements_define(JSContext* ctx, JSValueConst, int argc, JSValu
     }
     JS_FreeValue(ctx, obs_val);
 
-    auto existing = std::move(vm->custom_elements[name]);
+    auto existing = std::move(reg[name]);
     def.when_defined_resolvers = std::move(existing.when_defined_resolvers);
-    vm->custom_elements[name] = std::move(def);
+    reg[name] = std::move(def);
 
-    GravityDocument* doc = get_host_doc(vm);
-    if (doc != nullptr) {
-        const size_t n = gravity_document_node_count(doc);
+    if (target_doc != nullptr) {
+        const size_t n = gravity_document_node_count(target_doc);
         for (size_t i = 1U; i <= n; ++i) {
             const GravityNodeId nid = static_cast<GravityNodeId>(i);
-            if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
-            const GravityStrSpan sp = gravity_dom_node_tag_name(doc, nid);
+            if (gravity_dom_node_kind(target_doc, nid) != GRAVITY_NODE_ELEMENT) continue;
+            const GravityStrSpan sp = gravity_dom_node_tag_name(target_doc, nid);
             if (sp.data == nullptr) continue;
             std::string tl(sp.data, sp.length);
             for (char& ch : tl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (tl == name && is_node_connected_doc(doc, nid)) {
-                upgrade_node_if_custom(vm, doc, nid);
-                invoke_custom_reaction(vm, nid, "connectedCallback", 0, nullptr);
+            if (tl == name && is_node_connected_doc(target_doc, nid)) {
+                upgrade_node_if_custom(vm, target_doc, nid);
+                (void)invoke_custom_reaction_ex(vm, target_doc, nid, "connectedCallback", 0, nullptr);
             }
         }
     }
 
-    auto& stored = vm->custom_elements[name];
+    auto& stored = reg[name];
     for (JSValue res_fn : stored.when_defined_resolvers) {
         JSValue arg = JS_DupValue(ctx, stored.ctor);
         JSValue r = JS_Call(ctx, res_fn, JS_UNDEFINED, 1, &arg);
@@ -5671,20 +6314,20 @@ JSValue js_custom_elements_define(JSContext* ctx, JSValueConst, int argc, JSValu
     return JS_UNDEFINED;
 }
 
-JSValue js_custom_elements_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
-    if (argc < 1) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    if (vm == nullptr) return JS_UNDEFINED;
+static JSValue ce_get_in_doc(QuickJsVmState* vm, JSContext* ctx, uint64_t reg_id,
+                             int argc, JSValueConst* argv) {
+    if (argc < 1 || vm == nullptr) return JS_UNDEFINED;
     std::string name = js_to_std_string(ctx, argv[0]);
     for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    auto it = vm->custom_elements.find(name);
-    if (it == vm->custom_elements.end() || JS_IsUndefined(it->second.ctor)) return JS_UNDEFINED;
+    const auto& reg = custom_registry_for_realm(vm, reg_id);
+    auto it = reg.find(name);
+    if (it == reg.end() || JS_IsUndefined(it->second.ctor)) return JS_UNDEFINED;
     return JS_DupValue(ctx, it->second.ctor);
 }
 
-JSValue js_custom_elements_when_defined(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+static JSValue ce_when_defined_in_doc(QuickJsVmState* vm, JSContext* ctx, uint64_t reg_id,
+                                      int argc, JSValueConst* argv) {
     if (argc < 1) return JS_ThrowTypeError(ctx, "whenDefined requires name");
-    QuickJsVmState* vm = vm_from_ctx(ctx);
     std::string name = js_to_std_string(ctx, argv[0]);
     for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     JSValue resolvers[2]{JS_UNDEFINED, JS_UNDEFINED};
@@ -5699,44 +6342,91 @@ JSValue js_custom_elements_when_defined(JSContext* ctx, JSValueConst, int argc, 
         JS_FreeValue(ctx, resolvers[1]);
         return p;
     }
-    auto it = vm->custom_elements.find(name);
-    if (it != vm->custom_elements.end() && !JS_IsUndefined(it->second.ctor)) {
+    auto& reg = custom_registry_for_realm(vm, reg_id);
+    auto it = reg.find(name);
+    if (it != reg.end() && !JS_IsUndefined(it->second.ctor)) {
         JSValue arg = JS_DupValue(ctx, it->second.ctor);
         JSValue r = JS_Call(ctx, resolvers[0], JS_UNDEFINED, 1, &arg);
         JS_FreeValue(ctx, r);
         JS_FreeValue(ctx, arg);
         JS_FreeValue(ctx, resolvers[0]);
     } else {
-        vm->custom_elements[name].when_defined_resolvers.push_back(resolvers[0]);
+        reg[name].when_defined_resolvers.push_back(resolvers[0]);
     }
     JS_FreeValue(ctx, resolvers[1]);
     return p;
 }
 
+JSValue js_custom_elements_define(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    return ce_define_in_doc(vm, ctx, get_host_doc(vm), 0ULL, argc, argv);
+}
+
+JSValue js_custom_elements_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    return ce_get_in_doc(vm_from_ctx(ctx), ctx, 0ULL, argc, argv);
+}
+
+JSValue js_custom_elements_when_defined(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    return ce_when_defined_in_doc(vm_from_ctx(ctx), ctx, 0ULL, argc, argv);
+}
+
+JSValue js_custom_elements_upgrade(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "customElements.upgrade requires a Node");
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = nullptr;
+    const GravityNodeId root = resolve_doc_node(vm, argv[0], &doc);
+    if (doc != nullptr && root != GRAVITY_NODE_INVALID && doc_realm_id(vm, doc) == 0ULL) {
+        upgrade_subtree_custom(vm, doc, root);
+    }
+    return JS_UNDEFINED;
+}
+
 JSValue js_custom_el_alloc_for_tag(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 1) return JS_NULL;
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    GravityDocument* doc = get_host_doc(vm);
-    if (doc == nullptr) return JS_NULL;
+    if (vm == nullptr) return JS_NULL;
     JSValue ctor = argv[0];
+    std::string matched_tag;
+    uint64_t matched_rid = 0ULL;
+    bool found = false;
     for (const auto& [tag_nm, def] : vm->custom_elements) {
         if (JS_VALUE_GET_PTR(def.ctor) == JS_VALUE_GET_PTR(ctor)) {
-            const GravityAtom a = gravity_atom_intern_ascii_lower(
-                gravity_document_atoms(doc), tag_nm.data(), tag_nm.size());
-            const GravityNodeId el = gravity_dom_create_element(doc, GRAVITY_NS_HTML, a);
-            JSValue raw = JS_NewObjectClass(ctx, vm->element_class_id);
-            if (JS_IsException(raw)) return raw;
-            JS_SetOpaque(raw, encode_node_opaque(el));
-            JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
-            if (JS_IsObject(proto)) (void)JS_SetPrototype(ctx, raw, proto);
-            JS_FreeValue(ctx, proto);
-            vm->custom_wrappers[el] = JS_DupValue(ctx, raw);
-            vm->upgraded_custom_nodes.insert(
-                DetachedNodeKey{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(doc)), el});
-            return raw;
+            matched_tag = tag_nm;
+            matched_rid = 0ULL;
+            found = true;
+            break;
         }
     }
-    return JS_NULL;
+    if (!found) {
+        for (const auto& [rid, reg] : vm->scoped_custom_elements) {
+            for (const auto& [tag_nm, def] : reg) {
+                if (JS_VALUE_GET_PTR(def.ctor) == JS_VALUE_GET_PTR(ctor)) {
+                    matched_tag = tag_nm;
+                    matched_rid = rid;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+    }
+    GravityDocument* doc = found ? find_doc_for_realm(vm, matched_rid) : nullptr;
+    if (!found || doc == nullptr) return JS_NULL;
+    const GravityAtom a = gravity_atom_intern_ascii_lower(
+        gravity_document_atoms(doc), matched_tag.data(), matched_tag.size());
+    const GravityNodeId el = gravity_dom_create_element(doc, GRAVITY_NS_HTML, a);
+    if (el == GRAVITY_NODE_INVALID) return JS_NULL;
+    vm->node_creation_realm_id[doc_node_key(doc, el)] = matched_rid;
+    gravity_dom_set_custom_defined(doc, el, true);
+    vm->upgraded_custom_nodes.insert(
+        DetachedNodeKey{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(doc)), el});
+    std::shared_ptr<DetachedDocRc> rc = find_rc_for_doc(vm, doc);
+    JSValue raw = make_doc_node_js(ctx, doc, rc, el);
+    if (JS_IsException(raw)) return raw;
+    JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+    if (JS_IsObject(proto)) (void)JS_SetPrototype(ctx, raw, proto);
+    JS_FreeValue(ctx, proto);
+    return raw;
 }
 
 void detached_doc_finalizer(JSRuntime*, JSValue val) {
@@ -5805,10 +6495,21 @@ JSValue js_dom_parser_ctor(JSContext* ctx, JSValueConst, int, JSValueConst*) {
             }
             return wrap_new_detached_doc(c, vm, parsed, false, mime);
         }
-        GravityDocument* xdoc = gravity_document_create(
-            vm != nullptr && vm->adapter != nullptr ? vm->adapter->allocator : nullptr, 0U);
-        if (xdoc == nullptr) return JS_NULL;
-        (void)parse_xml_into_doc(vm, xdoc, src, mime);
+        GravityDocument* xdoc = nullptr;
+        std::vector<GravityNodeId> cdatas;
+        auto rec_cd = [](GravityNodeId nid, void* raw) {
+            if (auto* v = static_cast<std::vector<GravityNodeId>*>(raw)) v->push_back(nid);
+        };
+        if (gravity_xml_parse_utf8(
+                src.data(), src.size(), mime.data(), mime.size(),
+                vm != nullptr && vm->adapter != nullptr ? vm->adapter->allocator : nullptr,
+                rec_cd, &cdatas, &xdoc) != GRAVITY_OK ||
+            xdoc == nullptr) {
+            return JS_NULL;
+        }
+        if (vm != nullptr) {
+            for (const GravityNodeId cn : cdatas) vm->cdata_nodes.insert(doc_node_key(xdoc, cn));
+        }
         return wrap_new_detached_doc(c, vm, xdoc, true, mime);
     };
     JS_SetPropertyStr(ctx, obj, "parseFromString",
@@ -5845,7 +6546,11 @@ JSValue js_doc_create_text_node(JSContext* ctx, JSValueConst this_val, int argc,
     GravityDocument* doc = resolve_this_doc(vm, this_val, &rc);
     if (doc == nullptr) return JS_NULL;
     const std::string s = argc >= 1 ? js_to_std_string(ctx, argv[0]) : std::string{};
-    return make_doc_node_js(ctx, doc, rc, gravity_dom_create_text(doc, s.data(), s.size()));
+    const GravityNodeId tn = gravity_dom_create_text(doc, s.data(), s.size());
+    if (tn != GRAVITY_NODE_INVALID && vm != nullptr) {
+        vm->node_creation_realm_id[doc_node_key(doc, tn)] = doc_realm_id(vm, doc);
+    }
+    return make_doc_node_js(ctx, doc, rc, tn);
 }
 
 JSValue js_doc_create_comment(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -5854,7 +6559,11 @@ JSValue js_doc_create_comment(JSContext* ctx, JSValueConst this_val, int argc, J
     GravityDocument* doc = resolve_this_doc(vm, this_val, &rc);
     if (doc == nullptr) return JS_NULL;
     const std::string s = argc >= 1 ? js_to_std_string(ctx, argv[0]) : std::string{};
-    return make_doc_node_js(ctx, doc, rc, gravity_dom_create_comment(doc, s.data(), s.size()));
+    const GravityNodeId cn = gravity_dom_create_comment(doc, s.data(), s.size());
+    if (cn != GRAVITY_NODE_INVALID && vm != nullptr) {
+        vm->node_creation_realm_id[doc_node_key(doc, cn)] = doc_realm_id(vm, doc);
+    }
+    return make_doc_node_js(ctx, doc, rc, cn);
 }
 
 JSValue js_doc_create_fragment(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
@@ -5869,9 +6578,13 @@ JSValue js_doc_add_event_listener(JSContext* ctx, JSValueConst, int argc, JSValu
     QuickJsVmState* vm = vm_from_ctx(ctx);
     GravityDocument* doc = get_host_doc(vm);
     if (doc == nullptr) return JS_UNDEFINED;
-    bool cap = false, once = false;
-    parse_listener_opts(ctx, argc, argv, cap, once);
-    (void)register_js_listener(vm, gravity_document_root(doc), js_to_std_string(ctx, argv[0]), argv[1], cap, once);
+    bool cap = false, once = false, passive = false, has_passive = false;
+    parse_listener_opts(ctx, argc, argv, cap, once, passive, has_passive);
+    const std::string ev_type = js_to_std_string(ctx, argv[0]);
+    if (!has_passive && is_passive_default_event_type(ev_type)) {
+        passive = true;
+    }
+    (void)register_js_listener(vm, gravity_document_root(doc), ev_type, argv[1], cap, once, passive);
     return JS_UNDEFINED;
 }
 
@@ -5882,9 +6595,9 @@ JSValue js_doc_remove_event_listener(JSContext* ctx, JSValueConst, int argc, JSV
     if (doc == nullptr) return JS_UNDEFINED;
     const GravityNodeId root = gravity_document_root(doc);
     const std::string t = js_to_std_string(ctx, argv[0]);
-    bool cap = false, once = false;
-    parse_listener_opts(ctx, argc, argv, cap, once);
-    (void)once;
+    bool cap = false, once = false, passive = false, has_passive = false;
+    parse_listener_opts(ctx, argc, argv, cap, once, passive, has_passive);
+    (void)once; (void)passive; (void)has_passive;
     for (JsListenerEntry& le : vm->listeners) {
         if (!le.removed && le.target == root && le.type == t && le.use_capture == cap &&
             JS_VALUE_GET_PTR(le.fn) == JS_VALUE_GET_PTR(argv[1])) {
@@ -6073,13 +6786,18 @@ JSValue js_doc_get_default_view(JSContext* ctx, JSValueConst this_val, int, JSVa
     if (vm != nullptr) {
         if (auto* dw = static_cast<JsDetachedDocWrap*>(
                 JS_GetOpaque(this_val, vm->detached_doc_class_id))) {
-            if (dw->iframe_node != GRAVITY_NODE_INVALID && dw->rc != nullptr && !dw->rc->owns) {
+            if (dw->iframe_node != GRAVITY_NODE_INVALID && dw->rc != nullptr && dw->rc->has_browsing_context) {
+                if (dw->rc->owns) {
+                    return JS_GetGlobalObject(ctx);
+                }
                 JSValue el = make_element_js(ctx, dw->iframe_node);
                 if (!JS_IsNull(el) && !JS_IsException(el)) {
                     JSValue cw = JS_GetPropertyStr(ctx, el, "contentWindow");
                     JS_FreeValue(ctx, el);
                     if (JS_IsObject(cw)) return cw;
                     JS_FreeValue(ctx, cw);
+                } else {
+                    JS_FreeValue(ctx, el);
                 }
             }
             return JS_NULL;
@@ -6135,8 +6853,32 @@ JSValue js_doc_head_single(JSContext* ctx, JSValueConst this_val, int, JSValueCo
 
 JSValue js_doc_active_element(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    if (vm == nullptr || vm->host.get_focus_node == nullptr) return JS_NULL;
-    return make_element_js(ctx, vm->host.get_focus_node(vm->host.host_ctx));
+    if (vm == nullptr) return JS_NULL;
+    GravityDocument* doc = get_host_doc(vm);
+    GravityNodeId focused =
+        (vm->host.get_focus_node != nullptr) ? vm->host.get_focus_node(vm->host.host_ctx) : GRAVITY_NODE_INVALID;
+    if (focused == GRAVITY_NODE_INVALID && doc != nullptr) {
+        focused = gravity_dom_focused_node(doc);
+    }
+    if (focused != GRAVITY_NODE_INVALID && doc != nullptr && is_node_connected_doc(doc, focused)) {
+        return make_element_js(ctx, focused);
+    }
+    if (doc != nullptr) {
+        const GravityNodeId doc_el = gravity_document_element(doc);
+        if (doc_el != GRAVITY_NODE_INVALID) {
+            for (GravityNodeId c = gravity_dom_node_first_child(doc, doc_el);
+                 c != GRAVITY_NODE_INVALID;
+                 c = gravity_dom_node_next_sibling(doc, c)) {
+                if (gravity_dom_node_kind(doc, c) == GRAVITY_NODE_ELEMENT &&
+                    gravity_dom_node_namespace(doc, c) == GRAVITY_NS_HTML &&
+                    gravity_dom_node_local_name(doc, c) == GRAVITY_ATOM_BODY) {
+                    return make_element_js(ctx, c);
+                }
+            }
+            return make_element_js(ctx, doc_el);
+        }
+    }
+    return JS_NULL;
 }
 
 JSValue js_doc_get_cookie(JSContext* ctx, JSValueConst, int, JSValueConst*) {
@@ -6240,8 +6982,18 @@ JSValue js_queue_microtask(JSContext* ctx, JSValueConst, int argc, JSValueConst*
 
 JSValue js_perf_now(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    const uint64_t ms = (vm != nullptr && vm->host.now_ms != nullptr) ? vm->host.now_ms(vm->host.host_ctx) : 0ULL;
-    return JS_NewFloat64(ctx, static_cast<double>(ms));
+    constexpr uint64_t kPerfQuantumUs = 100ULL;
+    constexpr double kUsPerMs = 1000.0;
+    const uint64_t host_ms = (vm != nullptr && vm->host.now_ms != nullptr) ? vm->host.now_ms(vm->host.host_ctx) : 0ULL;
+    const auto now_tp = std::chrono::steady_clock::now();
+    uint64_t wall_us = 0ULL;
+    if (vm != nullptr) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now_tp - vm->perf_epoch).count();
+        wall_us = elapsed > 0 ? (static_cast<uint64_t>(elapsed) / kPerfQuantumUs) * kPerfQuantumUs : 0ULL;
+        if (host_ms > vm->last_host_ms) vm->last_host_ms = host_ms;
+    }
+    const double base_ms = vm != nullptr ? static_cast<double>(vm->last_host_ms) : static_cast<double>(host_ms);
+    return JS_NewFloat64(ctx, base_ms + static_cast<double>(wall_us) / kUsPerMs);
 }
 
 JSValue js_scroll_to(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -6255,16 +7007,23 @@ JSValue js_scroll_to(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
     return JS_UNDEFINED;
 }
 
-JSValue js_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
-    if (argc < 1) return JS_NewObject(ctx);
-    QuickJsVmState* vm = vm_from_ctx(ctx);
+JSValue query_computed_style_raw(JSContext* ctx,
+                                     QuickJsVmState* vm,
+                                     JSValueConst el_js,
+                                     std::string_view pseudo) {
     GravityDocument* elem_doc = nullptr;
-    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    const GravityNodeId node = resolve_doc_node(vm, el_js, &elem_doc);
     std::string_view css_view;
     if (vm != nullptr && node != GRAVITY_NODE_INVALID) {
         if (vm->cs_buf.size() < kComputedStyleBufSize) vm->cs_buf.assign(kComputedStyleBufSize, '\0');
         size_t out_len = 0U;
         auto query_cs = [&]() -> bool {
+            if (!pseudo.empty() && elem_doc != nullptr &&
+                vm->host.get_pseudo_computed_style_text != nullptr) {
+                return vm->host.get_pseudo_computed_style_text(
+                    elem_doc, node, pseudo.data(), pseudo.size(), vm->cs_buf.data(),
+                    vm->cs_buf.size(), &out_len, vm->host.host_ctx);
+            }
             if (elem_doc != nullptr && vm->host.get_doc_computed_style_text != nullptr) {
                 return vm->host.get_doc_computed_style_text(
                     elem_doc, node, vm->cs_buf.data(), vm->cs_buf.size(), &out_len, vm->host.host_ctx);
@@ -6282,13 +7041,119 @@ JSValue js_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSValueCon
         }
         if (ok) css_view = std::string_view(vm->cs_buf.data(), std::min(out_len, vm->cs_buf.size()));
     }
+    return JS_NewStringLen(ctx, css_view.data() ? css_view.data() : "", css_view.size());
+}
+
+JSValue js_query_computed_style_raw(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::string pseudo;
+    if (argc >= 2 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1])) {
+        pseudo = js_to_std_string(ctx, argv[1]);
+    }
+    return query_computed_style_raw(ctx, vm, argv[0], pseudo);
+}
+
+JSValue js_query_ua_cs_raw(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewString(ctx, "");
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr || vm->host.get_ua_default_style_text == nullptr) return JS_NewString(ctx, "");
+    GravityDocument* elem_doc = nullptr;
+    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    if (node == GRAVITY_NODE_INVALID) return JS_NewString(ctx, "");
+    size_t out_len = 0U;
+    if (vm->cs_buf.empty()) vm->cs_buf.resize(kComputedStyleBufSize, '\0');
+    bool ok = vm->host.get_ua_default_style_text(
+        elem_doc, node, vm->cs_buf.data(), vm->cs_buf.size(), &out_len, vm->host.host_ctx);
+    if (!ok && out_len >= vm->cs_buf.size() && out_len < kComputedStyleBufSize * 32U) {
+        vm->cs_buf.resize(out_len + 1U, '\0');
+        ok = vm->host.get_ua_default_style_text(
+            elem_doc, node, vm->cs_buf.data(), vm->cs_buf.size(), &out_len, vm->host.host_ctx);
+    }
+    if (!ok) return JS_NewString(ctx, "");
+    return JS_NewStringLen(ctx, vm->cs_buf.data(), std::min(out_len, vm->cs_buf.size()));
+}
+
+JSValue js_sync_adopted_sheets(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 2 || !JS_IsArray(argv[1])) return JS_UNDEFINED;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr || vm->host.set_adopted_stylesheets == nullptr) return JS_UNDEFINED;
+    GravityDocument* target_doc = nullptr;
+    GravityNodeId scope_node = GRAVITY_NODE_INVALID;
+    if (!JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) {
+        const GravityNodeId raw_id = resolve_doc_node(vm, argv[0], &target_doc);
+        if (target_doc != nullptr && raw_id != GRAVITY_NODE_INVALID &&
+            gravity_dom_node_kind(target_doc, raw_id) == GRAVITY_NODE_SHADOW_ROOT) {
+            scope_node = raw_id;
+        }
+    }
+    JSValue len_v = JS_GetPropertyStr(ctx, argv[1], "length");
+    uint32_t cnt = 0U;
+    (void)JS_ToUint32(ctx, &cnt, len_v);
+    JS_FreeValue(ctx, len_v);
+    std::vector<std::string> texts;
+    std::vector<const char*> ptrs;
+    std::vector<size_t> lens;
+    texts.reserve(cnt);
+    ptrs.reserve(cnt);
+    lens.reserve(cnt);
+    for (uint32_t i = 0U; i < cnt; ++i) {
+        JSValue item = JS_GetPropertyUint32(ctx, argv[1], i);
+        texts.push_back(js_to_std_string(ctx, item));
+        JS_FreeValue(ctx, item);
+    }
+    for (const std::string& t : texts) {
+        ptrs.push_back(t.data());
+        lens.push_back(t.size());
+    }
+    (void)vm->host.set_adopted_stylesheets(
+        target_doc, scope_node, ptrs.empty() ? nullptr : ptrs.data(),
+        lens.empty() ? nullptr : lens.data(), ptrs.size(), vm->host.host_ctx);
+    return JS_UNDEFINED;
+}
+
+JSValue js_mark_node_dirty(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr) return JS_UNDEFINED;
+    GravityDocument* elem_doc = nullptr;
+    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    if (elem_doc != nullptr && node != GRAVITY_NODE_INVALID) {
+        gravity_dom_mark_dirty(elem_doc, node, GRAVITY_DIRTY_STYLE);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_style_epoch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr || vm->host.get_style_epoch == nullptr) return JS_NewInt64(ctx, 0);
+    GravityDocument* elem_doc = nullptr;
+    if (argc >= 1 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) {
+        (void)resolve_doc_node(vm, argv[0], &elem_doc);
+    }
+    const uint64_t ep = vm->host.get_style_epoch(elem_doc, vm->host.host_ctx);
+    return JS_NewInt64(ctx, static_cast<int64_t>(ep));
+}
+
+JSValue js_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewObject(ctx);
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::string pseudo;
+    if (argc >= 2 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1])) {
+        pseudo = js_to_std_string(ctx, argv[1]);
+    }
+    JSValue s_val = query_computed_style_raw(ctx, vm, argv[0], pseudo);
     if (vm != nullptr && JS_IsFunction(ctx, vm->make_computed_style_fn)) {
-        JSValue s_val = JS_NewStringLen(ctx, css_view.data() ? css_view.data() : "", css_view.size());
-        JSValue fn_argv[2] = {s_val, argv[0]};
-        JSValue res = JS_Call(ctx, vm->make_computed_style_fn, JS_UNDEFINED, 2, fn_argv);
+        JSValue p_val = pseudo.empty() ? JS_NewString(ctx, "")
+                                       : JS_NewStringLen(ctx, pseudo.data(), pseudo.size());
+        JSValue fn_argv[3] = {s_val, argv[0], p_val};
+        JSValue res = JS_Call(ctx, vm->make_computed_style_fn, JS_UNDEFINED, 3, fn_argv);
         JS_FreeValue(ctx, s_val);
+        JS_FreeValue(ctx, p_val);
         if (!JS_IsException(res)) return res;
         JS_FreeValue(ctx, res);
+    } else {
+        JS_FreeValue(ctx, s_val);
     }
     return JS_NewObject(ctx);
 }
@@ -6698,7 +7563,7 @@ void on_dom_mutation_cb(GravityMutationObserver*, const GravityMutationRecord* r
         JSValue this_obs = JS_IsUndefined(w->js_obj) ? JS_UNDEFINED : w->js_obj;
         JSValueConst args[2] = {arr, this_obs};
         JSValue res = JS_Call(jctx, w->cb, this_obs, 2, args);
-        if (JS_IsException(res)) report_uncaught_js_exception(w->vm);
+        if (JS_IsException(res)) report_uncaught_js_exception(w->vm, w->cb);
         JS_FreeValue(jctx, res);
     }
     JS_FreeValue(jctx, arr);
@@ -7233,6 +8098,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, proto, "splitText", JS_NewCFunction(ctx, &js_text_split_text, "splitText", 1));
     JS_SetPropertyStr(ctx, proto, "hasChildNodes", JS_NewCFunction(ctx, &js_elem_has_child_nodes, "hasChildNodes", 0));
     JS_SetPropertyStr(ctx, proto, "matches", JS_NewCFunction(ctx, &js_elem_matches, "matches", 1));
+    JS_SetPropertyStr(ctx, proto, "closest", JS_NewCFunction(ctx, &js_elem_closest, "closest", 1));
     JS_SetPropertyStr(ctx, proto, "setHTMLUnsafe", JS_NewCFunction(ctx, &js_elem_set_html_unsafe, "setHTMLUnsafe", 1));
     JS_SetPropertyStr(ctx, proto, "substringData", JS_NewCFunction(ctx, &js_char_substring_data, "substringData", 2));
     JS_SetPropertyStr(ctx, proto, "appendData", JS_NewCFunction(ctx, &js_char_append_data, "appendData", 1));
@@ -7319,15 +8185,15 @@ void setup_dom_globals(QuickJsVmState* vm) {
     def_prop(proto, "offsetTop", &js_elem_offset_top, nullptr);
     def_prop(proto, "offsetWidth", &js_elem_offset_width, nullptr);
     def_prop(proto, "offsetHeight", &js_elem_offset_height, nullptr);
-    def_prop(proto, "clientLeft", &js_elem_zero_metric, nullptr);
-    def_prop(proto, "clientTop", &js_elem_zero_metric, nullptr);
-    def_prop(proto, "clientWidth", &js_elem_offset_width, nullptr);
-    def_prop(proto, "clientHeight", &js_elem_offset_height, nullptr);
+    def_prop(proto, "clientLeft", &js_elem_scroll_client_metric<0>, nullptr);
+    def_prop(proto, "clientTop", &js_elem_scroll_client_metric<1>, nullptr);
+    def_prop(proto, "clientWidth", &js_elem_scroll_client_metric<2>, nullptr);
+    def_prop(proto, "clientHeight", &js_elem_scroll_client_metric<3>, nullptr);
     JS_SetPropertyStr(ctx, proto, "scrollIntoView", JS_NewCFunction(ctx, &js_elem_scroll_into_view, "scrollIntoView", 1));
     def_prop(proto, "scrollLeft", &js_elem_get_scroll_left, &js_elem_set_scroll_left);
     def_prop(proto, "scrollTop", &js_elem_get_scroll_top, &js_elem_set_scroll_top);
-    def_prop(proto, "scrollWidth", &js_elem_offset_width, nullptr);
-    def_prop(proto, "scrollHeight", &js_elem_offset_height, nullptr);
+    def_prop(proto, "scrollWidth", &js_elem_scroll_client_metric<4>, nullptr);
+    def_prop(proto, "scrollHeight", &js_elem_scroll_client_metric<5>, nullptr);
     def_prop(proto, "shadowRoot", &js_elem_get_shadow_root, nullptr);
     def_prop(proto, "host", &js_elem_get_shadow_host, nullptr);
     def_prop(proto, "mode", &js_elem_get_shadow_mode, nullptr);
@@ -7484,6 +8350,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, wasm_obj, "instantiate", JS_NewCFunction(ctx, &js_wasm_instantiate, "instantiate", 1));
 
     JS_SetPropertyStr(ctx, global, "_gravitySetStyle", JS_NewCFunction(ctx, &js_native_set_inline_style, "_gravitySetStyle", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityHasCssProp", JS_NewCFunction(ctx, &js_native_css_has_prop, "_gravityHasCssProp", 1));
     JS_SetPropertyStr(ctx, global, "_gravityCssSupportsProp", JS_NewCFunction(ctx, &js_native_css_supports_prop, "_gravityCssSupportsProp", 2));
     JS_SetPropertyStr(ctx, global, "_gravityCssSupportsCond", JS_NewCFunction(ctx, &js_native_css_supports_cond, "_gravityCssSupportsCond", 1));
     JS_SetPropertyStr(ctx, global, "_gravityCanonicalizeSelector", JS_NewCFunction(ctx, &js_native_canonicalize_selector, "_gravityCanonicalizeSelector", 1));
@@ -7507,7 +8374,12 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "requestAnimationFrame", JS_NewCFunction(ctx, &js_request_animation_frame, "requestAnimationFrame", 1));
     JS_SetPropertyStr(ctx, global, "cancelAnimationFrame", JS_NewCFunction(ctx, &js_cancel_animation_frame, "cancelAnimationFrame", 1));
     JS_SetPropertyStr(ctx, global, "queueMicrotask", JS_NewCFunction(ctx, &js_queue_microtask, "queueMicrotask", 1));
-    JS_SetPropertyStr(ctx, global, "getComputedStyle", JS_NewCFunction(ctx, &js_get_computed_style, "getComputedStyle", 1));
+    JS_SetPropertyStr(ctx, global, "getComputedStyle", JS_NewCFunction(ctx, &js_get_computed_style, "getComputedStyle", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityQueryCS", JS_NewCFunction(ctx, &js_query_computed_style_raw, "_gravityQueryCS", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityQueryUaCS", JS_NewCFunction(ctx, &js_query_ua_cs_raw, "_gravityQueryUaCS", 1));
+    JS_SetPropertyStr(ctx, global, "_gravitySyncAdoptedSheets", JS_NewCFunction(ctx, &js_sync_adopted_sheets, "_gravitySyncAdoptedSheets", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityMarkNodeDirty", JS_NewCFunction(ctx, &js_mark_node_dirty, "_gravityMarkNodeDirty", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityStyleEpoch", JS_NewCFunction(ctx, &js_style_epoch, "_gravityStyleEpoch", 1));
     JS_SetPropertyStr(ctx, global, "scrollTo", JS_NewCFunction(ctx, &js_scroll_to, "scrollTo", 2));
     JS_SetPropertyStr(ctx, global, "btoa", JS_NewCFunction(ctx, &js_btoa, "btoa", 1));
     JS_SetPropertyStr(ctx, global, "atob", JS_NewCFunction(ctx, &js_atob, "atob", 1));
@@ -7531,9 +8403,53 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, ce_obj, "define", JS_NewCFunction(ctx, &js_custom_elements_define, "define", 3));
     JS_SetPropertyStr(ctx, ce_obj, "get", JS_NewCFunction(ctx, &js_custom_elements_get, "get", 1));
     JS_SetPropertyStr(ctx, ce_obj, "whenDefined", JS_NewCFunction(ctx, &js_custom_elements_when_defined, "whenDefined", 1));
+    JS_SetPropertyStr(ctx, ce_obj, "upgrade", JS_NewCFunction(ctx, &js_custom_elements_upgrade, "upgrade", 1));
     JS_SetPropertyStr(ctx, global, "customElements", ce_obj);
     JS_SetPropertyStr(ctx, global, "_gravityAllocCustom", JS_NewCFunction(ctx, &js_custom_el_alloc_for_tag, "_gravityAllocCustom", 1));
     JS_SetPropertyStr(ctx, global, "_gravityNewDocument", JS_NewCFunction(ctx, &js_native_new_document, "_gravityNewDocument", 2));
+    auto native_is_xml_name = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1 || JS_IsNull(av[0]) || JS_IsUndefined(av[0])) return JS_FALSE;
+        const std::u16string u16 = js_to_u16string(c, av[0]);
+        if (has_lone_surrogate_u16(u16)) return JS_FALSE;
+        return JS_NewBool(c, is_xml_name_utf8(js_to_std_string(c, av[0])));
+    };
+    auto native_validate_attr_ns = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        const std::string ns_str = (ac >= 1 && !JS_IsNull(av[0]) && !JS_IsUndefined(av[0])) ? js_to_std_string(c, av[0]) : std::string{};
+        const std::string qn = (ac >= 2 && !JS_IsNull(av[1])) ? js_to_std_string(c, av[1]) : std::string{};
+        std::string pfx, local;
+        JSValue qerr = JS_UNDEFINED;
+        if (!validate_qname_and_ns(c, ns_str, qn, &pfx, &local, &qerr, true)) return qerr;
+        JSValue out = JS_NewArray(c);
+        JS_SetPropertyUint32(c, out, 0U, ns_str.empty() ? JS_NULL : JS_NewStringLen(c, ns_str.data(), ns_str.size()));
+        JS_SetPropertyUint32(c, out, 1U, pfx.empty() ? JS_NULL : JS_NewStringLen(c, pfx.data(), pfx.size()));
+        JS_SetPropertyUint32(c, out, 2U, JS_NewStringLen(c, local.data(), local.size()));
+        return out;
+    };
+    auto native_sync_fetch = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.fetch_url == nullptr || ac < 2) return JS_NULL;
+        const std::string mth = js_to_std_string(c, av[0]);
+        const std::string url = js_to_std_string(c, av[1]);
+        const std::string body = (ac >= 3 && !JS_IsNull(av[2]) && !JS_IsUndefined(av[2])) ? js_to_std_string(c, av[2]) : std::string{};
+        uint16_t status = 0U;
+        GravityOwnedBuffer rbuf{};
+        const GravityStatus st = v->host.fetch_url(
+            url.data(), url.size(), mth.data(), mth.size(),
+            body.empty() ? nullptr : reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+            &status, v->adapter != nullptr ? v->adapter->allocator : nullptr, &rbuf, v->host.host_ctx);
+        JSValue out = JS_NewObject(c);
+        JS_SetPropertyStr(c, out, "ok", JS_NewBool(c, st == GRAVITY_OK));
+        JS_SetPropertyStr(c, out, "status", JS_NewUint32(c, status));
+        JS_SetPropertyStr(c, out, "body",
+                          (st == GRAVITY_OK && rbuf.data != nullptr)
+                              ? JS_NewStringLen(c, reinterpret_cast<const char*>(rbuf.data), rbuf.length)
+                              : JS_NewString(c, ""));
+        gravity_owned_buffer_free(&rbuf);
+        return out;
+    };
+    JS_SetPropertyStr(ctx, global, "_gravityIsXmlName", JS_NewCFunction(ctx, native_is_xml_name, "_gravityIsXmlName", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityValidateAttrNs", JS_NewCFunction(ctx, native_validate_attr_ns, "_gravityValidateAttrNs", 2));
+    JS_SetPropertyStr(ctx, global, "_gravitySyncFetch", JS_NewCFunction(ctx, native_sync_fetch, "_gravitySyncFetch", 3));
     JS_SetPropertyStr(ctx, global, "DOMParser", JS_NewCFunction2(ctx, &js_dom_parser_ctor, "DOMParser", 0, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "XMLSerializer", JS_NewCFunction2(ctx, &js_xml_serializer_ctor, "XMLSerializer", 0, JS_CFUNC_constructor, 0));
     JS_SetPropertyStr(ctx, global, "WebSocket", JS_NewCFunction2(ctx, &js_ws_ctor, "WebSocket", 1, JS_CFUNC_constructor, 0));
@@ -7742,8 +8658,207 @@ void setup_dom_globals(QuickJsVmState* vm) {
         return JS_UNDEFINED;
     };
 
+    auto native_sync_checked = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        const GravityNodeId nid = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        if (doc != nullptr && nid != GRAVITY_NODE_INVALID) {
+            const bool dirty = !(JS_IsNull(av[1]) || JS_IsUndefined(av[1]));
+            const bool chk = dirty && (JS_ToBool(c, av[1]) > 0);
+            gravity_dom_set_checked_override(doc, nid, dirty, chk);
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_sync_indet = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        const GravityNodeId nid = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        if (doc != nullptr && nid != GRAVITY_NODE_INVALID) {
+            gravity_dom_set_indeterminate(doc, nid, JS_ToBool(c, av[1]) > 0);
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_custom_state = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 3) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        const GravityNodeId nid = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        if (doc != nullptr && nid != GRAVITY_NODE_INVALID) {
+            int32_t op = 0;
+            (void)JS_ToInt32(c, &op, av[2]);
+            std::string nm = (!JS_IsNull(av[1]) && !JS_IsUndefined(av[1]))
+                                 ? js_to_std_string(c, av[1]) : std::string{};
+            gravity_dom_element_update_custom_state(
+                doc, nid, nm.data(), nm.size(), static_cast<uint8_t>(op));
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_set_popover_open = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        const GravityNodeId nid = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        if (doc != nullptr && nid != GRAVITY_NODE_INVALID) {
+            gravity_dom_set_popover_open(doc, nid, JS_ToBool(c, av[1]) > 0);
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_clear_focus = [](JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr) return JS_UNDEFINED;
+        GravityDocument* doc = get_host_doc(v);
+        if (doc != nullptr) gravity_dom_set_focused_node(doc, GRAVITY_NODE_INVALID);
+        if (v->host.set_focus_node != nullptr) {
+            v->host.set_focus_node(GRAVITY_NODE_INVALID, v->host.host_ctx);
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_set_target_frag = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = (v != nullptr) ? get_host_doc(v) : nullptr;
+        if (doc != nullptr) {
+            std::string f = (ac >= 1 && !JS_IsNull(av[0]) && !JS_IsUndefined(av[0]))
+                                ? js_to_std_string(c, av[0]) : std::string{};
+            if (!f.empty() && f[0] == '#') f.erase(f.begin());
+            gravity_dom_set_target_fragment(doc, f.data(), f.size());
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_register_doc_realm = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr) return JS_UNDEFINED;
+        GravityDocument* doc = resolve_this_doc(v, av[0]);
+        if (doc == nullptr || doc == get_host_doc(v)) return JS_UNDEFINED;
+        const uint64_t rid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(doc));
+        if (rid == 0ULL) return JS_UNDEFINED;
+        v->doc_default_realm_id[doc] = rid;
+        if (auto it = v->realm_wins_by_id.find(rid); it != v->realm_wins_by_id.end()) {
+            JS_FreeValue(c, it->second);
+        }
+        v->realm_wins_by_id[rid] = JS_DupValue(c, av[1]);
+        return JS_UNDEFINED;
+    };
+
+    auto native_ce_define_in_doc = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 3) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = (v != nullptr) ? resolve_this_doc(v, av[0]) : nullptr;
+        if (doc == nullptr) return JS_UNDEFINED;
+        return ce_define_in_doc(v, c, doc, doc_realm_id(v, doc), ac - 1, av + 1);
+    };
+
+    auto native_ce_get_in_doc = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = (v != nullptr) ? resolve_this_doc(v, av[0]) : nullptr;
+        if (doc == nullptr) return JS_UNDEFINED;
+        return ce_get_in_doc(v, c, doc_realm_id(v, doc), ac - 1, av + 1);
+    };
+
+    auto native_ce_when_defined_in_doc = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = (v != nullptr) ? resolve_this_doc(v, av[0]) : nullptr;
+        if (doc == nullptr) return JS_UNDEFINED;
+        return ce_when_defined_in_doc(v, c, doc_realm_id(v, doc), ac - 1, av + 1);
+    };
+
+    auto native_ce_upgrade_in_doc = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* target_doc = (v != nullptr) ? resolve_this_doc(v, av[0]) : nullptr;
+        GravityDocument* ndoc = nullptr;
+        const GravityNodeId root = (v != nullptr) ? resolve_doc_node(v, av[1], &ndoc) : GRAVITY_NODE_INVALID;
+        if (target_doc != nullptr && ndoc == target_doc && root != GRAVITY_NODE_INVALID) {
+            upgrade_subtree_custom(v, target_doc, root);
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_copy_doc_realm = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr) return JS_UNDEFINED;
+        GravityDocument* dst_doc = resolve_this_doc(v, av[0]);
+        GravityDocument* src_doc = resolve_this_doc(v, av[1]);
+        if (dst_doc == nullptr || src_doc == nullptr || dst_doc == get_host_doc(v)) return JS_UNDEFINED;
+        const uint64_t rid = doc_realm_id(v, src_doc);
+        if (rid == 0ULL) return JS_UNDEFINED;
+        v->doc_default_realm_id[dst_doc] = rid;
+        const size_t n = gravity_document_node_count(dst_doc);
+        for (size_t i = 1U; i <= n; ++i) {
+            v->node_creation_realm_id[doc_node_key(dst_doc, static_cast<GravityNodeId>(i))] = rid;
+        }
+        return JS_UNDEFINED;
+    };
+
+    auto native_get_form_owner = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_NULL;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        std::shared_ptr<DetachedDocRc> rc;
+        const GravityNodeId node = (v != nullptr) ? resolve_doc_node(v, av[0], &doc, &rc) : GRAVITY_NODE_INVALID;
+        if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_NULL;
+        const GravityNodeId f = find_form_owner_for_elem(doc, node, true);
+        return (f != GRAVITY_NODE_INVALID) ? make_doc_node_js(c, doc, rc, f) : JS_NULL;
+    };
+    auto native_shadow_is_manual = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_FALSE;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        const GravityNodeId sr = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        return JS_NewBool(c, doc != nullptr && sr != GRAVITY_NODE_INVALID &&
+                                 gravity_dom_shadow_is_manual_slotting(doc, sr));
+    };
+    auto native_slot_assign = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2 || !JS_IsArray(av[1])) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        const GravityNodeId slot_el = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        if (doc == nullptr || slot_el == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
+        JSValue len_v = JS_GetPropertyStr(c, av[1], "length");
+        uint32_t cnt = 0U;
+        (void)JS_ToUint32(c, &cnt, len_v);
+        JS_FreeValue(c, len_v);
+        std::vector<GravityNodeId> nodes;
+        nodes.reserve(cnt);
+        for (uint32_t i = 0U; i < cnt; ++i) {
+            JSValue item = JS_GetPropertyUint32(c, av[1], i);
+            GravityDocument* idoc = nullptr;
+            const GravityNodeId nid = resolve_doc_node(v, item, &idoc);
+            JS_FreeValue(c, item);
+            if (idoc == doc && nid != GRAVITY_NODE_INVALID) nodes.push_back(nid);
+        }
+        (void)gravity_dom_slot_assign_nodes(doc, slot_el, nodes.empty() ? nullptr : nodes.data(), nodes.size());
+        return JS_UNDEFINED;
+    };
+
+    JS_SetPropertyStr(ctx, global, "_gravityShadowIsManual", JS_NewCFunction(ctx, native_shadow_is_manual, "_gravityShadowIsManual", 1));
+    JS_SetPropertyStr(ctx, global, "_gravitySlotAssign", JS_NewCFunction(ctx, native_slot_assign, "_gravitySlotAssign", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNodeRect", JS_NewCFunction(ctx, native_node_rect, "_gravityNodeRect", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityCopyDocRealm", JS_NewCFunction(ctx, native_copy_doc_realm, "_gravityCopyDocRealm", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityGetFormOwner", JS_NewCFunction(ctx, native_get_form_owner, "_gravityGetFormOwner", 1));
     JS_SetPropertyStr(ctx, global, "_gravitySetTopLayer", JS_NewCFunction(ctx, native_set_top_layer, "_gravitySetTopLayer", 2));
+    JS_SetPropertyStr(ctx, global, "_gravitySyncChecked", JS_NewCFunction(ctx, native_sync_checked, "_gravitySyncChecked", 2));
+    JS_SetPropertyStr(ctx, global, "_gravitySyncIndet", JS_NewCFunction(ctx, native_sync_indet, "_gravitySyncIndet", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityCustomState", JS_NewCFunction(ctx, native_custom_state, "_gravityCustomState", 3));
+    JS_SetPropertyStr(ctx, global, "_gravitySetPopoverOpen", JS_NewCFunction(ctx, native_set_popover_open, "_gravitySetPopoverOpen", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityClearFocus", JS_NewCFunction(ctx, native_clear_focus, "_gravityClearFocus", 0));
+    JS_SetPropertyStr(ctx, global, "_gravitySetTargetFrag", JS_NewCFunction(ctx, native_set_target_frag, "_gravitySetTargetFrag", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityRegisterDocRealm", JS_NewCFunction(ctx, native_register_doc_realm, "_gravityRegisterDocRealm", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityCeDefineInDoc", JS_NewCFunction(ctx, native_ce_define_in_doc, "_gravityCeDefineInDoc", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityCeGetInDoc", JS_NewCFunction(ctx, native_ce_get_in_doc, "_gravityCeGetInDoc", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityCeWhenDefinedInDoc", JS_NewCFunction(ctx, native_ce_when_defined_in_doc, "_gravityCeWhenDefinedInDoc", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityCeUpgradeInDoc", JS_NewCFunction(ctx, native_ce_upgrade_in_doc, "_gravityCeUpgradeInDoc", 2));
     JS_SetPropertyStr(ctx, global, "_gravityViewport", JS_NewCFunction(ctx, native_viewport, "_gravityViewport", 0));
     JS_SetPropertyStr(ctx, global, "_gravitySetHooks", JS_NewCFunction(ctx, native_set_hooks, "_gravitySetHooks", 2));
     JS_SetPropertyStr(ctx, global, "_gravityHistoryLen", JS_NewCFunction(ctx, native_hist_len, "_gravityHistoryLen", 0));
@@ -7776,12 +8891,25 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  const toKebab = k => { const s = String(k); return s.startsWith('--') ? s : s.replace(/[A-Z]/g, m => '-' + m.toLowerCase()); };\n"
         "  const camelCache = new Map();\n"
         "  const kebabProp = p => { const s = String(p); if (s.startsWith('--')) return s; let c = camelCache.get(s); if (c === undefined) { c = s.replace(/[A-Z]/g, m => '-' + m.toLowerCase()); camelCache.set(s, c); } return c; };\n"
-        "  globalThis._gravityMakeCS = function(rawCss, targetEl) {\n"
+        "  globalThis._gravityMakeCS = function(rawCss, targetEl, pseudoElt) {\n"
+        "    const pseudoStr = (pseudoElt === null || pseudoElt === undefined) ? '' : String(pseudoElt);\n"
+        "    let curRaw = String(rawCss || '');\n"
+        "    let curEpoch = (targetEl && globalThis._gravityStyleEpoch) ? globalThis._gravityStyleEpoch(targetEl) : 0;\n"
         "    let map = null, keys = null;\n"
         "    const ensure = () => {\n"
-        "      if (map) return;\n"
+        "      const hasDynAnim = !pseudoStr && targetEl && globalThis._gravityHasAnimOverlay && globalThis._gravityHasAnimOverlay(targetEl);\n"
+        "      if (targetEl && globalThis._gravityStyleEpoch && globalThis._gravityQueryCS && !globalThis._gravityInLiveCsQuery) {\n"
+        "        const eNow = globalThis._gravityStyleEpoch(targetEl);\n"
+        "        if (eNow !== curEpoch) {\n"
+        "          globalThis._gravityInLiveCsQuery = true;\n"
+        "          try { curRaw = String(globalThis._gravityQueryCS(targetEl, pseudoStr) || ''); } finally { globalThis._gravityInLiveCsQuery = false; }\n"
+        "          curEpoch = eNow;\n"
+        "          map = null;\n"
+        "        }\n"
+        "      }\n"
+        "      if (map && !(hasDynAnim && !globalThis._gravitySkipOverlay)) return;\n"
         "      map = new Map(); keys = [];\n"
-        "      const parts = String(rawCss || '').split(';');\n"
+        "      const parts = curRaw.split(';');\n"
         "      for (let i = 0; i < parts.length; i++) {\n"
         "        const part = parts[i]; const col = part.indexOf(':'); if (col < 0) continue;\n"
         "        const k = part.slice(0, col).trim(); if (!k) continue;\n"
@@ -7789,7 +8917,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (!map.has(k)) keys.push(k);\n"
         "        map.set(k, v);\n"
         "      }\n"
-        "      if (targetEl && globalThis._gravityOverlayCS) globalThis._gravityOverlayCS(targetEl, map, keys);\n"
+        "      if (!pseudoStr && targetEl && globalThis._gravityOverlayCS && !globalThis._gravitySkipOverlay) globalThis._gravityOverlayCS(targetEl, map, keys);\n"
         "    };\n"
         "    const gpv = k => { ensure(); const pk = kebabProp(k); return map.has(pk) ? map.get(pk) : ''; };\n"
         "    return new Proxy({}, {\n"
@@ -7798,7 +8926,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (typeof p === 'symbol') return undefined;\n"
         "        if (p === 'getPropertyValue') return gpv;\n"
         "        if (p === 'getPropertyPriority') return () => '';\n"
-        "        if (p === 'cssText') return String(rawCss || '');\n"
+        "        if (p === 'cssText') { ensure(); return curRaw; }\n"
         "        if (p === 'length') { ensure(); return keys.length; }\n"
         "        if (p === 'item') return idx => { ensure(); const i = idx | 0; return (i >= 0 && i < keys.length) ? keys[i] : ''; };\n"
         "        if (p === 'setProperty' || p === 'removeProperty') return () => { throw new DOMException('NoModificationAllowedError', 'NoModificationAllowedError'); };\n"
@@ -7837,6 +8965,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    for (const part of parts) { const c = part.indexOf(':'); if (c < 0) continue; const k = part.slice(0,c).trim().toLowerCase(); const [v, p] = stripImp(part.slice(c+1).trim()); if (k) { m.set(k, v); pr.set(k, p); } }\n"
         "    return [m, pr];\n"
         "  };\n"
+        "  globalThis._gravityParseDeclsMap = parseDeclsMap;\n"
         "  const splitSlash = v => { const out=[]; let d=0, q=0, cur=''; for(let i=0;i<v.length;i++){ const ch=v[i]; if(q){ cur+=ch; if(ch===q&&v[i-1]!=='\\\\') q=0; } else if(ch==='\"'||ch==='\\''){ q=ch; cur+=ch; } else if(ch==='('||ch==='['){ d++; cur+=ch; } else if((ch===')'||ch===']')&&d>0){ d--; cur+=ch; } else if(ch==='/'&&d===0){ out.push(cur.trim()); cur=''; } else cur+=ch; } out.push(cur.trim()); return out; };\n"
         "  const isGridIdentOnly = v => !!v && v!=='auto' && !/^-?\\d/.test(v) && !/^span\\b/i.test(v);\n"
         "  const canonGridSide = v => { const t = v ? v.replace(/\\s+/g,' ').trim() : 'auto'; const m = t.match(/^span\\s+1\\s+(.+)$/i); return (m && isGridIdentOnly(m[1])) ? ('span ' + m[1]) : t; };\n"
@@ -7896,12 +9025,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      if (m.has('grid') && m.get('grid') === 'none') return pk === 'grid-auto-flow' ? 'row' : 'auto';\n"
         "      return '';\n"
         "    }\n"
-        "    if (pk === 'grid-template') {\n"
-        "      if (m.has('grid-template')) { const gt = m.get('grid-template'); const sl = splitSlash(gt); if (sl.length === 2 && sl[0] === 'none' && sl[1] === 'none') return 'none'; return gt; }\n"
-        "      return '';\n"
-        "    }\n"
-        "    if (pk === 'grid') {\n"
-        "      if (m.has('grid')) { const g = m.get('grid'); const sl = splitSlash(g); if (sl.length === 2 && sl[0] === 'none' && sl[1] === 'none') return 'none'; return g; }\n"
+        "    if (pk === 'grid-template' || pk === 'grid' || pk === 'grid-template-areas') {\n"
+        "      const normQ = s => String(s||'').replace(/'([^'\\\\]*)'/g, '\"$1\"');\n"
+        "      if (m.has(pk)) { const v = m.get(pk); if (pk === 'grid-template' || pk === 'grid') { const sl = splitSlash(v); if (sl.length === 2 && sl[0] === 'none' && sl[1] === 'none') return 'none'; } return normQ(v); }\n"
         "      return '';\n"
         "    }\n"
         "    return m.has(pk) ? m.get(pk) : '';\n"
@@ -7934,37 +9060,58 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  };\n"
         "  Object.defineProperty(ep, 'style', {\n"
         "    get(){ const el = this; return new Proxy({}, {\n"
-        "      set(_, p, v){ if(p==='cssText'){ el.setAttribute('style', v==null?'':String(v)); } else { const [vv, pr] = stripImp(v==null?'':String(v)); setStyleVal(el, toKebab(p), vv, pr); } return true; },\n"
+        "      set(_, p, v){ if(p==='cssText'){ el.setAttributeNS(null, 'style', v==null?'':String(v)); } else { const [vv, pr] = stripImp(v==null?'':String(v)); setStyleVal(el, toKebab(p), vv, pr); } return true; },\n"
         "      get(_, p){\n"
-        "        if (p === 'cssText') return el.getAttribute('style') || '';\n"
+        "        if (p === 'cssText') return el.getAttributeNS(null, 'style') || '';\n"
         "        if (p === 'setProperty') return (k,v,pr='')=>setStyleVal(el, toKebab(k), v==null?'':String(v), pr==null?'':String(pr));\n"
-        "        if (p === 'getPropertyValue') return k => getDecl(el.getAttribute('style')||'', k);\n"
-        "        if (p === 'getPropertyPriority') return k => getPrio(el.getAttribute('style')||'', k);\n"
-        "        if (p === 'removeProperty') return k => { const prev = getDecl(el.getAttribute('style')||'', k); setStyleVal(el, toKebab(k), '', ''); return prev; };\n"
-        "        return getDecl(el.getAttribute('style')||'', String(p));\n"
+        "        if (p === 'getPropertyValue') return k => getDecl(el.getAttributeNS(null, 'style')||'', k);\n"
+        "        if (p === 'getPropertyPriority') return k => getPrio(el.getAttributeNS(null, 'style')||'', k);\n"
+        "        if (p === 'removeProperty') return k => { const prev = getDecl(el.getAttributeNS(null, 'style')||'', k); setStyleVal(el, toKebab(k), '', ''); return prev; };\n"
+        "        return getDecl(el.getAttributeNS(null, 'style')||'', String(p));\n"
+        "      },\n"
+        "      has(_, p){\n"
+        "        if (typeof p === 'symbol') return false;\n"
+        "        if (p==='cssText'||p==='length'||p==='item'||p==='setProperty'||p==='getPropertyValue'||p==='getPropertyPriority'||p==='removeProperty'||p==='parentRule') return true;\n"
+        "        return !!(globalThis._gravityHasCssProp && globalThis._gravityHasCssProp(toKebab(String(p))));\n"
         "      }\n"
         "    }); },\n"
-        "    set(v){ this.setAttribute('style', v==null?'':String(v)); },\n"
+        "    set(v){ this.setAttributeNS(null, 'style', v==null?'':String(v)); },\n"
         "    configurable: true\n"
         "  });\n"
+        "  const toAttrKebab = p => String(p).replace(/[A-Z]/g, m => '-' + m.toLowerCase());\n"
+        "  const toDatasetKey = s => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());\n"
+        "  const datasetMapEntries = el => {\n"
+        "    const out = [];\n"
+        "    const attrs = el.attributes;\n"
+        "    for (let i = 0; i < (attrs ? attrs.length : 0); i++) {\n"
+        "      const a = attrs[i];\n"
+        "      const nm = a ? a.localName : '';\n"
+        "      if (nm && nm.startsWith('data-') && !/[A-Z]/.test(nm.slice(5))) out.push([toDatasetKey(nm.slice(5)), a.value]);\n"
+        "    }\n"
+        "    return out;\n"
+        "  };\n"
         "  Object.defineProperty(ep, 'dataset', { get(){ const el = this; return new Proxy({}, {\n"
-        "    set(_, p, v){ el.setAttribute('data-' + toKebab(p), String(v)); return true; },\n"
-        "    get(_, p){ return el.getAttribute('data-' + toKebab(p)); }\n"
+        "    set(_, p, v){ if(/-[a-z]/.test(String(p))) throw new DOMException('Invalid dataset key','SyntaxError'); el.setAttribute('data-' + toAttrKebab(p), String(v)); return true; },\n"
+        "    get(_, p){ if(typeof p==='symbol') return undefined; if(/-[a-z]/.test(String(p))) return undefined; return el.getAttribute('data-' + toAttrKebab(p)); },\n"
+        "    has(_, p){ if(typeof p==='symbol'||/-[a-z]/.test(String(p))) return false; return el.hasAttribute('data-' + toAttrKebab(p)); },\n"
+        "    deleteProperty(_, p){ if(typeof p==='symbol'||/-[a-z]/.test(String(p))) return true; el.removeAttribute('data-' + toAttrKebab(p)); return true; },\n"
+        "    ownKeys(){ return datasetMapEntries(el).map(e => e[0]); },\n"
+        "    getOwnPropertyDescriptor(_, p){ if(typeof p==='string'&&!/-[a-z]/.test(p)&&el.hasAttribute('data-' + toAttrKebab(p))) return { enumerable:true, configurable:true, writable:true, value:el.getAttribute('data-' + toAttrKebab(p)) }; return undefined; }\n"
         "  }); }, configurable: true });\n"
         "  class DOMTokenList {\n"
         "    constructor(el, attr='class', supported=null){ this._el=el; this._attr=attr; this._supported=supported; }\n"
         "    _raw(){ const a=this._el.getAttribute(this._attr); return a===null ? '' : String(a); }\n"
         "    _write(v){ this._el.setAttribute(this._attr, String(v)); }\n"
-        "    _list(){ const seen=[]; const raw=this._raw().trim().split(/\\s+/).filter(Boolean); for(const x of raw) if(!seen.includes(x)) seen.push(x); return seen; }\n"
+        "    _list(){ const seen=[]; const raw=this._raw().split(/[\\t\\n\\f\\r ]+/).filter(Boolean); for(const x of raw) if(!seen.includes(x)) seen.push(x); return seen; }\n"
         "    get length(){ return this._list().length; }\n"
         "    get value(){ return this._raw(); }\n"
         "    set value(v){ this._write(v); }\n"
         "    item(i){ const a = this._list(); return (i>=0&&i<a.length)?a[i]:null; }\n"
         "    contains(c){ return this._list().includes(String(c)); }\n"
-        "    add(...cs){ const a = this._list(); cs.forEach(c => { if(c==='') throw new DOMException('Empty token','SyntaxError'); c=String(c); if(/\\s/.test(c)) throw new DOMException('Invalid space','InvalidCharacterError'); if(!a.includes(c)) a.push(c); }); this._write(a.join(' ')); }\n"
-        "    remove(...cs){ const rs = cs.map(String); rs.forEach(c=>{ if(c==='') throw new DOMException('Empty token','SyntaxError'); if(/\\s/.test(c)) throw new DOMException('Invalid space','InvalidCharacterError'); }); this._write(this._list().filter(x => !rs.includes(x)).join(' ')); }\n"
-        "    replace(o, n){ o=String(o); n=String(n); if(!o||!n) throw new DOMException('Empty','SyntaxError'); if(/\\s/.test(o)||/\\s/.test(n)) throw new DOMException('Space','InvalidCharacterError'); const a = this._list(); const idx = a.indexOf(o); if (idx < 0) return false; a[idx] = n; this._write(a.join(' ')); return true; }\n"
-        "    toggle(c, f){ c=String(c); if(!c) throw new DOMException('Empty','SyntaxError'); if(/\\s/.test(c)) throw new DOMException('Space','InvalidCharacterError'); const a = this._list(); const has = a.includes(c); const want = (f !== undefined) ? !!f : !has; if (want === has) return want; if (want) a.push(c); else a.splice(a.indexOf(c), 1); this._write(a.join(' ')); return want; }\n"
+        "    add(...cs){ const a = this._list(); cs.forEach(c => { c=String(c); if(c==='') throw new DOMException('Empty token','SyntaxError'); if(/[\\t\\n\\f\\r ]/.test(c)) throw new DOMException('Invalid space','InvalidCharacterError'); if(!a.includes(c)) a.push(c); }); this._write(a.join(' ')); }\n"
+        "    remove(...cs){ const rs = cs.map(String); rs.forEach(c=>{ if(c==='') throw new DOMException('Empty token','SyntaxError'); if(/[\\t\\n\\f\\r ]/.test(c)) throw new DOMException('Invalid space','InvalidCharacterError'); }); const rem = this._list().filter(x => !rs.includes(x)); if (!this._el.hasAttribute(this._attr) && rem.length === 0) return; this._write(rem.join(' ')); }\n"
+        "    replace(o, n){ o=String(o); n=String(n); if(!o||!n) throw new DOMException('Empty','SyntaxError'); if(/[\\t\\n\\f\\r ]/.test(o)||/[\\t\\n\\f\\r ]/.test(n)) throw new DOMException('Space','InvalidCharacterError'); const a=this._list(); const io=a.indexOf(o); if(io<0) return false; const inew=a.indexOf(n); if(inew>=0){ const keep=Math.min(io,inew); a[keep]=n; const out=[]; for(let i=0;i<a.length;i++){ if(i===keep||(a[i]!==o&&a[i]!==n)) out.push(a[i]); } this._write(out.join(' ')); } else { a[io]=n; this._write(a.join(' ')); } return true; }\n"
+        "    toggle(c, f){ c=String(c); if(!c) throw new DOMException('Empty','SyntaxError'); if(/[\\t\\n\\f\\r ]/.test(c)) throw new DOMException('Space','InvalidCharacterError'); const a = this._list(); const has = a.includes(c); const want = (f !== undefined) ? !!f : !has; if (want === has) return want; if (want) a.push(c); else a.splice(a.indexOf(c), 1); if (!this._el.hasAttribute(this._attr) && a.length === 0) return want; this._write(a.join(' ')); return want; }\n"
         "    supports(t){ if(!this._supported) throw new TypeError('Unsupported'); return this._supported.includes(String(t).toLowerCase()); }\n"
         "    toString(){ return this._raw(); }\n"
         "  }\n"
@@ -7988,11 +9135,17 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    set(v){ this.classList.value = String(v); },\n"
         "    configurable: true\n"
         "  });\n"
+        "  const _objRealm = new WeakMap(); const _revokedProxies = new WeakSet();\n"
+        "  const _origProxyRevocable = globalThis.Proxy.revocable;\n"
+        "  globalThis.Proxy.revocable = (t, h) => { const res = _origProxyRevocable(t, h); const origRev = res.revoke; res.revoke = () => { _revokedProxies.add(res.proxy); origRev(); }; return res; };\n"
+        "  globalThis._gravityObjRealm = _objRealm; globalThis._gravityRevokedProxies = _revokedProxies;\n"
+        "  globalThis._gravityGetRealm = o => (o && (typeof o === 'object' || typeof o === 'function')) ? (_objRealm.get(o) || globalThis) : globalThis;\n"
+        "  globalThis._gravityIsRevokedProxy = o => _revokedProxies.has(o);\n"
         "  globalThis._gravityCurEv = undefined;\n"
         "  Object.defineProperty(globalThis, 'event', { get(){ return globalThis._gravityCurEv; }, set(v){ Object.defineProperty(this, 'event', { value: v, writable: true, configurable: true, enumerable: true }); }, configurable: true });\n"
         "  const _nextEvTs = () => (globalThis.performance && globalThis.performance.now) ? Number(globalThis.performance.now()) : 0;\n"
         "  class Event {\n"
-        "    constructor(t, o){ if(arguments.length<1) throw new TypeError('Event requires type'); this.type=String(t); this.bubbles=!!(o&&o.bubbles); this.cancelable=!!(o&&o.cancelable); this.composed=!!(o&&o.composed); this.defaultPrevented=false; this._cancelBubble=false; this._stopped=false; this._stopped_imm=false; this._prevented=false; this.eventPhase=0; this.target=null; this.srcElement=null; this.currentTarget=null; this.isTrusted=false; this.timeStamp=_nextEvTs(); this._cp=[]; }\n"
+        "    constructor(t, o){ if(arguments.length<1) throw new TypeError('Event requires type'); this.type=String(t); this.bubbles=!!(o&&o.bubbles); this.cancelable=!!(o&&o.cancelable); this.composed=!!(o&&o.composed); this.defaultPrevented=false; this._cancelBubble=false; this._stopped=false; this._stopped_imm=false; this._prevented=false; this._inPassive=false; this._initialized=true; this.eventPhase=0; this.target=null; this.srcElement=null; this.currentTarget=null; this.isTrusted=false; this.timeStamp=_nextEvTs(); this._cp=[]; }\n"
         "    get cancelBubble(){ return !!this._stopped; }\n"
         "    set cancelBubble(v){ if(v){ this._stopped=true; this._cancelBubble=true; } }\n"
         "    get returnValue(){ return !this.defaultPrevented; }\n"
@@ -8000,34 +9153,127 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    composedPath(){ return this.eventPhase ? (this._composedPathArr || this._cp || []) : []; }\n"
         "    stopPropagation(){ this._stopped=true; this._cancelBubble=true; }\n"
         "    stopImmediatePropagation(){ this._stopped=true; this._stopped_imm=true; this._cancelBubble=true; }\n"
-        "    preventDefault(){ if(this.cancelable){ this._prevented=true; this.defaultPrevented=true; } }\n"
-        "    initEvent(t, b=false, c=false){ if(this._dispatching) return; if(arguments.length<1) throw new TypeError('initEvent requires type'); this.type=String(t); this.bubbles=!!b; this.cancelable=!!c; this._stopped=false; this._stopped_imm=false; this._cancelBubble=false; this._prevented=false; this.defaultPrevented=false; }\n"
+        "    preventDefault(){ if(this.cancelable && !this._inPassive){ this._prevented=true; this.defaultPrevented=true; } }\n"
+        "    initEvent(t, b=false, c=false){ if(this._dispatching) return; if(arguments.length<1) throw new TypeError('initEvent requires type'); this.type=String(t); this.bubbles=!!b; this.cancelable=!!c; this._initialized=true; this._stopped=false; this._stopped_imm=false; this._cancelBubble=false; this._prevented=false; this.defaultPrevented=false; }\n"
         "  }\n"
         "  Event.NONE=0; Event.CAPTURING_PHASE=1; Event.AT_TARGET=2; Event.BUBBLING_PHASE=3;\n"
         "  Object.assign(Event.prototype, { NONE:0, CAPTURING_PHASE:1, AT_TARGET:2, BUBBLING_PHASE:3 });\n"
         "  Object.defineProperty(Event.prototype, Symbol.toStringTag, { value: 'Event', configurable: true });\n"
         "  class CustomEvent extends Event { constructor(t, o){ if(arguments.length<1) throw new TypeError('CustomEvent requires type'); super(t, o); this.detail=(o&&o.detail!==undefined)?o.detail:null; } initCustomEvent(t,b=false,c=false,d=null){ if(this._dispatching) return; if(arguments.length<1) throw new TypeError('initCustomEvent requires type'); this.initEvent(t,b,c); this.detail=d; } }\n"
-        "  class UIEvent extends Event { constructor(t, o){ super(t, o); this.view=(o&&o.view)||null; this.detail=(o&&o.detail)||0; } initUIEvent(t,b,c,v,d){ this.initEvent(t,b,c); this.view=v; this.detail=d; } }\n"
-        "  class MouseEvent extends UIEvent { constructor(t, o){ super(t, o); this.clientX=(o&&o.clientX)||0; this.clientY=(o&&o.clientY)||0; this.button=(o&&o.button)||0; this.ctrlKey=!!(o&&o.ctrlKey); this.shiftKey=!!(o&&o.shiftKey); this.altKey=!!(o&&o.altKey); this.metaKey=!!(o&&o.metaKey); } initMouseEvent(t,b,c,v,d,sx,sy,cx,cy,ck,ak,sk,mk,btn,rt){ this.initUIEvent(t,b,c,v,d); this.clientX=cx||0; this.clientY=cy||0; this.button=btn||0; this.relatedTarget=rt||null; this.ctrlKey=!!ck; this.altKey=!!ak; this.shiftKey=!!sk; this.metaKey=!!mk; } }\n"
+        "  class UIEvent extends Event { constructor(t, o){ super(t, o); const v=(o&&o.view!==undefined)?o.view:null; if(v!==null&&v!==globalThis&&!(typeof v==='object'&&v.window===v)) throw new TypeError('UIEvent view must be Window'); this.view=v; this.detail=(o&&o.detail)||0; this.which=(o&&o.which)||0; } initUIEvent(t,b=false,c=false,v=null,d=0){ if(this._dispatching) return; this.initEvent(t,b,c); this.view=v||null; this.detail=d|0; } }\n"
+        "  class MouseEvent extends UIEvent {\n"
+        "    constructor(t, o){ super(t, o); this.screenX=(o&&o.screenX)||0; this.screenY=(o&&o.screenY)||0; this.clientX=(o&&o.clientX)||0; this.clientY=(o&&o.clientY)||0; this.button=(o&&o.button)||0; this.buttons=(o&&o.buttons)||0; this.relatedTarget=(o&&o.relatedTarget)||null; this.ctrlKey=!!(o&&o.ctrlKey); this.shiftKey=!!(o&&o.shiftKey); this.altKey=!!(o&&o.altKey); this.metaKey=!!(o&&o.metaKey); }\n"
+        "    get x(){ return this.clientX; } get y(){ return this.clientY; }\n"
+        "    get pageX(){ return this.clientX + ((globalThis.document&&globalThis.document.documentElement)?globalThis.document.documentElement.scrollLeft:0); }\n"
+        "    get pageY(){ return this.clientY + ((globalThis.document&&globalThis.document.documentElement)?globalThis.document.documentElement.scrollTop:0); }\n"
+        "    get offsetX(){ if(this.target&&this.target.getBoundingClientRect){ const r=this.target.getBoundingClientRect(); return this.clientX - r.left; } return this.clientX; }\n"
+        "    get offsetY(){ if(this.target&&this.target.getBoundingClientRect){ const r=this.target.getBoundingClientRect(); return this.clientY - r.top; } return this.clientY; }\n"
+        "    getModifierState(k){ if(k==='Control') return this.ctrlKey; if(k==='Shift') return this.shiftKey; if(k==='Alt') return this.altKey; if(k==='Meta') return this.metaKey; return false; }\n"
+        "    initMouseEvent(t,b=false,c=false,v=null,d=0,sx=0,sy=0,cx=0,cy=0,ck=false,ak=false,sk=false,mk=false,btn=0,rt=null){ if(this._dispatching) return; this.initUIEvent(t,b,c,v,d); this.screenX=sx||0; this.screenY=sy||0; this.clientX=cx||0; this.clientY=cy||0; this.button=btn||0; this.relatedTarget=rt||null; this.ctrlKey=!!ck; this.altKey=!!ak; this.shiftKey=!!sk; this.metaKey=!!mk; }\n"
+        "  }\n"
         "  class FocusEvent extends UIEvent { constructor(t, o){ super(t, o); this.relatedTarget=(o&&o.relatedTarget)||null; } }\n"
-        "  class KeyboardEvent extends UIEvent { constructor(t, o){ super(t, o); this.key=(o&&o.key)||''; this.code=(o&&o.code)||''; this.ctrlKey=!!(o&&o.ctrlKey); this.shiftKey=!!(o&&o.shiftKey); this.altKey=!!(o&&o.altKey); this.metaKey=!!(o&&o.metaKey); } }\n"
-        "  class InputEvent extends UIEvent { constructor(t, o){ super(t, o); this.data=(o&&o.data!==undefined)?o.data:null; this.inputType=(o&&o.inputType)||''; } }\n"
+        "  class KeyboardEvent extends UIEvent {\n"
+        "    constructor(t, o){ super(t, o); this.key=(o&&o.key)||''; this.code=(o&&o.code)||''; this.location=(o&&o.location)||0; this.ctrlKey=!!(o&&o.ctrlKey); this.shiftKey=!!(o&&o.shiftKey); this.altKey=!!(o&&o.altKey); this.metaKey=!!(o&&o.metaKey); this.repeat=!!(o&&o.repeat); this.isComposing=!!(o&&o.isComposing); this.charCode=(o&&o.charCode)||0; this.keyCode=(o&&o.keyCode)||0; this.which=(o&&o.which)||0; }\n"
+        "    getModifierState(k){ if(k==='Control') return this.ctrlKey; if(k==='Shift') return this.shiftKey; if(k==='Alt') return this.altKey; if(k==='Meta') return this.metaKey; return false; }\n"
+        "    initKeyboardEvent(t,b=false,c=false,v=null,k='',loc=0,ck=false,ak=false,sk=false,mk=false){ if(this._dispatching) return; this.initUIEvent(t,b,c,v,0); this.key=String(k||''); this.location=loc|0; this.ctrlKey=!!ck; this.altKey=!!ak; this.shiftKey=!!sk; this.metaKey=!!mk; }\n"
+        "  }\n"
+        "  class InputEvent extends UIEvent { constructor(t, o){ super(t, o); this.data=(o&&o.data!==undefined)?o.data:null; this.isComposing=!!(o&&o.isComposing); this.inputType=(o&&o.inputType)||''; } }\n"
         "  class WheelEvent extends MouseEvent { constructor(t, o){ super(t, o); this.deltaX=(o&&o.deltaX)||0; this.deltaY=(o&&o.deltaY)||0; this.deltaZ=(o&&o.deltaZ)||0; this.deltaMode=(o&&o.deltaMode)||0; } }\n"
-        "  class PointerEvent extends MouseEvent { constructor(t, o){ super(t, o); this.pointerId=(o&&o.pointerId)||0; this.pointerType=(o&&o.pointerType)||''; } }\n"
+        "  class PointerEvent extends MouseEvent { constructor(t, o){ super(t, o); this.pointerId=(o&&o.pointerId)||0; this.pointerType=(o&&o.pointerType)||''; this.isPrimary=!!(o&&o.isPrimary); } }\n"
+        "  class DragEvent extends MouseEvent { constructor(t, o){ super(t, o); this.dataTransfer=(o&&o.dataTransfer)||null; } }\n"
+        "  class CompositionEvent extends UIEvent { constructor(t, o){ super(t, o); this.data=(o&&o.data!==undefined)?o.data:''; } initCompositionEvent(t,b=false,c=false,v=null,d=''){ if(this._dispatching) return; this.initUIEvent(t,b,c,v,0); this.data=d==null?'':String(d); } }\n"
+        "  class TextEvent extends UIEvent { constructor(t, o){ super(t, o); this.data=(o&&o.data!==undefined)?o.data:''; } initTextEvent(t,b=false,c=false,v=null,d=''){ if(this._dispatching) return; this.initUIEvent(t,b,c,v,0); this.data=d==null?'':String(d); } }\n"
+        "  class TouchEvent extends UIEvent { constructor(t, o){ super(t, o); this.touches=(o&&o.touches)||[]; this.targetTouches=(o&&o.targetTouches)||[]; this.changedTouches=(o&&o.changedTouches)||[]; this.altKey=!!(o&&o.altKey); this.metaKey=!!(o&&o.metaKey); this.ctrlKey=!!(o&&o.ctrlKey); this.shiftKey=!!(o&&o.shiftKey); } }\n"
+        "  class BeforeUnloadEvent extends Event { constructor(t='', o){ super(t, o); this._retVal=''; } get returnValue(){ return this._retVal; } set returnValue(v){ this._retVal=String(v); } }\n"
+        "  class DeviceMotionEvent extends Event { constructor(t, o){ super(t, o); this.acceleration=(o&&o.acceleration)||null; this.accelerationIncludingGravity=(o&&o.accelerationIncludingGravity)||null; this.rotationRate=(o&&o.rotationRate)||null; this.interval=(o&&o.interval)||0; } }\n"
+        "  class DeviceOrientationEvent extends Event { constructor(t, o){ super(t, o); this.alpha=(o&&o.alpha!==undefined)?o.alpha:null; this.beta=(o&&o.beta!==undefined)?o.beta:null; this.gamma=(o&&o.gamma!==undefined)?o.gamma:null; this.absolute=!!(o&&o.absolute); } }\n"
+        "  class GamepadEvent extends Event { constructor(t, o){ super(t, o); this.gamepad=(o&&o.gamepad)||null; } }\n"
+        "  class MessageEvent extends Event { constructor(t, o){ super(t, o); this.data=(o&&o.data!==undefined)?o.data:null; this.origin=(o&&o.origin)||''; this.lastEventId=(o&&o.lastEventId)||''; this.source=(o&&o.source)||null; this.ports=(o&&o.ports)||[]; } initMessageEvent(t,b=false,c=false,d=null,orig='',lei='',src=null,ports=[]){ if(this._dispatching) return; this.initEvent(t,b,c); this.data=d; this.origin=String(orig||''); this.lastEventId=String(lei||''); this.source=src||null; this.ports=ports||[]; } }\n"
         "  class AnimationEvent extends Event { constructor(t, o){ super(t, o); this.animationName=(o&&o.animationName)||''; this.elapsedTime=(o&&o.elapsedTime)||0; this.pseudoElement=(o&&o.pseudoElement)||''; } }\n"
         "  class TransitionEvent extends Event { constructor(t, o){ super(t, o); this.propertyName=(o&&o.propertyName)||''; this.elapsedTime=(o&&o.elapsedTime)||0; this.pseudoElement=(o&&o.pseudoElement)||''; } }\n"
         "  class ProgressEvent extends Event { constructor(t, o){ super(t, o); this.lengthComputable=!!(o&&o.lengthComputable); this.loaded=(o&&o.loaded)||0; this.total=(o&&o.total)||0; } }\n"
         "  class ErrorEvent extends Event { constructor(t, o){ super(t, o); this.message=(o&&o.message)||''; this.filename=(o&&o.filename)||''; this.lineno=(o&&o.lineno)||0; this.colno=(o&&o.colno)||0; this.error=(o&&o.error)||null; } }\n"
         "  class PromiseRejectionEvent extends Event { constructor(t, o){ super(t, o); this.promise=o&&o.promise; this.reason=o&&o.reason; } }\n"
-        "  class StorageEvent extends Event { constructor(t, o){ super(t, o); this.key=(o&&o.key)||null; this.oldValue=(o&&o.oldValue)||null; this.newValue=(o&&o.newValue)||null; this.url=(o&&o.url)||''; } }\n"
+        "  class StorageEvent extends Event { constructor(t, o){ super(t, o); this.key=(o&&o.key)||null; this.oldValue=(o&&o.oldValue)||null; this.newValue=(o&&o.newValue)||null; this.url=(o&&o.url)||''; this.storageArea=(o&&o.storageArea)||null; } initStorageEvent(t,b=false,c=false,k=null,ov=null,nv=null,u='',sa=null){ if(this._dispatching) return; this.initEvent(t,b,c); this.key=k; this.oldValue=ov; this.newValue=nv; this.url=u||''; this.storageArea=sa||null; } }\n"
         "  class HashChangeEvent extends Event { constructor(t, o){ super(t, o); this.oldURL=(o&&o.oldURL)||''; this.newURL=(o&&o.newURL)||''; } }\n"
+        "  const _isPassiveDefType = t => t==='wheel'||t==='mousewheel'||t==='touchstart'||t==='touchmove';\n"
+        "  const _isPassiveDefNode = n => n===globalThis || n===globalThis.document || (globalThis.document && (n===globalThis.document.documentElement || n===globalThis.document.body));\n"
+        "  const _winEvLs = Object.create(null); const _winChLs = { message:[], popstate:[] };\n"
+        "  globalThis._gravityWinEvLs = _winEvLs; globalThis._gravityWinChLs = _winChLs;\n"
         "  class EventTarget {\n"
         "    constructor(){ this._etLs = Object.create(null); }\n"
-        "    addEventListener(t, fn, o){ if(!fn) return; if(!this._etLs) this._etLs=Object.create(null); const k=String(t); if(!this._etLs[k]) this._etLs[k]=[]; const cap=!!(typeof o==='object'&&o?o.capture:o); const once=!!(typeof o==='object'&&o&&o.once); if(this._etLs[k].some(x=>x.fn===fn&&x.cap===cap)) return; this._etLs[k].push({fn,cap,once}); }\n"
-        "    removeEventListener(t, fn, o){ if(!this._etLs||!this._etLs[t]) return; const cap=!!(typeof o==='object'&&o?o.capture:o); this._etLs[t]=this._etLs[t].filter(x=>x.fn!==fn||x.cap!==cap); }\n"
-        "    dispatchEvent(ev){ if(!ev||ev._dispatching) throw new DOMException('Invalid state','InvalidStateError'); ev._dispatching=true; ev.target=this; ev.srcElement=this; ev.currentTarget=this; ev.eventPhase=2; ev._cp=[this]; const ls=(this._etLs&&this._etLs[ev.type])?this._etLs[ev.type].slice():[]; for(const l of ls){ if(ev._stopped_imm) break; if(l.once) this.removeEventListener(ev.type, l.fn, l.cap); try{ if(typeof l.fn==='function') l.fn.call(this, ev); else if(l.fn&&typeof l.fn.handleEvent==='function') l.fn.handleEvent(ev); }catch(e){ globalThis.reportError ? globalThis.reportError(e) : void 0; } } ev.currentTarget=null; ev.eventPhase=0; ev._dispatching=false; return !ev.defaultPrevented; }\n"
+        "    addEventListener(t, fn, o){\n"
+        "      if(!fn) return;\n"
+        "      const self=(this===undefined||this===null)?globalThis:this;\n"
+        "      if(self!==globalThis && !self._gravityIsWinRealm && globalThis.Node && self instanceof globalThis.Node && self.addEventListener!==EventTarget.prototype.addEventListener){ return self.addEventListener(t, fn, o); }\n"
+        "      const k=String(t);\n"
+        "      const cap=!!(typeof o==='object'&&o?o.capture:o);\n"
+        "      const once=!!(typeof o==='object'&&o&&o.once);\n"
+        "      const hasP=(typeof o==='object'&&o&&o.passive!==undefined);\n"
+        "      const pass=hasP?!!o.passive:(_isPassiveDefType(k)&&(_isPassiveDefNode(self)||!!self._gravityIsWinRealm));\n"
+        "      if (self === globalThis) {\n"
+        "        if((k==='message'||k==='popstate')&&typeof fn==='function'){ if(!_winChLs[k].includes(fn)) _winChLs[k].push(fn); return; }\n"
+        "        if(!_winEvLs[k]) _winEvLs[k]=[];\n"
+        "        if(!_winEvLs[k].some(x=>x.fn===fn&&x.cap===cap)) _winEvLs[k].push({fn,cap,once,pass});\n"
+        "        return;\n"
+        "      }\n"
+        "      if(!self._etLs) self._etLs=Object.create(null);\n"
+        "      if(!self._etLs[k]) self._etLs[k]=[];\n"
+        "      if(self._etLs[k].some(x=>x.fn===fn&&x.cap===cap)) return;\n"
+        "      self._etLs[k].push({fn,cap,once,pass});\n"
+        "    }\n"
+        "    removeEventListener(t, fn, o){\n"
+        "      const self=(this===undefined||this===null)?globalThis:this;\n"
+        "      if(self!==globalThis && !self._gravityIsWinRealm && globalThis.Node && self instanceof globalThis.Node && self.removeEventListener!==EventTarget.prototype.removeEventListener){ return self.removeEventListener(t, fn, o); }\n"
+        "      const k=String(t); const cap=!!(typeof o==='object'&&o?o.capture:o);\n"
+        "      if (self === globalThis) {\n"
+        "        if(_winEvLs[k]) _winEvLs[k]=_winEvLs[k].filter(x=>x.fn!==fn||x.cap!==cap);\n"
+        "        if((k==='load'||k==='pageshow')&&globalThis._gravityOrigWinRem) globalThis._gravityOrigWinRem(k, fn, o);\n"
+        "        return;\n"
+        "      }\n"
+        "      if(!self._etLs||!self._etLs[k]) return;\n"
+        "      self._etLs[k]=self._etLs[k].filter(x=>x.fn!==fn||x.cap!==cap);\n"
+        "    }\n"
+        "    dispatchEvent(ev){\n"
+        "      const self=(this===undefined||this===null)?globalThis:this;\n"
+        "      if(self!==globalThis && !self._gravityIsWinRealm && globalThis.Node && self instanceof globalThis.Node && self.dispatchEvent!==EventTarget.prototype.dispatchEvent){ return self.dispatchEvent(ev); }\n"
+        "      if(!ev||!(ev instanceof Event)) throw new TypeError('dispatchEvent requires Event');\n"
+        "      if(ev._dispatching||!ev._initialized) throw new DOMException('Invalid state','InvalidStateError');\n"
+        "      ev._dispatching=true; ev.target=self; ev.srcElement=self; ev.currentTarget=self; ev.eventPhase=2; ev._cp=[self];\n"
+        "      const ls = (self === globalThis) ? (_winEvLs[ev.type]||[]).slice() : ((self._etLs&&self._etLs[ev.type])?self._etLs[ev.type].slice():[]);\n"
+        "      try{\n"
+        "        for(const l of ls){\n"
+        "          if(ev._stopped_imm) break;\n"
+        "          if(l.once) self.removeEventListener(ev.type, l.fn, l.cap);\n"
+        "          const prevP=ev._inPassive; if(l.pass) ev._inPassive=true;\n"
+        "          const lr = _objRealm.get(l.fn) || globalThis;\n"
+        "          const prevEv = lr._gravityCurEv;\n"
+        "          lr._gravityCurEv = ev;\n"
+        "          try{\n"
+        "            if(_revokedProxies.has(l.fn)) throw new TypeError('Cannot perform get on revoked Proxy');\n"
+        "            if(typeof l.fn==='function') l.fn.call(self, ev);\n"
+        "            else if(l.fn&&typeof l.fn==='object'){ const he=l.fn.handleEvent; if(_revokedProxies.has(he)) throw new TypeError('Cannot perform get on revoked Proxy'); if(typeof he==='function') he.call(l.fn, ev); else throw new TypeError('EventListener.handleEvent is not callable'); }\n"
+        "          }catch(e){ globalThis._gravityReportError(e, e&&e.message, l.fn); } finally { lr._gravityCurEv = prevEv; ev._inPassive=prevP; }\n"
+        "        }\n"
+        "        const errFn = (self===globalThis) ? globalThis._gravityWinErrFn : self._gravityWinErrFn;\n"
+        "        if((self===globalThis || self._gravityIsWinRealm) && ev.type==='error' && ev instanceof ErrorEvent && !ev._fromReportError && errFn){\n"
+        "          const lr = _objRealm.get(errFn) || self;\n"
+        "          const prevEv = lr._gravityCurEv; lr._gravityCurEv = ev;\n"
+        "          try{ errFn.call(self, ev.message, ev.filename, ev.lineno, ev.colno, ev.error); }catch(e){ globalThis._gravityReportError(e, e&&e.message, errFn); } finally { lr._gravityCurEv = prevEv; }\n"
+        "        }\n"
+        "      } finally { ev.currentTarget=null; ev.eventPhase=0; ev._dispatching=false; }\n"
+        "      return !ev.defaultPrevented;\n"
+        "    }\n"
         "  }\n"
-        "  globalThis.Event = Event; globalThis.CustomEvent = CustomEvent; globalThis.UIEvent = UIEvent; globalThis.MouseEvent = MouseEvent; globalThis.FocusEvent = FocusEvent; globalThis.KeyboardEvent = KeyboardEvent; globalThis.InputEvent = InputEvent; globalThis.WheelEvent = WheelEvent; globalThis.PointerEvent = PointerEvent; globalThis.AnimationEvent = AnimationEvent; globalThis.TransitionEvent = TransitionEvent; globalThis.ProgressEvent = ProgressEvent; globalThis.ErrorEvent = ErrorEvent; globalThis.PromiseRejectionEvent = PromiseRejectionEvent; globalThis.StorageEvent = StorageEvent; globalThis.HashChangeEvent = HashChangeEvent; globalThis.EventTarget = EventTarget;\n"
+        "  class FileReader extends EventTarget {\n"
+        "    constructor(){ super(); this.readyState=0; this.result=null; this.error=null; }\n"
+        "    readAsText(){}\n"
+        "    readAsArrayBuffer(){}\n"
+        "    abort(){}\n"
+        "  }\n"
+        "  if (globalThis.performance) Object.setPrototypeOf(globalThis.performance, EventTarget.prototype);\n"
+        "  globalThis.top = globalThis;\n"
+        "  globalThis.Event = Event; globalThis.CustomEvent = CustomEvent; globalThis.UIEvent = UIEvent; globalThis.MouseEvent = MouseEvent; globalThis.FocusEvent = FocusEvent; globalThis.KeyboardEvent = KeyboardEvent; globalThis.InputEvent = InputEvent; globalThis.WheelEvent = WheelEvent; globalThis.PointerEvent = PointerEvent; globalThis.DragEvent = DragEvent; globalThis.CompositionEvent = CompositionEvent; globalThis.TextEvent = TextEvent; globalThis.TouchEvent = TouchEvent; globalThis.BeforeUnloadEvent = BeforeUnloadEvent; globalThis.DeviceMotionEvent = DeviceMotionEvent; globalThis.DeviceOrientationEvent = DeviceOrientationEvent; globalThis.GamepadEvent = GamepadEvent; globalThis.MessageEvent = MessageEvent; globalThis.AnimationEvent = AnimationEvent; globalThis.TransitionEvent = TransitionEvent; globalThis.ProgressEvent = ProgressEvent; globalThis.ErrorEvent = ErrorEvent; globalThis.PromiseRejectionEvent = PromiseRejectionEvent; globalThis.StorageEvent = StorageEvent; globalThis.HashChangeEvent = HashChangeEvent; globalThis.EventTarget = EventTarget; globalThis.FileReader = FileReader;\n"
         "  globalThis._gravityPendingUpgrade = null;\n"
         "  globalThis._gravityRunCustomCtor = function(C){ return Reflect.construct(C, [], C); };\n"
         "  globalThis.HTMLElement = function HTMLElement(){ if (globalThis._gravityPendingUpgrade) { const u = globalThis._gravityPendingUpgrade; globalThis._gravityPendingUpgrade = null; return u; } return globalThis._gravityAllocCustom(new.target); };\n"
@@ -8045,24 +9291,39 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  globalThis.history = { length: 1, pushState(){}, replaceState(){} };\n"
         "  class HTMLCollection { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
         "  class NodeList { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
-        "  globalThis._gravityReportError = function(err, msg){\n"
+        "  globalThis._gravityReportError = function(err, msg, originObj){\n"
         "    let handled = false;\n"
-        "    if (typeof globalThis.onerror === 'function') { try { handled = !!globalThis.onerror(msg, '', 0, 0, err); } catch(_){} }\n"
-        "    try { const ev = new ErrorEvent('error', { message: String(msg||''), error: err, cancelable: true }); globalThis.dispatchEvent(ev); } catch(_){}\n"
+        "    const m = (msg!==undefined&&msg!==null)?String(msg):(err&&err.message?String(err.message):String(err||''));\n"
+        "    const realm = (originObj && (typeof originObj==='object'||typeof originObj==='function')) ? (_objRealm.get(originObj) || _objRealm.get(err) || globalThis) : (_objRealm.get(err) || globalThis);\n"
+        "    let outErr = err;\n"
+        "    if (realm !== globalThis && err && !_objRealm.has(err)) {\n"
+        "      const en = err.name || 'Error';\n"
+        "      if (typeof realm[en] === 'function') outErr = new realm[en](err.message || m);\n"
+        "    }\n"
+        "    const ev = new ErrorEvent('error', { message: m, error: outErr, cancelable: true }); ev._fromReportError = true;\n"
+        "    const curOnErr = realm.onerror;\n"
+        "    if (typeof curOnErr === 'function') {\n"
+        "      const lr = _objRealm.get(curOnErr) || realm;\n"
+        "      const prevEv = lr._gravityCurEv; lr._gravityCurEv = ev;\n"
+        "      try { handled = !!curOnErr.call(realm, m, '', 0, 0, outErr); } catch(e2){ globalThis._gravityReportError(e2, e2&&e2.message, curOnErr); } finally { lr._gravityCurEv = prevEv; }\n"
+        "    }\n"
+        "    try { realm.dispatchEvent(ev); } catch(_){}\n"
         "    return handled;\n"
         "  };\n"
+        "  globalThis.reportError = function(err){ globalThis._gravityReportError(err, (err&&err.message)?String(err.message):String(err||''), err); };\n"
         "  const _nlLen = new WeakMap();\n"
         "  Object.defineProperty(NodeList.prototype, 'length', { get(){ return _nlLen.has(this) ? _nlLen.get(this) : 0; }, configurable: true });\n"
-        "  HTMLCollection.prototype.item = function(i){ const n=Number(i); const idx=(Number.isFinite(n)&&n>=0)?(n>>>0):-1; return (idx>=0&&idx<this.length)?this[idx]:null; };\n"
-        "  HTMLCollection.prototype.namedItem = function(n){ const a=this; n=String(n); if(!n) return null; for(let i=0;i<a.length;i++){ const e=a[i]; if(e&&e.getAttribute&&(e.getAttribute('id')===n||(e.namespaceURI==='http://www.w3.org/1999/xhtml'&&e.getAttribute('name')===n))) return e; } return null; };\n"
+        "  HTMLCollection.prototype.item = function(i){ const f=_hcFetch.get(this); if(!f) throw new TypeError('Illegal invocation'); const a=f(); const idx=i>>>0; return idx<a.length?a[idx]:null; };\n"
+        "  HTMLCollection.prototype.namedItem = function(n){ const f=_hcFetch.get(this); if(!f) throw new TypeError('Illegal invocation'); const a=f(); n=String(n); if(!n) return null; for(let i=0;i<a.length;i++){ const e=a[i]; if(e&&e.getAttribute&&(e.getAttribute('id')===n||(e.namespaceURI==='http://www.w3.org/1999/xhtml'&&e.getAttribute('name')===n))) return e; } return null; };\n"
         "  HTMLCollection.prototype[Symbol.iterator] = function*(){ for(let i=0;i<this.length;i++) yield this[i]; };\n"
-        "  NodeList.prototype.item = function(i){ const n=Number(i); const idx=(Number.isFinite(n)&&n>=0)?(n>>>0):-1; return (idx>=0&&idx<this.length)?this[idx]:null; };\n"
-        "  NodeList.prototype.values = function*(){ for(let i=0;i<this.length;i++) yield this[i]; };\n"
-        "  NodeList.prototype.keys = function*(){ for(let i=0;i<this.length;i++) yield i; };\n"
-        "  NodeList.prototype.entries = function*(){ for(let i=0;i<this.length;i++) yield [i, this[i]]; };\n"
-        "  NodeList.prototype.forEach = function(fn, ta){ for(let i=0;i<this.length;i++) fn.call(ta, this[i], i, this); };\n"
-        "  NodeList.prototype[Symbol.iterator] = NodeList.prototype.values;\n"
+        "  NodeList.prototype.item = function(i){ const idx=i>>>0; return idx<this.length?this[idx]:null; };\n"
+        "  NodeList.prototype.values = Array.prototype.values;\n"
+        "  NodeList.prototype.keys = Array.prototype.keys;\n"
+        "  NodeList.prototype.entries = Array.prototype.entries;\n"
+        "  NodeList.prototype.forEach = Array.prototype.forEach;\n"
+        "  NodeList.prototype[Symbol.iterator] = Array.prototype.values;\n"
         "  const wrapColl = arr => { if (!arr) return arr; const o = Object.create(NodeList.prototype); _nlLen.set(o, arr.length); for (let i = 0; i < arr.length; i++) o[i] = arr[i]; return o; };\n"
+        "  const _hcFetch = new WeakMap();\n"
         "  const isHtmlNS = e => e && e.namespaceURI === 'http://www.w3.org/1999/xhtml';\n"
         "  const collNamed = (a, n) => { if(!n) return undefined; for(const e of a) if(e&&e.getAttribute&&(e.getAttribute('id')===n||(isHtmlNS(e)&&e.getAttribute('name')===n))) return e; return undefined; };\n"
         "  const collNames = a => { const ns=[]; for(const e of a){ if(!e||!e.getAttribute) continue; const id=e.getAttribute('id'); if(id&&!ns.includes(id)) ns.push(id); if(isHtmlNS(e)){ const nm=e.getAttribute('name'); if(nm&&!ns.includes(nm)) ns.push(nm); } } return ns; };\n"
@@ -8071,13 +9332,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    const isIdxP = p => typeof p === 'string' && /^(0|[1-9]\\d*)$/.test(p) && Number(p) < 4294967295;\n"
         "    const pxy = new Proxy(target, {\n"
         "      get(t, p, r){\n"
-        "        if ((p === 'length' || p === 'item' || (!isNodeList && p === 'namedItem')) && r !== pxy) throw new TypeError('Illegal invocation');\n"
+        "        if (p === 'length' && r !== pxy) throw new TypeError('Illegal invocation');\n"
         "        if (p === 'length') return fetcher().length;\n"
-        "        if (p === 'item') return i => { const a=fetcher(); const n=Number(i); const idx=(Number.isFinite(n)&&n>=0)?(n>>>0):-1; return (idx>=0&&idx<a.length)?a[idx]:null; };\n"
-        "        if (!isNodeList && p === 'namedItem') return k => collNamed(fetcher(), String(k)) || null;\n"
         "        if (isIdxP(p)) { const a=fetcher(); const idx=Number(p); return idx<a.length?a[idx]:undefined; }\n"
         "        if (typeof p === 'string' && Object.prototype.hasOwnProperty.call(t, p)) return Reflect.get(t, p, r);\n"
-        "        if (!isNodeList && typeof p === 'string') { const el = collNamed(fetcher(), p); if (el !== undefined) return el; }\n"
+        "        if (!isNodeList && typeof p === 'string' && p !== 'item' && p !== 'namedItem') { const el = collNamed(fetcher(), p); if (el !== undefined) return el; }\n"
         "        if (p in t) return Reflect.get(t, p, r);\n"
         "        return undefined;\n"
         "      },\n"
@@ -8086,8 +9345,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      defineProperty(t, p, d){ if(isIdxP(p) || (!isNodeList && typeof p==='string' && !Object.prototype.hasOwnProperty.call(t, p) && collNamed(fetcher(), p)!==undefined)) return false; return Reflect.defineProperty(t, p, d); },\n"
         "      has(t, p){ if(p==='length'||p==='item'||(!isNodeList&&p==='namedItem')) return true; const a=fetcher(); if(isIdxP(p)) return Number(p)<a.length; if(!isNodeList && typeof p==='string'&&collNamed(a, p)!==undefined) return true; return p in t; },\n"
         "      ownKeys(t){ const a=fetcher(); const ks=[]; for(let i=0;i<a.length;i++) ks.push(String(i)); if(!isNodeList){ for(const nm of collNames(a)) if(!ks.includes(nm)) ks.push(nm); } for(const k of Reflect.ownKeys(t)) if(!ks.includes(k)) ks.push(k); return ks; },\n"
-        "      getOwnPropertyDescriptor(t, p){ const a=fetcher(); if(isIdxP(p)&&Number(p)<a.length) return {enumerable:true,configurable:true,writable:false,value:a[Number(p)]}; if(!isNodeList&&typeof p==='string'&&Object.prototype.hasOwnProperty.call(t, p)) return Reflect.getOwnPropertyDescriptor(t,p); if(!isNodeList&&typeof p==='string'){ const el=collNamed(a,p); if(el!==undefined) return {enumerable:false,configurable:true,writable:false,value:el}; } return Reflect.getOwnPropertyDescriptor(t,p); }\n"
+        "      getOwnPropertyDescriptor(t, p){ const a=fetcher(); if(isIdxP(p)&&Number(p)<a.length) return {enumerable:true,configurable:true,writable:false,value:a[Number(p)]}; if(!isNodeList&&typeof p==='string'&&Object.prototype.hasOwnProperty.call(t, p)) return Reflect.getOwnPropertyDescriptor(t,p); if(!isNodeList&&typeof p==='string'&&p!=='item'&&p!=='namedItem'){ const el=collNamed(a,p); if(el!==undefined) return {enumerable:false,configurable:true,writable:false,value:el}; } return Reflect.getOwnPropertyDescriptor(t,p); }\n"
         "    });\n"
+        "    if (!isNodeList) _hcFetch.set(pxy, fetcher);\n"
         "    return pxy;\n"
         "  };\n"
         "  const cnCache = new WeakMap(); const chCache = new WeakMap();\n"
@@ -8106,20 +9366,35 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  if (origDocCh && origDocCh.get) Object.defineProperty(document, 'children', { get(){ return cachedColl(chCache, this, origDocCh.get, false); }, configurable: true });\n"
         "  globalThis._gravityHTMLCollection = HTMLCollection; globalThis._gravityNodeList = NodeList;\n"
         "  const origQSA = ep.querySelectorAll; const origGTN = ep.getElementsByTagName; const origGTNS = ep.getElementsByTagNameNS;\n"
+        "  const matchClasses = (rootEl, qFn, c) => {\n"
+        "    const raw = String(c).split(/[\\t\\n\\f\\r ]+/).filter(Boolean);\n"
+        "    if (!raw.length) return [];\n"
+        "    const d = rootEl.nodeType === 9 ? rootEl : (rootEl.ownerDocument || document);\n"
+        "    const quirks = d && d.compatMode === 'BackCompat';\n"
+        "    const want = quirks ? raw.map(x => x.toLowerCase()) : raw;\n"
+        "    const all = qFn.call(rootEl, '*');\n"
+        "    const out = [];\n"
+        "    for (let i = 0; i < all.length; i++) {\n"
+        "      const e = all[i];\n"
+        "      const cv = e && e.getAttribute ? e.getAttribute('class') : null;\n"
+        "      if (!cv) continue;\n"
+        "      const toks = cv.split(/[\\t\\n\\f\\r ]+/).filter(Boolean).map(t => quirks ? t.toLowerCase() : t);\n"
+        "      if (want.every(w => toks.includes(w))) out.push(e);\n"
+        "    }\n"
+        "    return out;\n"
+        "  };\n"
         "  ep.querySelectorAll = function(s){ return wrapColl(origQSA.call(this, s)); };\n"
         "  ep.getElementsByTagName = function(t){ const s=this, q=String(t); return makeLiveColl(()=>origGTN.call(s, q)); };\n"
         "  ep.getElementsByTagNameNS = function(ns, t){ const s=this, q=String(t); return makeLiveColl(()=>origGTNS.call(s, ns, q)); };\n"
-        "  ep.getElementsByClassName = function(c){ const s=this; const cls=String(c).trim().split(/\\s+/).filter(Boolean); if(!cls.length) return wrapColl([]); return makeLiveColl(()=>origQSA.call(s, '.'+cls.join('.'))); };\n"
-        "  ep.closest = function(s){ let cur=this; while(cur && cur.nodeType===1){ if(cur.matches&&cur.matches(s)) return cur; cur=cur.parentElement; } return null; };\n"
+        "  ep.getElementsByClassName = function(c){ const s=this, q=String(c); return makeLiveColl(()=>matchClasses(s, origGTN, q)); };\n"
         "  ep.webkitMatchesSelector = ep.matches;\n"
-        "  ep.scrollIntoView = function(){};\n"
         "  Object.defineProperty(ep, 'isConnected', { get(){ const r = this.getRootNode({composed: true}); return !!r && r.nodeType === 9; }, configurable: true });\n"
         "  const docProtoMixin = obj => {\n"
         "    const dQA = obj.querySelectorAll; const dTN = obj.getElementsByTagName; const dTNS = obj.getElementsByTagNameNS;\n"
         "    if (dQA) obj.querySelectorAll = function(s){ return wrapColl(dQA.call(this, s)); };\n"
         "    if (dTN) obj.getElementsByTagName = function(t){ const s=this, q=String(t); return makeLiveColl(()=>dTN.call(s, q)); };\n"
         "    if (dTNS) obj.getElementsByTagNameNS = function(ns, t){ const s=this, q=String(t); return makeLiveColl(()=>dTNS.call(s, ns, q)); };\n"
-        "    obj.getElementsByClassName = function(c){ const s=this; const cls=String(c).trim().split(/\\s+/).filter(Boolean); if(!cls.length) return wrapColl([]); return makeLiveColl(()=>s.querySelectorAll('.'+cls.join('.'))); };\n"
+        "    obj.getElementsByClassName = function(c){ const s=this, q=String(c); return makeLiveColl(()=>matchClasses(s, dTN, q)); };\n"
         "    obj.getElementsByName = function(nm){ const s=this; const q=String(nm); return makeLiveColl(()=>Array.from(s.querySelectorAll('[name]')).filter(e=>e.getAttribute('name')===q), true); };\n"
         "  };\n"
         "  docProtoMixin(document); docProtoMixin(ddProto);\n"
@@ -8131,7 +9406,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     static constexpr std::string_view kBootDomExtrasJs =
         "(function(ep, ddProto){\n"
         "  class Attr extends globalThis.Node {\n"
-        "    constructor(n, v=''){ super(); this._isAttr=true; this.name=String(n); this.localName=this.name; this._v=String(v); this.namespaceURI=null; this.prefix=null; this.ownerElement=null; this.specified=true; Object.defineProperty(this, 'ownerDocument', { value: globalThis.document, writable: true, configurable: true }); }\n"
+        "    constructor(n, v=''){ super(); this._isAttr=true; this.name=String(n); this.localName=this.name; this._v=String(v); this.namespaceURI=null; this.prefix=null; this.ownerElement=null; this.specified=true; this._ownerDoc=globalThis.document; Object.defineProperty(this, 'ownerDocument', { get(){ return this.ownerElement ? this.ownerElement.ownerDocument : this._ownerDoc; }, set(od){ this._ownerDoc=od; }, configurable: true }); }\n"
         "    get nodeType(){ return 2; }\n"
         "    get nodeName(){ return this.name; }\n"
         "    get value(){ return this._v; }\n"
@@ -8145,6 +9420,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    get childNodes(){ return []; }\n"
         "    isSameNode(o){ return this === o; }\n"
         "    isEqualNode(o){ return !!o && o.nodeType===2 && o.name===this.name && o.namespaceURI===this.namespaceURI && o.value===this.value; }\n"
+        "    cloneNode(){ const a=new Attr(this.name, this._v); a.localName=this.localName; a.namespaceURI=this.namespaceURI; a.prefix=this.prefix; a._ownerDoc=this.ownerDocument; return a; }\n"
         "    getRootNode(){ return this; }\n"
         "  }\n"
         "  globalThis.Attr = Attr;\n"
@@ -8167,12 +9443,19 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  const attrKey = a => (a.namespaceURI||'') + '\\0' + (a.localName||a.name);\n"
         "  const syncAttrProps = (dst, src) => { dst._v = src.value; dst.prefix = src.prefix; dst.namespaceURI = src.namespaceURI; dst.localName = src.localName; dst.name = src.name; dst.nodeName = src.name; return dst; };\n"
         "  const wrapAttr = (el, rawAttr) => { if(!rawAttr) return null; const m = getAttrMap(el); const k = attrKey(rawAttr); let c = m.get(k); if(!c){ m.set(k, rawAttr); return rawAttr; } return syncAttrProps(c, rawAttr); };\n"
-        "  const oGAN = ep.getAttributeNode, oGANNS = ep.getAttributeNodeNS, oSAN = ep.setAttributeNode, oSANNS = ep.setAttributeNodeNS, oRAN = ep.removeAttributeNode;\n"
+        "  const oGAN = ep.getAttributeNode, oGANNS = ep.getAttributeNodeNS, oSAN = ep.setAttributeNode, oSANNS = ep.setAttributeNodeNS, oRAN = ep.removeAttributeNode, oRA = ep.removeAttribute, oRANS = ep.removeAttributeNS, oSA = ep.setAttribute, oTA = ep.toggleAttribute;\n"
+        "  const detachCachedAttr = (el, matchFn) => { const m = attrObjCache.get(el); if(!m) return; for(const [k, a] of Array.from(m.entries())){ if(matchFn(a)){ a._ownerDoc = el.ownerDocument; a.ownerElement = null; m.delete(k); } } };\n"
+        "  ep.setAttribute = function(n, v){ oSA.call(this, n, v); const ln=String(n||''); if(/^on[a-z]/i.test(ln) && (this.namespaceURI==='http://www.w3.org/1999/xhtml'||this.namespaceURI==='http://www.w3.org/2000/svg')){ try{ const evN=ln.toLowerCase(); this[evN]=new Function('event', 'with(this.ownerDocument||document){with(this){'+String(v)+'}}'); }catch(_){} } };\n"
+        "  ep.removeAttribute = function(n){ oRA.call(this, n); const target=(this.namespaceURI==='http://www.w3.org/1999/xhtml'&&(!this.ownerDocument||this.ownerDocument.contentType==='text/html'))?String(n).toLowerCase():String(n); detachCachedAttr(this, a => a.name === target); };\n"
+        "  ep.removeAttributeNS = function(ns, n){ oRANS.call(this, ns, n); const nsN=(ns===null||ns===undefined||ns==='')?null:String(ns); detachCachedAttr(this, a => (a.namespaceURI||null)===nsN && a.localName===String(n)); };\n"
+        "  ep.toggleAttribute = function(n, f){ const r = oTA.call(this, n, f); if(!r){ const target=(this.namespaceURI==='http://www.w3.org/1999/xhtml'&&(!this.ownerDocument||this.ownerDocument.contentType==='text/html'))?String(n).toLowerCase():String(n); detachCachedAttr(this, a => a.name === target); } return r; };\n"
         "  ep.getAttributeNode = function(k){ return wrapAttr(this, oGAN.call(this, k)); };\n"
         "  ep.getAttributeNodeNS = function(ns, k){ return wrapAttr(this, oGANNS.call(this, ns, k)); };\n"
-        "  ep.setAttributeNode = function(a){ if(a && a.ownerElement && a.ownerElement !== this) throw new DOMException('InUseAttributeError','InUseAttributeError'); const prev = oSAN.call(this, a); if(a) getAttrMap(this).set(attrKey(a), a); if(prev){ getAttrMap(this).delete(attrKey(prev)); prev.ownerElement = null; } return prev ? wrapAttr(this, prev) : null; };\n"
+        "  ep.setAttributeNode = function(a){ if(a && a.ownerElement && a.ownerElement !== this) throw new DOMException('InUseAttributeError','InUseAttributeError'); const prev = oSAN.call(this, a); const m = getAttrMap(this); const retPrev = prev ? (m.get(attrKey(prev)) || prev) : null; if(prev){ const cp = m.get(attrKey(prev)); if(cp){ cp._ownerDoc = this.ownerDocument; cp.ownerElement = null; } prev._ownerDoc = this.ownerDocument; prev.ownerElement = null; m.delete(attrKey(prev)); } if(a){ a._ownerDoc = this.ownerDocument; m.set(attrKey(a), a); } return retPrev; };\n"
         "  ep.setAttributeNodeNS = ep.setAttributeNode;\n"
-        "  ep.removeAttributeNode = function(a){ const r = oRAN.call(this, a); if(a){ getAttrMap(this).delete(attrKey(a)); a.ownerElement = null; } return a; };\n"
+        "  ep.removeAttributeNode = function(a){ const r = oRAN.call(this, a); if(a){ getAttrMap(this).delete(attrKey(a)); a._ownerDoc = this.ownerDocument; a.ownerElement = null; } return a; };\n"
+        "  const isSupNnmName = (el, nm) => { if(!nm) return false; if(el.namespaceURI==='http://www.w3.org/1999/xhtml'&&(!el.ownerDocument||el.ownerDocument.contentType==='text/html')) return !/[A-Z]/.test(nm); return true; };\n"
+        "  const findFirstNnmAttr = (el, attrs, p) => { if(!isSupNnmName(el, p)) return undefined; for(const a of attrs) if(a.name===p) return a; return undefined; };\n"
         "  if (origAttrsDesc && origAttrsDesc.get) {\n"
         "    Object.defineProperty(ep, 'attributes', {\n"
         "      get(){\n"
@@ -8188,12 +9471,12 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "            if (p === Symbol.iterator) return function*(){ for(const a of list()) yield a; };\n"
         "            if (typeof p === 'string' && /^(0|[1-9]\\d*)$/.test(p)) { const a=list(); const idx=Number(p); return idx<a.length?a[idx]:undefined; }\n"
         "            if (p in t) return Reflect.get(t, p, t);\n"
-        "            if (typeof p === 'string') return el.getAttributeNode(p) || undefined;\n"
+        "            if (typeof p === 'string') return findFirstNnmAttr(el, list(), p);\n"
         "            return undefined;\n"
         "          },\n"
-        "          has(t, p){ const a=list(); if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)) return Number(p)<a.length; if(typeof p==='string'&&el.getAttributeNode(p)) return true; return p in t; },\n"
-        "          ownKeys(t){ const a=list(); const ks=[]; for(let i=0;i<a.length;i++) ks.push(String(i)); for(const attr of a) if(attr.name && !ks.includes(attr.name)) ks.push(attr.name); return ks; },\n"
-        "          getOwnPropertyDescriptor(t, p){ const a=list(); if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)&&Number(p)<a.length) return {enumerable:true,configurable:true,value:a[Number(p)]}; return Reflect.getOwnPropertyDescriptor(t,p); }\n"
+        "          has(t, p){ const a=list(); if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)) return Number(p)<a.length; if(typeof p==='string'&&findFirstNnmAttr(el, a, p)) return true; return p in t; },\n"
+        "          ownKeys(t){ const a=list(); const ks=[]; for(let i=0;i<a.length;i++) ks.push(String(i)); for(const attr of a) if(attr.name && isSupNnmName(el, attr.name) && !ks.includes(attr.name)) ks.push(attr.name); return ks; },\n"
+        "          getOwnPropertyDescriptor(t, p){ const a=list(); if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)&&Number(p)<a.length) return {enumerable:true,configurable:true,writable:false,value:a[Number(p)]}; if(typeof p==='string'){ const hit=findFirstNnmAttr(el, a, p); if(hit) return {enumerable:false,configurable:true,writable:false,value:hit}; } return Reflect.getOwnPropertyDescriptor(t,p); }\n"
         "        });\n"
         "        nnmElMap.set(cached, el);\n"
         "        nnmCache.set(el, cached);\n"
@@ -8202,11 +9485,35 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      configurable: true\n"
         "    });\n"
         "  }\n"
-        "  const liveRanges = new Set();\n"
-        "  globalThis._gravityLiveRanges = liveRanges;\n"
+        "  const nodeRanges = new WeakMap();\n"
+        "  const rangeInfo = new WeakMap();\n"
+        "  const regNodeRange = (n, wr) => { if(!n||typeof n!=='object') return; let s=nodeRanges.get(n); if(!s){ s=new Set(); nodeRanges.set(n, s); } s.add(wr); };\n"
+        "  const unregNodeRange = (n, wr) => { if(!n||typeof n!=='object') return; const s=nodeRanges.get(n); if(s){ s.delete(wr); if(s.size===0) nodeRanges.delete(n); } };\n"
+        "  let _activeRangeCnt = 0;\n"
+        "  const trackRange = r => {\n"
+        "    let inf = rangeInfo.get(r);\n"
+        "    if (!inf) { _activeRangeCnt++; inf = { wr: (typeof WeakRef==='function' ? new WeakRef(r) : { deref:()=>r }), sc: null, ec: null }; rangeInfo.set(r, inf); }\n"
+        "    if (inf.sc !== r.startContainer) { if (inf.sc && inf.sc !== r.endContainer) unregNodeRange(inf.sc, inf.wr); inf.sc = r.startContainer; regNodeRange(inf.sc, inf.wr); }\n"
+        "    if (inf.ec !== r.endContainer) { if (inf.ec && inf.ec !== r.startContainer) unregNodeRange(inf.ec, inf.wr); inf.ec = r.endContainer; regNodeRange(inf.ec, inf.wr); }\n"
+        "  };\n"
+        "  const forEachRangeAt = (nodeList, fn) => {\n"
+        "    if (!nodeList.length) return;\n"
+        "    const seen = new Set();\n"
+        "    for (const nd of nodeList) {\n"
+        "      const s = nd ? nodeRanges.get(nd) : null;\n"
+        "      if (!s) continue;\n"
+        "      for (const wr of Array.from(s)) {\n"
+        "        const r = wr.deref();\n"
+        "        if (!r) { s.delete(wr); continue; }\n"
+        "        if (!seen.has(r)) { seen.add(r); fn(r); }\n"
+        "      }\n"
+        "      if (s.size === 0) nodeRanges.delete(nd);\n"
+        "    }\n"
+        "  };\n"
+        "  const collectSubtreeContainers = (root, out) => { const stk=[root]; while(stk.length){ const n=stk.pop(); if(nodeRanges.has(n)) out.push(n); for(let c=n.firstChild;c;c=c.nextSibling) stk.push(c); } };\n"
         "  const nodeLen = n => (n.nodeType===3||n.nodeType===4||n.nodeType===7||n.nodeType===8)?(n.data||'').length:(n.nodeType===2?0:(n.childNodes||[]).length);\n"
         "  const treePath = n => { const p=[]; let c=n; while(c){ p.unshift(c); c=c.parentNode; } return p; };\n"
-        "  const childIdx = (p, c) => { const cs=p.childNodes||[]; for(let i=0;i<cs.length;i++) if(cs[i]===c) return i; return -1; };\n"
+        "  const childIdx = (p, c) => { let i=0; for(let k=p.firstChild;k;k=k.nextSibling,i++) if(k===c) return i; return -1; };\n"
         "  const cmpBP = (c1, o1, c2, o2) => {\n"
         "    if (c1 === c2) return o1 < o2 ? -1 : (o1 > o2 ? 1 : 0);\n"
         "    const p1 = treePath(c1), p2 = treePath(c2);\n"
@@ -8216,87 +9523,204 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    if (i===p2.length) { const idx = childIdx(c2, p1[i]); return idx < o2 ? -1 : 1; }\n"
         "    return childIdx(p1[i-1], p1[i]) < childIdx(p1[i-1], p2[i]) ? -1 : 1;\n"
         "  };\n"
+        "  const isIncDesc = (n, root) => { let c=n; while(c){ if(c===root) return true; c=c.parentNode; } return false; };\n"
+        "  const rangeOp = (rng, mode) => {\n"
+        "    const doc = rng._od(); const frag = mode === 'delete' ? null : doc.createDocumentFragment();\n"
+        "    if (rng.collapsed) return frag;\n"
+        "    let sc = rng.startContainer, so = rng.startOffset, ec = rng.endContainer, eo = rng.endOffset;\n"
+        "    const originalSc = sc, originalSo = so;\n"
+        "    if (sc === ec && (sc.nodeType===3||sc.nodeType===4||sc.nodeType===7||sc.nodeType===8)) {\n"
+        "      if (frag) { const c = sc.cloneNode(false); c.data = (sc.data||'').slice(so, eo); frag.appendChild(c); }\n"
+        "      if (mode !== 'clone') { sc.replaceData(so, eo - so, ''); }\n"
+        "      return frag;\n"
+        "    }\n"
+        "    const p1 = treePath(sc), p2 = treePath(ec); let ci=0; while(ci<p1.length&&ci<p2.length&&p1[ci]===p2[ci]) ci++;\n"
+        "    const common = p1[ci - 1];\n"
+        "    const firstPartial = (sc === common) ? null : p1[ci];\n"
+        "    const lastPartial = (ec === common) ? null : p2[ci];\n"
+        "    const children = Array.from(common.childNodes || []);\n"
+        "    const contained = [];\n"
+        "    for (let i = 0; i < children.length; i++) {\n"
+        "      const ch = children[i];\n"
+        "      if (cmpBP(common, i, sc, so) >= 0 && cmpBP(common, i + 1, ec, eo) <= 0) contained.push(ch);\n"
+        "    }\n"
+        "    if (contained.some(c => c.nodeType === 10)) throw new DOMException('HierarchyRequestError','HierarchyRequestError');\n"
+        "    let newNode = common, newOff = 0;\n"
+        "    if (mode !== 'clone') {\n"
+        "      if (isIncDesc(common, originalSc) && originalSc === sc) { newNode = sc; newOff = so; }\n"
+        "      else {\n"
+        "        let refNode = originalSc; while (refNode && refNode.parentNode && refNode.parentNode !== common) refNode = refNode.parentNode;\n"
+        "        if (originalSc === common) { newNode = common; newOff = originalSo; } else if (refNode && refNode.parentNode === common) { newNode = common; newOff = childIdx(common, refNode) + 1; }\n"
+        "      }\n"
+        "    }\n"
+        "    if (firstPartial) {\n"
+        "      if (firstPartial.nodeType===3||firstPartial.nodeType===4||firstPartial.nodeType===7||firstPartial.nodeType===8) {\n"
+        "        if (frag) { const c=firstPartial.cloneNode(false); c.data=(firstPartial.data||'').slice(so); frag.appendChild(c); }\n"
+        "        if (mode !== 'clone') firstPartial.replaceData(so, (firstPartial.data||'').length - so, '');\n"
+        "      } else {\n"
+        "        const c = frag ? firstPartial.cloneNode(false) : null; if (frag) frag.appendChild(c);\n"
+        "        const sr = doc.createRange(); sr.setStart(sc, so); sr.setEnd(firstPartial, nodeLen(firstPartial));\n"
+        "        const sub = rangeOp(sr, mode); if (c && sub) c.appendChild(sub);\n"
+        "      }\n"
+        "    }\n"
+        "    for (const ch of contained) { if (mode === 'clone') frag.appendChild(ch.cloneNode(true)); else if (mode === 'extract') frag.appendChild(ch); else common.removeChild(ch); }\n"
+        "    if (lastPartial) {\n"
+        "      if (lastPartial.nodeType===3||lastPartial.nodeType===4||lastPartial.nodeType===7||lastPartial.nodeType===8) {\n"
+        "        if (frag) { const c=lastPartial.cloneNode(false); c.data=(lastPartial.data||'').slice(0, eo); frag.appendChild(c); }\n"
+        "        if (mode !== 'clone') lastPartial.replaceData(0, eo, '');\n"
+        "      } else {\n"
+        "        const c = frag ? lastPartial.cloneNode(false) : null; if (frag) frag.appendChild(c);\n"
+        "        const sr = doc.createRange(); sr.setStart(lastPartial, 0); sr.setEnd(ec, eo);\n"
+        "        const sub = rangeOp(sr, mode); if (c && sub) c.appendChild(sub);\n"
+        "      }\n"
+        "    }\n"
+        "    if (mode !== 'clone') { rng.setStart(newNode, Math.min(newOff, nodeLen(newNode))); rng.collapse(true); }\n"
+        "    return frag;\n"
+        "  };\n"
         "  const toUint16 = v => { const n = Number(v); if (!Number.isFinite(n) || n === 0) return 0; const m = Math.trunc(n) % 65536; return m < 0 ? m + 65536 : m; };\n"
         "  class Range {\n"
-        "    constructor(doc){ const d=doc||document; this.startContainer=d; this.startOffset=0; this.endContainer=d; this.endOffset=0; liveRanges.add(typeof WeakRef==='function' ? new WeakRef(this) : { deref:()=>this }); }\n"
+        "    constructor(doc){ const d=doc||document; this.startContainer=d; this.startOffset=0; this.endContainer=d; this.endOffset=0; trackRange(this); }\n"
         "    get collapsed(){ return this.startContainer===this.endContainer && this.startOffset===this.endOffset; }\n"
         "    get commonAncestorContainer(){ const p1=treePath(this.startContainer), p2=treePath(this.endContainer); let i=0; while(i<p1.length&&i<p2.length&&p1[i]===p2[i]) i++; return i>0?p1[i-1]:this.startContainer; }\n"
         "    _checkNodeOffset(n, o){ if(!n||n.nodeType===10) throw new DOMException('Invalid container','InvalidNodeTypeError'); if(o<0||o>nodeLen(n)) throw new DOMException('Offset out of range','IndexSizeError'); }\n"
-        "    setStart(n, o){ o = toUint16(o); this._checkNodeOffset(n, o); this.startContainer=n; this.startOffset=o; if(cmpBP(this.startContainer,this.startOffset,this.endContainer,this.endOffset)>0 || treePath(this.startContainer)[0]!==treePath(this.endContainer)[0]){ this.endContainer=n; this.endOffset=o; } }\n"
-        "    setEnd(n, o){ o = toUint16(o); this._checkNodeOffset(n, o); this.endContainer=n; this.endOffset=o; if(cmpBP(this.startContainer,this.startOffset,this.endContainer,this.endOffset)>0 || treePath(this.startContainer)[0]!==treePath(this.endContainer)[0]){ this.startContainer=n; this.startOffset=o; } }\n"
+        "    setStart(n, o){ o = toUint16(o); this._checkNodeOffset(n, o); this.startContainer=n; this.startOffset=o; if(cmpBP(this.startContainer,this.startOffset,this.endContainer,this.endOffset)>0 || treePath(this.startContainer)[0]!==treePath(this.endContainer)[0]){ this.endContainer=n; this.endOffset=o; } trackRange(this); }\n"
+        "    setEnd(n, o){ o = toUint16(o); this._checkNodeOffset(n, o); this.endContainer=n; this.endOffset=o; if(cmpBP(this.startContainer,this.startOffset,this.endContainer,this.endOffset)>0 || treePath(this.startContainer)[0]!==treePath(this.endContainer)[0]){ this.startContainer=n; this.startOffset=o; } trackRange(this); }\n"
         "    _idx(n){ if(!n||!n.parentNode) return -1; return childIdx(n.parentNode, n); }\n"
         "    setStartBefore(n){ if(!n||!n.parentNode) throw new DOMException('No parent','InvalidNodeTypeError'); this.setStart(n.parentNode, this._idx(n)); }\n"
         "    setStartAfter(n){ if(!n||!n.parentNode) throw new DOMException('No parent','InvalidNodeTypeError'); this.setStart(n.parentNode, this._idx(n)+1); }\n"
         "    setEndBefore(n){ if(!n||!n.parentNode) throw new DOMException('No parent','InvalidNodeTypeError'); this.setEnd(n.parentNode, this._idx(n)); }\n"
         "    setEndAfter(n){ if(!n||!n.parentNode) throw new DOMException('No parent','InvalidNodeTypeError'); this.setEnd(n.parentNode, this._idx(n)+1); }\n"
-        "    collapse(toStart=false){ if(toStart){ this.endContainer=this.startContainer; this.endOffset=this.startOffset; } else { this.startContainer=this.endContainer; this.startOffset=this.endOffset; } }\n"
+        "    collapse(toStart=false){ if(toStart){ this.endContainer=this.startContainer; this.endOffset=this.startOffset; } else { this.startContainer=this.endContainer; this.startOffset=this.endOffset; } trackRange(this); }\n"
         "    selectNode(n){ if(!n||!n.parentNode) throw new DOMException('No parent','InvalidNodeTypeError'); this.setStartBefore(n); this.setEndAfter(n); }\n"
-        "    selectNodeContents(n){ if(!n||n.nodeType===10) throw new DOMException('Doctype','InvalidNodeTypeError'); this.startContainer=n; this.startOffset=0; this.endContainer=n; this.endOffset=nodeLen(n); }\n"
-        "    compareBoundaryPoints(how, sr){ if(arguments.length<2||!sr||typeof sr!=='object'||!('startContainer' in sr)) throw new TypeError(); how = toUint16(how); if(how>3) throw new DOMException('NotSupported','NotSupportedError'); if(treePath(this.startContainer)[0]!==treePath(sr.startContainer)[0]) throw new DOMException('Wrong doc','WrongDocumentError'); if(how===0) return cmpBP(this.startContainer,this.startOffset,sr.startContainer,sr.startOffset); if(how===1) return cmpBP(this.startContainer,this.startOffset,sr.endContainer,sr.endOffset); if(how===2) return cmpBP(this.endContainer,this.endOffset,sr.endContainer,sr.endOffset); return cmpBP(this.endContainer,this.endOffset,sr.startContainer,sr.startOffset); }\n"
+        "    selectNodeContents(n){ if(!n||n.nodeType===10) throw new DOMException('Doctype','InvalidNodeTypeError'); this.startContainer=n; this.startOffset=0; this.endContainer=n; this.endOffset=nodeLen(n); trackRange(this); }\n"
+        "    compareBoundaryPoints(how, sr){ if(arguments.length<2||!sr||typeof sr!=='object'||!('startContainer' in sr)) throw new TypeError(); how = toUint16(how); if(how>3) throw new DOMException('NotSupported','NotSupportedError'); if(treePath(this.startContainer)[0]!==treePath(sr.startContainer)[0]) throw new DOMException('Wrong doc','WrongDocumentError'); if(how===0) return cmpBP(this.startContainer,this.startOffset,sr.startContainer,sr.startOffset); if(how===1) return cmpBP(this.endContainer,this.endOffset,sr.startContainer,sr.startOffset); if(how===2) return cmpBP(this.endContainer,this.endOffset,sr.endContainer,sr.endOffset); return cmpBP(this.startContainer,this.startOffset,sr.endContainer,sr.endOffset); }\n"
         "    comparePoint(n, o){ o=toUint16(o); if(!n||typeof n!=='object'||!n.nodeType) throw new TypeError(); if(treePath(n)[0]!==treePath(this.startContainer)[0]) throw new DOMException('WrongDoc','WrongDocumentError'); this._checkNodeOffset(n,o); if(cmpBP(n,o,this.startContainer,this.startOffset)<0) return -1; if(cmpBP(n,o,this.endContainer,this.endOffset)>0) return 1; return 0; }\n"
         "    isPointInRange(n, o){ if(!n||typeof n!=='object'||!n.nodeType) throw new TypeError(); if(treePath(n)[0]!==treePath(this.startContainer)[0]) return false; return this.comparePoint(n,o)===0; }\n"
         "    intersectsNode(n){ if(!n||typeof n!=='object'||!n.nodeType) throw new TypeError(); if(treePath(n)[0]!==treePath(this.startContainer)[0]) return false; const p=n.parentNode; if(!p) return true; const idx=childIdx(p,n); return cmpBP(p,idx,this.endContainer,this.endOffset)<0 && cmpBP(p,idx+1,this.startContainer,this.startOffset)>0; }\n"
-        "    cloneRange(){ const r=new Range(this._od()); r.startContainer=this.startContainer; r.startOffset=this.startOffset; r.endContainer=this.endContainer; r.endOffset=this.endOffset; return r; }\n"
+        "    cloneRange(){ const r=new Range(this._od()); r.startContainer=this.startContainer; r.startOffset=this.startOffset; r.endContainer=this.endContainer; r.endOffset=this.endOffset; trackRange(r); return r; }\n"
         "    _od(){ return this.startContainer.nodeType===9 ? this.startContainer : (this.startContainer.ownerDocument||document); }\n"
-        "    cloneContents(){ const df=this._od().createDocumentFragment(); if(this.collapsed) return df; if(this.startContainer===this.endContainer){ const sc=this.startContainer; if(sc.nodeType===3||sc.nodeType===4||sc.nodeType===8){ const c=sc.cloneNode(false); c.data=(sc.data||'').slice(this.startOffset,this.endOffset); df.appendChild(c); } else { const cs=sc.childNodes||[]; for(let i=this.startOffset;i<this.endOffset&&i<cs.length;i++) df.appendChild(cs[i].cloneNode(true)); } } return df; }\n"
-        "    deleteContents(){ if(this.collapsed) return; if(this.startContainer===this.endContainer){ const sc=this.startContainer; if(sc.nodeType===3||sc.nodeType===4||sc.nodeType===8){ sc.deleteData(this.startOffset, this.endOffset-this.startOffset); } else { const cs=(sc.childNodes||[]).slice(this.startOffset, this.endOffset); cs.forEach(c=>sc.removeChild(c)); } this.endOffset=this.startOffset; } }\n"
-        "    extractContents(){ const df=this.cloneContents(); this.deleteContents(); return df; }\n"
+        "    cloneContents(){ return rangeOp(this, 'clone'); }\n"
+        "    deleteContents(){ rangeOp(this, 'delete'); }\n"
+        "    extractContents(){ return rangeOp(this, 'extract'); }\n"
         "    insertNode(n){ if(!n) return; if(this.startContainer.nodeType===2) throw new DOMException('HierarchyRequestError','HierarchyRequestError'); if(this.startContainer.nodeType===3){ const right=this.startContainer.splitText(this.startOffset); this.startContainer.parentNode.insertBefore(n, right); } else { const ref=(this.startContainer.childNodes||[])[this.startOffset]||null; this.startContainer.insertBefore(n, ref); } }\n"
         "    surroundContents(np){ if(!np) return; const df=this.extractContents(); if(np.nodeType===1) while(np.firstChild) np.removeChild(np.firstChild); this.insertNode(np); np.appendChild(df); this.selectNode(np); }\n"
-        "    detach(){ this._detached = true; }\n"
-        "    toString(){ const sc=this.startContainer, ec=this.endContainer; if(sc.nodeType===2||sc.nodeType===10||ec.nodeType===2) return ''; if((sc.nodeType===3||sc.nodeType===4)&&sc===ec) return (sc.data||'').slice(this.startOffset,this.endOffset); return this.commonAncestorContainer.textContent||''; }\n"
+        "    detach(){}\n"
+        "    toString(){ const sc=this.startContainer, ec=this.endContainer; if(sc.nodeType===2||sc.nodeType===10||ec.nodeType===2||ec.nodeType===10) return ''; if(sc===ec&&(sc.nodeType===3||sc.nodeType===4)) return (sc.data||'').slice(this.startOffset,this.endOffset); if(sc===ec&&this.collapsed) return ''; let out=''; if(sc.nodeType===3||sc.nodeType===4) out+=(sc.data||'').slice(this.startOffset); const root=this.commonAncestorContainer; const walk=n=>{ if(n!==sc&&n!==ec&&(n.nodeType===3||n.nodeType===4)&&cmpBP(n,0,sc,this.startOffset)>=0&&cmpBP(n,nodeLen(n),ec,this.endOffset)<=0){ out+=n.data||''; return; } for(let c=n.firstChild;c;c=c.nextSibling) walk(c); }; walk(root); if(ec.nodeType===3||ec.nodeType===4) out+=(ec.data||'').slice(0,this.endOffset); return out; }\n"
         "  }\n"
         "  Range.START_TO_START=0; Range.START_TO_END=1; Range.END_TO_END=2; Range.END_TO_START=3;\n"
         "  Object.assign(Range.prototype, { START_TO_START:0, START_TO_END:1, END_TO_END:2, END_TO_START:3 });\n"
         "  globalThis.Range = Range;\n"
-        "  const eachRange = fn => { if (liveRanges.size === 0) return; for (const wr of liveRanges) { const r = wr.deref(); if (!r || r._detached) { liveRanges.delete(wr); continue; } fn(r); } };\n"
-        "  const isIncDesc = (n, root) => { let c=n; while(c){ if(c===root) return true; c=c.parentNode; } return false; };\n"
         "  const onReplaceData = (node, off, delLen, insLen) => {\n"
-        "    eachRange(r => {\n"
+        "    forEachRangeAt([node], r => {\n"
         "      if (r.startContainer === node) { if (r.startOffset > off && r.startOffset <= off + delLen) r.startOffset = off; else if (r.startOffset > off + delLen) r.startOffset += insLen - delLen; }\n"
         "      if (r.endContainer === node) { if (r.endOffset > off && r.endOffset <= off + delLen) r.endOffset = off; else if (r.endOffset > off + delLen) r.endOffset += insLen - delLen; }\n"
         "    });\n"
         "  };\n"
+        "  globalThis._gravityOnReplaceData = onReplaceData;\n"
         "  const onPreRemove = (parent, child, oldIdx) => {\n"
-        "    eachRange(r => {\n"
+        "    if (globalThis._gravityHasNIs && globalThis._gravityOnNodeMove) globalThis._gravityOnNodeMove(child);\n"
+        "    if (_activeRangeCnt === 0) return;\n"
+        "    const cList = []; if (nodeRanges.has(parent)) cList.push(parent); collectSubtreeContainers(child, cList);\n"
+        "    forEachRangeAt(cList, r => {\n"
         "      if (isIncDesc(r.startContainer, child)) { r.startContainer = parent; r.startOffset = oldIdx; }\n"
+        "      else if (r.startContainer === parent && r.startOffset > oldIdx) r.startOffset--;\n"
         "      if (isIncDesc(r.endContainer, child)) { r.endContainer = parent; r.endOffset = oldIdx; }\n"
-        "      if (r.startContainer === parent && r.startOffset > oldIdx) r.startOffset--;\n"
-        "      if (r.endContainer === parent && r.endOffset > oldIdx) r.endOffset--;\n"
+        "      else if (r.endContainer === parent && r.endOffset > oldIdx) r.endOffset--;\n"
+        "      trackRange(r);\n"
         "    });\n"
         "  };\n"
-        "  const onPreInsert = (parent, node, insIdx) => {\n"
-        "    const count = (node && node.nodeType === 11) ? (node.childNodes||[]).length : 1;\n"
-        "    if (node && node.nodeType === 11) { const chs=Array.from(node.childNodes||[]); for (let k=chs.length-1;k>=0;k--) onPreRemove(node, chs[k], k); }\n"
-        "    else if (node && node.parentNode) { const oldP=node.parentNode; const oldI=childIdx(oldP, node); if (oldI >= 0) { if (oldP === parent && oldI < insIdx) insIdx--; onPreRemove(oldP, node, oldI); } }\n"
-        "    eachRange(r => {\n"
-        "      if (r.startContainer === parent && r.startOffset > insIdx) r.startOffset += count;\n"
-        "      if (r.endContainer === parent && r.endOffset > insIdx) r.endOffset += count;\n"
+        "  globalThis._gravityOnPreRemove = onPreRemove;\n"
+        "  globalThis._gravityOnNormMerge = (parent, keepText, prevLen, adjText, adjIdx) => {\n"
+        "    forEachRangeAt([adjText, parent], r => {\n"
+        "      if (r.startContainer === adjText) { r.startContainer = keepText; r.startOffset += prevLen; }\n"
+        "      else if (r.startContainer === parent && r.startOffset === adjIdx) { r.startContainer = keepText; r.startOffset = prevLen; }\n"
+        "      else if (r.startContainer === parent && r.startOffset > adjIdx) r.startOffset--;\n"
+        "      if (r.endContainer === adjText) { r.endContainer = keepText; r.endOffset += prevLen; }\n"
+        "      else if (r.endContainer === parent && r.endOffset === adjIdx) { r.endContainer = keepText; r.endOffset = prevLen; }\n"
+        "      else if (r.endContainer === parent && r.endOffset > adjIdx) r.endOffset--;\n"
+        "      trackRange(r);\n"
         "    });\n"
+        "  };\n"
+        "  const onPreInsert = (parent, node, insIdx, skipRemoveNode=null, sameParentAdj=0) => {\n"
+        "    if (_activeRangeCnt === 0 && !globalThis._gravityHasNIs) return;\n"
+        "    const isFrag = (node && node.nodeType === 11);\n"
+        "    let count = 1;\n"
+        "    if (isFrag) {\n"
+        "      count = 0; for (let c = node.firstChild; c; c = c.nextSibling) count++;\n"
+        "      const chs = Array.from(node.childNodes || []);\n"
+        "      for (let k = chs.length - 1; k >= 0; k--) onPreRemove(node, chs[k], k);\n"
+        "    } else if (node && node !== skipRemoveNode && node.parentNode) {\n"
+        "      const oldP=node.parentNode; const oldI=childIdx(oldP, node); if (oldI >= 0) { const adjI = (oldP === parent) ? (oldI + sameParentAdj) : oldI; if (oldP === parent && adjI < insIdx) insIdx--; onPreRemove(oldP, node, adjI); }\n"
+        "    }\n"
+        "    if (_activeRangeCnt > 0) {\n"
+        "      forEachRangeAt([parent], r => {\n"
+        "        if (r.startContainer === parent && r.startOffset > insIdx) r.startOffset += count;\n"
+        "        if (r.endContainer === parent && r.endOffset > insIdx) r.endOffset += count;\n"
+        "      });\n"
+        "    }\n"
         "  };\n"
         "  const origAppD = ep.appendData, origInsD = ep.insertData, origDelD = ep.deleteData, origRepD = ep.replaceData, origSplit = ep.splitText;\n"
         "  ep.appendData = function(d){ if(arguments.length<1) return origAppD.call(this); const s=String(d); const off=(this.data||'').length; onReplaceData(this, off, 0, s.length); return origAppD.call(this, s); };\n"
-        "  ep.insertData = function(o, d){ if(arguments.length<2) return origInsD.apply(this, arguments); const s=String(d); const off=o>>>0; onReplaceData(this, off, 0, s.length); return origInsD.call(this, off, s); };\n"
-        "  ep.deleteData = function(o, c){ if(arguments.length<2) return origDelD.apply(this, arguments); const off=o>>>0, cnt=c>>>0; const maxC=Math.max(0,(this.data||'').length-off); const del=Math.min(cnt,maxC); onReplaceData(this, off, del, 0); return origDelD.call(this, off, cnt); };\n"
-        "  ep.replaceData = function(o, c, d){ if(arguments.length<3) return origRepD.apply(this, arguments); const s=String(d); const off=o>>>0, cnt=c>>>0; const maxC=Math.max(0,(this.data||'').length-off); const del=Math.min(cnt,maxC); onReplaceData(this, off, del, s.length); return origRepD.call(this, off, cnt, s); };\n"
+        "  ep.insertData = function(o, d){ if(arguments.length<2) return origInsD.apply(this, arguments); const s=String(d); const off=o>>>0; const len=(this.data||'').length; if(off<=len) onReplaceData(this, off, 0, s.length); return origInsD.call(this, off, s); };\n"
+        "  ep.deleteData = function(o, c){ if(arguments.length<2) return origDelD.apply(this, arguments); const off=o>>>0, cnt=c>>>0; const len=(this.data||'').length; const res=origDelD.call(this, off, cnt); const del=Math.min(cnt, Math.max(0,len-off)); if(off<=len) onReplaceData(this, off, del, 0); return res; };\n"
+        "  ep.replaceData = function(o, c, d){ if(arguments.length<3) return origRepD.apply(this, arguments); const s=String(d); const off=o>>>0, cnt=c>>>0; const len=(this.data||'').length; const res=origRepD.call(this, off, cnt, s); const del=Math.min(cnt, Math.max(0,len-off)); if(off<=len) onReplaceData(this, off, del, s.length); return res; };\n"
         "  ep.splitText = function(o){\n"
         "    if(arguments.length<1) return origSplit.call(this);\n"
-        "    const off=o>>>0; const p=this.parentNode; const idx=p?childIdx(p,this):-1;\n"
+        "    const off=o>>>0; const len=(this.data||'').length; const p=this.parentNode; const idx=p?childIdx(p,this):-1;\n"
         "    const newNode = origSplit.call(this, off);\n"
-        "    eachRange(r => {\n"
-        "      if (r.startContainer === this && r.startOffset > off) { r.startContainer = newNode; r.startOffset -= off; }\n"
-        "      if (r.endContainer === this && r.endOffset > off) { r.endContainer = newNode; r.endOffset -= off; }\n"
-        "      if (p && idx >= 0 && r.startContainer === p && r.startOffset > idx) r.startOffset++;\n"
-        "      if (p && idx >= 0 && r.endContainer === p && r.endOffset > idx) r.endOffset++;\n"
-        "    });\n"
+        "    if (p) {\n"
+        "      forEachRangeAt([this, p], r => {\n"
+        "        if (r.startContainer === this && r.startOffset > off) { r.startContainer = newNode; r.startOffset -= off; }\n"
+        "        if (r.endContainer === this && r.endOffset > off) { r.endContainer = newNode; r.endOffset -= off; }\n"
+        "        if (idx >= 0 && r.startContainer === p && r.startOffset > idx) r.startOffset++;\n"
+        "        if (idx >= 0 && r.endContainer === p && r.endOffset > idx) r.endOffset++;\n"
+        "        trackRange(r);\n"
+        "      });\n"
+        "    } else {\n"
+        "      onReplaceData(this, off, Math.max(0, len - off), 0);\n"
+        "    }\n"
         "    return newNode;\n"
         "  };\n"
+        "  const validPreInsert = (parent, node, ref, repOld) => {\n"
+        "    const pt = parent.nodeType; if (pt!==9 && pt!==11 && pt!==1) return false;\n"
+        "    if (!node || typeof node!=='object' || !node.nodeType || node._isAttr) return false;\n"
+        "    if (node.nodeType===9 || (node.contains && node.contains(parent))) return false;\n"
+        "    if (ref !== undefined && ref !== null && ref.parentNode !== parent) return false;\n"
+        "    if (node.nodeType===10 && pt!==9) return false;\n"
+        "    if (pt===9) {\n"
+        "      const chs = Array.from(node.nodeType===11 ? (node.childNodes||[]) : [node]);\n"
+        "      let elCnt=0, dtCnt=0, sawEl=false; for(const c of chs){ if(c.nodeType===3) return false; if(c.nodeType===1){ elCnt++; sawEl=true; } if(c.nodeType===10){ dtCnt++; if(sawEl) return false; } }\n"
+        "      if (elCnt > 1 || dtCnt > 1) return false;\n"
+        "      const pCh = Array.from(parent.childNodes||[]); let rIdx = ref ? childIdx(parent, ref) : pCh.length;\n"
+        "      if (elCnt > 0) { for(let i=0;i<pCh.length;i++){ const c=pCh[i]; if(c!==node&&c!==repOld){ if(c.nodeType===1) return false; if(i>=rIdx&&c.nodeType===10) return false; } } }\n"
+        "      if (dtCnt > 0) { for(let i=0;i<pCh.length;i++){ const c=pCh[i]; if(c!==node&&c!==repOld){ if(c.nodeType===10) return false; if(i<rIdx&&c.nodeType===1) return false; } } }\n"
+        "    }\n"
+        "    return true;\n"
+        "  };\n"
+        "  const _clearNonceRec = r => { if(!r||typeof r!=='object'||(r.nodeType!==1&&r.nodeType!==11)) return; if(r.nodeType===1&&r.hasAttributeNS&&r.hasAttributeNS(null,'nonce')) r.setAttributeNS(null,'nonce',''); for(let c=r.firstChild;c;c=c.nextSibling) _clearNonceRec(c); };\n"
+        "  const _hasSubFrame = r => r && (r.nodeType === 1 || r.nodeType === 11) && (r.localName === 'iframe' || r.localName === 'frame' || (r.firstElementChild && r.querySelector && !!r.querySelector('iframe,frame')));\n"
+        "  const ihDesc = Object.getOwnPropertyDescriptor(ep, 'innerHTML');\n"
+        "  if (ihDesc && ihDesc.set) Object.defineProperty(ep, 'innerHTML', { get: ihDesc.get, set(v){ ihDesc.set.call(this, v); if(this.isConnected && globalThis._gravitySyncIds) globalThis._gravitySyncIds(); }, configurable: true });\n"
+        "  const _clearRemovedFocus = n => {\n"
+        "    if (!n || typeof n !== 'object') return;\n"
+        "    const ae = globalThis.document && globalThis.document.activeElement;\n"
+        "    if (!ae || ae === globalThis.document.body || ae === globalThis.document.documentElement) return;\n"
+        "    let cur = ae;\n"
+        "    while (cur) {\n"
+        "      if (cur === n) { if (globalThis._gravityClearFocus) globalThis._gravityClearFocus(); return; }\n"
+        "      cur = cur.parentNode || cur.host;\n"
+        "    }\n"
+        "  };\n"
+        "  const _childCountFast = p => { let n = 0; for (let c = p.firstChild; c; c = c.nextSibling) n++; return n; };\n"
         "  const hookMut = (obj) => {\n"
-        "    const oAC = obj.appendChild, oRC = obj.removeChild, oIB = obj.insertBefore, oRpC = obj.replaceChild;\n"
-        "    obj.appendChild = function(n){ const idx=(this.childNodes||[]).length; onPreInsert(this, n, idx); return oAC.call(this, n); };\n"
-        "    obj.insertBefore = function(n, ref){ const idx = ref ? childIdx(this, ref) : (this.childNodes||[]).length; if(idx>=0) onPreInsert(this, n, idx); return oIB.call(this, n, ref); };\n"
-        "    obj.removeChild = function(n){ const idx=childIdx(this, n); if(idx>=0) onPreRemove(this, n, idx); return oRC.call(this, n); };\n"
-        "    obj.replaceChild = function(n, oldC){ const idx=childIdx(this, oldC); if(idx>=0){ onPreRemove(this, oldC, idx); onPreInsert(this, n, idx); } return oRpC.call(this, n, oldC); };\n"
+        "    const oAC = obj.appendChild, oRC = obj.removeChild, oIB = obj.insertBefore, oRpC = obj.replaceChild, oRem = obj.remove;\n"
+        "    const idsOf = n => { const out = []; if (!n || n.nodeType === 3 || n.nodeType === 8) return out; if (n.nodeType === 1) { const i = n.getAttribute('id'); if (i) out.push(i); } if ((n.nodeType === 1 || n.nodeType === 11) && n.firstChild && n.querySelectorAll) { for (const e of n.querySelectorAll('[id]')) out.push(e.getAttribute('id')); } return out; };\n"
+        "    const bindIds = ids => { if (globalThis._gravityBindId) for (const i of ids) globalThis._gravityBindId(i); };\n"
+        "    obj.appendChild = function(n){ if(!validPreInsert(this, n, null, null)) return oAC.call(this, n); _clearRemovedFocus(n); if(_activeRangeCnt>0||globalThis._gravityHasNIs){ const idx=_activeRangeCnt>0?_childCountFast(this):0; onPreInsert(this, n, idx); } const ids=idsOf(n); const r=oAC.call(this, n); if(this.isConnected){ _clearNonceRec(n); bindIds(ids); } if(globalThis._gravitySyncFrames && _hasSubFrame(n)) globalThis._gravitySyncFrames(); return r; };\n"
+        "    obj.insertBefore = function(n, ref){ if(arguments.length<2||!validPreInsert(this, n, ref, null)) return oIB.apply(this, arguments); _clearRemovedFocus(n); if(_activeRangeCnt>0||globalThis._gravityHasNIs){ const idx=ref?childIdx(this, ref):_childCountFast(this); if(idx>=0) onPreInsert(this, n, idx); } const ids=idsOf(n); const r=oIB.call(this, n, ref); if(this.isConnected){ _clearNonceRec(n); bindIds(ids); } if(globalThis._gravitySyncFrames && _hasSubFrame(n)) globalThis._gravitySyncFrames(); return r; };\n"
+        "    obj.removeChild = function(n){ if(_activeRangeCnt>0||globalThis._gravityHasNIs){ const idx=childIdx(this, n); if(idx>=0){ _clearRemovedFocus(n); onPreRemove(this, n, idx); } } else { _clearRemovedFocus(n); } const r=oRC.call(this, n); if(globalThis._gravitySyncFrames && _hasSubFrame(n)) globalThis._gravitySyncFrames(); return r; };\n"
+        "    obj.replaceChild = function(n, oldC){ if(arguments.length<2||!oldC||oldC.parentNode!==this||!validPreInsert(this, n, oldC.nextSibling, oldC)) return oRpC.apply(this, arguments); _clearRemovedFocus(oldC); _clearRemovedFocus(n); const idx=childIdx(this, oldC); if(idx>=0){ if(n===oldC){ onPreRemove(this, oldC, idx); forEachRangeAt([this], r=>{ if(r.startContainer===this&&r.startOffset>idx) r.startOffset++; if(r.endContainer===this&&r.endOffset>idx) r.endOffset++; }); } else { const nAfter=(n.parentNode===this&&childIdx(this,n)>idx)?-1:0; onPreRemove(this, oldC, idx); onPreInsert(this, n, idx, oldC, nAfter); } } const r=oRpC.call(this, n, oldC); if(this.isConnected) _clearNonceRec(n); if(globalThis._gravitySyncFrames && (_hasSubFrame(n)||_hasSubFrame(oldC))) globalThis._gravitySyncFrames(); return r; };\n"
+        "    if (oRem) obj.remove = function(){ const p=this.parentNode; _clearRemovedFocus(this); if(p && (_activeRangeCnt>0||globalThis._gravityHasNIs)){ const idx=childIdx(p, this); if(idx>=0) onPreRemove(p, this, idx); } const r=oRem.call(this); if(globalThis._gravitySyncFrames && _hasSubFrame(this)) globalThis._gravitySyncFrames(); return r; };\n"
         "  };\n"
         "  hookMut(ep); hookMut(ddProto); hookMut(document);\n"
         "  const toNodes = (ctxNode, args) => {\n"
@@ -8316,42 +9740,135 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  };\n"
         "  const viablePrev = (ctxNode, args) => { const s=new Set(args.filter(x=>x&&typeof x==='object')); let p=ctxNode.previousSibling; while(p&&s.has(p)) p=p.previousSibling; return p; };\n"
         "  const viableNext = (ctxNode, args) => { const s=new Set(args.filter(x=>x&&typeof x==='object')); let n=ctxNode.nextSibling; while(n&&s.has(n)) n=n.nextSibling; return n; };\n"
-        "  ep.append = function(...a){ ensureNoCycle(this, a); const f=toNodes(this, a); while(f.firstChild) this.appendChild(f.firstChild); };\n"
-        "  ep.prepend = function(...a){ ensureNoCycle(this, a); const f=toNodes(this, a); const first=this.firstChild; while(f.firstChild) this.insertBefore(f.firstChild, first); };\n"
-        "  ep.replaceChildren = function(...a){ ensureNoCycle(this, a); const d=(this.nodeType===9)?this:(this.ownerDocument||document); const oldCh=Array.from(this.childNodes||[]); const args=a.map(x=>(typeof x==='object'&&x!==null&&x.nodeType)?x:d.createTextNode(String(x))); for(const x of args){ if(x.nodeType!==11&&x.parentNode){ const op=x.parentNode; const oi=childIdx(op,x); if(oi>=0) onPreRemove(op,x,oi); } } for(let k=oldCh.length-1;k>=0;k--) onPreRemove(this,oldCh[k],k); globalThis._gravityNativeReplaceChildren(this, args); };\n"
-        "  ep.moveBefore = function(node, child){ if(!node||typeof node!=='object'||!node.nodeType) throw new TypeError('moveBefore requires Node'); const d1=(this.nodeType===9)?this:(this.ownerDocument||document); const d2=(node.nodeType===9)?node:(node.ownerDocument||document); if(d1!==d2||node.nodeType===9||node.nodeType===11||(node.contains&&node.contains(this))) throw new DOMException('HierarchyRequestError','HierarchyRequestError'); if(!node.parentNode) throw new DOMException('HierarchyRequestError','HierarchyRequestError'); if(node.localName==='option'&&this.localName!=='select'&&this.localName!=='optgroup') node._wasSelected=!!node.selected; const oldP=node.parentNode; const oldI=childIdx(oldP,node); if(globalThis._gravityOnNodeMove) globalThis._gravityOnNodeMove(node); let refIdx = child ? childIdx(this, child) : (this.childNodes||[]).length; if(oldP===this&&oldI>=0&&oldI<refIdx) refIdx--; onPreRemove(oldP,node,oldI); globalThis._gravityNativeMoveBefore(this, node, child===undefined?null:child); if(globalThis._gravitySyncIds) globalThis._gravitySyncIds(); };\n"
-        "  ep.before = function(...a){ const p=this.parentNode; if(!p) return; ensureNoCycle(p, a); const s=new Set(a.filter(x=>x&&typeof x==='object')); const vp=viablePrev(this, a); let ref=vp?vp.nextSibling:p.firstChild; while(ref&&s.has(ref)) ref=ref.nextSibling; const f=toNodes(this, a); while(f.firstChild) p.insertBefore(f.firstChild, ref); };\n"
-        "  ep.after = function(...a){ const p=this.parentNode; if(!p) return; ensureNoCycle(p, a); const vn=viableNext(this, a); const f=toNodes(this, a); while(f.firstChild) p.insertBefore(f.firstChild, vn); };\n"
-        "  ep.replaceWith = function(...a){ const p=this.parentNode; if(!p) return; ensureNoCycle(p, a); const vn=viableNext(this, a); const f=toNodes(this, a); if(this.parentNode===p) p.removeChild(this); while(f.firstChild) p.insertBefore(f.firstChild, vn); };\n"
+        "  ep.append = function(...a){ ensureNoCycle(this, a); const f=toNodes(this, a); this.appendChild(f); };\n"
+        "  ep.prepend = function(...a){ ensureNoCycle(this, a); const f=toNodes(this, a); const first=this.firstChild; this.insertBefore(f, first); };\n"
+        "  ep.replaceChildren = function(...a){ ensureNoCycle(this, a); const d=(this.nodeType===9)?this:(this.ownerDocument||document); const args=a.map(x=>(typeof x==='object'&&x!==null&&x.nodeType)?x:d.createTextNode(String(x))); if(_activeRangeCnt>0||globalThis._gravityHasNIs){ const oldCh=Array.from(this.childNodes||[]); for(const x of args){ if(x.nodeType!==11&&x.parentNode){ const op=x.parentNode; const oi=childIdx(op,x); if(oi>=0) onPreRemove(op,x,oi); } } for(let k=oldCh.length-1;k>=0;k--) onPreRemove(this,oldCh[k],k); } globalThis._gravityNativeReplaceChildren(this, args); };\n"
+        "  ep.moveBefore = function(node, child){ if(arguments.length<2) throw new TypeError('moveBefore requires 2 arguments'); if(!node||typeof node!=='object'||!node.nodeType||node._isAttr) throw new TypeError('moveBefore requires Node'); if(child!==null&&child!==undefined&&(typeof child!=='object'||!child.nodeType||child._isAttr)) throw new TypeError('moveBefore ref is not a Node'); const d1=(this.nodeType===9)?this:(this.ownerDocument||document); const d2=(node.nodeType===9)?node:(node.ownerDocument||document); const sr1=this.getRootNode?this.getRootNode({composed:true}):d1; const sr2=node.getRootNode?node.getRootNode({composed:true}):d2; if(d1!==d2||sr1!==sr2||node.nodeType===9||node.nodeType===11||(node.contains&&node.contains(this))) throw new DOMException('HierarchyRequestError','HierarchyRequestError'); if(!node.parentNode) throw new DOMException('HierarchyRequestError','HierarchyRequestError'); if(child!==null&&child!==undefined&&child.parentNode!==this) throw new DOMException('NotFoundError','NotFoundError'); if(node.localName==='option'&&this.localName!=='select'&&this.localName!=='optgroup') node._wasSelected=!!node.selected; const oldP=node.parentNode; const oldI=childIdx(oldP,node); if(globalThis._gravityOnNodeMove) globalThis._gravityOnNodeMove(node); let refIdx = child ? childIdx(this, child) : (this.childNodes||[]).length; if(oldP===this&&oldI>=0&&oldI<refIdx) refIdx--; onPreRemove(oldP,node,oldI); globalThis._gravityNativeMoveBefore(this, node, child===undefined?null:child); if(globalThis._gravitySyncIds) globalThis._gravitySyncIds(); };\n"
+        "  ep.before = function(...a){ const p=this.parentNode; if(!p) return; ensureNoCycle(p, a); const s=new Set(a.filter(x=>x&&typeof x==='object')); const vpCands=[]; let prevC=this.previousSibling; while(prevC){ if(!s.has(prevC)) vpCands.push(prevC); prevC=prevC.previousSibling; } const f=toNodes(this, a); const vp=vpCands.find(x=>x.parentNode===p)||null; const ref=vp?vp.nextSibling:p.firstChild; if(f.firstChild) p.insertBefore(f, ref); };\n"
+        "  ep.after = function(...a){ const p=this.parentNode; if(!p) return; ensureNoCycle(p, a); const s=new Set(a.filter(x=>x&&typeof x==='object')); const vnCands=[]; let nxtC=this.nextSibling; while(nxtC){ if(!s.has(nxtC)) vnCands.push(nxtC); nxtC=nxtC.nextSibling; } const f=toNodes(this, a); const vn=vnCands.find(x=>x.parentNode===p)||null; if(f.firstChild) p.insertBefore(f, vn); };\n"
+        "  ep.replaceWith = function(...a){ const p=this.parentNode; if(!p) return; ensureNoCycle(p, a); const s=new Set(a.filter(x=>x&&typeof x==='object')); const vnCands=[]; let nxtC=this.nextSibling; while(nxtC){ if(!s.has(nxtC)) vnCands.push(nxtC); nxtC=nxtC.nextSibling; } const f=toNodes(this, a); const vn=vnCands.find(x=>x.parentNode===p)||null; if(this.parentNode===p) p.removeChild(this); if(f.firstChild) p.insertBefore(f, vn); };\n"
         "  ddProto.append = ep.append; ddProto.prepend = ep.prepend; ddProto.replaceChildren = ep.replaceChildren; ddProto.moveBefore = ep.moveBefore;\n"
         "  document.append = ep.append; document.prepend = ep.prepend; document.replaceChildren = ep.replaceChildren; document.moveBefore = ep.moveBefore;\n"
+        "  class CSSRule { constructor(){ this.type=0; this.cssText=''; this._parent=null; } }\n"
+        "  const _makeRuleStyle = (rule) => ({\n"
+        "    get cssText(){ return rule._rhs || ''; },\n"
+        "    getPropertyValue(prop){\n"
+        "      const pk = String(prop||'').trim().toLowerCase();\n"
+        "      const [m] = globalThis._gravityParseDeclsMap(rule._rhs || '');\n"
+        "      if (m.has(pk)) return m.get(pk);\n"
+        "      const kw = new Set(['inherit','initial','unset','revert','revert-layer']);\n"
+        "      const chk = sh => (m.has(sh) && kw.has(m.get(sh).toLowerCase())) ? m.get(sh) : null;\n"
+        "      if (pk.startsWith('border')) {\n"
+        "        let v = chk('border'); if (v !== null) return v;\n"
+        "        for (const s of ['top','right','bottom','left']) { if (pk.startsWith('border-' + s)) { v = chk('border-' + s); if (v !== null) return v; } }\n"
+        "        for (const k of ['width','style','color']) { if (pk.endsWith('-' + k)) { v = chk('border-' + k); if (v !== null) return v; } }\n"
+        "      }\n"
+        "      if (pk.startsWith('margin-')) { const v = chk('margin'); if (v !== null) return v; }\n"
+        "      if (pk.startsWith('padding-')) { const v = chk('padding'); if (v !== null) return v; }\n"
+        "      return '';\n"
+        "    },\n"
+        "    setProperty(p,v){ const pk=String(p||'').trim().toLowerCase(); const [m,pr]=globalThis._gravityParseDeclsMap(rule._rhs||''); m.set(pk,String(v||'')); const out=[]; for(const [k,val] of m.entries()) out.push(k+': '+val+';'); rule._rhs=out.join(' '); if(rule._rebuildSelf) rule._rebuildSelf(); if(rule._parent&&rule._parent._onMutate) rule._parent._onMutate(); },\n"
+        "    removeProperty(p){ const pk=String(p||'').trim().toLowerCase(); const [m]=globalThis._gravityParseDeclsMap(rule._rhs||''); const prev=m.get(pk)||''; m.delete(pk); const out=[]; for(const [k,val] of m.entries()) out.push(k+': '+val+';'); rule._rhs=out.join(' '); if(rule._rebuildSelf) rule._rebuildSelf(); if(rule._parent&&rule._parent._onMutate) rule._parent._onMutate(); return prev; }\n"
+        "  });\n"
+        "  class CSSStyleRule extends CSSRule { constructor(sel,rhs,txt){ super(); this.type=1; this.selectorText=sel; this._rhs=rhs||''; this.cssText=txt; this.style=_makeRuleStyle(this); } _rebuildSelf(){ this.cssText=this._rhs?(this.selectorText+' { '+this._rhs+' }'):(this.selectorText+' { }'); } }\n"
+        "  class CSSGroupingRule extends CSSRule { constructor(txt,rules){ super(); this.cssText=txt; this._rules=rules||[]; for(const cr of this._rules){ if(cr) cr._parent=this; } } get cssRules(){ return this._rules; } _rebuildCssText(){ const b=this._rules.map(r=>r.cssText||'').join('\\n'); if(this instanceof CSSLayerBlockRule) return (this.name?'@layer '+this.name:'@layer')+' {\\n'+b+'\\n}'; if(this instanceof CSSScopeRule){ const h='@scope'+(this.start?' ('+this.start+')':'')+(this.end?' to ('+this.end+')':''); return this._rules.length ? (h+' {\\n'+this._rules.map(r=>'  '+(r.cssText||'')).join('\\n')+'\\n}') : (h+' {\\n}'); } if(this instanceof CSSMediaRule) return '@media '+this.conditionText+' {\\n'+b+'\\n}'; if(this instanceof CSSSupportsRule) return '@supports '+this.conditionText+' {\\n'+b+'\\n}'; return this.cssText; } _onMutate(){ this.cssText=this._rebuildCssText(); if(this._parent&&this._parent._onMutate) this._parent._onMutate(); } insertRule(r,idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const p=CSSStyleSheet._parseRuleStr(r,true); if(p) p._parent=this; this._rules.splice(i,0,p); this._onMutate(); return i; } deleteRule(idx){ const i=idx|0; if(i<0||i>=this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); this._rules.splice(i,1); this._onMutate(); } }\n"
+        "  class CSSConditionRule extends CSSGroupingRule { constructor(c,txt,rules){ super(txt,rules); this.conditionText=c; } }\n"
+        "  class CSSMediaRule extends CSSConditionRule { constructor(c,txt,rules){ super(c,txt,rules); this.type=4; } }\n"
+        "  class CSSSupportsRule extends CSSConditionRule { constructor(c,txt,rules){ super(c,txt,rules); this.type=12; } }\n"
+        "  class CSSLayerBlockRule extends CSSGroupingRule { constructor(n,txt,rules){ super(txt,rules); this.name=n||''; } }\n"
+        "  class CSSLayerStatementRule extends CSSRule { constructor(nl,txt){ super(); this.nameList=nl||[]; this.cssText=txt; } }\n"
+        "  class CSSScopeRule extends CSSGroupingRule { constructor(st,en,txt,rules){ super(txt,rules); this.start=st; this.end=en; this.cssText=this._rebuildCssText(); } }\n"
+        "  class CSSNestedDeclarations extends CSSRule { constructor(txt){ super(); this.cssText=txt; this.style={}; } }\n"
+        "  class CSSPropertyRule extends CSSRule { constructor(n,txt){ super(); this.name=n; this.cssText=txt; } }\n"
+        "  class CSSImportRule extends CSSRule { constructor(h,txt){ super(); this.type=3; this.href=h; this.cssText=txt; } }\n"
+        "  globalThis.CSSRule=CSSRule; globalThis.CSSStyleRule=CSSStyleRule; globalThis.CSSGroupingRule=CSSGroupingRule; globalThis.CSSConditionRule=CSSConditionRule; globalThis.CSSMediaRule=CSSMediaRule; globalThis.CSSSupportsRule=CSSSupportsRule; globalThis.CSSLayerBlockRule=CSSLayerBlockRule; globalThis.CSSLayerStatementRule=CSSLayerStatementRule; globalThis.CSSScopeRule=CSSScopeRule; globalThis.CSSNestedDeclarations=CSSNestedDeclarations; globalThis.CSSPropertyRule=CSSPropertyRule; globalThis.CSSImportRule=CSSImportRule;\n"
+        "  const _isValidLayerName = nm => { if(!nm||/\\s/.test(nm)) return false; const segs=nm.split('.'); for(const sg of segs){ if(!sg||sg==='-'||/^[0-9]/.test(sg)||!/^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(sg)) return false; } return true; };\n"
         "  class CSSStyleSheet {\n"
-        "    constructor(text=''){ this._rules=[]; this.disabled=false; if(text) this.replaceSync(text); }\n"
+        "    constructor(text=''){ this._rules=[]; this._cssText=''; this._owners=new Set(); this._ownerEl=null; this.disabled=false; if(text) this.replaceSync(text); }\n"
         "    get cssRules(){ return this._rules; }\n"
         "    get rules(){ return this._rules; }\n"
-        "    _parseOne(rawRule, strictThrow){\n"
-        "      const str = String(rawRule || '').trim();\n"
+        "    static _stripComments(s){ return String(s||'').replace(/\\/\\*[\\s\\S]*?\\*\\//g,''); }\n"
+        "    static _parseScopeBounds(pre){ const p=String(pre||'').trim(); if(!p) return {start:null,end:null,ok:true}; const readParen=(s,idx)=>{ if(s[idx]!=='(') return null; let d=1,i=idx+1,q=null; while(i<s.length&&d>0){ const ch=s[i]; if(q){ if(ch==='\\\\'){i+=2;continue;} if(ch===q) q=null; } else { if(ch==='\"'||ch===\"'\") q=ch; else if(ch==='(') d++; else if(ch===')') d--; } i++; } if(d!==0) return null; return { inner:s.slice(idx+1,i-1).trim(), next:i }; }; let pos=0,st=null,en=null; if(p[pos]==='('){ const r=readParen(p,pos); if(!r||!r.inner) return {ok:false}; st=r.inner; pos=r.next; while(pos<p.length&&/\\s/.test(p[pos])) pos++; } if(pos<p.length){ if(!p.slice(pos).toLowerCase().startsWith('to')) return {ok:false}; pos+=2; while(pos<p.length&&/\\s/.test(p[pos])) pos++; const r2=readParen(p,pos); if(!r2||!r2.inner) return {ok:false}; en=r2.inner; pos=r2.next; while(pos<p.length&&/\\s/.test(p[pos])) pos++; if(pos<p.length) return {ok:false}; } return {start:st,end:en,ok:true}; }\n"
+        "    static _parseOne(rawRule, strictThrow){\n"
+        "      const str = String(rawRule || '').trim(); if(!str) return null;\n"
+        "      if(str.startsWith('@') && !str.includes('{')){\n"
+        "        const body = str.replace(/;+$/,'').trim();\n"
+        "        const sp = body.search(/\\s/);\n"
+        "        const kw = (sp<0 ? body.slice(1) : body.slice(1,sp)).toLowerCase();\n"
+        "        const pre = sp<0 ? '' : body.slice(sp).trim();\n"
+        "        if(kw==='layer'){ const parts=pre.split(',').map(x=>x.trim()); if(!pre||parts.some(x=>!_isValidLayerName(x))){ if(strictThrow) throw new DOMException('Invalid layer','SyntaxError'); return null; } return new CSSLayerStatementRule(parts, body+';'); }\n"
+        "        if(kw==='import') return new CSSImportRule(pre, body+';');\n"
+        "        return new CSSRule();\n"
+        "      }\n"
         "      const lb = str.indexOf('{'); const rb = str.lastIndexOf('}');\n"
         "      if (lb < 0 || rb <= lb || str.slice(rb + 1).trim() !== '') { if (strictThrow) throw new DOMException('Invalid rule', 'SyntaxError'); return null; }\n"
         "      const lhs = str.slice(0, lb).trim(); const rhs = str.slice(lb + 1, rb).trim();\n"
-        "      if (lhs.startsWith('@')) return { type: 0, cssText: str, selectorText: lhs, style: {} };\n"
+        "      if (lhs.startsWith('@')) {\n"
+        "        const sp = lhs.search(/[\\s(]/);\n"
+        "        const kw = (sp<0 ? lhs.slice(1) : lhs.slice(1,sp)).toLowerCase();\n"
+        "        const pre = sp<0 ? '' : lhs.slice(sp).trim();\n"
+        "        if (kw==='layer') { if(pre && !_isValidLayerName(pre)){ if(strictThrow) throw new DOMException('Invalid layer','SyntaxError'); return null; } return new CSSLayerBlockRule(pre, str, CSSStyleSheet._parseCssText(rhs, false)); }\n"
+        "        if (kw==='scope') { const sb=CSSStyleSheet._parseScopeBounds(pre); if(!sb.ok){ if(strictThrow) throw new DOMException('Invalid @scope','SyntaxError'); return null; } return new CSSScopeRule(sb.start, sb.end, str, CSSStyleSheet._parseCssText(rhs, true)); }\n"
+        "        if (kw==='media') return new CSSMediaRule(pre, str, CSSStyleSheet._parseCssText(rhs, false));\n"
+        "        if (kw==='supports') return new CSSSupportsRule(pre, str, CSSStyleSheet._parseCssText(rhs, false));\n"
+        "        if (kw==='property') return new CSSPropertyRule(pre, str);\n"
+        "        return new CSSGroupingRule(str, []);\n"
+        "      }\n"
         "      const canonSel = globalThis._gravityCanonicalizeSelector(lhs);\n"
         "      if (canonSel === null) { if (strictThrow) throw new DOMException('Invalid selector', 'SyntaxError'); return null; }\n"
-        "      return { type: 1, selectorText: canonSel, cssText: rhs ? (canonSel + ' { ' + rhs + ' }') : (canonSel + ' { }'), style: {} };\n"
+        "      const canonRhs = rhs.replace(/\\s+/g, ' ').trim();\n"
+        "      return new CSSStyleRule(canonSel, canonRhs, canonRhs ? (canonSel + ' { ' + canonRhs + ' }') : (canonSel + ' { }'));\n"
         "    }\n"
-        "    _parseCssText(txt){ const out=[]; let s=String(txt||''); let i=0; while(i<s.length){ const lb=s.indexOf('{',i); if(lb<0) break; let d=1, j=lb+1; while(j<s.length&&d>0){ if(s[j]==='{') d++; else if(s[j]==='}') d--; j++; } if(d!==0) break; const r=this._parseOne(s.slice(i,j), false); if(r) out.push(r); i=j; } return out; }\n"
-        "    replaceSync(txt){ this._rules = this._parseCssText(txt); return this; }\n"
+        "    static _parseRuleStr(r, strictThrow){ return CSSStyleSheet._parseOne(CSSStyleSheet._stripComments(r), strictThrow); }\n"
+        "    static _parseCssText(txt, inNested=false){\n"
+        "      const out=[]; const s=CSSStyleSheet._stripComments(txt); let i=0, declStart=-1;\n"
+        "      const flushDecls = (endIdx) => { if(declStart>=0){ const d=s.slice(declStart,endIdx).trim().replace(/\\s+/g,' '); if(d) out.push(new CSSNestedDeclarations(d)); declStart=-1; } };\n"
+        "      while(i<s.length){\n"
+        "        while(i<s.length&&/\\s/.test(s[i])) i++; if(i>=s.length) break;\n"
+        "        let start=i, q=null, pd=0, bd=0;\n"
+        "        while(i<s.length){\n"
+        "          const ch=s[i];\n"
+        "          if(q){ if(ch==='\\\\'){i+=2;continue;} if(ch===q) q=null; i++; continue; }\n"
+        "          if(ch==='\"'||ch===\"'\"){ q=ch; i++; continue; }\n"
+        "          if(ch==='(') pd++; else if(ch===')'&&pd>0) pd--;\n"
+        "          else if(ch==='[') bd++; else if(ch===']'&&bd>0) bd--;\n"
+        "          else if(pd===0&&bd===0){\n"
+        "            if(ch==='{'||ch===';') break;\n"
+        "          }\n"
+        "          i++;\n"
+        "        }\n"
+        "        if(i>=s.length){ if(inNested){ const rem=s.slice(start).trim(); if(rem){ if(declStart<0) declStart=start; flushDecls(s.length); } } break; }\n"
+        "        if(s[i]===';'){\n"
+        "          const chunk=s.slice(start,i+1).trim();\n"
+        "          if(chunk.startsWith('@')){ flushDecls(start); const r=CSSStyleSheet._parseOne(chunk,false); if(r) out.push(r); }\n"
+        "          else if(inNested){ if(declStart<0) declStart=start; }\n"
+        "          i++; continue;\n"
+        "        }\n"
+        "        if(s[i]==='{'){\n"
+        "          flushDecls(start);\n"
+        "          let d=1, j=i+1, q2=null;\n"
+        "          while(j<s.length&&d>0){ const c=s[j]; if(q2){ if(c==='\\\\'){j+=2;continue;} if(c===q2) q2=null; } else { if(c==='\"'||c===\"'\") q2=c; else if(c==='{') d++; else if(c==='}') d--; } j++; }\n"
+        "          if(d!==0) break;\n"
+        "          const r=CSSStyleSheet._parseOne(s.slice(start,j), false); if(r) out.push(r); i=j; continue;\n"
+        "        }\n"
+        "      }\n"
+        "      if(inNested) flushDecls(s.length);\n"
+        "      return out;\n"
+        "    }\n"
+            "    _notifyChanged(){ if(this._ownerEl){ this._ownerEl.textContent=this._cssText; } for(const ow of this._owners){ if(ow&&ow._syncAdoptedSheets) ow._syncAdoptedSheets(); } }\n"
+        "    _onMutate(){ for(const r of this._rules){ if(r) r._parent=this; } this._cssText=this._rules.map(r=>r.cssText||'').join('\\n'); this._notifyChanged(); }\n"
+        "    replaceSync(txt){ this._cssText=String(txt||''); this._rules=CSSStyleSheet._parseCssText(this._cssText,false); for(const r of this._rules){ if(r) r._parent=this; } this._notifyChanged(); return this; }\n"
         "    replace(txt){ return Promise.resolve(this.replaceSync(txt)); }\n"
-        "    insertRule(rule, idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const parsed=this._parseOne(rule, true); this._rules.splice(i, 0, parsed); return i; }\n"
-        "    deleteRule(idx){ const i=idx|0; if(i<0||i>=this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); this._rules.splice(i, 1); }\n"
+        "    insertRule(rule, idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const parsed=CSSStyleSheet._parseRuleStr(rule, true); if(parsed) parsed._parent=this; this._rules.splice(i, 0, parsed); this._onMutate(); return i; }\n"
+        "    deleteRule(idx){ const i=idx|0; if(i<0||i>=this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); this._rules.splice(i, 1); this._onMutate(); }\n"
         "  }\n"
         "  globalThis.CSSStyleSheet = CSSStyleSheet;\n"
-        "  Object.defineProperty(ep, 'sheet', { get(){ if(this.tagName==='STYLE' || this.tagName==='style'){ if(!this._cachedSheet) this._cachedSheet = new CSSStyleSheet(this.textContent||''); return this._cachedSheet; } return null; }, configurable: true });\n"
+        "  Object.defineProperty(ep, 'sheet', { get(){ if(this.tagName==='STYLE' || this.tagName==='style'){ let cur=''; for(const c of (this.childNodes||[])){ if(c.nodeType===3||c.nodeType===4) cur += (c.data||''); } if(!this._cachedSheet){ this._cachedSheet = new CSSStyleSheet(cur); this._cachedSheet._ownerEl = this; this._cachedSheetCss = cur; } else if(this._cachedSheetCss !== cur){ this._cachedSheet._ownerEl = null; this._cachedSheet.replaceSync(cur); this._cachedSheet._ownerEl = this; this._cachedSheetCss = cur; } return this._cachedSheet; } if((this.tagName==='LINK'||this.tagName==='link') && this.isConnected){ const rel=String(this.getAttributeNS(null,'rel')||'').toLowerCase().split(/[\\t\\n\\f\\r ]+/); if(rel.includes('stylesheet')){ if(!this._cachedLinkSheet) this._cachedLinkSheet = new CSSStyleSheet(''); return this._cachedLinkSheet; } } return null; }, configurable: true });\n"
         "  class DOMImplementation {\n"
         "    constructor(){ throw new TypeError('Illegal constructor'); }\n"
-        "    createHTMLDocument(title){ const d = new globalThis.DOMParser().parseFromString('<!DOCTYPE html><html><head></head><body></body></html>', 'text/html'); if(title!==undefined){ const te=d.createElement('title'); te.appendChild(d.createTextNode(String(title))); if(d.head) d.head.appendChild(te); } return d; }\n"
-        "    createDocument(ns, qn, dt){ if(arguments.length<2) throw new TypeError('createDocument requires at least 2 arguments'); if(arguments.length>=3&&dt!==null&&dt!==undefined&&!(dt&&typeof dt==='object'&&dt.nodeType===10)) throw new TypeError('doctype must be DocumentType'); const nsVal=(ns===null||ns===undefined||ns==='')?null:String(ns); const qnStr=(qn===null)?'':String(qn); const d = globalThis._gravityNewDocument(true, nsVal==='http://www.w3.org/1999/xhtml'?'application/xhtml+xml':(nsVal==='http://www.w3.org/2000/svg'?'image/svg+xml':'application/xml')); Object.setPrototypeOf(d, globalThis.XMLDocument.prototype); const rootEl = (qnStr!=='') ? d.createElementNS(nsVal, qnStr) : null; if(dt) d.appendChild(dt); if(rootEl) d.appendChild(rootEl); return d; }\n"
-        "    createDocumentType(q,p,s){ if(arguments.length<3) throw new TypeError(); const qn=String(q); if(/[\\t\\n\\f\\r >]/.test(qn)) throw new DOMException('Invalid doctype name','InvalidCharacterError'); return this._doc && this._doc._createDoctype ? this._doc._createDoctype(qn,String(p),String(s)) : document._createDoctype(qn,String(p),String(s)); }\n"
+        "    createHTMLDocument(title){ const d = new globalThis.DOMParser().parseFromString('<!DOCTYPE html><html><head></head><body></body></html>', 'text/html'); if(this._doc && globalThis._gravityCopyDocRealm) globalThis._gravityCopyDocRealm(d, this._doc); if(title!==undefined){ const te=d.createElement('title'); te.appendChild(d.createTextNode(String(title))); if(d.head) d.head.appendChild(te); } return d; }\n"
+        "    createDocument(ns, qn, dt){ if(arguments.length<2) throw new TypeError('createDocument requires at least 2 arguments'); if(arguments.length>=3&&dt!==null&&dt!==undefined&&!(dt&&typeof dt==='object'&&dt.nodeType===10)) throw new TypeError('doctype must be DocumentType'); const nsVal=(ns===null||ns===undefined||ns==='')?null:String(ns); const qnStr=(qn===null)?'':String(qn); const d = globalThis._gravityNewDocument(true, nsVal==='http://www.w3.org/1999/xhtml'?'application/xhtml+xml':(nsVal==='http://www.w3.org/2000/svg'?'image/svg+xml':'application/xml')); Object.setPrototypeOf(d, globalThis.XMLDocument.prototype); if(this._doc && globalThis._gravityCopyDocRealm) globalThis._gravityCopyDocRealm(d, this._doc); const rootEl = (qnStr!=='') ? d.createElementNS(nsVal, qnStr) : null; if(dt) d.appendChild(dt); if(rootEl) d.appendChild(rootEl); return d; }\n"
+        "    createDocumentType(q,p,s){ if(arguments.length<3) throw new TypeError(); const qn=String(q); if(/[\\0\\t\\n\\f\\r >]/.test(qn)) throw new DOMException('Invalid doctype name','InvalidCharacterError'); return this._doc && this._doc._createDoctype ? this._doc._createDoctype(qn,String(p),String(s)) : document._createDoctype(qn,String(p),String(s)); }\n"
         "    hasFeature(){ return true; }\n"
         "  }\n"
         "  globalThis.DOMImplementation = DOMImplementation;\n"
@@ -8359,46 +9876,48 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  const hasRelList = el => { const ln=el.localName, ns=el.namespaceURI; return (ns==='http://www.w3.org/1999/xhtml'&&(ln==='a'||ln==='area'||ln==='link'))||(ln==='a'&&(ns==='http://www.w3.org/2000/svg'||ns==='http://www.w3.org/1998/Math/MathML')); };\n"
         "  Object.defineProperty(ep, 'relList', { get(){ if(!hasRelList(this)) return undefined; let c=relCache.get(this); if(!c){ c=globalThis._gravityMakeDtl(this,'rel',['noopener','noreferrer','opener']); relCache.set(this,c); } return c; }, set(v){ if(hasRelList(this)) this.relList.value=String(v); }, configurable: true });\n"
         "  const dtlProp = (tag, attr) => { const wm = new WeakMap(); return { get(){ if(this.namespaceURI!=='http://www.w3.org/1999/xhtml'||this.localName!==tag) return undefined; let c=wm.get(this); if(!c){ c=globalThis._gravityMakeDtl(this,attr,null); wm.set(this,c); } return c; }, set(v){ if(this[attr]) this[attr].value=String(v); }, configurable: true }; };\n"
-        "  if (globalThis.HTMLOutputElement) Object.defineProperty(globalThis.HTMLOutputElement.prototype, 'htmlFor', dtlProp('output', 'for'));\n"
-        "  if (globalThis.HTMLIFrameElement) Object.defineProperty(globalThis.HTMLIFrameElement.prototype, 'sandbox', dtlProp('iframe', 'sandbox'));\n"
-        "  if (globalThis.HTMLLinkElement) Object.defineProperty(globalThis.HTMLLinkElement.prototype, 'sizes', dtlProp('link', 'sizes'));\n"
-        "  const ehAlias = { webkitanimationstart:'webkitAnimationStart', webkitanimationend:'webkitAnimationEnd', webkitanimationiteration:'webkitAnimationIteration', webkittransitionend:'webkitTransitionEnd' };\n"
-        "  const defEH = (obj, evName, targetWin=false) => {\n"
-        "    const prop = 'on' + evName;\n"
-        "    const alias = ehAlias[evName] || null;\n"
-        "    const store = new WeakMap();\n"
-        "    Object.defineProperty(obj, prop, {\n"
-        "      get(){ const tgt = targetWin ? globalThis : this; const e = store.get(tgt); return e ? e.fn : null; },\n"
-        "      set(fn){ const tgt = targetWin ? globalThis : this; const prev = store.get(tgt); if(prev){ tgt.removeEventListener(evName, prev.wrap); if(alias) tgt.removeEventListener(alias, prev.wrap); } const v = (typeof fn === 'function') ? fn : null; if(v){ const wrap = ev => v.call(tgt, ev); store.set(tgt, {fn:v, wrap}); tgt.addEventListener(evName, wrap); if(alias) tgt.addEventListener(alias, wrap); } else { store.delete(tgt); } },\n"
-        "      configurable: true\n"
-        "    });\n"
-        "  };\n"
-        "  for (const wn of ['blur','error','focus','load','resize','scroll','afterprint','beforeprint','beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow','popstate','rejectionhandled','storage','unhandledrejection','unload']) {\n"
-        "    if (!(('on'+wn) in globalThis)) defEH(globalThis, wn, true);\n"
-        "    if (globalThis.HTMLBodyElement) defEH(globalThis.HTMLBodyElement.prototype, wn, true);\n"
-        "    if (globalThis.HTMLFrameSetElement) defEH(globalThis.HTMLFrameSetElement.prototype, wn, true);\n"
-        "  }\n"
-        "  for (const en of ['click','dblclick','mousedown','mouseup','mousemove','mouseover','mouseout','keydown','keyup','keypress','input','change','submit','animationstart','animationend','animationiteration','transitionend','webkitanimationstart','webkitanimationend','webkitanimationiteration','webkittransitionend']) {\n"
-        "    if (!(('on'+en) in globalThis)) defEH(globalThis, en, false);\n"
-        "    if (globalThis.HTMLElement) defEH(globalThis.HTMLElement.prototype, en, false);\n"
-        "    if (globalThis.SVGElement && en.startsWith('webkit')) defEH(globalThis.SVGElement.prototype, en, false);\n"
-        "    if (en.startsWith('webkit')) defEH(globalThis.Document.prototype, en, false);\n"
-        "  }\n"
+        "  globalThis._gravityDtlProp = dtlProp;\n"
         "  globalThis.frames = globalThis;\n"
-        "  for (let fi = 0; fi < 8; fi++) { Object.defineProperty(globalThis, String(fi), { get(){ const ifs=globalThis.document?globalThis.document.querySelectorAll('iframe'):[]; return ifs[fi]?ifs[fi].contentWindow:undefined; }, configurable: true }); }\n"
+        "  const _CREATE_EVENT_MAP = {\n"
+        "    beforeunloadevent: () => new globalThis.BeforeUnloadEvent(''),\n"
+        "    compositionevent: () => new globalThis.CompositionEvent(''),\n"
+        "    customevent: () => new globalThis.CustomEvent(''),\n"
+        "    devicemotionevent: () => new globalThis.DeviceMotionEvent(''),\n"
+        "    deviceorientationevent: () => new globalThis.DeviceOrientationEvent(''),\n"
+        "    dragevent: () => new globalThis.DragEvent(''),\n"
+        "    event: () => new globalThis.Event(''),\n"
+        "    events: () => new globalThis.Event(''),\n"
+        "    focusevent: () => new globalThis.FocusEvent(''),\n"
+        "    hashchangeevent: () => new globalThis.HashChangeEvent(''),\n"
+        "    htmlevents: () => new globalThis.Event(''),\n"
+        "    keyboardevent: () => new globalThis.KeyboardEvent(''),\n"
+        "    messageevent: () => new globalThis.MessageEvent(''),\n"
+        "    mouseevent: () => new globalThis.MouseEvent(''),\n"
+        "    mouseevents: () => new globalThis.MouseEvent(''),\n"
+        "    storageevent: () => new globalThis.StorageEvent(''),\n"
+        "    svgevents: () => new globalThis.Event(''),\n"
+        "    textevent: () => new globalThis.TextEvent(''),\n"
+        "    touchevent: () => new globalThis.TouchEvent(''),\n"
+        "    uievent: () => new globalThis.UIEvent(''),\n"
+        "    uievents: () => new globalThis.UIEvent('')\n"
+        "  };\n"
         "  const setupDocExtras = (dObj) => {\n"
         "    dObj.fonts = { ready: Promise.resolve(), load: () => Promise.resolve([]), add(){}, delete(){}, clear(){}, check(){ return true; }, size: 0 };\n"
-        "    dObj.createAttribute = function(n){ if(arguments.length<1) throw new TypeError(); const raw=String(n); if(!raw||/[\\t\\n\\f\\r \\0\\/>=]/.test(raw)) throw new DOMException('Invalid attribute name','InvalidCharacterError'); const nm=(this.contentType==='text/html')?raw.toLowerCase():raw; const a=new Attr(nm); Object.defineProperty(a,'ownerDocument',{value:this,writable:true,configurable:true}); return a; };\n"
+        "    dObj.createAttribute = function(n){ if(arguments.length<1) throw new TypeError(); const raw=String(n); if(!raw||/[\\t\\n\\f\\r \\0\\/>=]/.test(raw)) throw new DOMException('Invalid attribute name','InvalidCharacterError'); const nm=(this.contentType==='text/html')?raw.toLowerCase():raw; const a=new Attr(nm); a._ownerDoc=this; return a; };\n"
+        "    dObj.createAttributeNS = function(ns, qn){ if(arguments.length<2) throw new TypeError(); const parts=globalThis._gravityValidateAttrNs(ns===undefined?null:ns, qn===null?'':String(qn)); const a=new Attr(parts[1]?(parts[1]+':'+parts[2]):parts[2]); a.namespaceURI=parts[0]; a.prefix=parts[1]; a.localName=parts[2]; a._ownerDoc=this; return a; };\n"
         "    dObj.createRange = function(){ return new Range(this); };\n"
-        "    dObj.createEvent = iface => {\n"
-        "      const low = String(iface||'').toLowerCase();\n"
-        "      if (low === 'customevent') return new globalThis.CustomEvent('');\n"
-        "      if (low === 'mouseevent' || low === 'mouseevents') return new globalThis.MouseEvent('');\n"
-        "      if (low === 'uievent' || low === 'uievents') return new globalThis.UIEvent('');\n"
-        "      return new globalThis.Event('');\n"
+        "    dObj.createEvent = function(iface){\n"
+        "      if(arguments.length<1) throw new TypeError('createEvent requires 1 argument');\n"
+        "      const ctor = _CREATE_EVENT_MAP[String(iface).toLowerCase()];\n"
+        "      if(!ctor) throw new DOMException('NotSupportedError', 'NotSupportedError');\n"
+        "      const ev = ctor();\n"
+        "      ev._initialized = false;\n"
+        "      return ev;\n"
         "    };\n"
         "    Object.defineProperty(dObj, 'styleSheets', { get(){ const ss=[]; for(const el of dObj.querySelectorAll('style')) if(el.sheet) ss.push(el.sheet); return ss; }, configurable: true });\n"
-        "    dObj.adoptedStyleSheets = [];\n"
+        "    dObj._adoptedSheetsArr = [];\n"
+        "    dObj._syncAdoptedSheets = function(){ if(globalThis._gravitySyncAdoptedSheets) globalThis._gravitySyncAdoptedSheets(this===document?null:this, this._adoptedSheetsArr.map(s=>s._cssText||'')); };\n"
+        "    Object.defineProperty(dObj, 'adoptedStyleSheets', { get(){ return this._adoptedSheetsArr; }, set(arr){ if(!Array.isArray(arr)) throw new TypeError(); for(const s of this._adoptedSheetsArr) if(s&&s._owners) s._owners.delete(this); this._adoptedSheetsArr=arr.slice(); for(const s of this._adoptedSheetsArr) if(s&&s._owners) s._owners.add(this); this._syncAdoptedSheets(); }, configurable: true });\n"
         "    Object.defineProperty(dObj, 'implementation', { get(){\n"
         "      const doc = this;\n"
         "      if (!doc._impl) { doc._impl = Object.create(DOMImplementation.prototype); doc._impl._doc = doc; }\n"
@@ -8406,59 +9925,54 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    }, configurable: true });\n"
         "  };\n"
         "  setupDocExtras(document); setupDocExtras(ddProto);\n"
+        "  Object.defineProperty(globalThis.document, 'location', { get(){ return globalThis.location; }, set(v){ globalThis.location = v; }, configurable: true });\n"
+        "  Object.defineProperty(ddProto, 'location', { get(){ return null; }, configurable: true });\n"
         "  globalThis.MutationRecord = class MutationRecord { constructor(){ throw new TypeError('Illegal constructor'); } };\n"
         "  globalThis._gravityBindId = id => {\n"
         "    if (id && !(id in globalThis)) {\n"
         "      Object.defineProperty(globalThis, id, { get(){ const found = globalThis.document.getElementById(id); return found || undefined; }, set(v){ Object.defineProperty(globalThis, id, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });\n"
         "    }\n"
         "  };\n"
+        "  let _maxSyncedFrames = 0;\n"
+        "  Object.defineProperty(globalThis, 'length', { get(){ return (globalThis.document && globalThis.document.querySelectorAll) ? globalThis.document.querySelectorAll('iframe, frame').length : 0; }, configurable: true });\n"
+        "  globalThis._gravitySyncFrames = function(){\n"
+        "    if (!globalThis.document || !globalThis.document.querySelectorAll) return;\n"
+        "    const fLen = globalThis.document.querySelectorAll('iframe, frame').length;\n"
+        "    while (_maxSyncedFrames < fLen) {\n"
+        "      const idx = _maxSyncedFrames++;\n"
+        "      Object.defineProperty(globalThis, idx, { get(){ const fs=globalThis.document.querySelectorAll('iframe, frame'); return (fs[idx]&&fs[idx].contentWindow)||undefined; }, set(v){ Object.defineProperty(globalThis, idx, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });\n"
+        "    }\n"
+        "  };\n"
         "  globalThis._gravitySyncIds = function(){\n"
+        "    if (globalThis._gravitySyncFrames) globalThis._gravitySyncFrames();\n"
         "    if (!globalThis.document || !globalThis.document.querySelectorAll) return;\n"
         "    for (const el of globalThis.document.querySelectorAll('[id]')) {\n"
         "      globalThis._gravityBindId(el.getAttribute('id'));\n"
         "    }\n"
-        "    Object.defineProperty(globalThis.document, 'scrollingElement', { get(){ return globalThis.document.documentElement || globalThis.document.body; }, configurable: true });\n"
-        "    if (globalThis.HTMLDialogElement) {\n"
-        "      globalThis.HTMLDialogElement.prototype.show = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); this.setAttribute('open', ''); };\n"
-        "      globalThis.HTMLDialogElement.prototype.showModal = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, true); this.setAttribute('open', ''); };\n"
-        "      globalThis.HTMLDialogElement.prototype.close = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); this.removeAttribute('open'); };\n"
+        "    for (const el of globalThis.document.querySelectorAll('*')) {\n"
+        "      const attrs = el.attributes;\n"
+        "      for (let i = 0; i < (attrs ? attrs.length : 0); i++) {\n"
+        "        const a = attrs[i];\n"
+        "        if (a && !a.namespaceURI && /^on[a-z]/i.test(a.name) && (el.namespaceURI==='http://www.w3.org/1999/xhtml'||el.namespaceURI==='http://www.w3.org/2000/svg')) {\n"
+        "          try{ el[a.name.toLowerCase()] = new Function('event', 'with(this.ownerDocument||document){with(this){'+a.value+'}}'); }catch(_){}\n"
+        "        }\n"
+        "      }\n"
         "    }\n"
+        "    Object.defineProperty(globalThis.document, 'scrollingElement', { get(){ return globalThis.document.documentElement || globalThis.document.body; }, configurable: true });\n"
         "    for (const el of globalThis.document.querySelectorAll('img[name],form[name],embed[name],iframe[name],object[name]')) {\n"
         "      const nm = el.getAttribute('name');\n"
         "      if (nm && !(nm in globalThis)) {\n"
-        "        Object.defineProperty(globalThis, nm, { get(){ const found = globalThis.document.getElementById(nm); if (found) return found; const list = globalThis.document.querySelectorAll('img[name],form[name],embed[name],iframe[name],object[name]'); for(const c of list) if(c.getAttribute('name')===nm) return c; return undefined; }, set(v){ Object.defineProperty(globalThis, nm, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });\n"
+        "        Object.defineProperty(globalThis, nm, { get(){ const found = globalThis.document.getElementById(nm); if (found) return found.localName==='iframe' ? found.contentWindow : found; const list = globalThis.document.querySelectorAll('img[name],form[name],embed[name],iframe[name],object[name]'); for(const c of list) if(c.getAttribute('name')===nm) return c.localName==='iframe' ? c.contentWindow : c; return undefined; }, set(v){ Object.defineProperty(globalThis, nm, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });\n"
         "      }\n"
         "    }\n"
         "  };\n"
-        "  if (globalThis.HTMLScriptElement) Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'text', { get(){ return this.textContent; }, set(v){ this.textContent = v==null?'':String(v); }, configurable: true });\n"
-        "  if (globalThis.HTMLOptionElement) {\n"
-        "    const optSel = new WeakMap();\n"
-        "    const findOptSelect = opt => { let p=opt.parentNode; if(p&&p.localName==='optgroup') p=p.parentNode; return (p&&p.localName==='select')?p:null; };\n"
-        "    const selectOpts = sel => Array.from(sel.querySelectorAll('option'));\n"
-        "    Object.defineProperty(globalThis.HTMLOptionElement.prototype, 'selected', {\n"
-        "      get(){ const sel=findOptSelect(this); if(sel){ const opts=selectOpts(sel); if(optSel.has(sel)){ return optSel.get(sel)===this; } const exp=opts.find(o=>o.hasAttribute('selected')); if(exp) return exp===this; return opts[0]===this; } if(optSel.has(this)) return optSel.get(this); if(this._wasSelected!==undefined) return this._wasSelected; return this.hasAttribute('selected'); },\n"
-        "      set(v){ const b=!!v; const sel=findOptSelect(this); if(sel){ if(b) optSel.set(sel, this); else if(optSel.get(sel)===this) optSel.delete(sel); } optSel.set(this, b); },\n"
-        "      configurable: true\n"
-        "    });\n"
-        "    if (globalThis.HTMLSelectElement) {\n"
-        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'options', { get(){ return this.querySelectorAll('option'); }, configurable: true });\n"
-        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'length', { get(){ return this.options.length; }, configurable: true });\n"
-        "      globalThis.HTMLSelectElement.prototype.item = function(i){ return this.options[i]||null; };\n"
-        "      globalThis.HTMLSelectElement.prototype[Symbol.iterator] = function*(){ yield* this.options; };\n"
-        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'selectedIndex', { get(){ const opts=selectOpts(this); for(let i=0;i<opts.length;i++) if(opts[i].selected) return i; return -1; }, set(idx){ const opts=selectOpts(this); const i=idx|0; if(i>=0&&i<opts.length) optSel.set(this, opts[i]); }, configurable: true });\n"
-        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'selectedOptions', { get(){ const opts=selectOpts(this).filter(o=>o.selected); return Object.assign(opts, { item(i){ return this[i]||null; } }); }, configurable: true });\n"
-        "    }\n"
-        "  }\n"
-        "  globalThis._gravitySyncIds();\n"
         "})(_gravityElProto, _gravityDetachedDocProto);";
 
     static constexpr std::string_view kPhase24BootJs =
         "(function(ep){\n"
         "  class DOMRectReadOnly { constructor(x=0,y=0,w=0,h=0){ this.x=x; this.y=y; this.width=w; this.height=h; this.top=y; this.left=x; this.right=x+w; this.bottom=y+h; } }\n"
         "  globalThis.DOMRectReadOnly = DOMRectReadOnly;\n"
-        "  class MessageEvent extends globalThis.Event { constructor(t, o){ super(t, o); this.data=(o&&o.data!==undefined)?o.data:null; this.origin=(o&&o.origin)||''; this.ports=(o&&o.ports)||[]; } }\n"
         "  class PopStateEvent extends globalThis.Event { constructor(t, o){ super(t, o); this.state=(o&&o.state!==undefined)?o.state:null; } }\n"
-        "  globalThis.MessageEvent = MessageEvent;\n"
         "  globalThis.PopStateEvent = PopStateEvent;\n"
         "  class AbortSignal {\n"
         "    constructor(){ this.aborted=false; this.reason=undefined; this._ls=[]; this.onabort=null; }\n"
@@ -8485,7 +9999,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    [Symbol.iterator](){ return this._m.entries(); }\n"
         "  }\n"
         "  class FormData {\n"
-        "    constructor(form){ this._e=[]; if(form && form.querySelectorAll){ for(const el of form.querySelectorAll('input,select,textarea')){ const n=el.getAttribute&&el.getAttribute('name'); if(n) this.append(n, el.value||''); } } }\n"
+        "    constructor(form){ this._e=[]; const list=form?(form.elements||form.querySelectorAll&&form.querySelectorAll('input,select,textarea')):null; if(list){ for(const el of list){ const n=el.getAttributeNS?el.getAttributeNS(null,'name'):(el.getAttribute&&el.getAttribute('name')); if(n) this.append(n, el.value||''); } } }\n"
         "    append(k,v){ this._e.push([String(k), String(v)]); }\n"
         "    set(k,v){ this.delete(k); this.append(k,v); }\n"
         "    get(k){ const s=String(k); const f=this._e.find(x=>x[0]===s); return f?f[1]:null; }\n"
@@ -8532,26 +10046,21 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }, err => { if(!aborted) reject(err); });\n"
         "    });\n"
         "  };\n"
-        "  const origAdd = globalThis.addEventListener; const origRem = globalThis.removeEventListener;\n"
-        "  const winChLs = { message: [], popstate: [] };\n"
-        "  const winEvLs = Object.create(null);\n"
-        "  globalThis.addEventListener = function(t, fn, o){ if(!fn) return; if(t==='message'||t==='popstate'){ if(typeof fn==='function') winChLs[t].push(fn); return; } const k=String(t), cap=!!(typeof o==='object'&&o?o.capture:o), once=!!(typeof o==='object'&&o&&o.once); if(!winEvLs[k]) winEvLs[k]=[]; if(!winEvLs[k].some(x=>x.fn===fn&&x.cap===cap)) winEvLs[k].push({fn,cap,once}); if(k==='load'||k==='pageshow') origAdd(t, fn, o); };\n"
-        "  globalThis.removeEventListener = function(t, fn, o){ const k=String(t), cap=!!(typeof o==='object'&&o?o.capture:o); if(winEvLs[k]) winEvLs[k]=winEvLs[k].filter(x=>x.fn!==fn||x.cap!==cap); if(k==='load'||k==='pageshow') origRem(t, fn, o); };\n"
+        "  globalThis._gravityOrigWinAdd = globalThis.addEventListener;\n"
+        "  globalThis._gravityOrigWinRem = globalThis.removeEventListener;\n"
         "  globalThis._gravityDispatchWindow = function(ev, targ, phase){\n"
         "    if(ev._stopped) return true;\n"
+        "    const winEvLs = globalThis._gravityWinEvLs;\n"
         "    const ls=(winEvLs[ev.type]||[]).slice(); const wantCap=(phase===1);\n"
-        "    for(const l of ls){ if(ev._stopped_imm) break; if(l.cap!==wantCap) continue; if(l.once) globalThis.removeEventListener(ev.type, l.fn, l.cap); ev.eventPhase=(targ===globalThis)?2:phase; ev.currentTarget=globalThis; if(typeof l.fn==='function') l.fn.call(globalThis, ev); else if(l.fn&&l.fn.handleEvent) l.fn.handleEvent(ev); }\n"
+        "    for(const l of ls){ if(ev._stopped_imm) break; if(l.cap!==wantCap) continue; if(l.once) globalThis.removeEventListener(ev.type, l.fn, l.cap); ev.eventPhase=(targ===globalThis)?2:phase; ev.currentTarget=globalThis; const prevP=ev._inPassive; if(l.pass) ev._inPassive=true; const lr=globalThis._gravityGetRealm(l.fn); const prevEv=lr._gravityCurEv; lr._gravityCurEv=ev; try{ if(typeof l.fn==='function') l.fn.call(globalThis, ev); else if(l.fn&&typeof l.fn==='object'){ const he=l.fn.handleEvent; if(typeof he==='function') he.call(l.fn, ev); else throw new TypeError('EventListener.handleEvent is not callable'); } }catch(e){ globalThis._gravityReportError(e, e&&e.message, l.fn); } finally { lr._gravityCurEv=prevEv; ev._inPassive=prevP; } }\n"
+        "    if(phase===3 && !ev._stopped_imm && ev.type==='error' && ev instanceof globalThis.ErrorEvent && globalThis._gravityWinErrFn){ const errFn=globalThis._gravityWinErrFn; const lr=globalThis._gravityGetRealm(errFn); const prevEv=lr._gravityCurEv; lr._gravityCurEv=ev; try{ errFn.call(globalThis, ev.message, ev.filename, ev.lineno, ev.colno, ev.error); }catch(e){ globalThis._gravityReportError(e, e&&e.message, errFn); } finally { lr._gravityCurEv=prevEv; } }\n"
         "    return !!ev._stopped;\n"
         "  };\n"
+        "  delete globalThis.addEventListener; delete globalThis.removeEventListener; delete globalThis.dispatchEvent;\n"
+        "  Object.setPrototypeOf(globalThis, globalThis.EventTarget.prototype);\n"
         "  globalThis._gravityDetachedAddListener = function(t, fn, o){ if(!fn) return; if(!this._detLs) this._detLs=Object.create(null); const k=String(t), cap=!!(typeof o==='object'&&o?o.capture:o), once=!!(typeof o==='object'&&o&&o.once); if(!this._detLs[k]) this._detLs[k]=[]; if(!this._detLs[k].some(x=>x.fn===fn&&x.cap===cap)) this._detLs[k].push({fn,cap,once}); };\n"
         "  globalThis._gravityDetachedRemoveListener = function(t, fn, o){ if(!this._detLs||!this._detLs[t]) return; const cap=!!(typeof o==='object'&&o?o.capture:o); this._detLs[t]=this._detLs[t].filter(x=>x.fn!==fn||x.cap!==cap); };\n"
-        "  globalThis._gravityDetachedDispatch = function(ev){ if(!ev||ev._dispatching) throw new DOMException('InvalidStateError','InvalidStateError'); ev._dispatching=true; ev.target=this; ev.srcElement=this; const path=[]; let cur=this; while(cur){ path.push(cur); cur=cur.parentNode; } ev._cp=path; for(let i=path.length-1;i>0&&!ev._stopped;i--){ const n=path[i]; ev.eventPhase=1; ev.currentTarget=n; const ls=(n._detLs&&n._detLs[ev.type]||[]).slice(); for(const l of ls){ if(ev._stopped_imm) break; if(l.cap){ if(l.once) n.removeEventListener(ev.type,l.fn,l.cap); if(typeof l.fn==='function') l.fn.call(n,ev); else if(l.fn&&l.fn.handleEvent) l.fn.handleEvent(ev); } } } if(!ev._stopped){ ev.eventPhase=2; ev.currentTarget=this; const ls=(this._detLs&&this._detLs[ev.type]||[]).slice(); for(const l of ls){ if(ev._stopped_imm) break; if(l.once) this.removeEventListener(ev.type,l.fn,l.cap); if(typeof l.fn==='function') l.fn.call(this,ev); else if(l.fn&&l.fn.handleEvent) l.fn.handleEvent(ev); } } if(ev.bubbles){ for(let i=1;i<path.length&&!ev._stopped;i++){ const n=path[i]; ev.eventPhase=3; ev.currentTarget=n; const ls=(n._detLs&&n._detLs[ev.type]||[]).slice(); for(const l of ls){ if(ev._stopped_imm) break; if(!l.cap){ if(l.once) n.removeEventListener(ev.type,l.fn,l.cap); if(typeof l.fn==='function') l.fn.call(n,ev); else if(l.fn&&l.fn.handleEvent) l.fn.handleEvent(ev); } } } } ev.currentTarget=null; ev.eventPhase=0; ev._dispatching=false; return !ev.defaultPrevented; };\n"
-        "  let winOnLoad = null; let onloadHooked = false;\n"
-        "  Object.defineProperty(globalThis, 'onload', {\n"
-        "    get(){ return winOnLoad; },\n"
-        "    set(fn){ winOnLoad = (typeof fn === 'function') ? fn : null; if (!onloadHooked) { onloadHooked = true; origAdd('load', function(ev){ if(typeof winOnLoad==='function') winOnLoad.call(globalThis, ev); }); } },\n"
-        "    configurable: true\n"
-        "  });\n"
+        "  globalThis._gravityDetachedDispatch = function(ev){ if(!ev||!(ev instanceof globalThis.Event)) throw new TypeError('dispatchEvent requires Event'); if(ev._dispatching||!ev._initialized) throw new DOMException('InvalidStateError','InvalidStateError'); ev._dispatching=true; ev.target=this; ev.srcElement=this; const path=[]; let cur=this; while(cur){ path.push(cur); cur=cur.parentNode; } ev._cp=path; const inShadow=path[path.length-1]&&path[path.length-1].nodeType===11&&('host' in path[path.length-1]); const prevEv=globalThis._gravityCurEv; globalThis._gravityCurEv=inShadow?undefined:ev; try{ for(let i=path.length-1;i>0&&!ev._stopped;i--){ const n=path[i]; ev.eventPhase=1; ev.currentTarget=n; const ls=(n._detLs&&n._detLs[ev.type]||[]).slice(); for(const l of ls){ if(ev._stopped_imm) break; if(l.cap){ if(l.once) n.removeEventListener(ev.type,l.fn,l.cap); if(typeof l.fn==='function') l.fn.call(n,ev); else if(l.fn&&l.fn.handleEvent) l.fn.handleEvent(ev); } } } if(!ev._stopped){ ev.eventPhase=2; ev.currentTarget=this; const ls=(this._detLs&&this._detLs[ev.type]||[]).slice(); for(const l of ls){ if(ev._stopped_imm) break; if(l.once) this.removeEventListener(ev.type,l.fn,l.cap); if(typeof l.fn==='function') l.fn.call(this,ev); else if(l.fn&&l.fn.handleEvent) l.fn.handleEvent(ev); } } if(ev.bubbles){ for(let i=1;i<path.length&&!ev._stopped;i++){ const n=path[i]; ev.eventPhase=3; ev.currentTarget=n; const ls=(n._detLs&&n._detLs[ev.type]||[]).slice(); for(const l of ls){ if(ev._stopped_imm) break; if(!l.cap){ if(l.once) n.removeEventListener(ev.type,l.fn,l.cap); if(typeof l.fn==='function') l.fn.call(n,ev); else if(l.fn&&l.fn.handleEvent) l.fn.handleEvent(ev); } } } } } finally { globalThis._gravityCurEv=prevEv; ev.currentTarget=null; ev.eventPhase=0; ev._dispatching=false; } return !ev.defaultPrevented; };\n"
         "  globalThis.Node = function Node(){};\n"
         "  Object.assign(globalThis.Node, { ELEMENT_NODE:1, ATTRIBUTE_NODE:2, TEXT_NODE:3, CDATA_SECTION_NODE:4, ENTITY_REFERENCE_NODE:5, ENTITY_NODE:6, PROCESSING_INSTRUCTION_NODE:7, COMMENT_NODE:8, DOCUMENT_NODE:9, DOCUMENT_TYPE_NODE:10, DOCUMENT_FRAGMENT_NODE:11, NOTATION_NODE:12, DOCUMENT_POSITION_DISCONNECTED:1, DOCUMENT_POSITION_PRECEDING:2, DOCUMENT_POSITION_FOLLOWING:4, DOCUMENT_POSITION_CONTAINS:8, DOCUMENT_POSITION_CONTAINED_BY:16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC:32 });\n"
         "  Object.assign(globalThis.Node.prototype, globalThis.Node);\n"
@@ -8584,7 +10093,14 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  globalThis.DocumentType = class DocumentType extends globalThis.Node {};\n"
         "  globalThis.HTMLMediaElement = class HTMLMediaElement extends globalThis.HTMLElement {};\n"
         "  for (const hn of ['HTMLVideoElement','HTMLAudioElement']) { globalThis[hn] = class extends globalThis.HTMLMediaElement {}; }\n"
-        "  for (const hn of ['HTMLHtmlElement','HTMLHeadElement','HTMLBodyElement','HTMLFrameSetElement','HTMLDivElement','HTMLSpanElement','HTMLParagraphElement','HTMLAnchorElement','HTMLAreaElement','HTMLLinkElement','HTMLImageElement','HTMLIFrameElement','HTMLScriptElement','HTMLStyleElement','HTMLInputElement','HTMLTextAreaElement','HTMLButtonElement','HTMLFormElement','HTMLTableElement','HTMLTemplateElement','HTMLTitleElement','HTMLMetaElement','HTMLBaseElement','HTMLOutputElement','HTMLUListElement','HTMLOListElement','HTMLDListElement','HTMLPreElement','HTMLQuoteElement','HTMLHRElement','HTMLBRElement','HTMLCanvasElement','HTMLSelectElement','HTMLOptionElement','HTMLOptGroupElement','HTMLLabelElement','HTMLFieldSetElement','HTMLLegendElement','HTMLSourceElement','HTMLTrackElement','HTMLObjectElement','HTMLEmbedElement','HTMLMapElement','HTMLModElement','HTMLTableCaptionElement','HTMLTableColElement','HTMLTableRowElement','HTMLTableSectionElement','HTMLTableCellElement','HTMLDataElement','HTMLDataListElement','HTMLDetailsElement','HTMLDialogElement','HTMLMeterElement','HTMLPictureElement','HTMLProgressElement','HTMLSlotElement','HTMLTimeElement','HTMLHeadingElement']) { globalThis[hn] = class extends globalThis.HTMLElement {}; }\n"
+        "  for (const hn of ['HTMLHtmlElement','HTMLHeadElement','HTMLBodyElement','HTMLFrameSetElement','HTMLDirectoryElement','HTMLFontElement','HTMLFrameElement','HTMLLIElement','HTMLParamElement','HTMLDivElement','HTMLSpanElement','HTMLParagraphElement','HTMLAnchorElement','HTMLAreaElement','HTMLLinkElement','HTMLImageElement','HTMLIFrameElement','HTMLScriptElement','HTMLStyleElement','HTMLInputElement','HTMLTextAreaElement','HTMLButtonElement','HTMLFormElement','HTMLTableElement','HTMLTemplateElement','HTMLTitleElement','HTMLMetaElement','HTMLBaseElement','HTMLOutputElement','HTMLUListElement','HTMLOListElement','HTMLDListElement','HTMLPreElement','HTMLQuoteElement','HTMLHRElement','HTMLBRElement','HTMLCanvasElement','HTMLSelectElement','HTMLOptionElement','HTMLOptGroupElement','HTMLLabelElement','HTMLFieldSetElement','HTMLLegendElement','HTMLSourceElement','HTMLTrackElement','HTMLObjectElement','HTMLEmbedElement','HTMLMapElement','HTMLModElement','HTMLTableCaptionElement','HTMLTableColElement','HTMLTableRowElement','HTMLTableSectionElement','HTMLTableCellElement','HTMLDataElement','HTMLDataListElement','HTMLDetailsElement','HTMLDialogElement','HTMLMeterElement','HTMLPictureElement','HTMLProgressElement','HTMLSlotElement','HTMLTimeElement','HTMLHeadingElement']) { globalThis[hn] = class extends globalThis.HTMLElement {}; }\n"
+        "  Object.defineProperties(globalThis.HTMLImageElement.prototype, {\n"
+        "    src: { get(){ return this.getAttribute('src')||''; }, set(v){ this.setAttribute('src', String(v)); }, enumerable:true, configurable:true },\n"
+        "    alt: { get(){ return this.getAttribute('alt')||''; }, set(v){ this.setAttribute('alt', String(v)); }, enumerable:true, configurable:true },\n"
+        "    width: { get(){ const v=parseInt(this.getAttribute('width')||'',10); return Number.isFinite(v)?v:0; }, set(v){ this.setAttribute('width', String(v)); }, enumerable:true, configurable:true },\n"
+        "    height: { get(){ const v=parseInt(this.getAttribute('height')||'',10); return Number.isFinite(v)?v:0; }, set(v){ this.setAttribute('height', String(v)); }, enumerable:true, configurable:true }\n"
+        "  });\n"
+        "  Object.defineProperty(globalThis.HTMLIFrameElement.prototype, 'src', { get(){ return this.getAttribute('src')||''; }, set(v){ this.setAttribute('src', String(v)); }, enumerable:true, configurable:true });\n"
         "  globalThis.SVGElement = class SVGElement extends globalThis.Element {};\n"
         "  globalThis.DOMRect = DOMRectReadOnly;\n"
         "  globalThis.NodeList = globalThis._gravityNodeList || Array; globalThis.HTMLCollection = globalThis._gravityHTMLCollection || Array;\n"
@@ -8612,7 +10128,18 @@ void setup_dom_globals(QuickJsVmState* vm) {
         /* CSSOM offsetParent is bound natively on Element.prototype via C++ host.get_offset_metrics */
         "  let curUrlStr = (globalThis.location && globalThis.location.href) ? String(globalThis.location.href) : 'about:blank';\n"
         "  globalThis._gravityCurHref = () => curUrlStr;\n"
-        "  const syncLoc = u => { if(!u) return; try { const resolved = new URL(String(u), curUrlStr); curUrlStr = resolved.href; if(globalThis.location) Object.assign(globalThis.location, { href: resolved.href, pathname: resolved.pathname, search: resolved.search, hash: resolved.hash }); }catch(_){} };\n"
+        "  const _syncLocFrag = () => { if(globalThis._gravitySetTargetFrag && globalThis.location) globalThis._gravitySetTargetFrag(globalThis.location.hash||''); };\n"
+        "  if (globalThis.location) {\n"
+        "    let _curHash = String(globalThis.location.hash || '');\n"
+        "    if (_curHash === '#') _curHash = '';\n"
+        "    Object.defineProperty(globalThis.location, 'hash', {\n"
+        "      get(){ return _curHash; },\n"
+        "      set(v){ let s = String(v == null ? '' : v); if (s.startsWith('#')) s = s.slice(1); _curHash = s ? ('#' + s) : ''; try { const hi = curUrlStr.indexOf('#'); curUrlStr = (hi >= 0 ? curUrlStr.slice(0, hi) : curUrlStr) + _curHash; } catch(_){} _syncLocFrag(); },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "  }\n"
+        "  _syncLocFrag();\n"
+        "  const syncLoc = u => { if(!u) return; try { const resolved = new URL(String(u), curUrlStr); curUrlStr = resolved.href; const rh = (resolved.hash === '#') ? '' : String(resolved.hash || ''); if(globalThis.location) { globalThis.location.href = resolved.href; globalThis.location.pathname = resolved.pathname; globalThis.location.search = resolved.search; globalThis.location.hash = rh; } _syncLocFrag(); }catch(_){} };\n"
         "  globalThis.history = {\n"
         "    get length(){ return globalThis._gravityHistoryLen(); },\n"
         "    get state(){ return globalThis._gravityHistoryState(); },\n"
@@ -8622,9 +10149,118 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    back(){ globalThis._gravityHistoryGo(-1); },\n"
         "    forward(){ globalThis._gravityHistoryGo(1); }\n"
         "  };\n"
-        "  Object.defineProperty(ep, 'contentWindow', { get(){ const el=this; if(!el.isConnected || !el.ownerDocument || el.ownerDocument.defaultView===null) return null; if (!el._gravityCw) { el._gravityCw = Object.create(globalThis, { document:{ get(){ return el.contentDocument; }, configurable:true }, location:{ get(){ return { href: globalThis._gravityFrameUrl(el) }; }, configurable:true }, stop:{ value(){}, configurable:true }, postMessage:{ value(msg, to){ globalThis._gravityFramePost(el, false, msg, to); }, configurable:true } }); } return el._gravityCw; }, configurable: true });\n"
+        "  const _frameDomIfaces = ['HTMLHtmlElement','HTMLHeadElement','HTMLBodyElement','HTMLFrameSetElement','HTMLDirectoryElement','HTMLFontElement','HTMLFrameElement','HTMLLIElement','HTMLParamElement','HTMLDivElement','HTMLSpanElement','HTMLParagraphElement','HTMLAnchorElement','HTMLAreaElement','HTMLLinkElement','HTMLImageElement','HTMLIFrameElement','HTMLScriptElement','HTMLStyleElement','HTMLInputElement','HTMLTextAreaElement','HTMLButtonElement','HTMLFormElement','HTMLTableElement','HTMLTemplateElement','HTMLTitleElement','HTMLMetaElement','HTMLBaseElement','HTMLOutputElement','HTMLUListElement','HTMLOListElement','HTMLDListElement','HTMLPreElement','HTMLQuoteElement','HTMLHRElement','HTMLBRElement','HTMLCanvasElement','HTMLSelectElement','HTMLOptionElement','HTMLOptGroupElement','HTMLLabelElement','HTMLFieldSetElement','HTMLLegendElement','HTMLSourceElement','HTMLTrackElement','HTMLObjectElement','HTMLEmbedElement','HTMLMapElement','HTMLModElement','HTMLTableCaptionElement','HTMLTableColElement','HTMLTableRowElement','HTMLTableSectionElement','HTMLTableCellElement','HTMLDataElement','HTMLDataListElement','HTMLDetailsElement','HTMLDialogElement','HTMLMeterElement','HTMLPictureElement','HTMLProgressElement','HTMLSlotElement','HTMLTimeElement','HTMLHeadingElement','HTMLVideoElement','HTMLAudioElement','HTMLUnknownElement','SVGElement'];\n"
+        "  const _createFrameWin = (el, docObj) => {\n"
+        "    const fDoc = docObj || el.contentDocument;\n"
+        "    const BaseSig = globalThis.AbortSignal;\n"
+        "    class FrameAbortSignal extends BaseSig { static timeout(ms){ const s=new FrameAbortSignal(); const dur=Number(ms); globalThis.setTimeout(()=>{ if(el.isConnected) s._fireAbort(Object.assign(new Error('The operation timed out.'), {name:'TimeoutError'})); }, Number.isFinite(dur)&&dur>0?dur:0); return s; } }\n"
+        "    class FrameError extends globalThis.Error {};\n"
+        "    class FrameTypeError extends globalThis.TypeError {};\n"
+        "    class FrameReferenceError extends globalThis.ReferenceError {};\n"
+        "    class FrameRangeError extends globalThis.RangeError {};\n"
+        "    class FrameSyntaxError extends globalThis.SyntaxError {};\n"
+        "    const _copyOwn = (src, dst) => { if(src) for(const k of Reflect.ownKeys(src)){ if(k!=='constructor') Object.defineProperty(dst, k, Object.getOwnPropertyDescriptor(src, k)); } };\n"
+        "    function FrameNode(){}; FrameNode.prototype = Object.create(globalThis.Node.prototype); _copyOwn(globalThis.Node.prototype, FrameNode.prototype);\n"
+        "    Object.defineProperty(FrameNode.prototype, 'constructor', { value: FrameNode, writable: true, configurable: true });\n"
+        "    function FrameCharacterData(){}; FrameCharacterData.prototype = Object.create(FrameNode.prototype); _copyOwn(globalThis.CharacterData.prototype, FrameCharacterData.prototype);\n"
+        "    Object.defineProperty(FrameCharacterData.prototype, 'constructor', { value: FrameCharacterData, writable: true, configurable: true });\n"
+        "    function FrameElement(){}; FrameElement.prototype = Object.create(FrameNode.prototype); _copyOwn(globalThis.Element.prototype, FrameElement.prototype);\n"
+        "    Object.defineProperty(FrameElement.prototype, 'constructor', { value: FrameElement, writable: true, configurable: true });\n"
+        "    function FrameHTMLElement(){ if(globalThis._gravityAllocCustom) return globalThis._gravityAllocCustom(new.target); }\n"
+        "    FrameHTMLElement.prototype = Object.create(FrameElement.prototype); _copyOwn(globalThis.HTMLElement.prototype, FrameHTMLElement.prototype);\n"
+        "    Object.defineProperty(FrameHTMLElement.prototype, 'constructor', { value: FrameHTMLElement, writable: true, configurable: true });\n"
+        "    function FrameHTMLMediaElement(){}; FrameHTMLMediaElement.prototype = Object.create(FrameHTMLElement.prototype); _copyOwn(globalThis.HTMLMediaElement.prototype, FrameHTMLMediaElement.prototype);\n"
+        "    Object.defineProperty(FrameHTMLMediaElement.prototype, 'constructor', { value: FrameHTMLMediaElement, writable: true, configurable: true });\n"
+        "    function FrameDocumentFragment(){}; FrameDocumentFragment.prototype = Object.create(FrameNode.prototype); _copyOwn(globalThis.DocumentFragment.prototype, FrameDocumentFragment.prototype);\n"
+        "    Object.defineProperty(FrameDocumentFragment.prototype, 'constructor', { value: FrameDocumentFragment, writable: true, configurable: true });\n"
+        "    function FrameShadowRoot(){}; FrameShadowRoot.prototype = Object.create(FrameDocumentFragment.prototype); _copyOwn(globalThis.ShadowRoot && globalThis.ShadowRoot.prototype, FrameShadowRoot.prototype);\n"
+        "    Object.defineProperty(FrameShadowRoot.prototype, 'constructor', { value: FrameShadowRoot, writable: true, configurable: true });\n"
+        "    function FrameText(){}; FrameText.prototype = Object.create(FrameCharacterData.prototype); _copyOwn(globalThis.Text.prototype, FrameText.prototype);\n"
+        "    Object.defineProperty(FrameText.prototype, 'constructor', { value: FrameText, writable: true, configurable: true });\n"
+        "    function FrameCDATASection(){}; FrameCDATASection.prototype = Object.create(FrameText.prototype); _copyOwn(globalThis.CDATASection.prototype, FrameCDATASection.prototype);\n"
+        "    Object.defineProperty(FrameCDATASection.prototype, 'constructor', { value: FrameCDATASection, writable: true, configurable: true });\n"
+        "    function FrameComment(){}; FrameComment.prototype = Object.create(FrameCharacterData.prototype); _copyOwn(globalThis.Comment.prototype, FrameComment.prototype);\n"
+        "    Object.defineProperty(FrameComment.prototype, 'constructor', { value: FrameComment, writable: true, configurable: true });\n"
+        "    function FrameDocumentType(){}; FrameDocumentType.prototype = Object.create(FrameNode.prototype); _copyOwn(globalThis.DocumentType.prototype, FrameDocumentType.prototype);\n"
+        "    Object.defineProperty(FrameDocumentType.prototype, 'constructor', { value: FrameDocumentType, writable: true, configurable: true });\n"
+        "    function FrameProcessingInstruction(){}; FrameProcessingInstruction.prototype = Object.create(FrameCharacterData.prototype); _copyOwn(globalThis.ProcessingInstruction.prototype, FrameProcessingInstruction.prototype);\n"
+        "    Object.defineProperty(FrameProcessingInstruction.prototype, 'constructor', { value: FrameProcessingInstruction, writable: true, configurable: true });\n"
+        "    const cw = Object.create(globalThis, {\n"
+        "      _gravityIsWinRealm:{ value:true, configurable:true },\n"
+        "      _gravityCurEv:{ value:undefined, writable:true, configurable:true },\n"
+        "      _gravityWinErrFn:{ value:null, writable:true, configurable:true },\n"
+        "      document:{ get(){ return el.contentDocument || fDoc; }, configurable:true },\n"
+        "      location:{ get(){ return { href: globalThis._gravityFrameUrl(el) }; }, configurable:true },\n"
+        "      AbortSignal:{ value: FrameAbortSignal, configurable:true },\n"
+        "      DOMException:{ value: globalThis.DOMException, configurable:true },\n"
+        "      Node:{ value: FrameNode, configurable:true },\n"
+        "      CharacterData:{ value: FrameCharacterData, configurable:true },\n"
+        "      Element:{ value: FrameElement, configurable:true },\n"
+        "      HTMLElement:{ value: FrameHTMLElement, configurable:true },\n"
+        "      HTMLMediaElement:{ value: FrameHTMLMediaElement, configurable:true },\n"
+        "      ShadowRoot:{ value: FrameShadowRoot, configurable:true },\n"
+        "      DocumentFragment:{ value: FrameDocumentFragment, configurable:true },\n"
+        "      Text:{ value: FrameText, configurable:true },\n"
+        "      CDATASection:{ value: FrameCDATASection, configurable:true },\n"
+        "      Comment:{ value: FrameComment, configurable:true },\n"
+        "      DocumentType:{ value: FrameDocumentType, configurable:true },\n"
+        "      ProcessingInstruction:{ value: FrameProcessingInstruction, configurable:true },\n"
+        "      MutationObserver:{ value: globalThis.MutationObserver, configurable:true },\n"
+        "      stop:{ value(){}, configurable:true },\n"
+        "      postMessage:{ value(msg, to){ globalThis._gravityFramePost(el, false, msg, to); }, configurable:true },\n"
+        "      event:{ get(){ return cw._gravityCurEv; }, configurable:true },\n"
+        "      Error:{ value:FrameError, configurable:true },\n"
+        "      TypeError:{ value:FrameTypeError, configurable:true },\n"
+        "      ReferenceError:{ value:FrameReferenceError, configurable:true },\n"
+        "      RangeError:{ value:FrameRangeError, configurable:true },\n"
+        "      SyntaxError:{ value:FrameSyntaxError, configurable:true }\n"
+        "    });\n"
+        "    for (const hn of _frameDomIfaces) {\n"
+        "      const parentP = (hn==='HTMLVideoElement'||hn==='HTMLAudioElement') ? FrameHTMLMediaElement.prototype : (hn==='SVGElement' ? FrameElement.prototype : FrameHTMLElement.prototype);\n"
+        "      const Fc = function(){}; Fc.prototype = Object.create(parentP); _copyOwn(globalThis[hn] && globalThis[hn].prototype, Fc.prototype);\n"
+        "      Object.defineProperty(Fc.prototype, 'constructor', { value: Fc, writable: true, configurable: true });\n"
+        "      cw[hn] = Fc;\n"
+        "    }\n"
+        "    cw.DOMParser = function FrameDOMParser(){ this._p = new globalThis.DOMParser(); };\n"
+        "    cw.DOMParser.prototype.parseFromString = function(s, t){ const d = this._p.parseFromString(s, t); if(d && (el.contentDocument||fDoc) && globalThis._gravityCopyDocRealm) globalThis._gravityCopyDocRealm(d, el.contentDocument||fDoc); return d; };\n"
+        "    Object.defineProperty(cw, 'customElements', {\n"
+        "      value: {\n"
+        "        define(n, c, o){ const d=el.contentDocument||fDoc; if(d) return globalThis._gravityCeDefineInDoc(d, n, c, o); },\n"
+        "        get(n){ const d=el.contentDocument||fDoc; return d ? globalThis._gravityCeGetInDoc(d, n) : undefined; },\n"
+        "        whenDefined(n){ const d=el.contentDocument||fDoc; return d ? globalThis._gravityCeWhenDefinedInDoc(d, n) : Promise.reject(new Error('No document')); },\n"
+        "        upgrade(r){ const d=el.contentDocument||fDoc; if(d && globalThis._gravityCeUpgradeInDoc) globalThis._gravityCeUpgradeInDoc(d, r); }\n"
+        "      },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "    const _childWins = () => { const d=el.contentDocument||fDoc; return d ? Array.from(d.querySelectorAll('iframe, frame')).map(f=>f.contentWindow).filter(Boolean) : []; };\n"
+        "    Object.defineProperty(cw, 'length', { get(){ return _childWins().length; }, configurable:true });\n"
+        "    const px = new Proxy(cw, {\n"
+        "      get(t, p, r){ if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)){ const ws=_childWins(); const i=Number(p); return i<ws.length?ws[i]:undefined; } return Reflect.get(t, p, t); },\n"
+        "      set(t, p, v, r){ return Reflect.set(t, p, v, t); },\n"
+        "      has(t, p){ if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)){ return Number(p)<_childWins().length; } return p in t; }\n"
+        "    });\n"
+        "    cw.window = px; cw.self = px; cw.frames = px; cw.top = globalThis; cw.parent = globalThis;\n"
+        "    cw.Object = function FrameObject(...a){ const o = Reflect.construct(globalThis.Object, a, new.target===cw.Object?globalThis.Object:(new.target||globalThis.Object)); if(o&&typeof o==='object') globalThis._gravityObjRealm.set(o, px); return o; };\n"
+        "    cw.Object.prototype = globalThis.Object.prototype;\n"
+        "    cw.Function = function FrameFunction(...a){ const fn = new globalThis.Function(...a); globalThis._gravityObjRealm.set(fn, px); return fn; };\n"
+        "    cw.Function.prototype = globalThis.Function.prototype;\n"
+        "    cw.Proxy = function FrameProxy(t, h){ const p = new globalThis.Proxy(t, h); globalThis._gravityObjRealm.set(p, px); return p; };\n"
+        "    cw.Proxy.revocable = (t, h) => { const res = globalThis.Proxy.revocable(t, h); globalThis._gravityObjRealm.set(res.proxy, px); return res; };\n"
+        "    Object.defineProperty(cw, 'onerror', { get(){ return cw._gravityWinErrFn; }, set(fn){ cw._gravityWinErrFn = (typeof fn==='function')?fn:null; }, enumerable:true, configurable:true });\n"
+        "    if (fDoc && globalThis._gravityRegisterDocRealm) globalThis._gravityRegisterDocRealm(fDoc, px);\n"
+        "    return px;\n"
+        "  };\n"
+        "  const _origCdDesc = Object.getOwnPropertyDescriptor(ep, 'contentDocument');\n"
+        "  if (_origCdDesc && _origCdDesc.get) {\n"
+        "    Object.defineProperty(ep, 'contentDocument', {\n"
+        "      get(){ const cd = _origCdDesc.get.call(this); if (cd && !this._gravityCw && this.isConnected) this._gravityCw = _createFrameWin(this, cd); return cd; },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "  }\n"
+        "  Object.defineProperty(ep, 'contentWindow', { get(){ const el=this; const cd=el.contentDocument; if(!el.isConnected || !el.ownerDocument || el.ownerDocument.defaultView===null || !cd) return null; if (!el._gravityCw) el._gravityCw = _createFrameWin(el, cd); return el._gravityCw; }, configurable: true });\n"
         "  Object.defineProperty(ep, 'srcdoc', { get(){ return this.getAttribute('srcdoc')||''; }, set(v){ globalThis._gravityFrameSetSrcdoc(this, String(v)); }, configurable: true });\n"
-        "  globalThis.parent = { postMessage(msg, to){ globalThis._gravityFramePost(null, true, msg, to); } };\n"
+        "  globalThis.parent = Object.create(globalThis, { postMessage: { value(msg, to){ globalThis._gravityFramePost(null, true, msg, to); }, configurable: true } });\n"
+        "  globalThis.open = function(){ const d = globalThis.document.implementation.createHTMLDocument(''); return { document: d, window: null, close(){}, closed: false }; };\n"
         "  class MessagePort {\n"
         "    constructor(){ this._peer=null; this._ls=[]; this.onmessage=null; }\n"
         "    addEventListener(t, fn){ if(t==='message'&&typeof fn==='function') this._ls.push(fn); }\n"
@@ -8678,10 +10314,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    ()=>{ for(const ro of resizeObsSet) ro._check(); for(const io of interObsSet) io._check(); },\n"
         "    (kind, workerObj, jsonStr, originStr)=>{\n"
         "      let payload=null; try{ payload = jsonStr ? JSON.parse(jsonStr) : null; }catch(_){ payload = jsonStr; }\n"
-        "      if (kind===0) { const ev=new MessageEvent('message', {data:payload, origin:originStr||''}); if(typeof globalThis.onmessage==='function') globalThis.onmessage(ev); for(const fn of winChLs.message.slice()) fn(ev); }\n"
+        "      if (kind===0) { const ev=new MessageEvent('message', {data:payload, origin:originStr||''}); if(typeof globalThis.onmessage==='function') globalThis.onmessage(ev); const m0=globalThis._gravityWinChLs&&globalThis._gravityWinChLs.message?globalThis._gravityWinChLs.message:[]; for(const fn of m0.slice()) fn(ev); }\n"
         "      else if (kind===1 && workerObj) { workerObj._deliver(payload); }\n"
-        "      else if (kind===2) { if(payload && typeof payload==='object' && payload.__gw_fetch_res){ const fr=payload.__gw_fetch_res; const cb=wfPending.get(fr.id); if(cb){ wfPending.delete(fr.id); if(fr.ok) cb.resolve(new Response(fr.body||'', {status:fr.status||200})); else cb.reject(new Error('Fetch blocked/failed')); } return; } const ev=new MessageEvent('message', {data:payload}); if(typeof globalThis.onmessage==='function') globalThis.onmessage(ev); if(globalThis._workerMsgLs){ for(const fn of globalThis._workerMsgLs.slice()) fn(ev); } }\n"
-        "      else if (kind===3) { if(originStr) syncLoc(originStr); const ev=new PopStateEvent('popstate', {state:payload}); if(typeof globalThis.onpopstate==='function') globalThis.onpopstate(ev); for(const fn of winChLs.popstate.slice()) fn(ev); }\n"
+        "      else if (kind===2) { if(payload && typeof payload==='object' && payload.__gw_fetch_res){ const fr=payload.__gw_fetch_res; const cb=wfPending.get(fr.id); if(cb){ wfPending.delete(fr.id); if(fr.ok) cb.resolve(new Response(fr.body||'', {status:fr.status||200})); else cb.reject(new Error('Fetch blocked/failed')); } return; } const ev=new MessageEvent('message', {data:payload}); if(typeof globalThis.onmessage==='function') globalThis.onmessage(ev); const mls=globalThis._gravityWinChLs&&globalThis._gravityWinChLs.message?globalThis._gravityWinChLs.message:(globalThis._workerMsgLs||[]); for(const fn of mls.slice()) fn(ev); }\n"
+        "      else if (kind===3) { if(originStr) syncLoc(originStr); const ev=new PopStateEvent('popstate', {state:payload}); if(typeof globalThis.onpopstate==='function') globalThis.onpopstate(ev); const cls=globalThis._gravityWinChLs&&globalThis._gravityWinChLs.popstate?globalThis._gravityWinChLs.popstate:[]; for(const fn of cls.slice()) fn(ev); }\n"
         "    }\n"
         "  );\n"
         "})(_gravityElProto);";
@@ -8693,17 +10329,290 @@ void setup_dom_globals(QuickJsVmState* vm) {
                             "<gravity-boot-extras>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(br_ex)) record_js_exception(vm);
     JS_FreeValue(ctx, br_ex);
-    static constexpr std::string_view kBootDomTraversalJs =
+    static constexpr std::string_view kBootDomTraversalPart1Js =
         "(function(ddProto, ep){\n"
         "  const cpDesc = (src, dst, ks) => { for(const k of ks){ const d=Object.getOwnPropertyDescriptor(src,k); if(d) Object.defineProperty(dst,k,d); } };\n"
-        "  cpDesc(ep, globalThis.Node.prototype, ['appendChild','removeChild','insertBefore','replaceChild','cloneNode','contains','normalize','isSameNode','isEqualNode','compareDocumentPosition','getRootNode','hasChildNodes','parentNode','parentElement','firstChild','lastChild','previousSibling','nextSibling','childNodes','textContent','nodeValue','ownerDocument','nodeType','nodeName','addEventListener','removeEventListener','dispatchEvent']);\n"
+        "  cpDesc(ep, globalThis.Node.prototype, ['appendChild','removeChild','insertBefore','replaceChild','cloneNode','contains','normalize','isSameNode','isEqualNode','compareDocumentPosition','getRootNode','hasChildNodes','isConnected','parentNode','parentElement','firstChild','lastChild','previousSibling','nextSibling','childNodes','textContent','nodeValue','ownerDocument','nodeType','nodeName','addEventListener','removeEventListener','dispatchEvent']);\n"
+        "  Object.setPrototypeOf(globalThis.Node.prototype, globalThis.EventTarget.prototype);\n"
+        "  if (globalThis.AbortSignal) { Object.setPrototypeOf(globalThis.AbortSignal.prototype, globalThis.EventTarget.prototype); globalThis.AbortSignal.prototype.dispatchEvent = globalThis.EventTarget.prototype.dispatchEvent; globalThis.AbortSignal.prototype.addEventListener = function(t, fn, o){ globalThis.EventTarget.prototype.addEventListener.call(this, t, fn, o); }; globalThis.AbortSignal.prototype.removeEventListener = function(t, fn, o){ globalThis.EventTarget.prototype.removeEventListener.call(this, t, fn, o); }; const origFA=globalThis.AbortSignal.prototype._fireAbort; globalThis.AbortSignal.prototype._fireAbort = function(r){ if(this.aborted) return; this.aborted=true; this.reason=(r!==undefined)?r:new DOMException('The operation was aborted', 'AbortError'); const ev=new globalThis.Event('abort'); if(typeof this.onabort==='function'){ try{ this.onabort(ev); }catch(_){} } this.dispatchEvent(ev); }; }\n"
+        "  Object.defineProperty(ep, Symbol.unscopables, { value: { __proto__:null, before:true, after:true, replaceWith:true, remove:true, prepend:true, append:true, replaceChildren:true }, configurable: true });\n"
+        "  Object.defineProperty(globalThis.Document.prototype, Symbol.unscopables, { value: { __proto__:null, prepend:true, append:true, replaceChildren:true }, configurable: true });\n"
+        "  Object.defineProperty(globalThis.CharacterData.prototype, Symbol.unscopables, { value: { __proto__:null, before:true, after:true, replaceWith:true, remove:true }, configurable: true });\n"
+        "  Object.defineProperty(globalThis.DocumentType.prototype, Symbol.unscopables, { value: { __proto__:null, before:true, after:true, replaceWith:true, remove:true }, configurable: true });\n"
+        "  Object.defineProperty(globalThis.DocumentFragment.prototype, Symbol.unscopables, { value: { __proto__:null, prepend:true, append:true, replaceChildren:true }, configurable: true });\n"
+        "  Object.defineProperty(globalThis.Node.prototype, 'baseURI', { get(){\n"
+        "    const d = this.nodeType === 9 ? this : (this.ownerDocument || document);\n"
+        "    const rawUrl = (d && d.URL) ? String(d.URL) : 'about:blank';\n"
+        "    const b = d && d.querySelector ? d.querySelector('base[href]') : null;\n"
+        "    if (b) { try { return new URL(b.getAttribute('href'), rawUrl).href; } catch(_) {} }\n"
+        "    return rawUrl;\n"
+        "  }, configurable: true });\n"
+        "  const _XMLNS_NS = 'http://www.w3.org/2000/xmlns/'; const _XML_NS = 'http://www.w3.org/XML/1998/namespace';\n"
+        "  const _locateNs = (el, pfx) => {\n"
+        "    if (!el || el.nodeType !== 1) return null;\n"
+        "    if (el.namespaceURI !== null && el.prefix === pfx) return el.namespaceURI;\n"
+        "    const attrs = el.attributes;\n"
+        "    if (attrs) { for (let i = 0; i < attrs.length; i++) { const a = attrs[i]; if (a && a.namespaceURI === _XMLNS_NS) { if (pfx === null && a.localName === 'xmlns' && a.prefix === null) return a.value === '' ? null : a.value; if (pfx !== null && a.prefix === 'xmlns' && a.localName === pfx) return a.value === '' ? null : a.value; } } }\n"
+        "    if (el.parentElement) return _locateNs(el.parentElement, pfx);\n"
+        "    if (pfx === 'xml') return _XML_NS;\n"
+        "    if (pfx === 'xmlns') return _XMLNS_NS;\n"
+        "    return null;\n"
+        "  };\n"
+        "  const _locatePrefix = (el, ns) => {\n"
+        "    if (!el || el.nodeType !== 1) return null;\n"
+        "    if (el.namespaceURI === ns && el.prefix !== null) return el.prefix;\n"
+        "    const attrs = el.attributes;\n"
+        "    if (attrs) { for (let i = 0; i < attrs.length; i++) { const a = attrs[i]; if (a && a.namespaceURI === _XMLNS_NS && a.prefix === 'xmlns' && a.value === ns && _locateNs(el, a.localName) === ns) return a.localName; } }\n"
+        "    return el.parentElement ? _locatePrefix(el.parentElement, ns) : null;\n"
+        "  };\n"
+        "  globalThis.Node.prototype.lookupNamespaceURI = function(prefix){\n"
+        "    const p = (prefix === undefined || prefix === null || prefix === '') ? null : String(prefix);\n"
+        "    switch (this.nodeType) {\n"
+        "      case 1: return _locateNs(this, p);\n"
+        "      case 9: return this.documentElement ? _locateNs(this.documentElement, p) : null;\n"
+        "      case 10: case 11: return null;\n"
+        "      case 2: return this.ownerElement ? _locateNs(this.ownerElement, p) : null;\n"
+        "      default: return this.parentElement ? _locateNs(this.parentElement, p) : null;\n"
+        "    }\n"
+        "  };\n"
+        "  globalThis.Node.prototype.isDefaultNamespace = function(ns){\n"
+        "    const n = (ns === undefined || ns === null || ns === '') ? null : String(ns);\n"
+        "    return this.lookupNamespaceURI(null) === n;\n"
+        "  };\n"
+        "  globalThis.Node.prototype.lookupPrefix = function(ns){\n"
+        "    if (ns === undefined || ns === null || ns === '') return null;\n"
+        "    const s = String(ns);\n"
+        "    switch (this.nodeType) {\n"
+        "      case 1: return _locatePrefix(this, s);\n"
+        "      case 9: return this.documentElement ? _locatePrefix(this.documentElement, s) : null;\n"
+        "      case 10: case 11: return null;\n"
+        "      case 2: return this.ownerElement ? _locatePrefix(this.ownerElement, s) : null;\n"
+        "      default: return this.parentElement ? _locatePrefix(this.parentElement, s) : null;\n"
+        "    }\n"
+        "  };\n"
+        "  const _isXmlChar = cp => cp === 0x9 || cp === 0xA || cp === 0xD || (cp >= 0x20 && cp <= 0xD7FF) || (cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF);\n"
+        "  const _isValidXmlChars = s => {\n"
+        "    if (s.includes('?>')) return false;\n"
+        "    for (let i = 0; i < s.length; ) {\n"
+        "      const cu = s.charCodeAt(i);\n"
+        "      if (cu >= 0xD800 && cu <= 0xDBFF) { if (i + 1 >= s.length) return false; const lo = s.charCodeAt(i + 1); if (lo < 0xDC00 || lo > 0xDFFF) return false; i += 2; continue; }\n"
+        "      if (cu >= 0xDC00 && cu <= 0xDFFF) return false;\n"
+        "      if (!_isXmlChar(cu)) return false;\n"
+        "      i++;\n"
+        "    }\n"
+        "    return true;\n"
+        "  };\n"
+        "  const _parsePseudoAtts = data => {\n"
+        "    const s = String(data || '');\n"
+        "    if (!_isValidXmlChars(s)) return new Map();\n"
+        "    const map = new Map();\n"
+        "    const isWS = c => c === ' ' || c === '\\t' || c === '\\r' || c === '\\n';\n"
+        "    let i = 0;\n"
+        "    while (i < s.length && isWS(s[i])) i++;\n"
+        "    while (i < s.length) {\n"
+        "      const ns = i;\n"
+        "      while (i < s.length && !isWS(s[i]) && s[i] !== '=' && s[i] !== '\"' && s[i] !== \"'\") i++;\n"
+        "      const name = s.slice(ns, i);\n"
+        "      if (!name || !globalThis._gravityIsXmlName(name) || map.has(name)) return new Map();\n"
+        "      while (i < s.length && isWS(s[i])) i++;\n"
+        "      if (i >= s.length || s[i] !== '=') return new Map();\n"
+        "      i++;\n"
+        "      while (i < s.length && isWS(s[i])) i++;\n"
+        "      if (i >= s.length || (s[i] !== '\"' && s[i] !== \"'\")) return new Map();\n"
+        "      const q = s[i++]; const vs = i;\n"
+        "      let val = '';\n"
+        "      while (i < s.length && s[i] !== q) {\n"
+        "        const ch = s[i];\n"
+        "        if (ch === '<') return new Map();\n"
+        "        if (ch === '&') {\n"
+        "          const semi = s.indexOf(';', i + 1);\n"
+        "          if (semi < 0) return new Map();\n"
+        "          const ent = s.slice(i + 1, semi);\n"
+        "          if (ent === 'amp') val += '&';\n"
+        "          else if (ent === 'lt') val += '<';\n"
+        "          else if (ent === 'gt') val += '>';\n"
+        "          else if (ent === 'quot') val += '\"';\n"
+        "          else if (ent === 'apos') val += \"'\";\n"
+        "          else if (/^#[0-9]+$/.test(ent)) { const cp = Number(ent.slice(1)); if (!_isXmlChar(cp)) return new Map(); val += String.fromCodePoint(cp); }\n"
+        "          else if (/^#x[0-9a-fA-F]+$/.test(ent)) { const cp = parseInt(ent.slice(2), 16); if (!_isXmlChar(cp)) return new Map(); val += String.fromCodePoint(cp); }\n"
+        "          else return new Map();\n"
+        "          i = semi + 1;\n"
+        "          continue;\n"
+        "        }\n"
+        "        val += ch; i++;\n"
+        "      }\n"
+        "      if (i >= s.length || s[i] !== q) return new Map();\n"
+        "      i++; map.set(name, val);\n"
+        "      let ws = 0; while (i < s.length && isWS(s[i])) { ws++; i++; }\n"
+        "      if (i < s.length && ws === 0) return new Map();\n"
+        "    }\n"
+        "    return map;\n"
+        "  };\n"
+        "  const _serPseudoAtts = map => Array.from(map.entries()).map(([k, v]) => k + '=\"' + v.replaceAll('&','&amp;').replaceAll('\"','&quot;').replaceAll('<','&lt;').replaceAll('>','&gt;') + '\"').join(' ');\n"
+        "  const piP = globalThis.ProcessingInstruction.prototype;\n"
+        "  piP.hasAttributes = function(){ return _parsePseudoAtts(this.data).size > 0; };\n"
+        "  piP.getAttributeNames = function(){ return Array.from(_parsePseudoAtts(this.data).keys()); };\n"
+        "  piP.getAttribute = function(n){ const v = _parsePseudoAtts(this.data).get(String(n)); return v !== undefined ? v : null; };\n"
+        "  piP.hasAttribute = function(n){ return _parsePseudoAtts(this.data).has(String(n)); };\n"
+        "  piP.setAttribute = function(n, v){ if(arguments.length<2) throw new TypeError(); const nm=String(n), val=String(v); if(!globalThis._gravityIsXmlName(nm)||!_isValidXmlChars(val)) throw new DOMException('Invalid PI attribute','InvalidCharacterError'); const m=_parsePseudoAtts(this.data); m.set(nm, val); this.data = _serPseudoAtts(m); };\n"
+        "  piP.removeAttribute = function(n){ if(arguments.length<1) throw new TypeError(); const nm=String(n); const m=_parsePseudoAtts(this.data); if(m.delete(nm)) this.data = _serPseudoAtts(m); };\n"
+        "  piP.toggleAttribute = function(n, f){ if(arguments.length<1) throw new TypeError(); const nm=String(n); if(!globalThis._gravityIsXmlName(nm)) throw new DOMException('Invalid PI attribute','InvalidCharacterError'); const m=_parsePseudoAtts(this.data); const has=m.has(nm); if(f===true){ if(!has){ m.set(nm,''); this.data=_serPseudoAtts(m); } return true; } if(f===false){ if(has){ m.delete(nm); this.data=_serPseudoAtts(m); } return false; } if(has){ m.delete(nm); this.data=_serPseudoAtts(m); return false; } m.set(nm,''); this.data=_serPseudoAtts(m); return true; };\n"
+        "  class XMLHttpRequest extends globalThis.EventTarget {\n"
+        "    constructor(){ super(); this.readyState=0; this.status=0; this.statusText=''; this.responseType=''; this.responseText=''; this.response=''; this.responseXML=null; this.onload=null; this.onerror=null; this.onreadystatechange=null; }\n"
+        "    open(m, u, async=true){ this._m=String(m||'GET').toUpperCase(); this._u=String(u||''); this._async=(async!==false); this.readyState=1; }\n"
+        "    setRequestHeader(){}\n"
+        "    overrideMimeType(m){ this._mime=String(m); }\n"
+        "    send(body=null){\n"
+        "      let url = this._u;\n"
+        "      try{ url = new URL(this._u, globalThis._gravityCurHref?globalThis._gravityCurHref():'about:blank').href; }catch(_){}\n"
+        "      const complete = () => {\n"
+        "        const res = globalThis._gravitySyncFetch ? globalThis._gravitySyncFetch(this._m, url, body) : null;\n"
+        "        if (res && res.ok) {\n"
+        "          this.status = res.status || 200; this.statusText = 'OK'; this.responseText = res.body || '';\n"
+        "          const lowU = url.split('?')[0].split('#')[0].toLowerCase();\n"
+        "          const mime = this._mime || (lowU.endsWith('.xhtml')?'application/xhtml+xml':(lowU.endsWith('.xml')?'application/xml':(lowU.endsWith('.svg')?'image/svg+xml':'text/html')));\n"
+        "          if (this.responseType==='document'||mime==='application/xml'||mime==='application/xhtml+xml'||mime==='image/svg+xml') {\n"
+        "            try{ this.responseXML = new globalThis.DOMParser().parseFromString(this.responseText, mime); }catch(_){ this.responseXML = null; }\n"
+        "          }\n"
+        "          this.response = (this.responseType==='document') ? this.responseXML : this.responseText;\n"
+        "          this.readyState = 4;\n"
+        "          const rsEv = new globalThis.Event('readystatechange'); if(typeof this.onreadystatechange==='function') this.onreadystatechange(rsEv); this.dispatchEvent(rsEv);\n"
+        "          const ldEv = new globalThis.ProgressEvent('load'); if(typeof this.onload==='function') this.onload(ldEv); this.dispatchEvent(ldEv);\n"
+        "        } else {\n"
+        "          this.status = (res&&res.status)||0; this.readyState = 4;\n"
+        "          const rsEv = new globalThis.Event('readystatechange'); if(typeof this.onreadystatechange==='function') this.onreadystatechange(rsEv); this.dispatchEvent(rsEv);\n"
+        "          const erEv = new globalThis.ProgressEvent('error'); if(typeof this.onerror==='function') this.onerror(erEv); this.dispatchEvent(erEv);\n"
+        "        }\n"
+        "      };\n"
+        "      if (this._async) globalThis.setTimeout(complete, 0); else complete();\n"
+        "    }\n"
+        "  }\n"
+        "  globalThis.XMLHttpRequest = XMLHttpRequest;\n"
         "  cpDesc(ep, globalThis.CharacterData.prototype, ['data','length','substringData','appendData','insertData','deleteData','replaceData','before','after','replaceWith','remove','previousElementSibling','nextElementSibling']);\n"
+        "  const cdDataDesc = Object.getOwnPropertyDescriptor(globalThis.CharacterData.prototype, 'data');\n"
+        "  if (cdDataDesc && cdDataDesc.set) {\n"
+        "    Object.defineProperty(globalThis.CharacterData.prototype, 'data', {\n"
+        "      get: cdDataDesc.get,\n"
+        "      set(v){ const oldLen=(this.data||'').length; const sv=(v===null?'':String(v)); cdDataDesc.set.call(this, sv); if(globalThis._gravityOnReplaceData) globalThis._gravityOnReplaceData(this, 0, oldLen, sv.length); },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "  }\n"
+        "  const nodeNvDesc = Object.getOwnPropertyDescriptor(globalThis.Node.prototype, 'nodeValue');\n"
+        "  if (nodeNvDesc && nodeNvDesc.set) {\n"
+        "    Object.defineProperty(globalThis.Node.prototype, 'nodeValue', {\n"
+        "      get: nodeNvDesc.get,\n"
+        "      set(v){ const nt=this.nodeType; if(nt===3||nt===4||nt===7||nt===8){ const oldLen=(this.data||'').length; const sv=(v===null?'':String(v)); nodeNvDesc.set.call(this, sv); if(globalThis._gravityOnReplaceData) globalThis._gravityOnReplaceData(this, 0, oldLen, sv.length); } else { nodeNvDesc.set.call(this, v); } },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "  }\n"
+        "  const nodeTcDesc = Object.getOwnPropertyDescriptor(globalThis.Node.prototype, 'textContent');\n"
+        "  if (nodeTcDesc && nodeTcDesc.set) {\n"
+        "    Object.defineProperty(globalThis.Node.prototype, 'textContent', {\n"
+        "      get: nodeTcDesc.get,\n"
+        "      set(v){ const nt=this.nodeType; if(nt===3||nt===4||nt===7||nt===8){ const oldLen=(this.data||'').length; const sv=(v===null?'':String(v)); nodeTcDesc.set.call(this, sv); if(globalThis._gravityOnReplaceData) globalThis._gravityOnReplaceData(this, 0, oldLen, sv.length); } else { nodeTcDesc.set.call(this, v); } },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "  }\n"
         "  cpDesc(ep, globalThis.Text.prototype, ['splitText','wholeText']);\n"
         "  cpDesc(ep, globalThis.DocumentType.prototype, ['name','publicId','systemId','before','after','replaceWith','remove']);\n"
         "  cpDesc(ep, globalThis.ProcessingInstruction.prototype, ['target']);\n"
         "  cpDesc(ep, globalThis.DocumentFragment.prototype, ['children','firstElementChild','lastElementChild','childElementCount','querySelector','querySelectorAll','getElementById','append','prepend','replaceChildren','moveBefore']);\n"
         "  globalThis.ShadowRoot = class ShadowRoot extends globalThis.DocumentFragment {};\n"
         "  cpDesc(ep, globalThis.ShadowRoot.prototype, ['innerHTML','host','mode']);\n"
+        "  Object.defineProperty(globalThis.ShadowRoot.prototype, 'slotAssignment', { get(){ return (globalThis._gravityShadowIsManual && globalThis._gravityShadowIsManual(this)) ? 'manual' : 'named'; }, configurable: true });\n"
+        "  const _srAdoptedWm = new WeakMap();\n"
+        "  globalThis.ShadowRoot.prototype._syncAdoptedSheets = function(){ const arr=_srAdoptedWm.get(this)||[]; if(globalThis._gravitySyncAdoptedSheets) globalThis._gravitySyncAdoptedSheets(this, arr.map(s=>s._cssText||'')); };\n"
+        "  Object.defineProperty(globalThis.ShadowRoot.prototype, 'adoptedStyleSheets', { get(){ if(!_srAdoptedWm.has(this)) _srAdoptedWm.set(this,[]); return _srAdoptedWm.get(this); }, set(arr){ if(!Array.isArray(arr)) throw new TypeError(); const prev=_srAdoptedWm.get(this)||[]; for(const s of prev) if(s&&s._owners) s._owners.delete(this); const next=arr.slice(); _srAdoptedWm.set(this,next); for(const s of next) if(s&&s._owners) s._owners.add(this); this._syncAdoptedSheets(); }, configurable: true });\n"
+        "  const _elCeReg = new WeakMap();\n"
+        "  class CustomElementRegistry {\n"
+        "    constructor(){ this._isGlobal = false; this._defs = new Map(); this._waiters = new Map(); }\n"
+        "    define(name, ctor, opts){\n"
+        "      const n = String(name||'').toLowerCase();\n"
+        "      if(this._isGlobal) return this._hostRef.define(n, ctor, opts);\n"
+        "      if(this._defs.has(n)) throw new DOMException('NotSupportedError','NotSupportedError');\n"
+        "      this._defs.set(n, ctor);\n"
+        "      const ws = this._waiters.get(n); if(ws){ this._waiters.delete(n); for(const fn of ws) fn(ctor); }\n"
+        "    }\n"
+        "    get(name){ const n = String(name||'').toLowerCase(); return this._isGlobal ? this._hostRef.get(n) : this._defs.get(n); }\n"
+        "    whenDefined(name){\n"
+        "      const n = String(name||'').toLowerCase();\n"
+        "      if(this._isGlobal) return this._hostRef.whenDefined(n);\n"
+        "      if(this._defs.has(n)) return Promise.resolve(this._defs.get(n));\n"
+        "      return new Promise(res => { if(!this._waiters.has(n)) this._waiters.set(n, []); this._waiters.get(n).push(res); });\n"
+        "    }\n"
+        "    upgrade(root){ if(this._isGlobal && this._hostRef && this._hostRef.upgrade) this._hostRef.upgrade(root); }\n"
+        "  }\n"
+        "  if (globalThis.customElements) {\n"
+        "    const _gCeHost = globalThis.customElements;\n"
+        "    const _gCe = Object.create(CustomElementRegistry.prototype);\n"
+        "    _gCe._isGlobal = true; _gCe._defs = new Map(); _gCe._waiters = new Map(); _gCe._hostRef = _gCeHost;\n"
+        "    globalThis.customElements = _gCe;\n"
+        "  }\n"
+        "  globalThis.CustomElementRegistry = CustomElementRegistry;\n"
+        "  Object.defineProperty(ep, 'customElementRegistry', { get(){ return _elCeReg.has(this) ? _elCeReg.get(this) : ((this.ownerDocument && this.ownerDocument._customReg) || globalThis.customElements || null); }, configurable: true });\n"
+        "  Object.defineProperty(globalThis.ShadowRoot.prototype, 'customElementRegistry', { get(){ return _elCeReg.has(this) ? _elCeReg.get(this) : globalThis.customElements; }, configurable: true });\n"
+        "  const _origAttachShadow = ep.attachShadow;\n"
+        "  if (_origAttachShadow) {\n"
+        "    ep.attachShadow = function(init){\n"
+        "      const sr = _origAttachShadow.call(this, init);\n"
+        "      if (sr && init && init.customElementRegistry !== undefined) _elCeReg.set(sr, init.customElementRegistry);\n"
+        "      return sr;\n"
+        "    };\n"
+        "  }\n"
+        "  const _wrapDocCreateEl = d => {\n"
+        "    const origCE = d.createElement;\n"
+        "    if (!origCE) return;\n"
+        "    d.createElement = function(tag, opts){\n"
+        "      const el = origCE.call(this, tag, opts);\n"
+        "      if (el && opts && typeof opts === 'object' && 'customElementRegistry' in opts && opts.customElementRegistry !== undefined) {\n"
+        "        _elCeReg.set(el, opts.customElementRegistry);\n"
+        "      }\n"
+        "      return el;\n"
+        "    };\n"
+        "  };\n"
+        "  _wrapDocCreateEl(document); _wrapDocCreateEl(ddProto);\n"
+        "  const _origElMatches = ep.matches;\n"
+        "  if (_origElMatches) {\n"
+        "    ep.matches = function(sel){\n"
+        "      if (String(sel).trim() === ':defined' && this.localName && this.localName.includes('-')) {\n"
+        "        const reg = this.customElementRegistry;\n"
+        "        if (reg && !reg._isGlobal) return !!reg.get(this.localName);\n"
+        "      }\n"
+        "      return _origElMatches.call(this, sel);\n"
+        "    };\n"
+        "    ep.webkitMatchesSelector = ep.matches;\n"
+        "  }\n"
+        "  Object.defineProperty(globalThis.ShadowRoot.prototype, 'activeElement', { get(){ let c=document.activeElement; while(c){ const r=c.getRootNode?c.getRootNode():null; if(r===this) return c; if(r&&r.host){ c=r.host; continue; } break; } return null; }, configurable: true });\n"
+        "  const _hitInRect = (r, x, y) => r && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];\n"
+        "  const _elemFromPoint = (root, x, y) => {\n"
+        "    if (!root || !root.querySelectorAll) return null;\n"
+        "    const all = Array.from(root.querySelectorAll('*')); let best = null;\n"
+        "    for (const el of all) {\n"
+        "      const rect = globalThis._gravityNodeRect ? globalThis._gravityNodeRect(el) : null;\n"
+        "      if (_hitInRect(rect, x, y)) best = el;\n"
+        "    }\n"
+        "    if (best && best.localName === 'img') {\n"
+        "      const um = best.getAttributeNS(null, 'usemap');\n"
+        "      if (um && um.startsWith('#')) {\n"
+        "        const mnm = um.slice(1);\n"
+        "        for (const mp of root.querySelectorAll('map')) {\n"
+        "          if (mp.getAttributeNS(null, 'name') === mnm || mp.getAttributeNS(null, 'id') === mnm) {\n"
+        "            const imgR = globalThis._gravityNodeRect(best);\n"
+        "            for (const ar of mp.querySelectorAll('area')) {\n"
+        "              const cs = String(ar.getAttributeNS(null, 'coords') || '').split(',').map(Number);\n"
+        "              const sh = String(ar.getAttributeNS(null, 'shape') || 'rect').toLowerCase();\n"
+        "              if (sh === 'default' || (sh === 'rect' && cs.length >= 4 && x >= imgR[0] + cs[0] && x <= imgR[0] + cs[2] && y >= imgR[1] + cs[1] && y <= imgR[1] + cs[3])) return ar;\n"
+        "            }\n"
+        "            break;\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    return best;\n"
+        "  };\n"
+        "  document.elementFromPoint = function(x, y){ return _elemFromPoint(this, Number(x), Number(y)); };\n"
+        "  ddProto.elementFromPoint = document.elementFromPoint;\n"
+        "  globalThis.ShadowRoot.prototype.elementFromPoint = function(x, y){ return _elemFromPoint(this, Number(x), Number(y)); };\n"
         "  for (const pk of ['target','data','length','wholeText','name','publicId','systemId','host','mode']) delete ep[pk];\n"
         "  const _linkUrlProp = part => ({ get(){ try { const u = new URL(this.getAttribute('href')||'', globalThis._gravityCurHref?globalThis._gravityCurHref():'https://wpt.test/'); return u[part]||''; } catch(_) { return ''; } }, set(v){ try { const base = globalThis._gravityCurHref?globalThis._gravityCurHref():'https://wpt.test/'; const u = new URL(this.getAttribute('href')||base, base); const s = String(v); if(part==='pathname'){ const p = s.startsWith('/') ? s : ('/'+s); const n = new URL(u.protocol+'//'+u.host+p+u.search+u.hash); this.setAttribute('href', n.href); } else { u[part] = s; this.setAttribute('href', u.href); } } catch(_) {} }, configurable: true });\n"
         "  for (const ap of [globalThis.HTMLAnchorElement && globalThis.HTMLAnchorElement.prototype, globalThis.HTMLAreaElement && globalThis.HTMLAreaElement.prototype]) {\n"
@@ -8731,6 +10640,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    const evalEasing = (fn, p) => {\n"
         "      const s = String(fn || 'ease').trim().toLowerCase();\n"
         "      if (s === 'linear') return p;\n"
+        "      if (s === 'step-start') return 1;\n"
+        "      if (s === 'step-end') return p >= 1 ? 1 : 0;\n"
         "      if (s === 'ease') return evalCubicBezier(0.25, 0.1, 0.25, 1.0, p);\n"
         "      if (s === 'ease-in') return evalCubicBezier(0.42, 0.0, 1.0, 1.0, p);\n"
         "      if (s === 'ease-out') return evalCubicBezier(0.0, 0.0, 0.58, 1.0, p);\n"
@@ -8752,7 +10663,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        return a >= 1 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;\n"
         "      }\n"
         "      const d0 = parseDimVal(fromStr), d1 = parseDimVal(toStr);\n"
-        "      if (d0 && d1 && (d0.unit === d1.unit || d0.num === 0 || d1.unit === 0)) {\n"
+        "      if (d0 && d1 && (d0.unit === d1.unit || d0.num === 0 || d1.num === 0)) {\n"
         "        const unit = d0.unit || d1.unit;\n"
         "        let val = d0.num + p*(d1.num - d0.num);\n"
         "        if (prop === 'opacity') val = Math.max(0, Math.min(1, val));\n"
@@ -8806,84 +10717,220 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      if (cachedInitMap && cachedInitMap._cs) return cachedInitMap._cs.getPropertyValue(pr);\n"
     "      return '';\n"
     "    };\n"
+    "    const _uaMapCache = new WeakMap();\n"
+    "    const getUaVal = (el, pr) => { if(!el||!globalThis._gravityQueryUaCS) return getInitVal(pr); let m=_uaMapCache.get(el); if(!m){ m=new Map(); const raw=globalThis._gravityQueryUaCS(el); for(const part of String(raw||'').split(';')){ const ci=part.indexOf(':'); if(ci>0) m.set(part.slice(0,ci).trim().toLowerCase(), part.slice(ci+1).trim()); } _uaMapCache.set(el,m); } return m.has(pr)?m.get(pr):getInitVal(pr); };\n"
     "    const resolveKw = (el, pr, v, under) => {\n"
     "      if (v === 'initial') return getInitVal(pr);\n"
     "      if (v === 'inherit' && el && el.parentElement) return globalThis.getComputedStyle(el.parentElement).getPropertyValue(pr);\n"
-    "      if (v === 'unset' || v === 'revert' || v === 'revert-layer') return getInitVal(pr);\n"
+    "      if (v === 'revert' || v === 'revert-layer') return getUaVal(el, pr);\n"
+    "      if (v === 'unset') return getInitVal(pr);\n"
     "      return v;\n"
     "    };\n"
     "    const isKw = v => v==='inherit'||v==='initial'||v==='unset'||v==='revert'||v==='revert-layer';\n"
+    "    const SIZING_KWS = new Set(['auto','min-content','max-content','fit-content','stretch','-webkit-fill-available','content']);\n"
+    "    const parseSizeBasis = v => {\n"
+    "      const s = String(v||'').trim().toLowerCase();\n"
+    "      if (s === 'initial' || s === 'unset') return { kind:'kw', kw:'auto', calcSize:false };\n"
+    "      if (SIZING_KWS.has(s)) return { kind:'kw', kw:s, calcSize:false };\n"
+    "      if (s.startsWith('calc-size(') && s.endsWith(')')) {\n"
+    "        let d = 0, cm = -1; const inner = s.slice(10, -1);\n"
+    "        for (let i=0;i<inner.length;i++){ const c=inner[i]; if(c==='(') d++; else if(c===')'&&d>0) d--; else if(c===','&&d===0){ cm=i; break; } }\n"
+    "        if (cm > 0) {\n"
+    "          const b = inner.slice(0, cm).trim();\n"
+    "          if (b === 'any') return { kind:'any', kw:'', calcSize:true };\n"
+    "          if (SIZING_KWS.has(b)) return { kind:'kw', kw:b, calcSize:true };\n"
+    "          return { kind:'num', kw:'', calcSize:true };\n"
+    "        }\n"
+    "      }\n"
+    "      return { kind:'num', kw:'', calcSize:false };\n"
+    "    };\n"
+    "    const canInterpolateSize = (el, pr, raw0, raw1, map) => {\n"
+    "      const b0 = parseSizeBasis(raw0), b1 = parseSizeBasis(raw1);\n"
+    "      if (b0.kind === 'kw' && b1.kind === 'kw') return b0.kw === b1.kw && (b0.calcSize || b1.calcSize || (map && map.get('interpolate-size') === 'allow-keywords'));\n"
+    "      if ((b0.kind === 'kw') !== (b1.kind === 'kw')) {\n"
+    "        if (b0.calcSize || b1.calcSize) return (b0.kind === 'any' || b1.kind === 'any') || (map && map.get('interpolate-size') === 'allow-keywords') || (b0.calcSize && b1.calcSize);\n"
+    "        return !!(map && map.get('interpolate-size') === 'allow-keywords');\n"
+    "      }\n"
+    "      return true;\n"
+    "    };\n"
+    "    const sizeResCache = new Map();\n"
+    "    const resolveCssValDirect = (el, pr, v) => {\n"
+    "      const b = parseSizeBasis(v);\n"
+    "      const vs = String(v || '');\n"
+    "      const hasSib = vs.indexOf('sibling-index') >= 0 || vs.indexOf('sibling-count') >= 0;\n"
+    "      if (b.kind === 'kw' || b.calcSize || hasSib) {\n"
+    "        const hasKids = !!(el && el.children && el.children.length > 0);\n"
+    "        const pEl = el ? el.parentElement : null;\n"
+    "        const cacheOk = !hasSib && !hasKids && el && (!el.getAttribute || !el.getAttribute('style'));\n"
+    "        let cKey = '';\n"
+    "        if (cacheOk) {\n"
+    "          cKey = cachedStyleKey + '|' + (el.tagName||'') + '|' + (el.className||'') + '|' + (pEl ? ((pEl.tagName||'') + '|' + (pEl.className||'') + '|' + (pEl.getAttribute('style')||'')) : '') + '|' + pr + '|' + v;\n"
+    "          if (sizeResCache.has(cKey)) return sizeResCache.get(cKey);\n"
+    "        }\n"
+    "        const prev = el.getAttribute('style');\n"
+    "        globalThis._gravitySkipOverlay = true;\n"
+    "        let res = v;\n"
+    "        try {\n"
+    "          el.style.setProperty(pr, v);\n"
+    "          res = globalThis.getComputedStyle(el).getPropertyValue(pr);\n"
+    "        } finally {\n"
+    "          if (prev === null) el.removeAttribute('style'); else el.setAttribute('style', prev);\n"
+    "          globalThis._gravitySkipOverlay = false;\n"
+    "        }\n"
+    "        if (cacheOk) sizeResCache.set(cKey, res);\n"
+    "        return res;\n"
+    "      }\n"
+    "      return v;\n"
+    "    };\n"
     "    const animMap = new WeakMap(); const transMap = new WeakMap(); const snapMap = new WeakMap();\n"
     "    const getArr = (wm, el) => { let a = wm.get(el); if (!a) { a = []; wm.set(el, a); } return a; };\n"
     "    globalThis._gravityOnStyleSet = (el, prop, nextRaw) => {\n"
-    "      const snap = snapMap.get(el); if (!snap) return;\n"
-    "      const tp = el.style.getPropertyValue('transition-property');\n"
-    "      const td = parseTimeMs(el.style.getPropertyValue('transition-duration'));\n"
+    "      let snap = snapMap.get(el);\n"
+    "      if (!snap && el && el.isConnected && globalThis.getComputedStyle) { globalThis.getComputedStyle(el); snap = snapMap.get(el); }\n"
+    "      if (!snap) return;\n"
+    "      let tp = el.style.getPropertyValue('transition-property') || snap.get('transition-property') || '';\n"
+    "      let td = parseTimeMs(el.style.getPropertyValue('transition-duration') || snap.get('transition-duration') || '');\n"
+    "      let shDelay = '', shEase = '';\n"
+    "      if (!td || td <= 0) {\n"
+    "        const trSh = el.style.getPropertyValue('transition') || snap.get('transition') || '';\n"
+    "        if (trSh) {\n"
+    "          const dm = trSh.match(/(-?\\d*\\.?\\d+)(ms|s)/i);\n"
+    "          if (dm) {\n"
+    "            td = parseFloat(dm[1]) * (dm[2].toLowerCase() === 's' ? MS_PER_SEC : 1);\n"
+    "            const toks = trSh.trim().split(/\\s+/);\n"
+    "            if (toks[0] && !/^-?\\d/.test(toks[0])) tp = toks[0];\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
     "      if (!td || td <= 0) return;\n"
     "      const tps = tp ? tp.split(',').map(x=>x.trim()) : ['all'];\n"
     "      if (!tps.includes('all') && !tps.includes(prop)) return;\n"
     "      const prev = snap.has(prop) ? snap.get(prop) : '';\n"
-    "      const delay = parseTimeMs(el.style.getPropertyValue('transition-delay'));\n"
-    "      const easing = el.style.getPropertyValue('transition-timing-function') || 'ease';\n"
+    "      const prevRaw = el.style.getPropertyValue(prop);\n"
+    "      const delay = parseTimeMs(el.style.getPropertyValue('transition-delay') || snap.get('transition-delay') || shDelay);\n"
+    "      const easing = el.style.getPropertyValue('transition-timing-function') || snap.get('transition-timing-function') || shEase || 'ease';\n"
     "      const trs = getArr(transMap, el);\n"
-    "      const idx = trs.findIndex(t=>t.prop===prop); const rec = { prop, from: prev, to: nextRaw, dur: td, delay, easing };\n"
+    "      const idx = trs.findIndex(t=>t.prop===prop); const rec = { prop, from: prev, fromRaw: prevRaw, to: nextRaw, dur: td, delay, easing, _animObj: idx>=0 ? trs[idx]._animObj : null };\n"
+    "      if (!rec._animObj) rec._animObj = { transitionProperty: prop, playState: 'running', finished: Promise.resolve(), ready: Promise.resolve(), _el: el };\n"
     "      if (idx >= 0) trs[idx] = rec; else trs.push(rec);\n"
     "    };\n"
     "    ep.animate = function(keyframes, opts) {\n"
     "      const o = (typeof opts === 'number') ? { duration: opts } : (opts || {});\n"
     "      const dur = Number(o.duration || 0); const delay = Number(o.delay || 0); const easing = o.easing || 'linear';\n"
-    "      const kfs = Array.isArray(keyframes) ? keyframes.slice() : [];\n"
-    "      const norm = kfs.map((kf, idx) => {\n"
-    "        const pObj = {}; let off = (kf.offset !== undefined && kf.offset !== null) ? Number(kf.offset) : (kfs.length > 1 ? idx/(kfs.length-1) : 1);\n"
-    "        for (const k of Object.keys(kf)) { if (k !== 'offset' && k !== 'easing' && k !== 'composite') pObj[toKebab(k)] = String(kf[k]); }\n"
-    "        return { offset: off, easing: kf.easing || easing, props: pObj };\n"
-    "      }).sort((a,b)=>a.offset-b.offset);\n"
+    "      const _normKfs = rk => {\n"
+    "        const kfs = Array.isArray(rk) ? rk.slice() : [];\n"
+    "        return kfs.map((kf, idx) => {\n"
+    "          const pObj = {}; let off = (kf.offset !== undefined && kf.offset !== null) ? Number(kf.offset) : (kfs.length > 1 ? idx/(kfs.length-1) : 1);\n"
+    "          for (const k of Object.keys(kf)) { if (k !== 'offset' && k !== 'easing' && k !== 'composite') pObj[toKebab(k)] = String(kf[k]); }\n"
+    "          return { offset: off, easing: kf.easing || easing, props: pObj };\n"
+    "        }).sort((a,b)=>a.offset-b.offset);\n"
+    "      };\n"
     "      const anim = { currentTime: 0, startTime: 0, playState: 'running', playbackRate: 1, id: o.id || '', finished: Promise.resolve(), ready: Promise.resolve(),\n"
-    "        _dur: dur, _delay: delay, _easing: easing, _kfs: norm,\n"
+    "        _dur: dur, _delay: delay, _easing: easing, _kfs: _normKfs(keyframes),\n"
     "        pause(){ this.playState='paused'; }, play(){ this.playState='running'; },\n"
     "        cancel(){ const a=animMap.get(this._el); if(a){ const i=a.indexOf(this); if(i>=0) a.splice(i,1); } this.playState='idle'; },\n"
     "        finish(){ this.currentTime = dur + delay; this.playState='finished'; },\n"
-    "        effect: { getTiming(){ return o; }, getComputedTiming(){ return { duration: dur, delay, fill: o.fill||'none' }; }, getKeyframes(){ return norm; } },\n"
+    "        effect: null,\n"
     "        _el: this };\n"
+    "      anim.effect = { getTiming(){ return o; }, getComputedTiming(){ return { duration: dur, delay, fill: o.fill||'none' }; }, getKeyframes(){ return anim._kfs; }, setKeyframes(nk){ anim._kfs=_normKfs(nk); if(globalThis._gravityMarkNodeDirty) globalThis._gravityMarkNodeDirty(anim._el); } };\n"
     "      getArr(animMap, this).push(anim);\n"
     "      return anim;\n"
     "    };\n"
-    "    ep.getAnimations = function(){ return (animMap.get(this)||[]).slice(); };\n"
+    "    const cssAnimMap = new WeakMap();\n"
+    "    ep.getAnimations = function(){\n"
+    "      const res = (animMap.get(this)||[]).slice();\n"
+    "      const trs = transMap.get(this) || [];\n"
+    "      for (const tr of trs) { if (tr.dur > 0 && tr._animObj) res.push(tr._animObj); }\n"
+    "      if (this.isConnected && globalThis.getComputedStyle) {\n"
+    "        const cs = globalThis.getComputedStyle(this);\n"
+    "        const an = (cs.animationName || (this.style && this.style.animationName) || '').trim();\n"
+    "        if (an && an !== 'none') {\n"
+    "          let m = cssAnimMap.get(this); if (!m) { m = new Map(); cssAnimMap.set(this, m); }\n"
+    "          for (const rawNm of an.split(',')) {\n"
+    "            const nm = rawNm.trim(); if (!nm || nm === 'none') continue;\n"
+    "            let ao = m.get(nm); if (!ao) { ao = { animationName: nm, playState: 'running', finished: Promise.resolve(), ready: Promise.resolve(), _el: this }; m.set(nm, ao); }\n"
+    "            res.push(ao);\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "      return res;\n"
+    "    };\n"
+    "    globalThis._gravityHasAnimOverlay = el => !!(animMap.get(el)?.length || transMap.get(el)?.length);\n"
     "    globalThis._gravityOverlayCS = (el, map, keys) => {\n"
+    "      const prevSnap = snapMap.get(el);\n"
     "      snapMap.set(el, new Map(map));\n"
     "      const setOut = (k, v) => { if (!map.has(k)) keys.push(k); map.set(k, v); };\n"
+    "      const trStyleNone = (el.style && el.style.getPropertyValue('transition') === 'none') || map.get('transition-duration') === '0s';\n"
+    "      if (trStyleNone) transMap.delete(el);\n"
+    "      if (prevSnap && !trStyleNone) {\n"
+    "        const tdMs = parseTimeMs(map.get('transition-duration') || prevSnap.get('transition-duration') || '0s');\n"
+    "        const tpRaw = String(map.get('transition-property') || prevSnap.get('transition-property') || 'all').trim();\n"
+    "        if (tdMs > 0 && tpRaw && tpRaw !== 'none') {\n"
+    "          const delMs = parseTimeMs(map.get('transition-delay') || prevSnap.get('transition-delay') || '0s');\n"
+    "          const easeStr = map.get('transition-timing-function') || prevSnap.get('transition-timing-function') || 'ease';\n"
+    "          const SH_MAP = { margin:['margin-top','margin-right','margin-bottom','margin-left'], padding:['padding-top','padding-right','padding-bottom','padding-left'], inset:['top','right','bottom','left'], 'border-width':['border-top-width','border-right-width','border-bottom-width','border-left-width'], 'border-color':['border-top-color','border-right-color','border-bottom-color','border-left-color'] };\n"
+    "          let candProps = [];\n"
+    "          if (tpRaw === 'all') { for (const k of map.keys()) candProps.push(k); }\n"
+    "          else { for (const tok of tpRaw.split(',')) { const p = tok.trim(); if (SH_MAP[p]) candProps.push(...SH_MAP[p]); else if (p) candProps.push(p); } }\n"
+    "          const curTrs = getArr(transMap, el);\n"
+    "          for (const cp of candProps) {\n"
+    "            if (cp.startsWith('transition') || cp.startsWith('animation')) continue;\n"
+    "            const pv = prevSnap.get(cp); const nv = map.get(cp);\n"
+    "            if (!pv || !nv || pv === nv) continue;\n"
+    "            const allowDisc = (map.get('transition-behavior') === 'allow-discrete' || (el.style && el.style.getPropertyValue('transition-behavior') === 'allow-discrete'));\n"
+    "            const isNumOrCol = !!(parseColorVal(pv) && parseColorVal(nv)) || !!(parseDimVal(pv) && parseDimVal(nv));\n"
+    "            if (!isNumOrCol && !allowDisc) continue;\n"
+    "            if (!curTrs.some(t => t.prop === cp && t.to === nv)) {\n"
+    "              const idx = curTrs.findIndex(t => t.prop === cp);\n"
+    "              const rec = { prop: cp, from: pv, fromRaw: '', to: nv, dur: tdMs, delay: delMs, easing: easeStr, _animObj: idx>=0 ? curTrs[idx]._animObj : { transitionProperty: cp, playState: 'running', finished: Promise.resolve(), ready: Promise.resolve(), _el: el } };\n"
+    "              if (idx >= 0) curTrs[idx] = rec; else curTrs.push(rec);\n"
+    "            }\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
     "      const trs = transMap.get(el);\n"
-    "      if (trs) { for (const tr of trs) { if (!tr.dur) continue; const rawT = (-tr.delay)/tr.dur; if (rawT >= 0 && rawT < 1) { const p = evalEasing(tr.easing, rawT); const compTo = map.has(tr.prop)?map.get(tr.prop):''; const toV = (!tr.to || isKw(tr.to)) ? compTo : (parseColorVal(compTo)&&!parseColorVal(tr.to)?compTo:tr.to); setOut(tr.prop, interpVal(tr.prop, tr.from, toV, p)); } } }\n"
-    "      const aname = el.style ? el.style.getPropertyValue('animation-name') : '';\n"
+    "      if (trs) { for (const tr of trs) { if (!tr.dur) continue; const rawT = (-tr.delay)/tr.dur; if (rawT >= 0 && rawT < 1) { const p = evalEasing(tr.easing, rawT); const compTo = map.has(tr.prop)?map.get(tr.prop):''; const tb = parseSizeBasis(tr.to); const toV = (!tr.to || isKw(tr.to) || tb.kind==='kw' || tb.calcSize) ? compTo : (parseColorVal(compTo)&&!parseColorVal(tr.to)?compTo:tr.to); if (!canInterpolateSize(el, tr.prop, tr.fromRaw||'', tr.to||'', map)) { setOut(tr.prop, p < 0.5 ? tr.from : toV); } else { setOut(tr.prop, interpVal(tr.prop, tr.from, toV, p)); } } } }\n"
+    "      const applyStopList = (stopList, easeFn, rawT) => {\n"
+    "        if (!stopList || !stopList.length) return;\n"
+    "        let eff = stopList;\n"
+    "        if (eff[0].offset > 0) eff = [{ offset: 0, easing: easeFn, props: {} }, ...eff];\n"
+    "        if (eff[eff.length - 1].offset < 1) eff = [...eff, { offset: 1, easing: easeFn, props: {} }];\n"
+    "        let si0 = 0, si1 = eff.length - 1;\n"
+    "        for (let si = 0; si < eff.length - 1; si++) {\n"
+    "          if (rawT >= eff[si].offset && rawT <= eff[si+1].offset) { si0 = si; si1 = si + 1; break; }\n"
+    "        }\n"
+    "        const fStop = eff[si0], tStop = eff[si1];\n"
+    "        const span = tStop.offset - fStop.offset;\n"
+    "        const segRaw = (si0 === si1 || span <= 0) ? 0 : Math.max(0, Math.min(1, (rawT - fStop.offset) / span));\n"
+    "        const p = evalEasing(fStop.easing || easeFn, segRaw);\n"
+    "        const allP = new Set([...Object.keys(fStop.props), ...Object.keys(tStop.props)]);\n"
+    "        for (const pr of allP) {\n"
+    "          const under = map.has(pr) ? map.get(pr) : '';\n"
+    "          const has0 = (pr in fStop.props); const has1 = (pr in tStop.props);\n"
+    "          const raw0 = has0 ? fStop.props[pr] : under;\n"
+    "          const raw1 = has1 ? tStop.props[pr] : under;\n"
+    "          const auth = el.style ? el.style.getPropertyValue(pr) : '';\n"
+    "          const cmp0 = (!has0 && !auth) ? 'auto' : raw0; const cmp1 = (!has1 && !auth) ? 'auto' : raw1;\n"
+    "          let v0 = raw0, v1 = raw1;\n"
+    "          if (isKw(v0)) v0 = resolveKw(el, pr, v0, under);\n"
+    "          if (isKw(v1)) v1 = resolveKw(el, pr, v1, under);\n"
+    "          if (!canInterpolateSize(el, pr, cmp0, cmp1, map)) { setOut(pr, resolveCssValDirect(el, pr, p < 0.5 ? v0 : v1)); }\n"
+    "          else { v0 = resolveCssValDirect(el, pr, v0); v1 = resolveCssValDirect(el, pr, v1); setOut(pr, interpVal(pr, v0, v1, p)); }\n"
+    "        }\n"
+    "      };\n"
+    "      const aname = (el.style ? el.style.getPropertyValue('animation-name') : '') || (map.get('animation-name') || '');\n"
     "      if (aname && aname !== 'none') {\n"
     "        const stops = findKeyframes(aname);\n"
-    "        const dur = parseTimeMs(el.style.getPropertyValue('animation-duration'));\n"
-    "        const delay = parseTimeMs(el.style.getPropertyValue('animation-delay'));\n"
-    "        const ease = el.style.getPropertyValue('animation-timing-function') || 'ease';\n"
-    "        if (stops && dur > 0) {\n"
-    "          const rawT = Math.max(0, Math.min(1, (-delay)/dur));\n"
-    "          const p = evalEasing(ease, rawT);\n"
-    "          const fStop = stops[0]; const tStop = stops[stops.length - 1];\n"
-    "          const allP = new Set([...Object.keys(fStop.props), ...Object.keys(tStop.props)]);\n"
-    "          for (const pr of allP) { const under = map.has(pr)?map.get(pr):''; let v0 = (fStop.offset === 0 && pr in fStop.props) ? fStop.props[pr] : under; let v1 = (tStop.offset === 1 && pr in tStop.props) ? tStop.props[pr] : ((stops.length === 1 && fStop.offset === 1 && pr in fStop.props) ? fStop.props[pr] : under); if (isKw(v0)) v0 = resolveKw(el, pr, v0, under); if (isKw(v1)) v1 = resolveKw(el, pr, v1, under); setOut(pr, interpVal(pr, v0, v1, p)); }\n"
-    "        }\n"
+    "        const dur = parseTimeMs((el.style ? el.style.getPropertyValue('animation-duration') : '') || map.get('animation-duration') || '0s');\n"
+    "        const delay = parseTimeMs((el.style ? el.style.getPropertyValue('animation-delay') : '') || map.get('animation-delay') || '0s');\n"
+    "        const ease = (el.style ? el.style.getPropertyValue('animation-timing-function') : '') || map.get('animation-timing-function') || 'ease';\n"
+    "        if (stops && dur > 0) applyStopList(stops, ease, Math.max(0, Math.min(1, (-delay)/dur)));\n"
     "      }\n"
     "      const wa = animMap.get(el);\n"
     "      if (wa) {\n"
     "        for (const a of wa) {\n"
     "          if (!a._dur || a._kfs.length === 0) continue;\n"
-    "          const rawT = Math.max(0, Math.min(1, (a.currentTime - a._delay)/a._dur));\n"
-    "          const p = evalEasing(a._easing, rawT);\n"
-    "          const k0 = a._kfs[0], k1 = a._kfs[a._kfs.length - 1];\n"
-    "          const allP = new Set([...Object.keys(k0.props), ...Object.keys(k1.props)]);\n"
-    "          for (const pr of allP) {\n"
-    "            const under = map.has(pr) ? map.get(pr) : '';\n"
-    "            let v0 = (k0.offset === 0 && pr in k0.props) ? k0.props[pr] : under;\n"
-    "            let v1 = (k1.offset === 1 && pr in k1.props) ? k1.props[pr] : ((a._kfs.length === 1 && k0.offset === 1 && pr in k0.props) ? k0.props[pr] : under);\n"
-    "            if (isKw(v0)) v0 = resolveKw(el, pr, v0, under);\n"
-    "            if (isKw(v1)) v1 = resolveKw(el, pr, v1, under);\n"
-    "            setOut(pr, interpVal(pr, v0, v1, p));\n"
-    "          }\n"
+    "          applyStopList(a._kfs, a._easing, Math.max(0, Math.min(1, (a.currentTime - a._delay)/a._dur)));\n"
     "        }\n"
     "      }\n"
     "    };\n"
@@ -8902,8 +10949,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    st._active = true;\n"
         "    try {\n"
         "      let r;\n"
+        "      const fr = globalThis._gravityGetRealm(f); const TE = (fr && fr.TypeError) || TypeError;\n"
+        "      if (globalThis._gravityIsRevokedProxy(f)) throw new TE('Filter is revoked Proxy');\n"
         "      if (typeof f === 'function') { r = f(n); }\n"
-        "      else { const fn = f.acceptNode; if (typeof fn !== 'function') throw new TypeError('Filter has no acceptNode'); r = fn.call(f, n); }\n"
+        "      else { const fn = f.acceptNode; if (globalThis._gravityIsRevokedProxy(fn) || typeof fn !== 'function') throw new TE('Filter has no acceptNode'); r = fn.call(f, n); }\n"
         "      return (Number(r) >>> 0) & 0xFFFF;\n"
         "    } finally { st._active = false; }\n"
         "  };\n"
@@ -8923,35 +10972,38 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    previousNode(){ let n=this._cur; while(n!==this.root){ let sib=n.previousSibling; while(sib){ n=sib; let r=this._tf(n); while(r!==NF.FILTER_REJECT&&n.lastChild){ n=n.lastChild; r=this._tf(n); } if(r===NF.FILTER_ACCEPT){ this._cur=n; return n; } sib=n.previousSibling; } if(n===this.root||!n.parentNode) return null; n=n.parentNode; if(this._tf(n)===NF.FILTER_ACCEPT){ this._cur=n; return n; } } return null; }\n"
         "    nextNode(){ let n=this._cur; let r=NF.FILTER_ACCEPT; while(true){ while(r!==NF.FILTER_REJECT&&n.firstChild){ n=n.firstChild; r=this._tf(n); if(r===NF.FILTER_ACCEPT){ this._cur=n; return n; } } let tmp=n; while(tmp){ if(tmp===this.root){ tmp=null; break; } if(tmp.nextSibling){ n=tmp.nextSibling; break; } tmp=tmp.parentNode; } if(!tmp) return null; r=this._tf(n); if(r===NF.FILTER_ACCEPT){ this._cur=n; return n; } } }\n"
         "  }\n"
-        "  Object.defineProperty(TreeWalker.prototype, Symbol.toStringTag, { value: 'TreeWalker', configurable: true });\n"
+        "  Object.defineProperty(TreeWalker.prototype, Symbol.toStringTag, { value: 'TreeWalker', configurable: true });\n";
+    static constexpr std::string_view kBootDomTraversalPart2Js =
         "  const activeNIs = [];\n"
         "  const isIncDescNI = (anc, n) => { let c=n; while(c){ if(c===anc) return true; c=c.parentNode; } return false; };\n"
+        "  const retargetNIState = (root, node, st) => {\n"
+        "    if (!root || root === node || !isIncDescNI(root, node) || !isIncDescNI(node, st.ref)) return;\n"
+        "    if (st.before) {\n"
+        "      let nxt = node;\n"
+        "      while (nxt === node || isIncDescNI(node, nxt)) {\n"
+        "        if (nxt.firstChild && nxt !== node) nxt = nxt.firstChild;\n"
+        "        else { let c = nxt; let moved = false; while (c && c !== root) { if (c.nextSibling) { nxt = c.nextSibling; moved = true; break; } c = c.parentNode; } if (!moved) { nxt = null; break; } }\n"
+        "      }\n"
+        "      if (nxt) { st.ref = nxt; return; }\n"
+        "    }\n"
+        "    let p = node.previousSibling; if (p) { while (p.lastChild) p = p.lastChild; st.ref = p; } else { st.ref = node.parentNode || root; }\n"
+        "    st.before = false;\n"
+        "  };\n"
         "  globalThis._gravityOnNodeMove = node => {\n"
         "    for (const ni of activeNIs) {\n"
-        "      if (!ni.root || ni.root === node || !isIncDescNI(ni.root, node) || !isIncDescNI(node, ni.referenceNode)) continue;\n"
-        "      if (ni.pointerBeforeReferenceNode) {\n"
-        "        let nxt = node;\n"
-        "        while (nxt === node || isIncDescNI(node, nxt)) {\n"
-        "          if (nxt.firstChild && nxt !== node) nxt = nxt.firstChild;\n"
-        "          else {\n"
-        "            let c = nxt; let moved = false;\n"
-        "            while (c && c !== ni.root) { if (c.nextSibling) { nxt = c.nextSibling; moved = true; break; } c = c.parentNode; }\n"
-        "            if (!moved) { nxt = null; break; }\n"
-        "          }\n"
-        "        }\n"
-        "        if (nxt) { ni.referenceNode = nxt; } else { let p = node.previousSibling; if (p) { while (p.lastChild) p = p.lastChild; ni.referenceNode = p; } else { ni.referenceNode = node.parentNode || ni.root; } ni.pointerBeforeReferenceNode = false; }\n"
-        "      } else {\n"
-        "        let p = node.previousSibling; if (p) { while (p.lastChild) p = p.lastChild; ni.referenceNode = p; } else { ni.referenceNode = node.parentNode || ni.root; }\n"
-        "      }\n"
+        "      if (ni._cand) { retargetNIState(ni.root, node, ni._cand); }\n"
+        "      const base = { ref: ni.referenceNode, before: ni.pointerBeforeReferenceNode };\n"
+        "      retargetNIState(ni.root, node, base);\n"
+        "      ni.referenceNode = base.ref; ni.pointerBeforeReferenceNode = base.before;\n"
         "    }\n"
         "  };\n"
         "  class NodeIterator {\n"
-        "    constructor(root, what=0xFFFFFFFF, filter=null){ if(!root||!root.nodeType) throw new TypeError('NodeIterator root'); this.root=root; this.whatToShow=what>>>0; this.filter=filter||null; this.referenceNode=root; this.pointerBeforeReferenceNode=true; this._active=false; activeNIs.push(this); }\n"
-        "    _tf(n){ return callFilter(this, n, this.whatToShow, this.filter); }\n"
+        "    constructor(root, what=0xFFFFFFFF, filter=null){ if(!root||!root.nodeType) throw new TypeError('NodeIterator root'); this.root=root; this.whatToShow=what>>>0; this.filter=filter||null; this.referenceNode=root; this.pointerBeforeReferenceNode=true; this._active=false; this._cand=null; activeNIs.push(this); globalThis._gravityHasNIs=true; }\n"
+        "    _tf(n, bef){ this._cand={ref:n, before:bef}; try{ return callFilter(this, n, this.whatToShow, this.filter); } finally { } }\n"
         "    _pre(n){ if(!n) return null; if(n.firstChild) return n.firstChild; let c=n; while(c&&c!==this.root){ if(c.nextSibling) return c.nextSibling; c=c.parentNode; } return null; }\n"
         "    _prev(n){ if(!n||n===this.root) return null; if(n.previousSibling){ let c=n.previousSibling; while(c.lastChild) c=c.lastChild; return c; } return n.parentNode; }\n"
-        "    nextNode(){ let n=this.referenceNode; let bef=this.pointerBeforeReferenceNode; while(true){ if(bef){ bef=false; } else { n=this._pre(n); if(!n) return null; } const r=this._tf(n); if(r===NF.FILTER_ACCEPT){ this.referenceNode=n; this.pointerBeforeReferenceNode=false; return n; } } }\n"
-        "    previousNode(){ let n=this.referenceNode; let bef=this.pointerBeforeReferenceNode; while(true){ if(!bef){ bef=true; } else { n=this._prev(n); if(!n) return null; } const r=this._tf(n); if(r===NF.FILTER_ACCEPT){ this.referenceNode=n; this.pointerBeforeReferenceNode=true; return n; } } }\n"
+        "    nextNode(){ let n=this.referenceNode; let bef=this.pointerBeforeReferenceNode; while(true){ if(bef){ bef=false; } else { n=this._pre(n); if(!n){ this._cand=null; return null; } } const r=this._tf(n, false); const cand=this._cand; this._cand=null; if(r===NF.FILTER_ACCEPT){ this.referenceNode=cand.ref; this.pointerBeforeReferenceNode=cand.before; return n; } n=cand.ref; bef=cand.before; } }\n"
+        "    previousNode(){ let n=this.referenceNode; let bef=this.pointerBeforeReferenceNode; while(true){ if(!bef){ bef=true; } else { n=this._prev(n); if(!n){ this._cand=null; return null; } } const r=this._tf(n, true); const cand=this._cand; this._cand=null; if(r===NF.FILTER_ACCEPT){ this.referenceNode=cand.ref; this.pointerBeforeReferenceNode=cand.before; return n; } n=cand.ref; bef=cand.before; } }\n"
         "    detach(){ const i=activeNIs.indexOf(this); if(i>=0) activeNIs.splice(i,1); }\n"
         "  }\n"
         "  Object.defineProperty(NodeIterator.prototype, Symbol.toStringTag, { value: 'NodeIterator', configurable: true });\n"
@@ -8961,9 +11013,495 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  ddProto.createTreeWalker = document.createTreeWalker;\n"
         "  ddProto.createNodeIterator = document.createNodeIterator;\n"
         "  for (const k of Reflect.ownKeys(ddProto)) { if (!(k in globalThis.Document.prototype)) { const d = Object.getOwnPropertyDescriptor(ddProto, k); if (d) Object.defineProperty(globalThis.Document.prototype, k, d); } }\n"
+        "  if (globalThis._gravityDtlProp) {\n"
+        "    if (globalThis.HTMLOutputElement) Object.defineProperty(globalThis.HTMLOutputElement.prototype, 'htmlFor', globalThis._gravityDtlProp('output', 'for'));\n"
+        "    if (globalThis.HTMLIFrameElement) Object.defineProperty(globalThis.HTMLIFrameElement.prototype, 'sandbox', globalThis._gravityDtlProp('iframe', 'sandbox'));\n"
+        "    if (globalThis.HTMLLinkElement) Object.defineProperty(globalThis.HTMLLinkElement.prototype, 'sizes', globalThis._gravityDtlProp('link', 'sizes'));\n"
+        "  }\n"
+        "  const ehAlias = { webkitanimationstart:'webkitAnimationStart', webkitanimationend:'webkitAnimationEnd', webkitanimationiteration:'webkitAnimationIteration', webkittransitionend:'webkitTransitionEnd' };\n"
+        "  const winEHStore = Object.create(null);\n"
+        "  const elemEHStore = new WeakMap();\n"
+        "  const defEH = (obj, evName, targetWin=false) => {\n"
+        "    const prop = 'on' + evName;\n"
+        "    const alias = ehAlias[evName] || null;\n"
+        "    Object.defineProperty(obj, prop, {\n"
+        "      get(){ if(targetWin){ if(this!==globalThis&&this.ownerDocument!==globalThis.document) return null; const e=winEHStore[prop]; return e?e.fn:null; } const m=elemEHStore.get(this); return (m&&m[prop])?m[prop].fn:null; },\n"
+        "      set(fn){ const v=(typeof fn==='function')?fn:null; if(targetWin){ if(this!==globalThis&&this.ownerDocument!==globalThis.document) return; const prev=winEHStore[prop]; if(evName!=='error'){ if(prev){ globalThis.removeEventListener(evName, prev.wrap); if(alias) globalThis.removeEventListener(alias, prev.wrap); } if(v){ const wrap = ev => v.call(globalThis, ev); winEHStore[prop]={fn:v, wrap}; globalThis.addEventListener(evName, wrap); if(alias) globalThis.addEventListener(alias, wrap); } else { delete winEHStore[prop]; } } else { if(v) winEHStore[prop]={fn:v, wrap:null}; else delete winEHStore[prop]; globalThis._gravityWinErrFn = v; } } else { let m=elemEHStore.get(this); if(!m){ m=Object.create(null); elemEHStore.set(this, m); } const prev=m[prop]; if(prev){ this.removeEventListener(evName, prev.wrap); if(alias) this.removeEventListener(alias, prev.wrap); } if(v){ const wrap = ev => v.call(this, ev); m[prop]={fn:v, wrap}; this.addEventListener(evName, wrap); if(alias) this.addEventListener(alias, wrap); } else { delete m[prop]; } } },\n"
+        "      enumerable: true, configurable: true\n"
+        "    });\n"
+        "  };\n"
+        "  for (const wn of ['blur','error','focus','load','resize','scroll','afterprint','beforeprint','beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow','popstate','rejectionhandled','storage','unhandledrejection','unload']) {\n"
+        "    defEH(globalThis, wn, true);\n"
+        "    if (globalThis.HTMLBodyElement) defEH(globalThis.HTMLBodyElement.prototype, wn, true);\n"
+        "    if (globalThis.HTMLFrameSetElement) defEH(globalThis.HTMLFrameSetElement.prototype, wn, true);\n"
+        "  }\n"
+        "  for (const en of ['click','dblclick','mousedown','mouseup','mousemove','mouseover','mouseout','keydown','keyup','keypress','input','change','submit','reset','toggle','scrollend','animationstart','animationend','animationiteration','transitionend','webkitanimationstart','webkitanimationend','webkitanimationiteration','webkittransitionend']) {\n"
+        "    if (!(('on'+en) in globalThis)) defEH(globalThis, en, false);\n"
+        "    if (globalThis.HTMLElement) defEH(globalThis.HTMLElement.prototype, en, false);\n"
+        "    if (globalThis.SVGElement) defEH(globalThis.SVGElement.prototype, en, false);\n"
+        "    if (en.startsWith('webkit')) defEH(globalThis.Document.prototype, en, false);\n"
+        "  }\n"
+        "  for (const nh of ['HTMLImageElement','HTMLObjectElement','HTMLOutputElement','HTMLFieldSetElement','HTMLFormElement','HTMLSelectElement','HTMLTextAreaElement','HTMLButtonElement']) {\n"
+        "    if (globalThis[nh] && !('name' in globalThis[nh].prototype)) {\n"
+        "      Object.defineProperty(globalThis[nh].prototype, 'name', { get(){ return this.getAttributeNS(null, 'name') || ''; }, set(v){ this.setAttributeNS(null, 'name', String(v)); }, configurable: true });\n"
+        "    }\n"
+        "  }\n"
+        "  if (globalThis.HTMLElement) {\n"
+        "    const hep = globalThis.HTMLElement.prototype;\n"
+        "    for (const bp of ['inert','hidden','autofocus']) {\n"
+        "      Object.defineProperty(hep, bp, { get(){ return this.hasAttributeNS(null, bp); }, set(v){ if(v) this.setAttributeNS(null, bp, ''); else this.removeAttributeNS(null, bp); }, configurable: true });\n"
+        "    }\n"
+        "    hep.attachInternals = function(){ const el=this; const _st=new Set(); const states={ get size(){ return _st.size; }, has(v){ return _st.has(String(v)); }, add(v){ const s=String(v); _st.add(s); if(globalThis._gravityCustomState) globalThis._gravityCustomState(el, s, 1); return this; }, delete(v){ const s=String(v); const r=_st.delete(s); if(r&&globalThis._gravityCustomState) globalThis._gravityCustomState(el, s, 0); return r; }, clear(){ _st.clear(); if(globalThis._gravityCustomState) globalThis._gravityCustomState(el, '', 2); }, values(){ return _st.values(); }, keys(){ return _st.keys(); }, entries(){ return _st.entries(); }, forEach(cb, ta){ _st.forEach((v)=>cb.call(ta,v,v,this)); }, [Symbol.iterator](){ return _st[Symbol.iterator](); } }; return { shadowRoot: null, states, get form(){ return globalThis._gravityGetFormOwner ? globalThis._gravityGetFormOwner(el) : null; }, setValidity(){}, checkValidity(){ return true; }, reportValidity(){ return true; } }; };\n"
+        "    Object.defineProperty(hep, 'headingOffset', { get(){ const v=parseInt(this.getAttributeNS(null,'headingoffset'),10); return (Number.isFinite(v)&&v>=0)?Math.min(8,v):0; }, set(v){ const n=Number(v)|0; this.setAttributeNS(null, 'headingoffset', String(n<0?0:Math.min(8,n))); }, configurable: true });\n"
+        "    Object.defineProperty(hep, 'headingReset', { get(){ return this.hasAttributeNS(null, 'headingreset'); }, set(v){ if(v) this.setAttributeNS(null, 'headingreset', ''); else this.removeAttributeNS(null, 'headingreset'); }, configurable: true });\n"
+        "    for (const rn of ['dir','lang']) { Object.defineProperty(hep, rn, { get(){ return this.getAttributeNS(null, rn)||''; }, set(v){ this.setAttributeNS(null, rn, String(v)); }, configurable: true }); }\n"
+        "    const _openPopovers = new Set();\n"
+        "    Object.defineProperty(hep, 'popover', {\n"
+        "      get(){ if(!this.hasAttributeNS(null,'popover')) return null; const v=String(this.getAttributeNS(null,'popover')||'').toLowerCase(); if(v==='manual') return 'manual'; if(v==='hint') return 'hint'; return 'auto'; },\n"
+        "      set(v){ if(v===null||v===undefined) this.removeAttributeNS(null,'popover'); else this.setAttributeNS(null,'popover',String(v)); },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "    hep.showPopover = function(){\n"
+        "      const pv=this.popover; if(pv===null) throw new DOMException('NotSupportedError','NotSupportedError');\n"
+        "      if(!this.isConnected) throw new DOMException('InvalidStateError','InvalidStateError');\n"
+        "      if(_openPopovers.has(this)) return;\n"
+        "      if(pv==='auto'){ for(const op of Array.from(_openPopovers)){ if(op!==this && op.popover==='auto' && !(op.contains&&op.contains(this))) op.hidePopover(); } }\n"
+        "      const bef = new globalThis.Event('beforetoggle', { bubbles: false, cancelable: true }); bef.oldState='closed'; bef.newState='open';\n"
+        "      if(!this.dispatchEvent(bef) || !this.isConnected) return;\n"
+        "      _openPopovers.add(this);\n"
+        "      if(globalThis._gravitySetPopoverOpen) globalThis._gravitySetPopoverOpen(this, true);\n"
+        "      const tog = new globalThis.Event('toggle', { bubbles: false }); tog.oldState='closed'; tog.newState='open'; this.dispatchEvent(tog);\n"
+        "    };\n"
+        "    hep.hidePopover = function(){\n"
+        "      if(this.popover===null) throw new DOMException('NotSupportedError','NotSupportedError');\n"
+        "      if(!_openPopovers.has(this)) return;\n"
+        "      _openPopovers.delete(this);\n"
+        "      if(globalThis._gravitySetPopoverOpen) globalThis._gravitySetPopoverOpen(this, false);\n"
+        "      const tog = new globalThis.Event('toggle', { bubbles: false }); tog.oldState='open'; tog.newState='closed'; this.dispatchEvent(tog);\n"
+        "    };\n"
+        "    hep.togglePopover = function(force){ if(force===true||(force===undefined&&!_openPopovers.has(this))){ this.showPopover(); return true; } this.hidePopover(); return false; };\n"
+        "  }\n"
+        "  if (globalThis.HTMLDetailsElement) {\n"
+        "    Object.defineProperty(globalThis.HTMLDetailsElement.prototype, 'open', { get(){ return this.hasAttributeNS(null, 'open'); }, set(v){ if(v) this.setAttributeNS(null, 'open', ''); else this.removeAttributeNS(null, 'open'); }, configurable: true });\n"
+        "  }\n"
+        "  if (globalThis.HTMLSlotElement) {\n"
+        "    Object.defineProperty(globalThis.HTMLSlotElement.prototype, 'name', { get(){ return this.getAttributeNS(null, 'name') || ''; }, set(v){ this.setAttributeNS(null, 'name', String(v)); }, configurable: true });\n"
+        "    globalThis.HTMLSlotElement.prototype.assign = function(...nodes){ if(globalThis._gravitySlotAssign) globalThis._gravitySlotAssign(this, nodes); };\n"
+        "  }\n"
+        "  if (globalThis.HTMLLinkElement) {\n"
+        "    const lp = globalThis.HTMLLinkElement.prototype;\n"
+        "    for (const pr of ['rel','href','title']) Object.defineProperty(lp, pr, { get(){ return this.getAttributeNS(null, pr) || ''; }, set(v){ this.setAttributeNS(null, pr, String(v)); }, configurable: true });\n"
+        "  }\n"
+        "  if (globalThis.HTMLMetaElement) {\n"
+        "    const mp = globalThis.HTMLMetaElement.prototype;\n"
+        "    Object.defineProperty(mp, 'httpEquiv', { get(){ return this.getAttributeNS(null, 'http-equiv') || ''; }, set(v){ this.setAttributeNS(null, 'http-equiv', String(v)); }, configurable: true });\n"
+        "    for (const pr of ['content','name']) Object.defineProperty(mp, pr, { get(){ return this.getAttributeNS(null, pr) || ''; }, set(v){ this.setAttributeNS(null, pr, String(v)); }, configurable: true });\n"
+        "  }\n"
+        "  if (globalThis.HTMLIFrameElement) {\n"
+        "    const fp = globalThis.HTMLIFrameElement.prototype;\n"
+        "    for (const pr of ['src','name']) Object.defineProperty(fp, pr, { get(){ return this.getAttributeNS(null, pr) || ''; }, set(v){ this.setAttributeNS(null, pr, String(v)); }, configurable: true });\n"
+        "  }\n"
+        "  if (globalThis.HTMLDialogElement) {\n"
+        "    const _focusDialog = d => { const af = d.querySelector ? d.querySelector('[autofocus]') : null; if(af && af.focus) af.focus(); };\n"
+        "    Object.defineProperty(globalThis.HTMLDialogElement.prototype, 'open', { get(){ return this.hasAttributeNS(null, 'open'); }, set(v){ if(v) this.setAttributeNS(null, 'open', ''); else this.removeAttributeNS(null, 'open'); }, configurable: true });\n"
+        "    globalThis.HTMLDialogElement.prototype.show = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); this.setAttribute('open', ''); _focusDialog(this); };\n"
+        "    globalThis.HTMLDialogElement.prototype.showModal = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, true); this.setAttribute('open', ''); _focusDialog(this); };\n"
+        "    globalThis.HTMLDialogElement.prototype.close = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); this.removeAttribute('open'); };\n"
+        "  }\n"
+        "  if (globalThis.HTMLScriptElement) Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'text', { get(){ return this.textContent; }, set(v){ this.textContent = v==null?'':String(v); }, configurable: true });\n"
+        "  if (globalThis.HTMLOptionElement) {\n"
+        "    const optSel = new WeakMap();\n"
+        "    const findOptSelect = opt => { let p=opt.parentNode; if(p&&p.localName==='optgroup') p=p.parentNode; return (p&&p.localName==='select')?p:null; };\n"
+        "    const selectOpts = sel => Array.from(sel.querySelectorAll('option'));\n"
+        "    Object.defineProperty(globalThis.HTMLOptionElement.prototype, 'selected', {\n"
+        "      get(){ const sel=findOptSelect(this); if(sel){ const opts=selectOpts(sel); if(optSel.has(sel)){ return optSel.get(sel)===this; } const exp=opts.find(o=>o.hasAttribute('selected')); if(exp) return exp===this; return opts[0]===this; } if(optSel.has(this)) return optSel.get(this); if(this._wasSelected!==undefined) return this._wasSelected; return this.hasAttribute('selected'); },\n"
+        "      set(v){ const b=!!v; const sel=findOptSelect(this); if(sel){ if(b){ const opts=selectOpts(sel); for(const o of opts){ if(o!==this && globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(o, false); } optSel.set(sel, this); } else if(optSel.get(sel)===this) optSel.delete(sel); } optSel.set(this, b); if(globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(this, b); },\n"
+        "      configurable: true\n"
+        "    });\n"
+        "    if (globalThis.HTMLSelectElement) {\n"
+        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'options', { get(){ return this.querySelectorAll('option'); }, configurable: true });\n"
+        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'length', { get(){ return this.options.length; }, configurable: true });\n"
+        "      globalThis.HTMLSelectElement.prototype.item = function(i){ return this.options[i]||null; };\n"
+        "      globalThis.HTMLSelectElement.prototype[Symbol.iterator] = function*(){ yield* this.options; };\n"
+        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'selectedIndex', { get(){ const opts=selectOpts(this); for(let i=0;i<opts.length;i++) if(opts[i].selected) return i; return -1; }, set(idx){ const opts=selectOpts(this); const i=idx|0; for(let k=0;k<opts.length;k++){ if(globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(opts[k], k===i); } if(i>=0&&i<opts.length) optSel.set(this, opts[i]); else optSel.set(this, null); }, configurable: true });\n"
+        "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'selectedOptions', { get(){ const opts=selectOpts(this).filter(o=>o.selected); return Object.assign(opts, { item(i){ return this[i]||null; } }); }, configurable: true });\n"
+        "    }\n"
+        "  }\n"
+        "  if (globalThis.HTMLFormElement) {\n"
+        "    Object.defineProperty(globalThis.HTMLFormElement.prototype, 'elements', { get(){ const root=this.getRootNode?this.getRootNode():(this.ownerDocument||globalThis.document); const cands=(root&&root.querySelectorAll)?Array.from(root.querySelectorAll('button,fieldset,input,object,output,select,textarea')):[]; const out=cands.filter(e=>e.form===this); return Object.assign(out, { item(i){ return out[i]||null; }, namedItem(n){ for(const e of out){ if(e.id===n||e.getAttribute('name')===n) return e; } return null; } }); }, configurable: true });\n"
+        "    globalThis.HTMLFormElement.prototype.checkValidity = function(){ for(const el of this.elements) if(el.checkValidity && !el.checkValidity()) return false; return true; };\n"
+        "    globalThis.HTMLFormElement.prototype.reportValidity = globalThis.HTMLFormElement.prototype.checkValidity;\n"
+        "    globalThis.HTMLFormElement.prototype[Symbol.iterator] = function*(){ yield* this.elements; };\n"
+        "  }\n"
+        "  for (const cn of ['HTMLSelectElement','HTMLTextAreaElement']) {\n"
+        "    if (globalThis[cn]) {\n"
+        "      Object.defineProperty(globalThis[cn].prototype, 'required', { get(){ return this.hasAttributeNS(null, 'required'); }, set(v){ if(v) this.setAttributeNS(null, 'required', ''); else this.removeAttributeNS(null, 'required'); }, configurable: true });\n"
+        "      Object.defineProperty(globalThis[cn].prototype, 'validity', { get(){ const el=this; return { get valueMissing(){ return el.required && !(el.value && el.value.length>0); }, get valid(){ return !this.valueMissing; } }; }, configurable: true });\n"
+        "      globalThis[cn].prototype.checkValidity = function(){ return this.validity.valid; };\n"
+        "      globalThis[cn].prototype.reportValidity = globalThis[cn].prototype.checkValidity;\n"
+        "    }\n"
+        "  }\n"
+        "  if (globalThis.HTMLInputElement) {\n"
+        "    const _dirtyChk = new WeakMap(); const _chkVal = new WeakMap(); const _indetVal = new WeakMap();\n"
+        "    const ip = globalThis.HTMLInputElement.prototype;\n"
+        "    Object.defineProperty(ip, 'type', { get(){ return String(this.getAttributeNS(null, 'type')||'text').toLowerCase(); }, set(v){ this.setAttributeNS(null, 'type', String(v)); }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'name', { get(){ return this.getAttributeNS(null, 'name')||''; }, set(v){ this.setAttributeNS(null, 'name', String(v)); }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'required', { get(){ return this.hasAttributeNS(null, 'required'); }, set(v){ if(v) this.setAttributeNS(null, 'required', ''); else this.removeAttributeNS(null, 'required'); }, configurable: true });\n"
+        "    const _radioGroup = rad => { const nm = rad.getAttributeNS(null, 'name'); if (!nm) return [rad]; const root = rad.getRootNode ? rad.getRootNode() : (rad.ownerDocument || document); if (!root || !root.querySelectorAll) return [rad]; return Array.from(root.querySelectorAll('input')).filter(e => e.type === 'radio' && e.getAttributeNS(null, 'name') === nm && e.form === rad.form); };\n"
+        "    Object.defineProperty(ip, 'validity', { get(){ const el=this; return { get valueMissing(){ const tp=el.type; if(tp==='radio'){ const grp=_radioGroup(el); const anyReq=grp.some(r=>r.required); const anyChk=grp.some(r=>r.checked); return anyReq && !anyChk; } if(tp==='checkbox') return el.required && !el.checked; return el.required && !el.value; }, get valid(){ return !this.valueMissing; } }; }, configurable: true });\n"
+        "    ip.checkValidity = function(){ return this.validity.valid; };\n"
+        "    ip.reportValidity = ip.checkValidity;\n"
+        "    for (const cn of ['HTMLInputElement','HTMLTextAreaElement']) {\n"
+        "      if (globalThis[cn]) {\n"
+        "        Object.defineProperty(globalThis[cn].prototype, 'readOnly', { get(){ return this.hasAttributeNS(null, 'readonly'); }, set(v){ if(v) this.setAttributeNS(null, 'readonly', ''); else this.removeAttributeNS(null, 'readonly'); }, configurable: true });\n"
+        "        Object.defineProperty(globalThis[cn].prototype, 'placeholder', { get(){ return this.getAttributeNS(null, 'placeholder')||''; }, set(v){ this.setAttributeNS(null, 'placeholder', String(v)); }, configurable: true });\n"
+        "      }\n"
+        "    }\n"
+        "    for (const pr of ['min','max','step']) {\n"
+        "      Object.defineProperty(ip, pr, { get(){ return this.getAttributeNS(null, pr)||''; }, set(v){ this.setAttributeNS(null, pr, String(v)); }, configurable: true });\n"
+        "    }\n"
+        "    Object.defineProperty(ip, 'defaultValue', { get(){ return this.getAttributeNS(null, 'value')||''; }, set(v){ this.setAttributeNS(null, 'value', String(v)); }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'defaultChecked', { get(){ return this.hasAttribute('checked'); }, set(v){ if(v) this.setAttribute('checked', ''); else this.removeAttribute('checked'); }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'indeterminate', { get(){ return !!_indetVal.get(this); }, set(v){ const b=!!v; _indetVal.set(this, b); if(globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(this, b); }, configurable: true });\n"
+        "    const _selStore = new WeakMap();\n"
+        "    const _getSel = el => { let s=_selStore.get(el); if(!s){ const L=String(el.value||'').length; s={start:L, end:L, dir:'none'}; _selStore.set(el, s); } return s; };\n"
+        "    ip.setSelectionRange = function(start, end, dir='none'){ const len=String(this.value||'').length; let st=Math.max(0, Math.min(len, start>>>0)); let en=Math.max(0, Math.min(len, end>>>0)); if(st>en) st=en; _selStore.set(this, { start: st, end: en, dir: String(dir||'none') }); };\n"
+        "    Object.defineProperty(ip, 'selectionStart', { get(){ return _getSel(this).start; }, set(v){ const s=_getSel(this); this.setSelectionRange(v, Math.max(v>>>0, s.end), s.dir); }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'selectionEnd', { get(){ return _getSel(this).end; }, set(v){ const s=_getSel(this); this.setSelectionRange(Math.min(s.start, v>>>0), v, s.dir); }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'selectionDirection', { get(){ return _getSel(this).dir; }, set(v){ const s=_getSel(this); s.dir=String(v||'none'); }, configurable: true });\n"
+        "    const _uncheckOtherRadios = (rad, skipEl=null) => {\n"
+        "      const nm = rad.getAttribute('name'); if (!nm) return null;\n"
+        "      const root = rad.getRootNode ? rad.getRootNode() : (rad.ownerDocument || document);\n"
+        "      if (!root || !root.querySelectorAll) return null;\n"
+        "      let prevOn = null;\n"
+        "      for (const el of root.querySelectorAll('input')) {\n"
+        "        if (el !== rad && el !== skipEl && el.type === 'radio' && el.getAttribute('name') === nm && el.form === rad.form) {\n"
+        "          if (el.checked) prevOn = el;\n"
+        "          _dirtyChk.set(el, true); _chkVal.set(el, false);\n"
+        "          if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(el, false);\n"
+        "        }\n"
+        "      }\n"
+        "      return prevOn;\n"
+        "    };\n"
+        "    Object.defineProperty(ip, 'checked', { get(){ return _dirtyChk.has(this) ? !!_chkVal.get(this) : this.hasAttribute('checked'); }, set(v){ const b=!!v; _dirtyChk.set(this, true); _chkVal.set(this, b); if(globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(this, b); if(b&&this.type==='radio') _uncheckOtherRadios(this); }, configurable: true });\n"
+        "    const _isActTarget = (el) => {\n"
+        "      if (!el || el.nodeType !== 1 || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return false;\n"
+        "      const ln = el.localName;\n"
+        "      if (ln === 'input') return el.type !== 'hidden';\n"
+        "      if (ln === 'button' || ln === 'option' || ln === 'label') return true;\n"
+        "      if ((ln === 'a' || ln === 'area') && el.hasAttribute('href')) return true;\n"
+        "      if (ln === 'summary' && el.parentNode && el.parentNode.localName === 'details') return true;\n"
+        "      return false;\n"
+        "    };\n"
+        "    const _syncInlineOnPath = (node, evType) => {\n"
+        "      const prop = 'on' + evType; let c = node;\n"
+        "      while (c) {\n"
+        "        if (c.nodeType === 1 && (c.namespaceURI==='http://www.w3.org/1999/xhtml'||c.namespaceURI==='http://www.w3.org/2000/svg')) {\n"
+        "          const attrV = c.getAttributeNS(null, prop);\n"
+        "          if (attrV !== null && c[prop] === null) { try{ c[prop] = new Function('event', 'with(this.ownerDocument||document){with(this){'+attrV+'}}'); }catch(_){} }\n"
+        "        }\n"
+        "        c = c.parentNode;\n"
+        "      }\n"
+        "    };\n"
+        "    const _origDisp = ep.dispatchEvent;\n"
+        "    const _runActivationDispatch = (target, ev, baseDisp) => {\n"
+        "      if (ev && ev.type) _syncInlineOnPath(target, ev.type);\n"
+        "      if (!(ev instanceof globalThis.MouseEvent) || ev.type !== 'click') return baseDisp.call(target, ev);\n"
+        "      let act = null;\n"
+        "      let cur = target;\n"
+        "      while (cur) {\n"
+        "        if (cur.nodeType === 1 && _isActTarget(cur)) {\n"
+        "          if (cur.localName === 'label') {\n"
+        "            const cId = cur.getAttribute('for');\n"
+        "            const ctl = cId ? (cur.getRootNode().getElementById ? cur.getRootNode().getElementById(cId) : document.getElementById(cId)) : cur.querySelector('button,input,select,textarea');\n"
+        "            if (ctl && !ctl.disabled) act = ctl;\n"
+        "            break;\n"
+        "          }\n"
+        "          act = cur; break;\n"
+        "        }\n"
+        "        if (!ev.bubbles) break;\n"
+        "        cur = cur.parentNode || (ev.composed ? cur.host : null);\n"
+        "      }\n"
+        "      let kind = '', oldChk = false, oldIndet = false, dis = false, prevRad = null;\n"
+        "      if (act && act.localName === 'input') {\n"
+        "        const tp = act.type; dis = !!act.disabled;\n"
+        "        if (tp === 'checkbox' || tp === 'radio') {\n"
+        "          kind = tp; oldChk = !!act.checked; oldIndet = !!act.indeterminate;\n"
+        "          if (tp === 'checkbox') { act.checked = !oldChk; act.indeterminate = false; }\n"
+        "          else { prevRad = _uncheckOtherRadios(act); _dirtyChk.set(act, true); _chkVal.set(act, true); if(globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(act, true); }\n"
+        "        }\n"
+        "      }\n"
+        "      const ok = baseDisp.call(target, ev);\n"
+        "      const canceled = ev.defaultPrevented || !ok;\n"
+        "      if (act) {\n"
+        "        const actDis = !!act.disabled;\n"
+        "        if (kind) {\n"
+        "          if (canceled || dis) {\n"
+        "            if (canceled) {\n"
+        "              if (kind === 'radio') { _dirtyChk.set(act, true); _chkVal.set(act, oldChk); if(globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(act, oldChk); if (prevRad) { _dirtyChk.set(prevRad, true); _chkVal.set(prevRad, true); if(globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(prevRad, true); } }\n"
+        "              else { act.checked = oldChk; act.indeterminate = oldIndet; }\n"
+        "            }\n"
+        "          } else if (act.isConnected) {\n"
+        "            act.dispatchEvent(new globalThis.Event('input', { bubbles: true, composed: true }));\n"
+        "            act.dispatchEvent(new globalThis.Event('change', { bubbles: true }));\n"
+        "          }\n"
+        "        } else if (!canceled && !actDis && act.isConnected) {\n"
+        "          const aln = act.localName;\n"
+        "          if (aln === 'input' && (act.type === 'submit' || act.type === 'image') && act.form) {\n"
+        "            act.form.dispatchEvent(new globalThis.Event('submit', { bubbles: false, cancelable: true }));\n"
+        "          } else if (aln === 'input' && act.type === 'reset' && act.form) {\n"
+        "            act.form.dispatchEvent(new globalThis.Event('reset', { bubbles: false, cancelable: true }));\n"
+        "          } else if (aln === 'button' && act.form) {\n"
+        "            const btp = String(act.getAttribute('type') || 'submit').toLowerCase();\n"
+        "            if (btp === 'submit') act.form.dispatchEvent(new globalThis.Event('submit', { bubbles: false, cancelable: true }));\n"
+        "            else if (btp === 'reset') act.form.dispatchEvent(new globalThis.Event('reset', { bubbles: false, cancelable: true }));\n"
+        "          } else if ((aln === 'a' || aln === 'area') && act.hasAttribute('href')) {\n"
+        "            const hr = act.getAttribute('href') || '';\n"
+        "            if (hr.startsWith('#')) { const oldU = globalThis.location.href; globalThis.location.hash = hr; if(globalThis._gravitySetTargetFrag) globalThis._gravitySetTargetFrag(hr); const he = new globalThis.HashChangeEvent('hashchange', { oldURL: oldU, newURL: globalThis.location.href, bubbles: true }); globalThis.dispatchEvent(he); }\n"
+        "          } else if (aln === 'summary' && act.parentNode && act.parentNode.localName === 'details') {\n"
+        "            const det = act.parentNode;\n"
+        "            if (det.hasAttribute('open')) det.removeAttribute('open'); else det.setAttribute('open', '');\n"
+        "            det.dispatchEvent(new globalThis.Event('toggle', { bubbles: false }));\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "      return ok;\n"
+        "    };\n"
+        "    ep.dispatchEvent = function(ev){ return _runActivationDispatch(this, ev, _origDisp); };\n"
+        "    if (globalThis.Node) globalThis.Node.prototype.dispatchEvent = ep.dispatchEvent;\n"
+        "    ep.click = function(){ if(this._clickBusy) return; if((this.localName==='input'||this.localName==='button')&&this.disabled) return; this._clickBusy=true; try{ const ev=new globalThis.MouseEvent('click', { bubbles:true, cancelable:true, composed:true, view:globalThis }); return this.dispatchEvent(ev); } finally { this._clickBusy=false; } };\n"
+        "  }\n"
+        "  const _slDesc = Object.getOwnPropertyDescriptor(ep, 'scrollLeft');\n"
+        "  const _stDesc = Object.getOwnPropertyDescriptor(ep, 'scrollTop');\n"
+        "  const _pendingScrolls = new Set(); const _knownScrollers = new Map(); let _scrollScheduled = false;\n"
+        "  const _flushScrolls = () => {\n"
+        "    _scrollScheduled = false;\n"
+        "    for (const [el, prev] of Array.from(_knownScrollers.entries())) {\n"
+        "      const curL = _slDesc ? _slDesc.get.call(el) : 0; const curT = _stDesc ? _stDesc.get.call(el) : 0;\n"
+        "      if (curL !== prev.l || curT !== prev.t) { prev.l = curL; prev.t = curT; _pendingScrolls.add(el); }\n"
+        "    }\n"
+        "    const items = Array.from(_pendingScrolls); _pendingScrolls.clear();\n"
+        "    for (const el of items) {\n"
+        "      const isRoot = (el === document.documentElement || el === document.body);\n"
+        "      const tgt = isRoot ? document : el;\n"
+        "      tgt.dispatchEvent(new globalThis.Event('scroll', { bubbles: isRoot }));\n"
+        "      tgt.dispatchEvent(new globalThis.Event('scrollend', { bubbles: isRoot }));\n"
+        "    }\n"
+        "  };\n"
+        "  const _queueScroll = el => { const curL=_slDesc?_slDesc.get.call(el):0; const curT=_stDesc?_stDesc.get.call(el):0; _knownScrollers.set(el, {l:curL, t:curT}); _pendingScrolls.add(el); if(!_scrollScheduled){ _scrollScheduled = true; globalThis.setTimeout(_flushScrolls, 0); } };\n"
+        "  const _fixupInertFocus = () => {\n"
+        "    const ae = document.activeElement;\n"
+        "    if (!ae || ae === document.body || ae === document.documentElement) return;\n"
+        "    let cur = ae; let bad = !ae.isConnected;\n"
+        "    while (cur && !bad) {\n"
+        "      if (cur.nodeType === 1) {\n"
+        "        if (cur.hasAttribute('inert') || cur.hasAttribute('hidden') || cur.hasAttribute('disabled')) { bad = true; break; }\n"
+        "        try { if (globalThis.getComputedStyle(cur).display === 'none') { bad = true; break; } } catch(_){}\n"
+        "      }\n"
+        "      cur = cur.parentNode || cur.host;\n"
+        "    }\n"
+        "    if (bad && globalThis._gravityClearFocus) globalThis._gravityClearFocus();\n"
+        "  };\n"
+        "  const _origRAF = globalThis.requestAnimationFrame;\n"
+        "  if (_origRAF) globalThis.requestAnimationFrame = cb => _origRAF(ts => { _fixupInertFocus(); _flushScrolls(); return cb(ts); });\n"
+        "  class XPathException extends Error { constructor(code, msg){ super(msg||'XPathException'); this.code=code; this.name='XPathException'; } }\n"
+        "  XPathException.INVALID_EXPRESSION_ERR = 51; XPathException.TYPE_ERR = 52;\n"
+        "  globalThis.XPathException = XPathException;\n"
+        "  class XPathResult {\n"
+        "    constructor(rt, val){\n"
+        "      this.resultType = rt; this.invalidIteratorState = false;\n"
+        "      this._idx = 0; this._nodes = Array.isArray(val) ? val : []; this._val = val;\n"
+        "    }\n"
+        "    get numberValue(){ if(this.resultType!==1) throw new DOMException('TypeError','TypeError'); return Number(this._val); }\n"
+        "    get stringValue(){ if(this.resultType!==2) throw new DOMException('TypeError','TypeError'); return String(this._val); }\n"
+        "    get booleanValue(){ if(this.resultType!==3) throw new DOMException('TypeError','TypeError'); return Boolean(this._val); }\n"
+        "    get singleNodeValue(){ if(this.resultType!==8&&this.resultType!==9) throw new DOMException('TypeError','TypeError'); return this._nodes.length?this._nodes[0]:null; }\n"
+        "    get snapshotLength(){ if(this.resultType!==6&&this.resultType!==7) throw new DOMException('TypeError','TypeError'); return this._nodes.length; }\n"
+        "    iterateNext(){ if(this.resultType!==4&&this.resultType!==5) throw new DOMException('TypeError','TypeError'); return (this._idx<this._nodes.length)?this._nodes[this._idx++]:null; }\n"
+        "    snapshotItem(i){ if(this.resultType!==6&&this.resultType!==7) throw new DOMException('TypeError','TypeError'); const idx=i>>>0; return idx<this._nodes.length?this._nodes[idx]:null; }\n"
+        "  }\n"
+        "  Object.assign(XPathResult, { ANY_TYPE:0, NUMBER_TYPE:1, STRING_TYPE:2, BOOLEAN_TYPE:3, UNORDERED_NODE_ITERATOR_TYPE:4, ORDERED_NODE_ITERATOR_TYPE:5, UNORDERED_NODE_SNAPSHOT_TYPE:6, ORDERED_NODE_SNAPSHOT_TYPE:7, ANY_UNORDERED_NODE_TYPE:8, FIRST_ORDERED_NODE_TYPE:9 });\n"
+        "  Object.assign(XPathResult.prototype, XPathResult);\n"
+        "  globalThis.XPathResult = XPathResult;\n"
+        "  const _xpStr = v => Array.isArray(v) ? (v.length ? String(v[0].nodeType===2?v[0].value:(v[0].textContent||'')) : '') : String(v);\n"
+        "  const _xpNum = v => { const s = typeof v === 'number' ? v : Number(_xpStr(v).trim() === '' ? NaN : _xpStr(v)); return s; };\n"
+        "  const _xpBool = v => Array.isArray(v) ? v.length > 0 : Boolean(v);\n"
+        "  const _xpOrderNodes = (arr, ctx) => {\n"
+        "    if (arr.length <= 1) return arr.slice();\n"
+        "    const roots = []; const seenRoots = new Set();\n"
+        "    for (const item of arr) { let r = (item && item.nodeType === 2 && item.ownerElement) ? item.ownerElement : item; while (r && r.parentNode) r = r.parentNode; if (r && !seenRoots.has(r)) { seenRoots.add(r); roots.push(r); } }\n"
+        "    if (!roots.length) { let r = ctx; while (r && r.parentNode) r = r.parentNode; if (r) roots.push(r); }\n"
+        "    const idxMap = new Map(); let k = 0;\n"
+        "    for (const r of roots) {\n"
+        "      const stack = [r];\n"
+        "      while (stack.length) {\n"
+        "        const n = stack.pop(); idxMap.set(n, k); k += 2;\n"
+        "        for (let c = n.lastChild; c; c = c.previousSibling) stack.push(c);\n"
+        "      }\n"
+        "    }\n"
+        "    const orderOf = n => (n && n.nodeType === 2 && n.ownerElement) ? ((idxMap.get(n.ownerElement) ?? -2) + 1) : (idxMap.get(n) ?? 0);\n"
+        "    const seen = new Set(); const out = [];\n"
+        "    for (const n of arr) if (n && !seen.has(n)) { seen.add(n); out.push(n); }\n"
+        "    out.sort((a, b) => orderOf(a) - orderOf(b));\n"
+        "    return out;\n"
+        "  };\n"
+        "  const _xpStep = (nodes, axis, test, preds) => {\n"
+        "    const matchTest = (n, isAttr) => {\n"
+        "      if (!n) return false;\n"
+        "      if (test === 'node()') return true;\n"
+        "      if (test === 'text()') return n.nodeType === 3 || n.nodeType === 4;\n"
+        "      if (test === 'comment()') return n.nodeType === 8;\n"
+        "      if (test === 'processing-instruction()') return n.nodeType === 7;\n"
+        "      if (isAttr) return test === '*' || (n.nodeName === test || n.localName === test);\n"
+        "      if (n.nodeType !== 1) return false;\n"
+        "      if (test === '*') return true;\n"
+        "      const col = test.indexOf(':'); const ln = col >= 0 ? test.slice(col + 1) : test;\n"
+        "      return (n.localName || n.nodeName) === ln;\n"
+        "    };\n"
+        "    const out = [];\n"
+        "    for (const ctx of nodes) {\n"
+        "      let cands = []; const isAttr = (axis === 'attribute');\n"
+        "      if (axis === 'self') cands = [ctx];\n"
+        "      else if (axis === 'parent') cands = ctx.parentNode ? [ctx.parentNode] : [];\n"
+        "      else if (axis === 'child') { for (let c = ctx.firstChild; c; c = c.nextSibling) cands.push(c); }\n"
+        "      else if (axis === 'attribute') cands = Array.from(ctx.attributes || []);\n"
+        "      else if (axis === 'descendant' || axis === 'descendant-or-self') {\n"
+        "        const st = []; if (axis === 'descendant-or-self') st.push(ctx); else for (let c = ctx.lastChild; c; c = c.previousSibling) st.push(c);\n"
+        "        while (st.length) { const x = st.pop(); cands.push(x); for (let c = x.lastChild; c; c = c.previousSibling) st.push(c); }\n"
+        "      } else if (axis === 'ancestor' || axis === 'ancestor-or-self') {\n"
+        "        let p = axis === 'ancestor-or-self' ? ctx : ctx.parentNode; while (p) { cands.push(p); p = p.parentNode; }\n"
+        "      } else if (axis === 'following-sibling') { let s = ctx.nextSibling; while (s) { cands.push(s); s = s.nextSibling; } }\n"
+        "      else if (axis === 'preceding-sibling') { let s = ctx.previousSibling; while (s) { cands.push(s); s = s.previousSibling; } }\n"
+        "      let matched = cands.filter(c => matchTest(c, isAttr));\n"
+        "      matched = _xpApplyPreds(matched, preds);\n"
+        "      for (const m of matched) out.push(m);\n"
+        "    }\n"
+        "    return out;\n"
+        "  };\n"
+        "  const _xpApplyPreds = (arr, preds) => {\n"
+        "    let matched = arr;\n"
+        "    for (const p of preds) {\n"
+        "      const len = matched.length; const next = [];\n"
+        "      for (let i = 0; i < len; i++) { const pv = _xpEvalExpr(p, matched[i], i + 1, len); if (typeof pv === 'number' ? pv === (i + 1) : _xpBool(pv)) next.push(matched[i]); }\n"
+        "      matched = next;\n"
+        "    }\n"
+        "    return matched;\n"
+        "  };\n"
+        "  const _xpParseSteps = path => {\n"
+        "    const steps = []; let i = 0, s = path.trim();\n"
+        "    while (i < s.length) {\n"
+        "      const prevI = i;\n"
+        "      let axis = 'child';\n"
+        "      if (s.startsWith('//', i)) { steps.push({ axis:'descendant-or-self', test:'node()', preds:[] }); i += 2; }\n"
+        "      else if (s[i] === '/') { i++; }\n"
+        "      if (i >= s.length) break;\n"
+        "      if (s.startsWith('..', i) && (i + 2 === s.length || s[i + 2] === '/' || s[i + 2] === '[')) { axis = 'parent'; steps.push({ axis, test:'node()', preds:[] }); i += 2; continue; }\n"
+        "      if (s[i] === '.' && (i + 1 === s.length || s[i + 1] === '/' || s[i + 1] === '[')) { axis = 'self'; steps.push({ axis, test:'node()', preds:[] }); i += 1; continue; }\n"
+        "      if (s[i] === '@') { axis = 'attribute'; i++; }\n"
+        "      else { const dc = s.indexOf('::', i); const sl = s.indexOf('/', i); const br = s.indexOf('[', i); if (dc > i && (sl < 0 || dc < sl) && (br < 0 || dc < br)) { axis = s.slice(i, dc).trim(); i = dc + 2; } }\n"
+        "      let j = i; let pd = 0;\n"
+        "      while (j < s.length) { const c = s[j]; if (c === '(') pd++; else if (c === ')' && pd > 0) pd--; else if (pd === 0 && (c === '/' || c === '[')) break; j++; }\n"
+        "      const test = s.slice(i, j).trim() || '*'; i = j; const preds = [];\n"
+        "      while (i < s.length && s[i] === '[') { let d = 1, k = i + 1, q = ''; while (k < s.length && d > 0) { const c = s[k]; if (q) { if (c === q) q = ''; } else { if (c === '\\'' || c === '\"') q = c; else if (c === '[') d++; else if (c === ']') d--; } k++; } preds.push(s.slice(i + 1, k - 1).trim()); i = k; }\n"
+        "      steps.push({ axis, test, preds });\n"
+        "      if (i === prevI) i++;\n"
+        "    }\n"
+        "    return steps;\n"
+        "  };\n"
+        "  const _xpEvalPath = (p, ctx) => {\n"
+        "    let s = p.trim(); let cur;\n"
+        "    if (s.startsWith('//')) { let r = ctx; while (r && r.parentNode) r = r.parentNode; cur = [r]; }\n"
+        "    else if (s.startsWith('/')) { let r = ctx; while (r && r.parentNode) r = r.parentNode; cur = [r]; if (s === '/') return cur; }\n"
+        "    else cur = [ctx];\n"
+        "    const steps = _xpParseSteps(s);\n"
+        "    for (const st of steps) cur = _xpStep(cur, st.axis, st.test, st.preds);\n"
+        "    return _xpOrderNodes(cur, ctx);\n"
+        "  };\n"
+        "  const _xpStripParens = s => {\n"
+        "    while (s.length >= 2 && s[0] === '(' && s[s.length - 1] === ')') {\n"
+        "      let d = 0, q = '', ok = true;\n"
+        "      for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { if (c === q) q = ''; } else { if (c === '\\'' || c === '\"') q = c; else if (c === '(') d++; else if (c === ')') { d--; if (d === 0 && i < s.length - 1) { ok = false; break; } } } }\n"
+        "      if (!ok || d !== 0) break;\n"
+        "      s = s.slice(1, -1).trim();\n"
+        "    }\n"
+        "    return s;\n"
+        "  };\n"
+        "  const _xpEvalExpr = (expr, ctx, pos=1, size=1) => {\n"
+        "    const s = _xpStripParens(String(expr || '').trim());\n"
+        "    if ((s.startsWith(\"'\") && s.endsWith(\"'\")) || (s.startsWith('\"') && s.endsWith('\"'))) return s.slice(1, -1);\n"
+        "    if (/^-?\\d+(?:\\.\\d+)?$/.test(s)) return Number(s);\n"
+        "    if (s === 'true()') return true; if (s === 'false()') return false;\n"
+        "    if (s === 'position()') return pos; if (s === 'last()') return size;\n"
+        "    if (s.startsWith('id(') && s.endsWith(')')) { const arg = _xpStr(_xpEvalExpr(s.slice(3, -1), ctx, pos, size)); const d = ctx.nodeType===9 ? ctx : (ctx.ownerDocument || document); const ids = arg.trim().split(/\\s+/).filter(Boolean); const out=[]; if (ids.length > 4 && d) { const idSet = new Set(ids); const idMap = new Map(); const st = [d]; while (st.length) { const n = st.pop(); if (n.nodeType === 1 && n.getAttribute) { const v = n.getAttribute('id'); if (v && idSet.has(v) && !idMap.has(v)) idMap.set(v, n); } for (let c = n.lastChild; c; c = c.previousSibling) st.push(c); } for (const idv of ids) { const el = idMap.get(idv); if (el) out.push(el); } } else { for (const idv of ids) { if (d && d.getElementById) { const el=d.getElementById(idv); if (el) out.push(el); } } } return out; }\n"
+        "    if (s.startsWith('not(') && s.endsWith(')')) return !_xpBool(_xpEvalExpr(s.slice(4, -1), ctx, pos, size));\n"
+        "    if (s.startsWith('count(') && s.endsWith(')')) { const v = _xpEvalExpr(s.slice(6, -1), ctx, pos, size); return Array.isArray(v) ? v.length : 0; }\n"
+        "    if (s.startsWith('string(') && s.endsWith(')')) return _xpStr(_xpEvalExpr(s.slice(7, -1), ctx, pos, size));\n"
+        "    if (s.startsWith('boolean(') && s.endsWith(')')) return _xpBool(_xpEvalExpr(s.slice(8, -1), ctx, pos, size));\n"
+        "    if (s.startsWith('number(') && s.endsWith(')')) return _xpNum(_xpEvalExpr(s.slice(7, -1), ctx, pos, size));\n"
+        "    const unionParts = []; { let pd = 0, bd = 0, q = '', st = 0; for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { if (c === q) q = ''; } else { if (c === '\\'' || c === '\"') q = c; else if (c === '(') pd++; else if (c === ')' && pd > 0) pd--; else if (c === '[') bd++; else if (c === ']' && bd > 0) bd--; else if (c === '|' && pd === 0 && bd === 0) { unionParts.push(s.slice(st, i).trim()); st = i + 1; } } } unionParts.push(s.slice(st).trim()); }\n"
+        "    if (unionParts.length > 1) { const all = []; for (const up of unionParts) { const r = _xpEvalExpr(up, ctx, pos, size); if (Array.isArray(r)) all.push(...r); } return _xpOrderNodes(all, ctx); }\n"
+        "    if (s.startsWith('(')) {\n"
+        "      let pd = 0, q = '', ci = -1;\n"
+        "      for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { if (c === q) q = ''; } else { if (c === '\\'' || c === '\"') q = c; else if (c === '(') pd++; else if (c === ')') { pd--; if (pd === 0) { ci = i; break; } } } }\n"
+        "      if (ci > 0 && ci < s.length - 1) {\n"
+        "        const rest = s.slice(ci + 1).trim();\n"
+        "        if (rest.startsWith('[')) {\n"
+        "          const preds = []; let k = 0;\n"
+        "          while (k < rest.length && rest[k] === '[') {\n"
+        "            let bd = 0, q2 = '', eb = -1;\n"
+        "            for (let i = k; i < rest.length; i++) { const c = rest[i]; if (q2) { if (c === q2) q2 = ''; } else { if (c === '\\'' || c === '\"') q2 = c; else if (c === '[') bd++; else if (c === ']') { bd--; if (bd === 0) { eb = i; break; } } } }\n"
+        "            if (eb < 0) break; preds.push(rest.slice(k + 1, eb)); k = eb + 1; while (k < rest.length && /\\s/.test(rest[k])) k++;\n"
+        "          }\n"
+        "          if (k === rest.length && preds.length > 0) {\n"
+        "            const base = _xpEvalExpr(s.slice(1, ci), ctx, pos, size);\n"
+        "            return Array.isArray(base) ? _xpApplyPreds(_xpOrderNodes(base, ctx), preds) : base;\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+            "    if (s.includes('=') || s.includes('<') || s.includes('>')) for (const op of ['!=', '=', '<=', '>=', '<', '>']) { let pd = 0, bd = 0, q = ''; for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { if (c === q) q = ''; } else { if (c === '\\'' || c === '\"') q = c; else if (c === '(') pd++; else if (c === ')' && pd > 0) pd--; else if (c === '[') bd++; else if (c === ']' && bd > 0) bd--; else if (pd === 0 && bd === 0 && s.startsWith(op, i)) { const L = _xpStr(_xpEvalExpr(s.slice(0, i), ctx, pos, size)); const R = _xpStr(_xpEvalExpr(s.slice(i + op.length), ctx, pos, size)); if (op === '=') return L === R; if (op === '!=') return L !== R; if (op === '<') return Number(L) < Number(R); if (op === '<=') return Number(L) <= Number(R); if (op === '>') return Number(L) > Number(R); return Number(L) >= Number(R); } } } }\n"
+        "    return _xpEvalPath(s, ctx);\n"
+        "  };\n"
+        "  class XPathExpression {\n"
+        "    constructor(expr, resolver){ if(!expr||typeof expr!=='string'||/[\\[\\(][^\\]\\)]*$/.test(expr)) throw new DOMException('Invalid XPath','SyntaxError'); this._expr=expr; this._res=resolver||null; }\n"
+        "    evaluate(ctxNode, type=0, res=null){\n"
+        "      if(!ctxNode||!ctxNode.nodeType) throw new TypeError('XPath evaluate requires Node');\n"
+        "      const raw = _xpEvalExpr(this._expr, ctxNode);\n"
+        "      const want = (type === 0) ? (typeof raw === 'number' ? 1 : (typeof raw === 'string' ? 2 : (typeof raw === 'boolean' ? 3 : 4))) : type;\n"
+        "      if (want === 1) return new XPathResult(1, _xpNum(raw));\n"
+        "      if (want === 2) return new XPathResult(2, _xpStr(raw));\n"
+        "      if (want === 3) return new XPathResult(3, _xpBool(raw));\n"
+        "      if (!Array.isArray(raw)) throw new DOMException('TypeError','TypeError');\n"
+        "      return new XPathResult(want, raw);\n"
+        "    }\n"
+        "  }\n"
+        "  class XPathEvaluator {\n"
+        "    createExpression(e, r){ return new XPathExpression(e, r); }\n"
+        "    createNSResolver(n){ return n; }\n"
+        "    evaluate(e, ctxNode, resolver=null, type=0, res=null){ return new XPathExpression(e, resolver).evaluate(ctxNode, type, res); }\n"
+        "  }\n"
+        "  globalThis.XPathExpression = XPathExpression; globalThis.XPathEvaluator = XPathEvaluator;\n"
+        "  const _xpEv = new XPathEvaluator();\n"
+        "  document.createExpression = _xpEv.createExpression.bind(_xpEv); ddProto.createExpression = document.createExpression;\n"
+        "  document.createNSResolver = _xpEv.createNSResolver.bind(_xpEv); ddProto.createNSResolver = document.createNSResolver;\n"
+        "  document.evaluate = _xpEv.evaluate.bind(_xpEv); ddProto.evaluate = document.evaluate;\n"
+        "  if (_slDesc && _slDesc.set) Object.defineProperty(ep, 'scrollLeft', { get: _slDesc.get, set(v){ const prev=_slDesc.get.call(this); _slDesc.set.call(this, v); if(_slDesc.get.call(this)!==prev) _queueScroll(this); }, configurable: true });\n"
+        "  if (_stDesc && _stDesc.set) Object.defineProperty(ep, 'scrollTop', { get: _stDesc.get, set(v){ const prev=_stDesc.get.call(this); _stDesc.set.call(this, v); if(_stDesc.get.call(this)!==prev) _queueScroll(this); }, configurable: true });\n"
+        "  ep.scroll = ep.scrollTo = function(xOrOpts, y){ if(typeof xOrOpts==='object'&&xOrOpts!==null){ if(xOrOpts.left!==undefined) this.scrollLeft=Number(xOrOpts.left)||0; if(xOrOpts.top!==undefined) this.scrollTop=Number(xOrOpts.top)||0; } else if(arguments.length>=2){ this.scrollLeft=Number(xOrOpts)||0; this.scrollTop=Number(y)||0; } };\n"
+        "  ep.scrollBy = function(xOrOpts, y){ if(typeof xOrOpts==='object'&&xOrOpts!==null){ if(xOrOpts.left!==undefined) this.scrollLeft+=Number(xOrOpts.left)||0; if(xOrOpts.top!==undefined) this.scrollTop+=Number(xOrOpts.top)||0; } else if(arguments.length>=2){ this.scrollLeft+=Number(xOrOpts)||0; this.scrollTop+=Number(y)||0; } };\n"
+        "  globalThis.scroll = globalThis.scrollTo; globalThis.scrollBy = (x,y) => { const se=document.scrollingElement; if(se) se.scrollBy(x,y); };\n"
+        "  Object.defineProperty(globalThis, 'scrollX', { get(){ const se=document.scrollingElement; return se?se.scrollLeft:0; }, configurable: true });\n"
+        "  Object.defineProperty(globalThis, 'scrollY', { get(){ const se=document.scrollingElement; return se?se.scrollTop:0; }, configurable: true });\n"
+        "  Object.defineProperty(globalThis, 'pageXOffset', { get(){ return globalThis.scrollX; }, configurable: true });\n"
+        "  Object.defineProperty(globalThis, 'pageYOffset', { get(){ return globalThis.scrollY; }, configurable: true });\n"
+        "  if (globalThis._gravitySyncIds) globalThis._gravitySyncIds();\n"
         "  for (const inm of ['Event','CustomEvent','EventTarget','AbortController','AbortSignal','Node','Document','XMLDocument','DOMImplementation','DocumentFragment','ShadowRoot','MutationObserver','MutationRecord','ProcessingInstruction','DocumentType','Element','Attr','NamedNodeMap','CharacterData','Text','CDATASection','Comment','NodeIterator','TreeWalker','NodeFilter','NodeList','HTMLCollection','DOMTokenList','Range','StaticRange']) { if (inm in globalThis) Object.defineProperty(globalThis, inm, { value: globalThis[inm], writable: true, configurable: true, enumerable: false }); }\n"
         "})(_gravityDetachedDocProto, _gravityElProto);";
-    JSValue br_tr = JS_Eval(ctx, kBootDomTraversalJs.data(), kBootDomTraversalJs.size(),
+    std::string boot_trav;
+    boot_trav.reserve(kBootDomTraversalPart1Js.size() + kBootDomTraversalPart2Js.size());
+    boot_trav.append(kBootDomTraversalPart1Js);
+    boot_trav.append(kBootDomTraversalPart2Js);
+    JSValue br_tr = JS_Eval(ctx, boot_trav.data(), boot_trav.size(),
                             "<gravity-boot-traversal>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(br_tr)) record_js_exception(vm);
     JS_FreeValue(ctx, br_tr);
@@ -8996,6 +11534,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
     static constexpr TagProtoMap kTagProtoMap[] = {
         {"html", "HTMLHtmlElement"},         {"head", "HTMLHeadElement"},
         {"body", "HTMLBodyElement"},         {"frameset", "HTMLFrameSetElement"},
+        {"dir", "HTMLDirectoryElement"},     {"font", "HTMLFontElement"},
+        {"frame", "HTMLFrameElement"},       {"li", "HTMLLIElement"},
+        {"param", "HTMLParamElement"},
         {"div", "HTMLDivElement"},           {"span", "HTMLSpanElement"},
         {"p", "HTMLParagraphElement"},       {"a", "HTMLAnchorElement"},
         {"area", "HTMLAreaElement"},         {"link", "HTMLLinkElement"},
@@ -9122,6 +11663,15 @@ void port_destroy_vm(void* raw_vm, void* port_ctx) {
             for (JSValue r : kv.second.when_defined_resolvers) JS_FreeValue(vm->ctx, r);
         }
         vm->custom_elements.clear();
+        for (auto& rkv : vm->scoped_custom_elements) {
+            for (auto& kv : rkv.second) {
+                JS_FreeValue(vm->ctx, kv.second.ctor);
+                for (JSValue r : kv.second.when_defined_resolvers) JS_FreeValue(vm->ctx, r);
+            }
+        }
+        vm->scoped_custom_elements.clear();
+        for (auto& kv : vm->realm_wins_by_id) JS_FreeValue(vm->ctx, kv.second);
+        vm->realm_wins_by_id.clear();
         for (auto& kv : vm->active_workers) JS_FreeValue(vm->ctx, kv.second);
         vm->active_workers.clear();
         JS_FreeValue(vm->ctx, vm->notify_observers_fn);
@@ -9226,6 +11776,50 @@ GravityStatus port_dispatch_event(void* raw_vm,
                                   void*) {
     auto* vm = static_cast<QuickJsVmState*>(raw_vm);
     if (vm == nullptr || vm->ctx == nullptr || event_name == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    const std::string_view ev_sv(event_name);
+    if (ev_sv == "load" || ev_sv == "pageshow") {
+        const bool is_pageshow = (ev_sv == "pageshow");
+        JSContext* ctx = vm->ctx;
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JSValue ev_ctor = JS_GetPropertyStr(ctx, glob, is_pageshow ? "PageTransitionEvent" : "Event");
+        JSValue targ = JS_GetPropertyStr(ctx, glob, "document");
+        JSValue ev_obj = JS_UNDEFINED;
+        if (JS_IsFunction(ctx, ev_ctor)) {
+            JSValue init_obj = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, init_obj, "bubbles", JS_NewBool(ctx, is_pageshow));
+            JS_SetPropertyStr(ctx, init_obj, "cancelable", JS_NewBool(ctx, is_pageshow));
+            if (is_pageshow) JS_SetPropertyStr(ctx, init_obj, "persisted", JS_FALSE);
+            JSValueConst cargs[2] = {JS_NewString(ctx, event_name), init_obj};
+            ev_obj = JS_CallConstructor(ctx, ev_ctor, 2, const_cast<JSValue*>(cargs));
+            JS_FreeValue(ctx, const_cast<JSValue&>(cargs[0]));
+            JS_FreeValue(ctx, init_obj);
+        }
+        if (JS_IsObject(ev_obj)) {
+            (void)JS_DefinePropertyValueStr(ctx, ev_obj, "isTrusted", JS_TRUE, JS_PROP_ENUMERABLE);
+            JS_SetPropertyStr(ctx, ev_obj, "target", JS_DupValue(ctx, targ));
+            JS_SetPropertyStr(ctx, ev_obj, "srcElement", JS_DupValue(ctx, targ));
+            JS_SetPropertyStr(ctx, ev_obj, "currentTarget", JS_DupValue(ctx, glob));
+            JS_SetPropertyStr(ctx, ev_obj, "eventPhase",
+                              JS_NewInt32(ctx, static_cast<int32_t>(GRAVITY_EVENT_AT_TARGET)));
+            JSValue prev_cur_ev = JS_GetPropertyStr(ctx, glob, "_gravityCurEv");
+            JS_SetPropertyStr(ctx, glob, "_gravityCurEv", JS_DupValue(ctx, ev_obj));
+            JSValue wfn = JS_GetPropertyStr(ctx, glob, "_gravityDispatchWindow");
+            if (JS_IsFunction(ctx, wfn)) {
+                JSValueConst args[3] = {
+                    ev_obj, targ, JS_NewInt32(ctx, static_cast<int32_t>(GRAVITY_EVENT_AT_TARGET))};
+                JSValue wr = JS_Call(ctx, wfn, glob, 3, const_cast<JSValue*>(args));
+                if (JS_IsException(wr)) record_js_exception(vm);
+                JS_FreeValue(ctx, wr);
+                JS_FreeValue(ctx, const_cast<JSValue&>(args[2]));
+            }
+            JS_FreeValue(ctx, wfn);
+            JS_SetPropertyStr(ctx, glob, "_gravityCurEv", prev_cur_ev);
+        }
+        JS_FreeValue(ctx, ev_obj);
+        JS_FreeValue(ctx, targ);
+        JS_FreeValue(ctx, ev_ctor);
+        JS_FreeValue(ctx, glob);
+    }
     pump_microtasks(vm);
     return GRAVITY_OK;
 }
@@ -9402,6 +11996,7 @@ GravityScriptRuntimePort gravity_script_quickjs_runtime_port(GravityQuickJsAdapt
     port.notify_layout_observers = &port_notify_layout_observers;
     port.dispatch_message = &port_dispatch_message;
     port.upgrade_custom_element = &port_upgrade_custom_element;
+    port.dispatch_window_event = &port_dispatch_event;
     port.port_ctx = adapter;
     return port;
 }

@@ -811,6 +811,221 @@ int test_phase24_observers_abort_fetch_worker_and_postmessage() {
     gravity_ref_thread_pool_destroy(pool);
     return 0;
 }
+
+int test_batch9_deferred_paint_materialization() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    /* Verify offsetWidth (layout-only flush clearing display_list) followed by direct render succeeds cleanly */
+    constexpr std::string_view kHtml =
+        "<!doctype html><body style='margin:0'>"
+        "<div id='box' style='width:90px;height:30px;background:rgb(10,20,30)'></div>"
+        "<script>"
+        "const b = document.getElementById('box');"
+        "b.style.width = '120px';"
+        "const w = b.offsetWidth;"
+        "console.log('W=' + w);"
+        "</script></body>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://app.local/render") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("W=120") != std::string::npos);
+
+    /* Mutate via script/dom dirty and flush display_list lazily via render */
+    const GravityNodeId box_n = gravity::CssSelector::parse("#box").query_first(page.document());
+    GRAVITY_TEST_CHECK(box_n != GRAVITY_NODE_INVALID);
+    gravity_dom_mark_dirty(page.document_mut(), box_n, GRAVITY_DIRTY_STYLE | GRAVITY_DIRTY_LAYOUT);
+    GRAVITY_TEST_CHECK(page.invalidate_and_relayout() == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_page_render(page.handle()) == GRAVITY_OK);
+    return 0;
+}
+
+int test_batch11_scroll_client_metrics_and_style_proxy() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><body style='margin:0'>"
+        "<div id='sc' style='width:100px;height:80px;border:3px solid black;overflow:scroll'>"
+        "  <div style='width:250px;height:40px'>wide</div>"
+        "</div>"
+        "<script>"
+        "const el = document.getElementById('sc');"
+        "const m = [el.clientLeft, el.clientTop, el.clientWidth, el.clientHeight, el.scrollWidth, el.scrollHeight, ('grid-template-columns' in el.style)];"
+        "console.log('METRICS=' + JSON.stringify(m));"
+        "</script></body>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://app.local/metrics") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("METRICS=[3,3,100,80,250,80,true]") != std::string::npos);
+    return 0;
+}
+
+int test_batch12_movebefore_state_scroll_snap_and_xpath() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "#sc { scroll-snap-type: x mandatory; overflow-x: auto; position: relative; width: 400px; height: 100px; }"
+        ".it { scroll-snap-align: start; position: absolute; top: 0; width: 300px; height: 50px; }"
+        "#b2 { left: 700.5px; width: 500px; }"
+        "</style></head><body>"
+        "<div id='sc'><div class='it' style='left:0'>1</div><div id='b2' class='it'>2</div></div>"
+        "<div id='a'></div><div id='b'></div>"
+        "<dialog id='dlg'><input id='inp'></dialog>"
+        "<script>"
+        "const dlg = document.getElementById('dlg');"
+        "const inp = document.getElementById('inp');"
+        "dlg.showModal(); inp.focus();"
+        "document.getElementById('b').moveBefore(dlg, null);"
+        "const modalKept = dlg.open && dlg.matches(':modal') && document.activeElement === inp;"
+        "const reg = new CustomElementRegistry();"
+        "class ScopedEl extends HTMLElement {}"
+        "reg.define('b12-el', ScopedEl);"
+        "const ce = document.createElement('b12-el');"
+        "const ceScoped = document.createElement('b12-el', { customElementRegistry: reg });"
+        "const sr = document.getElementById('a').attachShadow({ mode: 'open', customElementRegistry: reg });"
+        "document.getElementById('b').appendChild(ce);"
+        "sr.moveBefore(ce, null);"
+        "const ceOk = (ce.customElementRegistry === window.customElements) && !ce.matches(':defined') && (ceScoped.customElementRegistry === reg);"
+        "const sc = document.getElementById('sc');"
+        "sc.scrollTo({ left: 850.5 });"
+        "const snapOk = Math.abs(sc.scrollLeft - 700.5) < 1.0;"
+        "const dEl = document.createElement('div');"
+        "dEl.setAttribute('data-k', 'v');"
+        "const dChild = dEl.appendChild(document.createElement('span'));"
+        "const xp = document.evaluate('(. | @* | ./*)', dEl, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);"
+        "const xpOk = xp.snapshotLength === 3 && xp.snapshotItem(0) === dEl && xp.snapshotItem(1).nodeType === 2 && xp.snapshotItem(2) === dChild;"
+        "console.log('B12=' + [modalKept, ceOk, snapOk, xpOk].join(','));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://app.local/b12") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("B12=true,true,true,true") != std::string::npos);
+    return 0;
+}
+
+int test_faz_a_defer_script_timer_and_domcontentloaded_order() {
+    GravityManualClockState clock{};
+    GRAVITY_TEST_CHECK(gravity_ref_manual_clock_init(&clock, kInitialClockMs, kInitialEpochSec) == GRAVITY_OK);
+
+    auto tr = gravity::MemoryTransport::create();
+    GRAVITY_TEST_CHECK(tr.valid());
+    const std::array<GravityHttpHeaderView, 1> js_hdr = {{
+        {{"Content-Type", 12U}, {"application/javascript", 22U}},
+    }};
+    static constexpr std::string_view kDeferExtJs =
+        "order.push('defer-ext');\n"
+        "setTimeout(() => {\n"
+        "  order.push(dcl ? 't1-after-dcl' : 't1-before-dcl');\n"
+        "  setTimeout(() => { order.push(dcl ? 't2-after-dcl' : 't2-before-dcl'); console.log('FAZA=' + order.join(',')); }, 0);\n"
+        "}, 0);\n";
+    GRAVITY_TEST_CHECK(tr.add_route("https://html.local/defer_order.js", kHttpOk, js_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kDeferExtJs.data()),
+                                     kDeferExtJs.size()}) == GRAVITY_OK);
+
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.clock_port = clock.port;
+    cfg.transport = tr.port();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><script>"
+        "globalThis.dcl = false;"
+        "globalThis.order = [];"
+        "document.addEventListener('DOMContentLoaded', () => { dcl = true; order.push('dcl'); });"
+        "window.addEventListener('load', () => { order.push('load'); });"
+        "</script></head><body>"
+        "<script defer src=\"data:text/javascript,order.push('defer-data')\"></script>"
+        "<script defer src='/defer_order.js'></script>"
+        "<script>order.push('sync');</script>"
+        "</body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://html.local/index.html") == GRAVITY_OK);
+    clock.monotonic_ms += kFrameStepMs;
+    GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+
+    constexpr std::string_view kExpectedPrefix =
+        "sync,defer-data,defer-ext,t1-before-dcl,dcl,load,t2-after-dcl";
+    GRAVITY_TEST_CHECK(qjs.console_log().find(std::string("FAZA=") + std::string(kExpectedPrefix)) !=
+                       std::string::npos);
+    return 0;
+}
+
+int test_fazb_body_onload_attribute_runs_once_and_flex_image_cross_min_transfer() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    /* HTML §8.1.8.1: a body `onload` content attribute is a window event handler and must run
+     * exactly once. CSS Flexbox §9.2 + CSS Sizing 4 §5.1: a `min-height` on an aspect-ratio flex
+     * item with an automatic cross size transfers through the ratio to the main size. */
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        ".f{display:flex;width:40px;height:40px;align-items:flex-start}"
+        ".f>*{min-width:0;min-height:0}"
+        "</style></head>"
+        "<body onload=\"window.__onloadRuns=(window.__onloadRuns||0)+1\">"
+        "<div class='f'><img id='i' width='16' height='16' style='min-height:34px'></div>"
+        "<div class='f'><img id='i2' width='16' height='16' style='width:10px;min-height:30px'></div>"
+        "<style>@scope (.sq) { & { z-index: 4; } }</style><div class='sq' id='sq'></div>"
+        "<div id='si'><style>@scope { :scope { z-index: 7; } }</style></div>"
+        "<script>"
+        "window.addEventListener('load',()=>{setTimeout(()=>{"
+        "const s=document.createElement('span'); s.id='fazbNamed'; document.body.appendChild(s);"
+        "console.log('FAZB2=' + document.getElementById('i2').offsetWidth + 'x' + document.getElementById('i2').offsetHeight);"
+        "console.log('BIND=' + (typeof fazbNamed));"
+        "console.log('SCOPE=' + getComputedStyle(document.getElementById('sq')).zIndex + ',' + getComputedStyle(document.getElementById('si')).zIndex);"
+        "const i=document.getElementById('i');"
+        "console.log('FAZB=' + window.__onloadRuns + ',' + i.offsetWidth + 'x' + i.offsetHeight);"
+        "},0);});"
+        "</script></body></html>";
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://faz-b.local/") == GRAVITY_OK);
+    for (int i = 0; i < 4; ++i) GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(qjs.console_log().find("FAZB=1,34x34") != std::string::npos);
+    /* HTML §7.3.3 named access on Window: a dynamically inserted element with an id is
+     * immediately reachable as a global. */
+    GRAVITY_TEST_CHECK(qjs.console_log().find("FAZB2=10x30") != std::string::npos);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("BIND=object") != std::string::npos);
+    /* CSS Cascade 6 §2.5: `&` at the top level of @scope is :where(:scope); a prelude-less @scope
+     * is rooted at the parent element of its owner <style>. */
+    GRAVITY_TEST_CHECK(qjs.console_log().find("SCOPE=4,7") != std::string::npos);
+    return 0;
+}
 #endif
 
 } /* namespace */
@@ -824,6 +1039,11 @@ int main() {
     GRAVITY_RUN_TEST(test_event_loop_manual_clock_modules_and_async_apis);
     GRAVITY_RUN_TEST(test_quickjs_webapis_canvas_wasm_ws_and_observers);
     GRAVITY_RUN_TEST(test_phase24_observers_abort_fetch_worker_and_postmessage);
+    GRAVITY_RUN_TEST(test_batch9_deferred_paint_materialization);
+    GRAVITY_RUN_TEST(test_batch11_scroll_client_metrics_and_style_proxy);
+    GRAVITY_RUN_TEST(test_batch12_movebefore_state_scroll_snap_and_xpath);
+    GRAVITY_RUN_TEST(test_faz_a_defer_script_timer_and_domcontentloaded_order);
+    GRAVITY_RUN_TEST(test_fazb_body_onload_attribute_runs_once_and_flex_image_cross_min_transfer);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

@@ -1433,6 +1433,82 @@ int test_phase27_vertical_baseline_subgrid_and_br_clear() {
     return 0;
 }
 
+int test_batch9_oof_inline_vertical_grid_and_flex_baselines() {
+    constexpr float kViewportW = 600.0F;
+    constexpr float kViewportH = 400.0F;
+    constexpr float kAbsInlineMinX = 18.0F;
+    constexpr float kAbsInlineLineY = 10.0F;
+    constexpr float kExpectedShrinkVrlGridW = 50.0F;
+    constexpr float kExpectedColAOffsetX = 20.0F; /* row 0 (30px) sits at right edge of 50px box: 50 - 30 = 20px */
+    constexpr float kExpectedColBOffsetX = 0.0F;
+    constexpr float kMinBaseGroupDeltaPx = 5.0F;
+
+    const std::string html =
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        "body { margin: 0; font: 10px/1 Ahem; }"
+        "#grid_oof { display: grid; width: 200px; }"
+        "#item_oof { position: relative; font-size: 10px; line-height: 10px; }"
+        ".abs_in { position: absolute; display: inline; width: 10px; height: 10px; }"
+        "#vrl_grid { display: grid; writing-mode: vertical-rl; grid-template-columns: 60px; height: 120px; }"
+        "#vg_a { width: 30px; height: 60px; }"
+        "#vg_b { width: 20px; height: 60px; }"
+        "#flex_base { display: flex; flex-direction: column; width: 160px; border: solid 2px black; }"
+        ".fb_vrl { writing-mode: vertical-rl; align-self: first baseline; font-size: 20px; line-height: 20px; }"
+        ".fb_vlr { writing-mode: vertical-lr; align-self: first baseline; font-size: 20px; line-height: 20px; }"
+        ".fb_empty { display: inline-block; width: 1em; height: 1em; }"
+        "</style></head><body>"
+        "<div id='grid_oof'><div id='item_oof'>X<br>XX<span id='abs_mark' class='abs_in'></span></div></div>"
+        "<div id='vrl_grid'><div id='vg_a'></div><div id='vg_b'></div></div>"
+        "<div id='flex_base'>"
+        "  <div id='fb1' class='fb_vrl'>AA<br>BB</div>"
+        "  <div id='fb2' class='fb_vlr'>CC<br>DD</div>"
+        "  <div id='fb3' class='fb_vrl'><span class='fb_empty'></span></div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kViewportW;
+    opts.viewport_height_px = kViewportH;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. Inline OOF child static position stays inline after 'XX' on line 2 */
+    const auto item_oof = box("#item_oof");
+    const auto abs_mark = box("#abs_mark");
+    GRAVITY_TEST_CHECK(abs_mark.border_box.x - item_oof.border_box.x >= kAbsInlineMinX);
+    GRAVITY_TEST_CHECK(approx(abs_mark.border_box.y - item_oof.border_box.y, kAbsInlineLineY));
+
+    /* 2. Auto-width vertical-rl grid shrink-wraps to track widths & places rows R->L */
+    const auto vrl_g = box("#vrl_grid");
+    const auto vg_a = box("#vg_a");
+    const auto vg_b = box("#vg_b");
+    GRAVITY_TEST_CHECK(approx(vrl_g.border_box.width, kExpectedShrinkVrlGridW));
+    GRAVITY_TEST_CHECK(approx(vg_a.border_box.x - vrl_g.border_box.x, kExpectedColAOffsetX));
+    GRAVITY_TEST_CHECK(approx(vg_b.border_box.x - vrl_g.border_box.x, kExpectedColBOffsetX));
+
+    /* 3. Vertical-rl first baseline (right group) separates cleanly from vertical-lr (left group) */
+    const auto fb1 = box("#fb1");
+    const auto fb2 = box("#fb2");
+    const auto fb3 = box("#fb3");
+    GRAVITY_TEST_CHECK(fb1.border_box.x > fb2.border_box.x + kMinBaseGroupDeltaPx);
+    GRAVITY_TEST_CHECK(fb3.border_box.x > fb2.border_box.x + kMinBaseGroupDeltaPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1452,5 +1528,6 @@ int main() {
     GRAVITY_RUN_TEST(test_phase22b6_container_backdrop_and_subgrid);
     GRAVITY_RUN_TEST(test_phase25_uax9_bidi_and_overflow_scrollbars);
     GRAVITY_RUN_TEST(test_phase27_vertical_baseline_subgrid_and_br_clear);
+    GRAVITY_RUN_TEST(test_batch9_oof_inline_vertical_grid_and_flex_baselines);
     GRAVITY_TEST_SUMMARY();
 }

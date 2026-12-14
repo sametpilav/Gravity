@@ -188,11 +188,49 @@ int test_phase23_shadow_dom_custom_elements_and_parser() {
     return 0;
 }
 
+int test_faz_b_slice1_cssom_scope_style_and_computed_shorthands() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style id='s'>"
+        "@scope (.card) to (.stop) { .title { color: green; } }"
+        "#target { animation: ident('--pa' 'ss') 2s; border-radius: 10px 20px / 5px 15px; transition: overlay 1s; overlay: auto; }"
+        "</style></head><body>"
+        "<div class='card'><div class='title'>Hi</div></div>"
+        "<div id='target'></div>"
+        "<script>"
+        "const st = document.getElementById('s').sheet;"
+        "const sc = st.cssRules[0];"
+        "const inner = sc.cssRules[0];"
+        "const wasScope = (typeof CSSScopeRule !== 'undefined') && (sc instanceof CSSScopeRule);"
+        "const condBase = (typeof CSSConditionRule !== 'undefined') && (sc instanceof CSSConditionRule || sc instanceof CSSGroupingRule);"
+        "inner.style.setProperty('padding', '4px');"
+        "const padOk = inner.style.getPropertyValue('padding') === '4px';"
+        "inner.style.setProperty('padding', 'unset');"
+        "const unsetOk = inner.style.getPropertyValue('padding') === 'unset' || inner.style.getPropertyValue('padding') === '';"
+        "const tcs = getComputedStyle(document.getElementById('target'));"
+        "console.log([wasScope, condBase, padOk, unsetOk, tcs.animationName, tcs.transition, tcs.overlay].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/cssom.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string clog(qjs.console_log());
+    GRAVITY_TEST_CHECK(clog.find("true|true|true|true|--pass|overlay 1s|auto") != std::string::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
     GRAVITY_RUN_TEST(test_quickjs_live_dom_write_events_and_fetch);
     GRAVITY_RUN_TEST(test_quickjs_syntax_error_isolation);
     GRAVITY_RUN_TEST(test_phase23_shadow_dom_custom_elements_and_parser);
+    GRAVITY_RUN_TEST(test_faz_b_slice1_cssom_scope_style_and_computed_shorthands);
     GRAVITY_TEST_SUMMARY();
 }

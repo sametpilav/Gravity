@@ -125,11 +125,19 @@ enum class PseudoKind {
     Lang,
     Dir,
     Open,
+    Modal,
+    PopoverOpen,
     Scope,
     Host,
     HostFn,
     HostContext,
-    SlottedArg
+    SlottedArg,
+    Heading,
+    InRange,
+    OutOfRange,
+    Indeterminate,
+    Default,
+    CustomState
 };
 
 enum class PseudoElementKind {
@@ -141,7 +149,8 @@ enum class PseudoElementKind {
     Placeholder,
     Marker,
     Selection,
-    Slotted
+    Slotted,
+    Part
 };
 
 struct ComplexSelector;
@@ -150,6 +159,7 @@ struct PseudoMatcher {
     PseudoKind kind = PseudoKind::Root;
     int32_t nth_a = 0;
     int32_t nth_b = 0;
+    uint16_t heading_levels_mask = 0U;
     std::vector<ComplexSelector> sub_selectors;
     std::vector<ComplexSelector> of_selectors;
     std::string arg_text;
@@ -162,6 +172,7 @@ struct CompoundSelector {
     bool require_no_ns = false;
     std::vector<std::string> ids;
     std::vector<std::string> classes;
+    std::vector<std::string> part_names;
     std::vector<AttrMatcher> attrs;
     std::vector<PseudoMatcher> pseudos;
 };
@@ -203,6 +214,7 @@ struct PropertyRule {
     std::string syntax;
     bool inherits = true;
     std::vector<Token> initial_value;
+    std::string layer;
 };
 
 struct FontFaceEntry {
@@ -221,6 +233,8 @@ struct CssFontMetricHint {
     float ic_em_ratio = 1.0F;
     float cap_em_ratio = static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
                          static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN);
+    float line_height_px = 0.0F;
+    float root_line_height_px = 0.0F;
 };
 
 struct DeferredCalcEntry {
@@ -250,6 +264,9 @@ struct ScopeRuleBound {
     std::vector<ComplexSelector> start_selectors;
     std::vector<ComplexSelector> limit_selectors;
     bool implicit_parent = false;
+    /* CSS Cascade 6 §2.5.1: for a prelude-less `@scope`, the scoping root is the parent element of
+     * the stylesheet's owner node. GRAVITY_NODE_INVALID falls back to the document element. */
+    GravityNodeId implicit_root = GRAVITY_NODE_INVALID;
 };
 
 struct StyleRule {
@@ -437,6 +454,50 @@ bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
                                   GravityCssAnchorSpec& out_spec,
                                   GravityCssLength& out_fallback,
                                   bool& out_has_fallback);
+bool is_css_math_function_name(std::string_view fn_lower) noexcept;
+bool evaluate_angle_calc_deg(const std::vector<Token>& tokens,
+                             size_t start,
+                             size_t end,
+                             const GravityCssCalcContext& ctx,
+                             double& out_deg);
+bool evaluate_time_calc_sec(const std::vector<Token>& tokens,
+                            size_t start,
+                            size_t end,
+                            const GravityCssCalcContext& ctx,
+                            double& out_sec);
+struct CalcSizeStep {
+    bool is_any = false;
+    bool is_content = false;
+    GravityCssLength basis{};
+    std::vector<Token> expr_tokens;
+};
+
+bool validate_calc_size_tokens(const std::vector<Token>& tokens,
+                               bool allow_percentage = true,
+                               bool allow_content = false,
+                               bool allow_auto = true);
+bool extract_calc_size_parts(const std::vector<Token>& tokens,
+                             const GravityCssCalcContext& ctx,
+                             bool& out_is_any,
+                             GravityCssLength& out_basis,
+                             std::vector<Token>& out_expr_tokens,
+                             bool allow_content = false,
+                             bool allow_auto = true,
+                             std::vector<CalcSizeStep>* out_steps = nullptr);
+bool evaluate_calc_size_expr(const std::vector<Token>& expr_tokens,
+                             const GravityCssCalcContext& ctx,
+                             bool has_size,
+                             double size_px,
+                             double& out_px,
+                             bool* out_has_deferred_pct = nullptr);
+bool evaluate_calc_specified_canonical(const std::vector<Token>& tokens,
+                                       double& out_num,
+                                       bool& out_is_scalar,
+                                       bool& out_is_angle);
+bool parse_scalar_number_ex(const std::vector<Token>& tokens,
+                            const GravityCssCalcContext& ctx,
+                            bool allow_nonfinite,
+                            double& out_val);
 bool parse_scalar_number_from_tokens(const std::vector<Token>& tokens,
                                      const GravityCssCalcContext& ctx,
                                      double& out_val);
@@ -445,6 +506,8 @@ struct ImportEntry {
     std::string url;
     std::string media_query;
     bool supports_ok = true;
+    bool has_scope = false;
+    ScopeRuleBound scope_bound;
 };
 
 } /* namespace gravity::css_internal */
@@ -483,6 +546,7 @@ struct GravityStyleTree {
     std::vector<std::string> after_texts;
     std::vector<std::string> before_content_urls;
     std::vector<std::string> after_content_urls;
+    std::unordered_map<GravityNodeId, std::unordered_map<std::string, std::string>> custom_vars;
     std::vector<GravityCssFontFaceRule> font_faces;
     std::unordered_map<GravityNodeId, GravityComputedStyle> marker_styles;
     std::unordered_map<GravityNodeId, std::string> marker_texts;
@@ -528,6 +592,26 @@ struct GravityStyleTree {
         std::string area_css_str;
     };
     std::unordered_map<GravityNodeId, NodeGridExtras> node_grid_extras;
+
+    struct CalcSizeSlotData {
+        bool active = false;
+        bool is_any = false;
+        bool is_content = false;
+        GravityCssLength basis{};
+        std::vector<gravity::css_internal::Token> expr_tokens;
+        std::vector<gravity::css_internal::CalcSizeStep> steps;
+        GravityCssCalcContext calc_ctx{};
+    };
+    struct NodeCalcSizeExtras {
+        CalcSizeSlotData slots[GRAVITY_CALCSIZE_SLOT_COUNT];
+    };
+    std::unordered_map<GravityNodeId, NodeCalcSizeExtras> calc_size_extras;
+    std::unordered_map<GravityNodeId, std::string> counter_increment_texts;
+    struct BorderRadiusPair {
+        GravityCssLength horiz{GRAVITY_LEN_PX, 0.0F, 0.0F};
+        GravityCssLength vert{GRAVITY_LEN_PX, 0.0F, 0.0F};
+    };
+    std::unordered_map<GravityNodeId, std::array<BorderRadiusPair, 4>> border_radius_pairs;
 };
 
 #endif /* GRAVITY_CSS_INTERNAL_HPP */

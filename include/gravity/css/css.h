@@ -136,7 +136,8 @@ typedef enum GravityCssBorderStyle {
     GRAVITY_BORDER_GROOVE,
     GRAVITY_BORDER_RIDGE,
     GRAVITY_BORDER_INSET,
-    GRAVITY_BORDER_OUTSET
+    GRAVITY_BORDER_OUTSET,
+    GRAVITY_BORDER_AUTO
 } GravityCssBorderStyle;
 
 typedef enum GravityCssDirection {
@@ -187,6 +188,41 @@ typedef enum GravityCssTextOrientation {
     GRAVITY_TEXT_ORIENT_SIDEWAYS
 } GravityCssTextOrientation;
 
+typedef enum GravityCssInterpolateSize {
+    GRAVITY_INTERPOLATE_SIZE_NUMERIC_ONLY = 0,
+    GRAVITY_INTERPOLATE_SIZE_ALLOW_KEYWORDS = 1
+} GravityCssInterpolateSize;
+
+typedef enum GravityCssScrollSnapAxis {
+    GRAVITY_SCROLL_SNAP_AXIS_NONE = 0,
+    GRAVITY_SCROLL_SNAP_AXIS_X = 1 << 0,
+    GRAVITY_SCROLL_SNAP_AXIS_Y = 1 << 1
+} GravityCssScrollSnapAxis;
+
+typedef enum GravityCssScrollSnapStrictness {
+    GRAVITY_SCROLL_SNAP_STRICT_NONE = 0,
+    GRAVITY_SCROLL_SNAP_STRICT_PROXIMITY = 1,
+    GRAVITY_SCROLL_SNAP_STRICT_MANDATORY = 2
+} GravityCssScrollSnapStrictness;
+
+typedef enum GravityCssScrollSnapAlign {
+    GRAVITY_SCROLL_SNAP_ALIGN_NONE = 0,
+    GRAVITY_SCROLL_SNAP_ALIGN_START = 1,
+    GRAVITY_SCROLL_SNAP_ALIGN_CENTER = 2,
+    GRAVITY_SCROLL_SNAP_ALIGN_END = 3
+} GravityCssScrollSnapAlign;
+
+typedef enum GravityCssCalcSizeSlot {
+    GRAVITY_CALCSIZE_SLOT_WIDTH = 0,
+    GRAVITY_CALCSIZE_SLOT_HEIGHT = 1,
+    GRAVITY_CALCSIZE_SLOT_MIN_WIDTH = 2,
+    GRAVITY_CALCSIZE_SLOT_MAX_WIDTH = 3,
+    GRAVITY_CALCSIZE_SLOT_MIN_HEIGHT = 4,
+    GRAVITY_CALCSIZE_SLOT_MAX_HEIGHT = 5,
+    GRAVITY_CALCSIZE_SLOT_FLEX_BASIS = 6,
+    GRAVITY_CALCSIZE_SLOT_COUNT = 7
+} GravityCssCalcSizeSlot;
+
 typedef enum GravityCssAnchorEdge {
     GRAVITY_ANCHOR_EDGE_NONE = 0,
     GRAVITY_ANCHOR_TOP,
@@ -230,7 +266,8 @@ typedef enum GravityNodeInteractionBits {
     GRAVITY_STATE_INVALID = 1 << 8,
     GRAVITY_STATE_READ_ONLY = 1 << 9,
     GRAVITY_STATE_REQUIRED = 1 << 10,
-    GRAVITY_STATE_OPTIONAL = 1 << 11
+    GRAVITY_STATE_OPTIONAL = 1 << 11,
+    GRAVITY_STATE_INDETERMINATE = 1 << 12
 } GravityNodeInteractionBits;
 
 typedef struct GravityNodeInteractionState {
@@ -402,6 +439,10 @@ typedef struct GravityCssTransform3D {
     bool has_3d;
     float m[16];
     float perspective_px;
+    /* Linear displacement per unit element border-box width / height (percentage translate) */
+    float pct_w_col[4];
+    float pct_h_col[4];
+    bool has_pct_translate;
 } GravityCssTransform3D;
 
 typedef struct GravityCssBackgroundLayer {
@@ -708,6 +749,37 @@ typedef struct GravityComputedStyleExt {
     char background_image_url[GRAVITY_CSS_URL_MAX];
     uint8_t contain_flags;
     bool flex_basis_content;
+    bool has_scale;
+    float scale_x;
+    float scale_y;
+    float scale_z;
+    bool has_rotate;
+    float rotate_angle_deg;
+    float rotate_x;
+    float rotate_y;
+    float rotate_z;
+    bool rotate_has_axis;
+    uint8_t interpolate_size;
+    bool has_transition_delay;
+    float transition_delay_s;
+    bool has_transition_duration;
+    float transition_duration_s;
+    char transition_property[GRAVITY_CSS_ANIM_NAME_MAX];
+    char transition_timing_fn[GRAVITY_CSS_ANIM_NAME_MAX];
+    bool transition_behavior_discrete;
+    bool overlay_auto;
+    float animation_delay_s;
+    char animation_timing_fn[GRAVITY_CSS_ANIM_NAME_MAX];
+    uint8_t calc_size_mask;
+    uint8_t scroll_snap_axis;
+    uint8_t scroll_snap_strictness;
+    uint8_t scroll_snap_align_y;
+    uint8_t scroll_snap_align_x;
+    bool has_font_style_oblique;
+    bool has_font_style_oblique_angle;
+    float font_style_oblique_deg;
+    uint8_t text_size_adjust_mode; /* 0 = auto, 1 = none, 2 = percentage */
+    float text_size_adjust_pct;
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -725,12 +797,23 @@ GravityStatus gravity_css_parse_stylesheet(const char* css,
                                            const GravityAllocator* allocator,
                                            GravityCssStylesheet** out_sheet);
 void gravity_css_stylesheet_destroy(GravityCssStylesheet* sheet);
+/* CSS Cascade 6 §2.5.1: binds prelude-less `@scope` rules of `sheet` to `owner_parent` (the parent
+ * element of the stylesheet's owner node). No-op for GRAVITY_NODE_INVALID. */
+void gravity_css_stylesheet_set_implicit_scope_root(GravityCssStylesheet* sheet,
+                                                    GravityNodeId owner_parent);
 size_t gravity_css_stylesheet_rule_count(const GravityCssStylesheet* sheet);
 size_t gravity_css_stylesheet_import_count(const GravityCssStylesheet* sheet);
 GravityStrSpan gravity_css_stylesheet_import_at(const GravityCssStylesheet* sheet, size_t index);
 bool gravity_css_stylesheet_import_matches(const GravityCssStylesheet* sheet,
                                            size_t index,
                                            const GravityCssResolveOptions* options);
+bool gravity_css_stylesheet_import_has_scope(const GravityCssStylesheet* sheet, size_t index);
+GravityCssStylesheet* gravity_css_stylesheet_clone_with_import_scope(
+    const GravityCssStylesheet* imported_sheet,
+    const GravityCssStylesheet* importer_sheet,
+    size_t import_index,
+    GravityNodeId implicit_root_node,
+    const GravityAllocator* alloc);
 bool gravity_css_eval_media_query(const char* media,
                                   size_t len,
                                   const GravityCssResolveOptions* options);
@@ -749,6 +832,10 @@ GravityCssSpecificity gravity_css_selector_specificity(const GravityCssSelectorL
 bool gravity_css_selector_matches(const GravityCssSelectorList* selector,
                                   const GravityDocument* doc,
                                   GravityNodeId element);
+bool gravity_css_selector_matches_scoped(const GravityCssSelectorList* selector,
+                                         const GravityDocument* doc,
+                                         GravityNodeId element,
+                                         GravityNodeId scope_root);
 GravityNodeId gravity_css_query_selector(const GravityCssSelectorList* selector,
                                          const GravityDocument* doc,
                                          GravityNodeId root);
@@ -931,6 +1018,29 @@ GravityStatus gravity_css_serialize_node_computed_style_full(const GravityStyleT
                                                              char* out_buf,
                                                              size_t out_cap,
                                                              size_t* out_len);
+GravityStatus gravity_css_serialize_node_computed_style_with_insets(const GravityStyleTree* tree,
+                                                                    GravityNodeId node,
+                                                                    const float* resolved_cols_px,
+                                                                    size_t resolved_col_count,
+                                                                    const float* resolved_rows_px,
+                                                                    size_t resolved_row_count,
+                                                                    float used_width_px,
+                                                                    float used_height_px,
+                                                                    bool has_used_width,
+                                                                    bool has_used_height,
+                                                                    float inset_basis_w_px,
+                                                                    float inset_basis_h_px,
+                                                                    bool has_inset_basis,
+                                                                    char* out_buf,
+                                                                    size_t out_cap,
+                                                                    size_t* out_len);
+GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree* tree,
+                                                          GravityNodeId node,
+                                                          const char* pseudo_utf8,
+                                                          size_t pseudo_len,
+                                                          char* out_buf,
+                                                          size_t out_cap,
+                                                          size_t* out_len);
 bool gravity_css_supports_property_value(const char* prop_utf8,
                                          size_t prop_len,
                                          const char* val_utf8,
@@ -943,6 +1053,22 @@ bool gravity_css_validate_inline_property(const char* prop_utf8,
                                           char* out_buf,
                                           size_t out_cap,
                                           size_t* out_len);
+bool gravity_css_is_supported_property(const char* prop_utf8, size_t prop_len);
+bool gravity_css_calc_size_basis(const GravityStyleTree* tree,
+                                 GravityNodeId node,
+                                 uint8_t slot,
+                                 GravityCssLength* out_basis,
+                                 bool* out_is_any);
+bool gravity_css_eval_calc_size_slot(const GravityStyleTree* tree,
+                                     GravityNodeId node,
+                                     uint8_t slot,
+                                     float basis_resolved_px,
+                                     float percentage_basis_px,
+                                     float* out_px);
+bool gravity_css_resolve_border_radius_px(const GravityStyleTree* tree,
+                                          GravityNodeId node,
+                                          float border_box_width_px,
+                                          GravityCssCornerRadii* out_radii);
 
 #ifdef __cplusplus
 }

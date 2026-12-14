@@ -93,6 +93,9 @@ typedef struct GravityScriptHostCallbacks {
                                GravityNodeId* out_offset_parent,
                                float out_ltwh[4],
                                void* host_ctx);
+    bool (*get_scroll_client_metrics)(GravityNodeId node,
+                                      float out_ltwh_cwch_swsh[8],
+                                      void* host_ctx);
     bool (*get_computed_style_text)(GravityNodeId node,
                                     char* out_buf,
                                     size_t cap,
@@ -104,6 +107,27 @@ typedef struct GravityScriptHostCallbacks {
                                         size_t cap,
                                         size_t* out_len,
                                         void* host_ctx);
+    bool (*get_pseudo_computed_style_text)(GravityDocument* doc,
+                                           GravityNodeId node,
+                                           const char* pseudo_utf8,
+                                           size_t pseudo_len,
+                                           char* out_buf,
+                                           size_t cap,
+                                           size_t* out_len,
+                                           void* host_ctx);
+    uint64_t (*get_style_epoch)(GravityDocument* doc, void* host_ctx);
+    GravityStatus (*set_adopted_stylesheets)(GravityDocument* doc,
+                                             GravityNodeId scope_node,
+                                             const char* const* css_texts,
+                                             const size_t* css_lens,
+                                             size_t count,
+                                             void* host_ctx);
+    bool (*get_ua_default_style_text)(GravityDocument* doc,
+                                      GravityNodeId node,
+                                      char* out_buf,
+                                      size_t cap,
+                                      size_t* out_len,
+                                      void* host_ctx);
     void (*get_viewport_size)(uint32_t* out_w, uint32_t* out_h, void* host_ctx);
     void (*get_scroll_offset)(float* out_x, float* out_y, void* host_ctx);
     void (*scroll_to)(float x_px, float y_px, void* host_ctx);
@@ -170,6 +194,8 @@ typedef struct GravityScriptHostCallbacks {
                                       size_t html_len,
                                       void* host_ctx);
     GravityStatus (*iframe_doc_close)(GravityNodeId iframe_node, void* host_ctx);
+    GravityStrSpan (*iframe_content_type)(GravityNodeId iframe_node, void* host_ctx);
+    bool (*scroll_node_into_view)(GravityNodeId node, bool align_top, void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 
@@ -213,6 +239,10 @@ typedef struct GravityScriptRuntimePort {
                                    GravityDocument* doc,
                                    GravityNodeId node,
                                    void* port_ctx);
+    GravityStatus (*dispatch_window_event)(void* vm,
+                                           const char* event_name,
+                                           GravityNodeId target,
+                                           void* port_ctx);
     void* port_ctx;
 } GravityScriptRuntimePort;
 
@@ -261,6 +291,9 @@ void gravity_script_dispatch_message(GravityScriptCoordinator* coord,
 void gravity_script_upgrade_custom_element(GravityScriptCoordinator* coord,
                                            GravityDocument* doc,
                                            GravityNodeId node);
+GravityStatus gravity_script_dispatch_dom_event(GravityScriptCoordinator* coord,
+                                                const char* event_name,
+                                                GravityNodeId target);
 size_t gravity_script_pending_async_count(const GravityScriptCoordinator* coord);
 size_t gravity_script_executed_count(const GravityScriptCoordinator* coord);
 

@@ -141,6 +141,15 @@ GravityStatus gravity_script_flush_deferred_and_dom_ready(GravityScriptCoordinat
     return GRAVITY_OK;
 }
 
+GravityStatus gravity_script_dispatch_dom_event(GravityScriptCoordinator* coord,
+                                                const char* event_name,
+                                                GravityNodeId target) {
+    if (coord == nullptr || event_name == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    if (coord->runtime.dispatch_window_event == nullptr || coord->vm == nullptr) return GRAVITY_OK;
+    return coord->runtime.dispatch_window_event(
+        coord->vm, event_name, target, coord->runtime.port_ctx);
+}
+
 void gravity_script_invoke_callback(GravityScriptCoordinator* coord,
                                     uint32_t callback_id,
                                     double arg0) {

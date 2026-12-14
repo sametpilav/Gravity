@@ -677,6 +677,136 @@ int test_phase14_mutation_observer_range_and_live_nodelist() {
     return 0;
 }
 
+int test_batch8_custom_defined_placeholder_and_option_disabled() {
+    const std::string html =
+        "<!doctype html><html><body>"
+        "<x-card id='def_el'></x-card>"
+        "<x-pending id='undef_el'></x-pending>"
+        "<input id='inp_empty' placeholder='name'>"
+        "<input id='inp_filled' placeholder='name' value='ok'>"
+        "<select id='sel_dis' disabled>"
+        "  <option id='opt_in_dis_sel'>A</option>"
+        "</select>"
+        "<select id='sel_ok'>"
+        "  <optgroup id='og_dis' disabled><option id='opt_in_dis_og'>B</option></optgroup>"
+        "  <option id='opt_ok'>C</option>"
+        "</select>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(doc != nullptr);
+
+    const GravityNodeId def_el = gravity::CssSelector::parse("#def_el").query_first(doc);
+    const GravityNodeId undef_el = gravity::CssSelector::parse("#undef_el").query_first(doc);
+    const GravityNodeId inp_empty = gravity::CssSelector::parse("#inp_empty").query_first(doc);
+    const GravityNodeId inp_filled = gravity::CssSelector::parse("#inp_filled").query_first(doc);
+    const GravityNodeId opt_dis_sel = gravity::CssSelector::parse("#opt_in_dis_sel").query_first(doc);
+    const GravityNodeId opt_dis_og = gravity::CssSelector::parse("#opt_in_dis_og").query_first(doc);
+    const GravityNodeId opt_ok = gravity::CssSelector::parse("#opt_ok").query_first(doc);
+    GRAVITY_TEST_CHECK(def_el != GRAVITY_NODE_INVALID && undef_el != GRAVITY_NODE_INVALID &&
+                       inp_empty != GRAVITY_NODE_INVALID && inp_filled != GRAVITY_NODE_INVALID &&
+                       opt_dis_sel != GRAVITY_NODE_INVALID && opt_dis_og != GRAVITY_NODE_INVALID &&
+                       opt_ok != GRAVITY_NODE_INVALID);
+
+    GRAVITY_TEST_CHECK(!gravity_dom_is_custom_defined(doc, def_el));
+    gravity_dom_set_custom_defined(doc, def_el, true);
+    GRAVITY_TEST_CHECK(gravity_dom_is_custom_defined(doc, def_el));
+    GRAVITY_TEST_CHECK(!gravity_dom_is_custom_defined(doc, undef_el));
+
+    auto sel_def = gravity::CssSelector::parse("x-card:defined");
+    auto sel_undef = gravity::CssSelector::parse("x-pending:not(:defined)");
+    auto sel_ph = gravity::CssSelector::parse("input:placeholder-shown");
+    auto sel_dis = gravity::CssSelector::parse("option:disabled");
+    GRAVITY_TEST_CHECK(sel_def.query_first(doc) == def_el);
+    GRAVITY_TEST_CHECK(sel_undef.query_first(doc) == undef_el);
+    GRAVITY_TEST_CHECK(sel_ph.query_first(doc) == inp_empty);
+    GRAVITY_TEST_CHECK(gravity::CssSelector::parse("#inp_filled:placeholder-shown").query_first(doc) ==
+                       GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(sel_dis.query_first(doc) == opt_dis_sel);
+    GRAVITY_TEST_CHECK(gravity::CssSelector::parse("#opt_in_dis_og:disabled").query_first(doc) == opt_dis_og);
+    GRAVITY_TEST_CHECK(gravity::CssSelector::parse("#opt_ok:disabled").query_first(doc) == GRAVITY_NODE_INVALID);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_batch12_shadow_manual_slotting_movebefore_and_focus_related_target() {
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<div id='mhost'><div id='m1'>A</div><div id='m2'>B</div></div>"
+        "<div id='d1'><span id='child_m'>M</span></div>"
+        "<div id='d2'></div>"
+        "<div id='shost'></div><button id='outside'>Out</button>"
+        "</body></html>";
+
+    GravityHtmlParseOptions opts = gravity_html_default_options();
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), &opts, &doc) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(doc != nullptr);
+
+    const GravityNodeId mhost = gravity::CssSelector::parse("#mhost").query_first(doc);
+    const GravityNodeId m1 = gravity::CssSelector::parse("#m1").query_first(doc);
+    const GravityNodeId m2 = gravity::CssSelector::parse("#m2").query_first(doc);
+    const GravityNodeId msr = gravity_dom_attach_shadow(doc, mhost, GRAVITY_SHADOW_MODE_OPEN);
+    GRAVITY_TEST_CHECK(msr != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_shadow_set_manual_slotting(doc, msr, true) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_shadow_is_manual_slotting(doc, msr));
+
+    const GravityAtom slot_atom =
+        gravity_atom_lookup(gravity_document_atoms_const(doc), "slot", 4U);
+    const GravityNodeId mslot = gravity_dom_create_element(doc, GRAVITY_NS_HTML, slot_atom);
+    GRAVITY_TEST_CHECK(mslot != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(doc, msr, mslot) == GRAVITY_OK);
+    /* Manual slotting: light children stay unassigned until explicitly assigned. */
+    GRAVITY_TEST_CHECK(gravity_dom_assigned_slot(doc, m1) == GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_assigned_slot(doc, m2) == GRAVITY_NODE_INVALID);
+    const GravityNodeId assign_list[1] = {m2};
+    GRAVITY_TEST_CHECK(gravity_dom_slot_assign_nodes(doc, mslot, assign_list, 1U) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_assigned_slot(doc, m1) == GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_assigned_slot(doc, m2) == mslot);
+
+    /* moveBefore marks old parent, new parent, and moved node dirty without hierarchy corruption. */
+    const GravityNodeId d1 = gravity::CssSelector::parse("#d1").query_first(doc);
+    const GravityNodeId d2 = gravity::CssSelector::parse("#d2").query_first(doc);
+    const GravityNodeId child_m = gravity::CssSelector::parse("#child_m").query_first(doc);
+    gravity_dom_clear_dirty_subtree(doc, gravity_document_root(doc));
+    GRAVITY_TEST_CHECK(gravity_dom_move_before(doc, d2, child_m, GRAVITY_NODE_INVALID) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_node_parent(doc, child_m) == d2);
+    GRAVITY_TEST_CHECK((gravity_dom_node_dirty_flags(doc, d1) & GRAVITY_DIRTY_STYLE) != 0U);
+    GRAVITY_TEST_CHECK((gravity_dom_node_dirty_flags(doc, d2) & GRAVITY_DIRTY_STYLE) != 0U);
+
+    /* Composed focusin retargets relatedTarget when focus crosses ShadowRoot boundary. */
+    const GravityNodeId shost = gravity::CssSelector::parse("#shost").query_first(doc);
+    const GravityNodeId outside = gravity::CssSelector::parse("#outside").query_first(doc);
+    const GravityNodeId sroot = gravity_dom_attach_shadow(doc, shost, GRAVITY_SHADOW_MODE_CLOSED);
+    const GravityAtom btn_atom =
+        gravity_atom_lookup(gravity_document_atoms_const(doc), "button", 6U);
+    const GravityNodeId inner_btn = gravity_dom_create_element(doc, GRAVITY_NS_HTML, btn_atom);
+    GRAVITY_TEST_CHECK(sroot != GRAVITY_NODE_INVALID && inner_btn != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(doc, sroot, inner_btn) == GRAVITY_OK);
+
+    GravityNodeId seen_related_at_outside = GRAVITY_NODE_INVALID;
+    auto on_focusout = [](GravityDomEvent* ev, void* uctx) {
+        *static_cast<GravityNodeId*>(uctx) = ev->related_target;
+    };
+    GRAVITY_TEST_CHECK(gravity_dom_add_event_listener(
+        doc, outside, "focusout", 8U, on_focusout, &seen_related_at_outside, false) ==
+                       GRAVITY_OK);
+
+    GravityDomEvent fe{};
+    fe.type = "focusout";
+    fe.type_len = 8U;
+    fe.bubbles = true;
+    fe.composed = true;
+    fe.related_target = inner_btn;
+    (void)gravity_dom_dispatch_event(doc, outside, &fe);
+    GRAVITY_TEST_CHECK(seen_related_at_outside == shost);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -687,5 +817,7 @@ int main() {
     GRAVITY_RUN_TEST(test_phase14_dom_l4_fragment_replace_clone_contains_normalize_chardata_inner_html);
     GRAVITY_RUN_TEST(test_phase14_shadow_slots_event_retargeting_composed_and_abort);
     GRAVITY_RUN_TEST(test_phase14_mutation_observer_range_and_live_nodelist);
+    GRAVITY_RUN_TEST(test_batch8_custom_defined_placeholder_and_option_disabled);
+    GRAVITY_RUN_TEST(test_batch12_shadow_manual_slotting_movebefore_and_focus_related_target);
     GRAVITY_TEST_SUMMARY();
 }

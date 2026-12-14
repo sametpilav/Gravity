@@ -112,6 +112,187 @@ bool parse_svg_len_attr(std::string_view s, float& out_px) noexcept {
     return true;
 }
 
+bool compute_svg_intrinsic_dims(bool has_w,
+                                float init_w,
+                                bool has_h,
+                                float init_h,
+                                bool has_vb,
+                                std::string_view vb,
+                                float& out_w,
+                                float& out_h,
+                                bool& out_has_ratio,
+                                bool& out_ratio_only) {
+    float w = has_w ? init_w : static_cast<float>(GRAVITY_LAYOUT_SVG_DEFAULT_WIDTH);
+    float h = has_h ? init_h : static_cast<float>(GRAVITY_LAYOUT_SVG_DEFAULT_HEIGHT);
+    if (has_vb) {
+        constexpr size_t kViewBoxNums = 4U;
+        float nums[kViewBoxNums]{};
+        size_t cnt = 0U;
+        size_t p = 0U;
+        std::string vbs(vb);
+        while (p < vbs.size() && cnt < kViewBoxNums) {
+            while (p < vbs.size() && (vbs[p] == ' ' || vbs[p] == ',' || vbs[p] == '\t')) ++p;
+            if (p >= vbs.size()) break;
+            char* ep = nullptr;
+            const double dv = std::strtod(vbs.c_str() + p, &ep);
+            if (ep == vbs.c_str() + p) break;
+            nums[cnt++] = static_cast<float>(dv);
+            p = static_cast<size_t>(ep - vbs.c_str());
+        }
+        if (cnt == kViewBoxNums && nums[2] > 0.0F && nums[3] > 0.0F) {
+            out_has_ratio = true;
+            if (!has_w && !has_h) {
+                w = nums[2];
+                h = nums[3];
+                out_ratio_only = true;
+            } else if (has_w && !has_h) {
+                h = w * (nums[3] / nums[2]);
+            } else if (!has_w && has_h) {
+                w = h * (nums[2] / nums[3]);
+            }
+        }
+    }
+    if (!out_has_ratio && has_w && has_h && w > 0.0F && h > 0.0F) {
+        out_has_ratio = true;
+    }
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+int hex_nibble_val(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string percent_decode_str(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0U; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2U < in.size()) {
+            const int hi = hex_nibble_val(in[i + 1U]);
+            const int lo = hex_nibble_val(in[i + 2U]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2U;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+int base64_sextet(unsigned char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+    if (c >= '0' && c <= '9') return 52 + (c - '0');
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+std::string decode_base64_str(std::string_view in) {
+    std::string out;
+    uint32_t acc = 0U;
+    int bits = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        const int v = base64_sextet(c);
+        if (v < 0) continue;
+        acc = (acc << 6U) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<char>((acc >> static_cast<unsigned>(bits)) & 0xFFU));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+bool extract_xml_tag_attr(std::string_view tag_src,
+                          std::string_view attr_name,
+                          std::string_view& out_val) noexcept {
+    size_t i = 0U;
+    while (i < tag_src.size()) {
+        while (i < tag_src.size() &&
+               (tag_src[i] == ' ' || tag_src[i] == '\t' || tag_src[i] == '\r' || tag_src[i] == '\n')) {
+            ++i;
+        }
+        const size_t ns = i;
+        while (i < tag_src.size() && tag_src[i] != '=' && tag_src[i] != ' ' &&
+               tag_src[i] != '\t' && tag_src[i] != '\r' && tag_src[i] != '\n' &&
+               tag_src[i] != '>' && tag_src[i] != '/') {
+            ++i;
+        }
+        const std::string_view key = tag_src.substr(ns, i - ns);
+        while (i < tag_src.size() && (tag_src[i] == ' ' || tag_src[i] == '\t')) ++i;
+        std::string_view val;
+        if (i < tag_src.size() && tag_src[i] == '=') {
+            ++i;
+            while (i < tag_src.size() && (tag_src[i] == ' ' || tag_src[i] == '\t')) ++i;
+            if (i < tag_src.size() && (tag_src[i] == '\'' || tag_src[i] == '"')) {
+                const char q = tag_src[i++];
+                const size_t vs = i;
+                while (i < tag_src.size() && tag_src[i] != q) ++i;
+                val = tag_src.substr(vs, i - vs);
+                if (i < tag_src.size()) ++i;
+            } else {
+                const size_t vs = i;
+                while (i < tag_src.size() && tag_src[i] != ' ' && tag_src[i] != '>' && tag_src[i] != '/') {
+                    ++i;
+                }
+                val = tag_src.substr(vs, i - vs);
+            }
+        }
+        if (!key.empty() &&
+            gravity_str_eq_ascii_ci(GravityStrSpan{key.data(), key.size()},
+                                    GravityStrSpan{attr_name.data(), attr_name.size()})) {
+            out_val = val;
+            return true;
+        }
+        if (i == ns) ++i;
+    }
+    return false;
+}
+
+bool parse_svg_data_uri(std::string_view src,
+                        float& out_w,
+                        float& out_h,
+                        bool& out_has_ratio,
+                        bool& out_ratio_only) {
+    constexpr std::string_view kSvgPrefix = "data:image/svg+xml";
+    if (src.size() < kSvgPrefix.size()) return false;
+    const std::string prefix_low = ascii_lower_str(src.substr(0U, kSvgPrefix.size()));
+    if (prefix_low != kSvgPrefix) return false;
+    const size_t comma = src.find(',', kSvgPrefix.size());
+    if (comma == std::string_view::npos) return false;
+    const std::string meta = ascii_lower_str(src.substr(kSvgPrefix.size(), comma - kSvgPrefix.size()));
+    const std::string_view raw_payload = src.substr(comma + 1U);
+    const std::string xml = (meta.find(";base64") != std::string::npos)
+                                ? decode_base64_str(percent_decode_str(raw_payload))
+                                : percent_decode_str(raw_payload);
+    const std::string xml_low = ascii_lower_str(xml);
+    const size_t svg_pos = xml_low.find("<svg");
+    if (svg_pos == std::string::npos) return false;
+    const size_t tag_start = svg_pos + 4U;
+    const size_t tag_end = xml.find('>', tag_start);
+    if (tag_end == std::string::npos) return false;
+    const std::string_view tag_attrs(xml.data() + tag_start, tag_end - tag_start);
+    float w = 0.0F, h = 0.0F;
+    std::string_view ws, hs, vb;
+    const bool has_w = extract_xml_tag_attr(tag_attrs, "width", ws) &&
+                       ws.find('%') == std::string_view::npos && parse_svg_len_attr(ws, w);
+    const bool has_h = extract_xml_tag_attr(tag_attrs, "height", hs) &&
+                       hs.find('%') == std::string_view::npos && parse_svg_len_attr(hs, h);
+    const bool has_vb = extract_xml_tag_attr(tag_attrs, "viewBox", vb);
+    if (!has_w && !has_h && !has_vb) return false;
+    return compute_svg_intrinsic_dims(has_w, w, has_h, h, has_vb, vb,
+                                      out_w, out_h, out_has_ratio, out_ratio_only);
+}
+
 bool detect_builtin_intrinsic_size(const GravityDocument* doc,
                                    GravityNodeId dom_node,
                                    float& out_w,
@@ -132,36 +313,9 @@ bool detect_builtin_intrinsic_size(const GravityDocument* doc,
                            ws.find('%') == std::string_view::npos && parse_svg_len_attr(ws, w);
         const bool has_h = get_dom_attr_ci(doc, dom_node, "height", hs) &&
                            hs.find('%') == std::string_view::npos && parse_svg_len_attr(hs, h);
-        if (get_dom_attr_ci(doc, dom_node, "viewBox", vb)) {
-            float nums[4]{};
-            size_t cnt = 0U;
-            size_t p = 0U;
-            std::string vbs(vb);
-            while (p < vbs.size() && cnt < 4U) {
-                while (p < vbs.size() && (vbs[p] == ' ' || vbs[p] == ',' || vbs[p] == '\t')) ++p;
-                if (p >= vbs.size()) break;
-                char* ep = nullptr;
-                const double dv = std::strtod(vbs.c_str() + p, &ep);
-                if (ep == vbs.c_str() + p) break;
-                nums[cnt++] = static_cast<float>(dv);
-                p = static_cast<size_t>(ep - vbs.c_str());
-            }
-            if (cnt == 4U && nums[2] > 0.0F && nums[3] > 0.0F) {
-                out_has_ratio = true;
-                if (!has_w && !has_h) {
-                    w = nums[2];
-                    h = nums[3];
-                    out_ratio_only = true;
-                } else if (has_w && !has_h) {
-                    h = w * (nums[3] / nums[2]);
-                } else if (!has_w && has_h) {
-                    w = h * (nums[2] / nums[3]);
-                }
-            }
-        }
-        out_w = w;
-        out_h = h;
-        return true;
+        const bool has_vb = get_dom_attr_ci(doc, dom_node, "viewBox", vb);
+        return compute_svg_intrinsic_dims(has_w, w, has_h, h, has_vb, vb,
+                                          out_w, out_h, out_has_ratio, out_ratio_only);
     }
     if (tag == "input") {
         std::string_view tp;
@@ -197,6 +351,33 @@ bool detect_builtin_intrinsic_size(const GravityDocument* doc,
         out_w = w;
         out_h = h;
         return true;
+    }
+    if (tag == "img") {
+        float w = 0.0F;
+        float h = 0.0F;
+        std::string_view ws, hs, src;
+        const bool has_w = get_dom_attr_ci(doc, dom_node, "width", ws) &&
+                           ws.find('%') == std::string_view::npos && parse_svg_len_attr(ws, w);
+        const bool has_h = get_dom_attr_ci(doc, dom_node, "height", hs) &&
+                           hs.find('%') == std::string_view::npos && parse_svg_len_attr(hs, h);
+        if (has_w || has_h) {
+            if (get_dom_attr_ci(doc, dom_node, "src", src)) {
+                float svg_w = 0.0F, svg_h = 0.0F;
+                bool svg_ratio = false, svg_ro = false;
+                if (parse_svg_data_uri(src, svg_w, svg_h, svg_ratio, svg_ro) && svg_w > 0.0F && svg_h > 0.0F) {
+                    if (has_w && !has_h) h = w * (svg_h / svg_w);
+                    else if (!has_w && has_h) w = h * (svg_w / svg_h);
+                }
+            }
+            out_w = w;
+            out_h = h;
+            out_has_ratio = has_w && has_h && w > 0.0F && h > 0.0F;
+            return true;
+        }
+        if (get_dom_attr_ci(doc, dom_node, "src", src) &&
+            parse_svg_data_uri(src, out_w, out_h, out_has_ratio, out_ratio_only)) {
+            return true;
+        }
     }
     return false;
 }
@@ -545,7 +726,10 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
             if (get_dom_attr_ci(doc, dom_node, "src", src_sv)) {
                 const std::string src_low = ascii_lower_str(src_sv);
                 if (src_low.find("image/svg+xml") != std::string::npos) {
-                    has_intr_ratio = (src_low.find("viewbox") != std::string::npos);
+                    float dw = 0.0F, dh = 0.0F;
+                    if (!parse_svg_data_uri(src_sv, dw, dh, has_intr_ratio, has_intr_ratio_only)) {
+                        has_intr_ratio = (src_low.find("viewbox") != std::string::npos);
+                    }
                 } else {
                     const size_t q = src_low.find('?');
                     const std::string_view path_v =
@@ -1522,46 +1706,89 @@ float clamp_dimension_box(const GravityLayoutTree* tree,
                         : (tree->boxes[box].padding.top + tree->boxes[box].padding.bottom +
                            tree->boxes[box].border.top + tree->boxes[box].border.bottom))
             : 0.0F;
-    auto eval_lim = [&](GravityCssLength l, std::string_view prop, float cur_val) {
+    const float raw_chrome =
+        (tree != nullptr && box != GRAVITY_BOX_INVALID)
+            ? (is_width ? (tree->boxes[box].padding.left + tree->boxes[box].border.left +
+                           tree->boxes[box].padding.right + tree->boxes[box].border.right)
+                        : (tree->boxes[box].padding.top + tree->boxes[box].border.top +
+                           tree->boxes[box].padding.bottom + tree->boxes[box].border.bottom))
+            : 0.0F;
+    const GravityComputedStyleExt* ex =
+        (tree != nullptr && box != GRAVITY_BOX_INVALID) ? box_ext(tree, box) : nullptr;
+    const uint8_t min_slot = is_width ? static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_MIN_WIDTH)
+                                      : static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_MIN_HEIGHT);
+    const uint8_t max_slot = is_width ? static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_MAX_WIDTH)
+                                      : static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_MAX_HEIGHT);
+    const bool has_cs_min =
+        (ex != nullptr && tree->styles != nullptr && tree->boxes[box].dom_node != GRAVITY_NODE_INVALID &&
+         (ex->calc_size_mask & static_cast<uint8_t>(1U << min_slot)) != 0U);
+    const bool has_cs_max =
+        (ex != nullptr && tree->styles != nullptr && tree->boxes[box].dom_node != GRAVITY_NODE_INVALID &&
+         (ex->calc_size_mask & static_cast<uint8_t>(1U << max_slot)) != 0U);
+    auto eval_lim = [&](GravityCssLength l, std::string_view prop, float cur_val, bool has_cs, uint8_t cs_slot) {
+        float content_res = cur_val;
         if (l.unit == GRAVITY_LEN_PX || l.unit == GRAVITY_LEN_PERCENT || l.unit == GRAVITY_LEN_CALC) {
             const float resolved = resolve_box_prop_px(tree, box, prop, l, basis_px, cur_val);
-            return std::max(0.0F, resolved - axis_chrome);
+            content_res = std::max(0.0F, resolved - axis_chrome);
+        } else if (l.unit == GRAVITY_LEN_MIN_CONTENT) {
+            if (is_width) ensure_intr();
+            content_res = (intr != nullptr)
+                              ? std::max(0.0F, intr->min_content_width - raw_chrome)
+                              : cur_val;
+        } else if (l.unit == GRAVITY_LEN_MAX_CONTENT) {
+            if (is_width) ensure_intr();
+            content_res = (intr != nullptr)
+                              ? std::max(0.0F, intr->max_content_width - raw_chrome)
+                              : cur_val;
+        } else if (l.unit == GRAVITY_LEN_FIT_CONTENT) {
+            if (is_width) ensure_intr();
+            if (intr != nullptr) {
+                const float min_v = std::max(0.0F, intr->min_content_width - raw_chrome);
+                const float max_v = std::max(min_v, intr->max_content_width - raw_chrome);
+                const float avail_v =
+                    (basis_px > 0.0F)
+                        ? std::max(0.0F, basis_px - raw_chrome -
+                                             (is_width ? (tree->boxes[box].margin.left +
+                                                          tree->boxes[box].margin.right)
+                                                       : (tree->boxes[box].margin.top +
+                                                          tree->boxes[box].margin.bottom)))
+                        : max_v;
+                content_res = std::max(min_v, std::min(max_v, avail_v));
+            }
+        } else if (l.unit == GRAVITY_LEN_STRETCH || (has_cs && l.unit == GRAVITY_LEN_AUTO)) {
+            if (basis_px > 0.0F && tree != nullptr && box != GRAVITY_BOX_INVALID) {
+                const BoxRecord& b = tree->boxes[box];
+                const float pad_brd_mrg =
+                    is_width ? (b.padding.left + b.padding.right + b.border.left + b.border.right +
+                                b.margin.left + b.margin.right)
+                             : (b.padding.top + b.padding.bottom + b.border.top + b.border.bottom +
+                                b.margin.top + b.margin.bottom);
+                content_res = std::max(0.0F, basis_px - pad_brd_mrg);
+            } else if (l.unit == GRAVITY_LEN_AUTO) {
+                if (is_width) ensure_intr();
+                content_res = (intr != nullptr)
+                                  ? std::max(0.0F, intr->max_content_width - raw_chrome)
+                                  : cur_val;
+            }
         }
-        if (l.unit == GRAVITY_LEN_MIN_CONTENT) {
-            ensure_intr();
-            return intr != nullptr ? std::max(0.0F, intr->min_content_width - axis_chrome) : cur_val;
+        if (has_cs) {
+            const float basis_in = content_res + axis_chrome;
+            float cs_out = basis_in;
+            if (gravity_css_eval_calc_size_slot(tree->styles, tree->boxes[box].dom_node, cs_slot,
+                                                basis_in, std::max(0.0F, basis_px), &cs_out)) {
+                return std::max(0.0F, cs_out - axis_chrome);
+            }
         }
-        if (l.unit == GRAVITY_LEN_MAX_CONTENT) {
-            ensure_intr();
-            return intr != nullptr ? std::max(0.0F, intr->max_content_width - axis_chrome) : cur_val;
-        }
-        if (l.unit == GRAVITY_LEN_FIT_CONTENT) {
-            ensure_intr();
-            if (intr == nullptr) return cur_val;
-            const float min_v = std::max(0.0F, intr->min_content_width - axis_chrome);
-            const float max_v = std::max(min_v, intr->max_content_width - axis_chrome);
-            const float avail_v = (basis_px > 0.0F) ? std::max(0.0F, basis_px - axis_chrome) : max_v;
-            return std::max(min_v, std::min(max_v, avail_v));
-        }
-        if (l.unit == GRAVITY_LEN_STRETCH) {
-            if (basis_px <= 0.0F || tree == nullptr || box == GRAVITY_BOX_INVALID) return cur_val;
-            const BoxRecord& b = tree->boxes[box];
-            const float pad_brd_mrg =
-                is_width ? (b.padding.left + b.padding.right + b.border.left + b.border.right +
-                            b.margin.left + b.margin.right)
-                         : (b.padding.top + b.padding.bottom + b.border.top + b.border.bottom +
-                            b.margin.top + b.margin.bottom);
-            return std::max(0.0F, basis_px - pad_brd_mrg);
-        }
-        return cur_val;
+        return content_res;
     };
-    if (max_l.unit != GRAVITY_LEN_NONE && max_l.unit != GRAVITY_LEN_AUTO &&
-        (is_width || basis_px > 0.0F ||
-         (max_l.unit != GRAVITY_LEN_PERCENT && max_l.unit != GRAVITY_LEN_CALC))) {
-        val = std::min(val, eval_lim(max_l, is_width ? "max-width" : "max-height", val));
+    if (has_cs_max ||
+        (max_l.unit != GRAVITY_LEN_NONE && max_l.unit != GRAVITY_LEN_AUTO &&
+         (is_width || basis_px > 0.0F ||
+          (max_l.unit != GRAVITY_LEN_PERCENT && max_l.unit != GRAVITY_LEN_CALC)))) {
+        val = std::min(val, eval_lim(max_l, is_width ? "max-width" : "max-height", val, has_cs_max, max_slot));
     }
-    if (min_l.unit != GRAVITY_LEN_NONE && min_l.unit != GRAVITY_LEN_AUTO) {
-        val = std::max(val, eval_lim(min_l, is_width ? "min-width" : "min-height", val));
+    if (has_cs_min || (min_l.unit != GRAVITY_LEN_NONE && min_l.unit != GRAVITY_LEN_AUTO)) {
+        val = std::max(val, eval_lim(min_l, is_width ? "min-width" : "min-height", val, has_cs_min, min_slot));
     }
     return std::max(0.0F, val);
 }
@@ -1802,13 +2029,11 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
         return res;
     }
 
-    if (b.kind == GRAVITY_BOX_TABLE) {
-        return compute_table_intrinsic_sizes(tree, box, opts);
-    }
-
     const GravityEdgeSizes pad = resolve_edges_px(b.style.padding, 0.0F);
     const GravityEdgeSizes brd = resolve_edges_px(b.style.border_width, 0.0F);
-    const float chrome = pad.left + pad.right + brd.left + brd.right;
+    const float chrome = (b.kind == GRAVITY_BOX_TABLE && b.style.border_collapse == GRAVITY_BORDER_COLLAPSE_COLLAPSE)
+                             ? (brd.left + brd.right)
+                             : (pad.left + pad.right + brd.left + brd.right);
     constexpr float kIntrinsicCalcEps = 1e-4F;
     auto eval_nonpct_min_width_bound = [&](GravityCssLength l, float fallback_val) noexcept -> float {
         if (l.unit == GRAVITY_LEN_PX ||
@@ -1829,12 +2054,139 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
     const float max_bw =
         std::max(min_bw, eval_nonpct_max_width_bound(b.style.max_width, std::numeric_limits<float>::infinity()));
 
-    if (!ignore_specified_width && b.kind != GRAVITY_BOX_TABLE_CELL && b.style.width.unit == GRAVITY_LEN_PX) {
-        const float raw_bw = (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
-                                 ? b.style.width.value
-                                 : (b.style.width.value + chrome);
-        const float bw = clamp_root_min_max ? std::max(min_bw, std::min(raw_bw, max_bw)) : raw_bw;
-        return IntrinsicSizes{bw, bw};
+    const bool has_cs_width =
+        (ex != nullptr && tree->styles != nullptr && b.dom_node != GRAVITY_NODE_INVALID &&
+         b.style.width.unit != GRAVITY_LEN_NONE &&
+         (ex->calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_WIDTH)) != 0U);
+    auto apply_calc_size_and_clamp_width = [&](IntrinsicSizes cur_res) noexcept -> IntrinsicSizes {
+        if (ignore_specified_width || b.kind == GRAVITY_BOX_TABLE_CELL) return cur_res;
+        const bool is_bb = (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX);
+        auto eval_slot_bw = [&](uint8_t cs_slot, float intr_border_min, float intr_border_max,
+                                bool& out_applied, float& out_border_w) noexcept {
+            out_applied = false;
+            if (ex == nullptr || tree->styles == nullptr || b.dom_node == GRAVITY_NODE_INVALID ||
+                (ex->calc_size_mask & static_cast<uint8_t>(1U << cs_slot)) == 0U) {
+                return;
+            }
+            GravityCssLength raw_bw{};
+            bool raw_any = false;
+            if (!gravity_css_calc_size_basis(tree->styles, b.dom_node, cs_slot, &raw_bw, &raw_any)) {
+                return;
+            }
+            float basis_px = 0.0F;
+            if (!raw_any) {
+                const bool use_min = (raw_bw.unit == GRAVITY_LEN_MIN_CONTENT);
+                const float intr_b = use_min ? intr_border_min : intr_border_max;
+                const float intr_box = is_bb ? intr_b : std::max(0.0F, intr_b - chrome);
+                if (raw_bw.unit == GRAVITY_LEN_PX ||
+                    (raw_bw.unit == GRAVITY_LEN_CALC && std::fabs(raw_bw.percent) <= kIntrinsicCalcEps)) {
+                    basis_px = std::max(0.0F, raw_bw.value);
+                } else if (raw_bw.unit == GRAVITY_LEN_PERCENT ||
+                           (raw_bw.unit == GRAVITY_LEN_CALC && std::fabs(raw_bw.percent) > kIntrinsicCalcEps)) {
+                    return;
+                } else {
+                    basis_px = intr_box;
+                }
+            }
+            float cs_out = basis_px;
+            if (!gravity_css_eval_calc_size_slot(tree->styles, b.dom_node, cs_slot,
+                                                 basis_px, 0.0F, &cs_out)) {
+                return;
+            }
+            out_applied = true;
+            out_border_w = is_bb ? std::max(chrome, cs_out) : (std::max(0.0F, cs_out) + chrome);
+        };
+
+        if (has_cs_width) {
+            bool ap_min = false, ap_max = false;
+            float cs_min = cur_res.min_content_width;
+            float cs_max = cur_res.max_content_width;
+            eval_slot_bw(static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_WIDTH),
+                         cur_res.min_content_width, cur_res.min_content_width, ap_min, cs_min);
+            eval_slot_bw(static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_WIDTH),
+                         cur_res.max_content_width, cur_res.max_content_width, ap_max, cs_max);
+            if (ap_min && ap_max) {
+                cur_res.min_content_width = cs_min;
+                cur_res.max_content_width = std::max(cs_min, cs_max);
+            }
+        }
+        if (clamp_root_min_max) {
+            float eff_min_bw = min_bw;
+            if (b.style.min_width.unit == GRAVITY_LEN_MIN_CONTENT) {
+                eff_min_bw = std::max(eff_min_bw, cur_res.min_content_width);
+            } else if (b.style.min_width.unit == GRAVITY_LEN_MAX_CONTENT ||
+                       b.style.min_width.unit == GRAVITY_LEN_FIT_CONTENT) {
+                eff_min_bw = std::max(eff_min_bw, cur_res.max_content_width);
+            }
+            {
+                bool ap_mn = false;
+                float cs_mn = eff_min_bw;
+                eval_slot_bw(static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_MIN_WIDTH),
+                             cur_res.min_content_width, cur_res.max_content_width, ap_mn, cs_mn);
+                if (ap_mn) eff_min_bw = std::max(chrome, cs_mn);
+            }
+            float eff_max_bw = max_bw;
+            if (b.style.max_width.unit == GRAVITY_LEN_MIN_CONTENT) {
+                eff_max_bw = std::min(eff_max_bw, cur_res.min_content_width);
+            } else if (b.style.max_width.unit == GRAVITY_LEN_MAX_CONTENT ||
+                       b.style.max_width.unit == GRAVITY_LEN_FIT_CONTENT) {
+                eff_max_bw = std::min(eff_max_bw, cur_res.max_content_width);
+            }
+            {
+                bool ap_mx = false;
+                float cs_mx = eff_max_bw;
+                eval_slot_bw(static_cast<uint8_t>(GRAVITY_CALCSIZE_SLOT_MAX_WIDTH),
+                             cur_res.min_content_width, cur_res.max_content_width, ap_mx, cs_mx);
+                if (ap_mx) eff_max_bw = std::min(max_bw, cs_mx);
+            }
+            if (!has_cs_width && b.style.width.unit == GRAVITY_LEN_PX) {
+                const float fixed_bw = is_bb ? b.style.width.value : (b.style.width.value + chrome);
+                cur_res.min_content_width = fixed_bw;
+                cur_res.max_content_width = fixed_bw;
+            }
+            eff_max_bw = std::max(eff_min_bw, eff_max_bw);
+            cur_res.min_content_width = std::max(eff_min_bw, std::min(cur_res.min_content_width, eff_max_bw));
+            cur_res.max_content_width = std::max(eff_min_bw, std::min(cur_res.max_content_width, eff_max_bw));
+        }
+        return cur_res;
+    };
+
+    if (b.kind == GRAVITY_BOX_TABLE) {
+        IntrinsicSizes tbl_res = compute_table_intrinsic_sizes(tree, box, opts);
+        if (has_cs_width || (ex != nullptr &&
+            (ex->calc_size_mask & static_cast<uint8_t>((1U << GRAVITY_CALCSIZE_SLOT_MIN_WIDTH) |
+                                                       (1U << GRAVITY_CALCSIZE_SLOT_MAX_WIDTH))) != 0U)) {
+            return apply_calc_size_and_clamp_width(tbl_res);
+        }
+        if (!ignore_specified_width && clamp_root_min_max) {
+            float eff_min_bw = std::max(min_bw, tbl_res.min_content_width);
+            if (b.style.min_width.unit == GRAVITY_LEN_MIN_CONTENT) {
+                eff_min_bw = std::max(eff_min_bw, tbl_res.min_content_width);
+            } else if (b.style.min_width.unit == GRAVITY_LEN_MAX_CONTENT ||
+                       b.style.min_width.unit == GRAVITY_LEN_FIT_CONTENT) {
+                eff_min_bw = std::max(eff_min_bw, tbl_res.max_content_width);
+            }
+            const float eff_max_bw = std::max(eff_min_bw, max_bw);
+            tbl_res.min_content_width = eff_min_bw;
+            tbl_res.max_content_width = std::max(eff_min_bw, std::min(tbl_res.max_content_width, eff_max_bw));
+        }
+        return tbl_res;
+    }
+
+    if (!ignore_specified_width && !has_cs_width && b.kind != GRAVITY_BOX_TABLE_CELL &&
+        b.style.width.unit == GRAVITY_LEN_PX) {
+        const bool has_cs_minmax =
+            (ex != nullptr &&
+             (ex->calc_size_mask &
+              static_cast<uint8_t>((1U << GRAVITY_CALCSIZE_SLOT_MIN_WIDTH) |
+                                   (1U << GRAVITY_CALCSIZE_SLOT_MAX_WIDTH))) != 0U);
+        if (!has_cs_minmax) {
+            const float raw_bw = (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                                     ? b.style.width.value
+                                     : (b.style.width.value + chrome);
+            const float bw = clamp_root_min_max ? std::max(min_bw, std::min(raw_bw, max_bw)) : raw_bw;
+            return IntrinsicSizes{bw, bw};
+        }
     }
     if (b.kind == GRAVITY_BOX_GRID) {
         IntrinsicSizes g_res = compute_grid_intrinsic_sizes(tree, box, opts);
@@ -1872,10 +2224,14 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
             iw_c = h_c * eff_ratio;
         }
         const float raw_iw = iw_c + chrome;
-        const float iw = clamp_root_min_max ? std::max(min_bw, std::min(raw_iw, max_bw)) : raw_iw;
+        const float iw = (!has_cs_width && clamp_root_min_max)
+                             ? std::max(min_bw, std::min(raw_iw, max_bw))
+                             : raw_iw;
         const bool no_expl_min_w = (ex == nullptr || !ex->has_explicit_min_width);
-        const float min_iw = (b.style.width.unit == GRAVITY_LEN_PERCENT && no_expl_min_w) ? min_bw : iw;
-        return IntrinsicSizes{min_iw, iw};
+        const float min_iw = (!has_cs_width && b.style.width.unit == GRAVITY_LEN_PERCENT && no_expl_min_w)
+                                 ? min_bw
+                                 : iw;
+        return apply_calc_size_and_clamp_width(IntrinsicSizes{min_iw, iw});
     }
 
     auto eval_nonpct_margin_h = [&](const BoxRecord& cb) noexcept -> float {
@@ -2315,25 +2671,11 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
     }
     res.min_content_width += chrome;
     res.max_content_width += chrome;
-    if (!ignore_specified_width && b.kind != GRAVITY_BOX_TABLE_CELL) {
-        if (b.style.min_width.unit == GRAVITY_LEN_MAX_CONTENT) {
-            res.min_content_width = std::max(res.min_content_width, res.max_content_width);
-        }
-        if (clamp_root_min_max) {
-            float eff_min_bw = min_bw;
-            if (b.style.min_width.unit == GRAVITY_LEN_MIN_CONTENT) {
-                eff_min_bw = std::max(eff_min_bw, res.min_content_width);
-            } else if (b.style.min_width.unit == GRAVITY_LEN_MAX_CONTENT) {
-                eff_min_bw = std::max(eff_min_bw, res.max_content_width);
-            } else if (b.style.min_width.unit == GRAVITY_LEN_FIT_CONTENT) {
-                eff_min_bw = std::max(eff_min_bw, res.max_content_width);
-            }
-            const float eff_max_bw = std::max(eff_min_bw, max_bw);
-            res.min_content_width = std::max(eff_min_bw, std::min(res.min_content_width, eff_max_bw));
-            res.max_content_width = std::max(eff_min_bw, std::min(res.max_content_width, eff_max_bw));
-        }
+    if (!ignore_specified_width && b.kind != GRAVITY_BOX_TABLE_CELL &&
+        b.style.min_width.unit == GRAVITY_LEN_MAX_CONTENT) {
+        res.min_content_width = std::max(res.min_content_width, res.max_content_width);
     }
-    return res;
+    return apply_calc_size_and_clamp_width(res);
 }
 
 } /* namespace gravity::layout_internal */
@@ -2531,6 +2873,34 @@ bool gravity_layout_box_scroll_size(const GravityLayoutTree* tree,
     if (out_scroll_w != nullptr) *out_scroll_w = std::max(b.content_box.width, b.scroll_width);
     if (out_scroll_h != nullptr) *out_scroll_h = std::max(b.content_box.height, b.scroll_height);
     return true;
+}
+
+bool gravity_layout_box_sticky_metrics(const GravityLayoutTree* tree,
+                                       GravityBoxId box,
+                                       float* out_cum_shift_x,
+                                       float* out_cum_shift_y,
+                                       float* out_sp_w,
+                                       float* out_sp_h) {
+    if (out_cum_shift_x != nullptr) *out_cum_shift_x = 0.0F;
+    if (out_cum_shift_y != nullptr) *out_cum_shift_y = 0.0F;
+    if (out_sp_w != nullptr) *out_sp_w = 0.0F;
+    if (out_sp_h != nullptr) *out_sp_h = 0.0F;
+    if (tree == nullptr || box == GRAVITY_BOX_INVALID || box >= tree->boxes.size()) {
+        return false;
+    }
+    float cum_dx = 0.0F;
+    float cum_dy = 0.0F;
+    for (GravityBoxId cur = box; cur != GRAVITY_BOX_INVALID && cur < tree->boxes.size();
+         cur = tree->boxes[cur].parent) {
+        cum_dx += tree->boxes[cur].sticky_shift_x;
+        cum_dy += tree->boxes[cur].sticky_shift_y;
+    }
+    if (out_cum_shift_x != nullptr) *out_cum_shift_x = cum_dx;
+    if (out_cum_shift_y != nullptr) *out_cum_shift_y = cum_dy;
+    const auto& self = tree->boxes[box];
+    if (out_sp_w != nullptr) *out_sp_w = self.sticky_sp_w;
+    if (out_sp_h != nullptr) *out_sp_h = self.sticky_sp_h;
+    return self.has_sticky_sp || cum_dx != 0.0F || cum_dy != 0.0F;
 }
 
 bool gravity_layout_grid_resolved_tracks(const GravityLayoutTree* tree,

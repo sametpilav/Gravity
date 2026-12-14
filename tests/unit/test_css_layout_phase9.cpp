@@ -115,7 +115,7 @@ int test_hover_checked_pseudo_elements_and_keyframes() {
         ".anim { animation: fadeMove 2s infinite; }\n"
         "</style></head><body>\n"
         "<button id='b' class='btn'>Go</button>\n"
-        "<input id='cb' checked>\n"
+        "<input id='cb' type='checkbox' checked>\n"
         "<div id='bdg' class='badge'>Text</div>\n"
         "<div id='an' class='anim'>A</div>\n"
         "</body></html>";
@@ -320,6 +320,118 @@ int test_grid_areas_dense_sticky_and_bidi_rtl() {
     return 0;
 }
 
+int test_faz_b_slice1_grid_lanes_precision_and_alignment() {
+    constexpr float kLaneItemHalf = 500.0F;
+    constexpr float kVGridRightY = 80.0F;
+    constexpr float kExplicitMinGridH = 500.0F;
+    constexpr float kRowRepeatFive = 100.0F;
+    constexpr float kSpanFiveH = 25.0F;
+    constexpr float kFlexThreeTotal = 100.0F;
+    constexpr float kFlexSumTol = 0.01F;
+    constexpr size_t kMinLaneTracks = 2U;
+    constexpr size_t kSerBufSize = 8192U;
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><body style='margin:0'>"
+        /* 1. grid-lanes auto-fit + stretch (cols 1..2 -> 500px each) */
+        "<div id='gl_af' style='display:grid-lanes;width:1000px;grid-template-columns:repeat(auto-fit,auto)'>"
+        "  <div style='width:100px;height:50px'>A</div>"
+        "  <div style='width:100px;height:50px'>B</div>"
+        "</div>"
+        /* 2. grid-lanes row auto-repeat with percentage min-height (50% of 1000px = 500px -> 5x100px) */
+        "<div style='height:1000px'>"
+        "  <div id='gl_minh' style='display:grid-lanes;width:100px;min-height:50%;grid-template-rows:repeat(auto-fill,20%)'>"
+        "    <div id='gl_mr1' style='height:100%;width:100px'>1</div>"
+        "  </div>"
+        "</div>"
+        /* 3. Vertical-LR grid physical justify-content: right */
+        "<div id='vg_cont' style='display:grid;writing-mode:vertical-lr;grid-template-columns:20px;width:100px;height:100px;justify-content:right'>"
+        "  <div id='vg_r' style='width:20px;height:20px'>R</div>"
+        "</div>"
+        /* 4. Grid safe center overflow: stays at start edge (0) when overflowing */
+        "<div style='display:grid;width:60px;grid-template-columns:60px;justify-items:safe center'>"
+        "  <div id='g_safe' style='width:100px;height:10px'>S</div>"
+        "</div>"
+        /* 5. Grid unknown named area / span N after explicit grid -> full span * auto-row */
+        "<div style='display:grid;grid-template-rows:10px 20px;grid-auto-rows:5px;grid-template-columns:30px'>"
+        "  <div id='g_unk' style='grid-row:missing / span 5 other'>U</div>"
+        "</div>"
+        /* 6. Flexbox double precision sum across 3 equal flex-grow children == 100px */
+        "<div id='flex_d' style='display:flex;width:100px'>"
+        "  <div id='fx1' style='flex:1;height:10px'></div>"
+        "  <div id='fx2' style='flex:1;height:10px'></div>"
+        "  <div id='fx3' style='flex:1;height:10px'></div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(
+        gravity_css_resolve_document_styles(doc, nullptr, 0U, nullptr, nullptr, &styles) == GRAVITY_OK);
+    const GravityLayoutOptions lopts = gravity_layout_default_options();
+    GravityLayoutTree* layout = nullptr;
+    GRAVITY_TEST_CHECK(gravity_layout_compute(doc, styles, &lopts, nullptr, &layout) == GRAVITY_OK);
+
+    auto get_node = [&](std::string_view sel_str) -> GravityNodeId {
+        GravityCssSelectorList* sel = nullptr;
+        gravity_css_parse_selector(sel_str.data(), sel_str.size(), nullptr, &sel);
+        const GravityNodeId nid = gravity_css_query_selector(sel, doc, GRAVITY_NODE_INVALID);
+        gravity_css_selector_destroy(sel);
+        return nid;
+    };
+    auto get_box = [&](std::string_view sel_str) {
+        GravityLayoutBoxView v{};
+        gravity_layout_get_box(layout, gravity_layout_box_for_node(layout, get_node(sel_str)), &v);
+        return v;
+    };
+
+    const GravityNodeId gl_af_nid = get_node("#gl_af");
+    const float* cols_ptr = nullptr;
+    const float* rows_ptr = nullptr;
+    size_t col_cnt = 0U;
+    size_t row_cnt = 0U;
+    GRAVITY_TEST_CHECK(gravity_layout_grid_resolved_tracks(
+        layout, gravity_layout_box_for_node(layout, gl_af_nid), &cols_ptr, &col_cnt, &rows_ptr,
+        &row_cnt));
+    GRAVITY_TEST_CHECK(cols_ptr != nullptr && col_cnt >= kMinLaneTracks &&
+                       approx_eq(cols_ptr[0], kLaneItemHalf) &&
+                       approx_eq(cols_ptr[1], kLaneItemHalf));
+
+    std::array<char, kSerBufSize> sbuf{};
+    size_t slen = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style_ex(
+                           styles, gl_af_nid, cols_ptr, col_cnt, rows_ptr, row_cnt, sbuf.data(),
+                           sbuf.size(), &slen) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(sbuf.data(), slen).find("500px 500px") !=
+                       std::string_view::npos);
+
+    const GravityLayoutBoxView gl_mh = get_box("#gl_minh");
+    const GravityLayoutBoxView gl_mr1 = get_box("#gl_mr1");
+    GRAVITY_TEST_CHECK(approx_eq(gl_mh.border_box.height, kExplicitMinGridH));
+    GRAVITY_TEST_CHECK(approx_eq(gl_mr1.border_box.height, kRowRepeatFive));
+
+    const GravityLayoutBoxView vg_cont = get_box("#vg_cont");
+    const GravityLayoutBoxView vg_r = get_box("#vg_r");
+    GRAVITY_TEST_CHECK(approx_eq(vg_r.border_box.y - vg_cont.content_box.y, kVGridRightY));
+
+    const GravityLayoutBoxView g_safe = get_box("#g_safe");
+    GRAVITY_TEST_CHECK(approx_eq(g_safe.border_box.x, 0.0F));
+
+    const GravityLayoutBoxView g_unk = get_box("#g_unk");
+    GRAVITY_TEST_CHECK(approx_eq(g_unk.border_box.height, kSpanFiveH));
+
+    const GravityLayoutBoxView fx1 = get_box("#fx1");
+    const GravityLayoutBoxView fx3 = get_box("#fx3");
+    GRAVITY_TEST_CHECK(approx_eq((fx3.border_box.x + fx3.border_box.width) - fx1.border_box.x,
+                                 kFlexThreeTotal, kFlexSumTol));
+
+    gravity_layout_destroy(layout);
+    gravity_css_style_tree_destroy(styles);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -327,5 +439,6 @@ int main() {
     GRAVITY_RUN_TEST(test_hover_checked_pseudo_elements_and_keyframes);
     GRAVITY_RUN_TEST(test_table_colspan_fixed_and_auto_layout);
     GRAVITY_RUN_TEST(test_grid_areas_dense_sticky_and_bidi_rtl);
+    GRAVITY_RUN_TEST(test_faz_b_slice1_grid_lanes_precision_and_alignment);
     GRAVITY_TEST_SUMMARY();
 }

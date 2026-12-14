@@ -352,6 +352,14 @@ bool handle_in_head(TreeBuilder* tb, const GravityHtmlToken* tok) {
                             tb->doc, parent_host,
                             is_open ? GRAVITY_SHADOW_MODE_OPEN : GRAVITY_SHADOW_MODE_CLOSED);
                         if (sr != GRAVITY_NODE_INVALID) {
+                            const GravityAtom sa = gravity_atom_lookup(
+                                gravity_document_atoms_const(tb->doc), "shadowrootslotassignment", 24U);
+                            GravityStrSpan sasp{};
+                            if (sa != GRAVITY_ATOM_INVALID &&
+                                gravity_dom_element_get_attr(tb->doc, tpl, sa, &sasp) &&
+                                gravity_str_eq_ascii_ci(sasp, GravityStrSpan{"manual", 6U})) {
+                                (void)gravity_dom_shadow_set_manual_slotting(tb->doc, sr, true);
+                            }
                             gravity_dom_set_template_content(tb->doc, tpl, sr);
                             tb->declarative_shadow_templates.push_back(tpl);
                         }

@@ -205,8 +205,10 @@ void extract_col_box_hint(const GravityLayoutTree* tree,
     const bool min_has_pct = len_contains_pct(cb.style.min_width);
     const bool max_has_pct = len_contains_pct(cb.style.max_width);
     bool html_w_nonpct = false;
+    const bool w_is_mixed_calc_pct =
+        (cb.style.width.unit == GRAVITY_LEN_CALC && w_has_pct);
     if ((cb.style.width.unit == GRAVITY_LEN_PX || cb.style.width.unit == GRAVITY_LEN_PERCENT ||
-         cb.style.width.unit == GRAVITY_LEN_CALC) &&
+         (cb.style.width.unit == GRAVITY_LEN_CALC && !w_is_mixed_calc_pct)) &&
         (!w_has_pct || allow_pct)) {
         const float w = resolve_box_prop_px(tree, col_box, "width", cb.style.width, basis_width, -1.0F);
         if (w >= 0.0F) out_hint.explicit_w = w;
@@ -1925,7 +1927,9 @@ void layout_table_container(GravityLayoutTree* tree,
 
     if (num_cols == 0U || num_rows == 0U) {
         const float pct_h_basis = (container_content_height > 0.0F) ? container_content_height : kZeroPx;
-        const float raw_grid_h = has_definite_height ? content_height : kZeroPx;
+        const float grid_avail_h =
+            tbox.is_stretched_grid_item ? std::max(kZeroPx, content_height - top_caps_h) : content_height;
+        const float raw_grid_h = has_definite_height ? grid_avail_h : kZeroPx;
         const float grid_h = clamp_dimension_box(tree, container, false, raw_grid_h, tbox.style.min_height,
                                                  tbox.style.max_height, pct_h_basis, nullptr);
         float bot_cap_y = grid_content_y + grid_h + tbl_ref.padding.bottom + tbl_ref.border.bottom;
@@ -2087,16 +2091,32 @@ void layout_table_container(GravityLayoutTree* tree,
 
     /* Distribute extra explicit/min-height table budget proportionally across visible rows */
     {
-        float rows_sum = (visible_row_cnt > 0U)
-                             ? (v_gap * static_cast<float>(visible_row_cnt + 1U))
-                             : kZeroPx;
+        double rows_sum_d = (visible_row_cnt > 0U)
+                                ? (static_cast<double>(v_gap) * static_cast<double>(visible_row_cnt + 1U))
+                                : 0.0;
         for (size_t r = 0U; r < num_rows; ++r) {
-            if (!row_collapsed[r]) rows_sum += row_heights[r];
+            if (!row_collapsed[r]) rows_sum_d += static_cast<double>(row_heights[r]);
         }
+        const float rows_sum = static_cast<float>(rows_sum_d);
         const float pct_h_basis =
             (container_content_height > 0.0F) ? container_content_height : kZeroPx;
+        float bot_caps_est_h = kZeroPx;
+        if (tbox.is_stretched_grid_item) {
+            for (const GravityBoxId cap : bot_captions) {
+                BoxRecord& cap_b = tree->boxes[cap];
+                const GravityEdgeSizes cm = resolve_edges_px(cap_b.style.margin, cap_avail_w);
+                FloatTracker cap_fl;
+                layout_box_node(tree, styles, cap, cap_avail_w, content_height, true, opts, depth + 1U,
+                                &cap_fl, 0.0F, nullptr);
+                bot_caps_est_h += tree->boxes[cap].border_box.height + cm.top + cm.bottom;
+            }
+        }
+        const float grid_target_def_h =
+            tbox.is_stretched_grid_item
+                ? std::max(kZeroPx, content_height - top_caps_h - bot_caps_est_h)
+                : content_height;
         const float raw_target_h =
-            has_definite_height ? std::max(rows_sum, content_height) : rows_sum;
+            has_definite_height ? std::max(rows_sum, grid_target_def_h) : rows_sum;
         const float clamped_tbl_h = clamp_dimension_box(
             tree, container, false, raw_target_h, tbox.style.min_height, tbox.style.max_height,
             pct_h_basis, nullptr);
@@ -2123,27 +2143,44 @@ void layout_table_container(GravityLayoutTree* tree,
             for (size_t r = 0U; r < num_rows; ++r) {
                 if (!row_collapsed[r] && !row_has_fixed_h[r]) ++auto_row_cnt;
             }
-            const float excess = desired_tbl_h - rows_sum;
+            double rem_excess_d = static_cast<double>(desired_tbl_h) - rows_sum_d;
             if (auto_row_cnt > 0U) {
-                const float add_auto = excess / static_cast<float>(auto_row_cnt);
+                const double add_auto_d = rem_excess_d / static_cast<double>(auto_row_cnt);
+                size_t rem_cnt = auto_row_cnt;
                 for (size_t r = 0U; r < num_rows; ++r) {
-                    if (!row_collapsed[r] && !row_has_fixed_h[r]) row_heights[r] += add_auto;
+                    if (!row_collapsed[r] && !row_has_fixed_h[r]) {
+                        const double old_h = static_cast<double>(row_heights[r]);
+                        const double d = (rem_cnt == 1U) ? rem_excess_d : add_auto_d;
+                        row_heights[r] = static_cast<float>(old_h + d);
+                        rem_excess_d -= (static_cast<double>(row_heights[r]) - old_h);
+                        --rem_cnt;
+                    }
                 }
             } else {
-                const float add_each = excess / static_cast<float>(visible_row_cnt);
+                const double add_each_d = rem_excess_d / static_cast<double>(visible_row_cnt);
+                size_t rem_cnt = visible_row_cnt;
                 for (size_t r = 0U; r < num_rows; ++r) {
-                    if (!row_collapsed[r]) row_heights[r] += add_each;
+                    if (!row_collapsed[r]) {
+                        const double old_h = static_cast<double>(row_heights[r]);
+                        const double d = (rem_cnt == 1U) ? rem_excess_d : add_each_d;
+                        row_heights[r] = static_cast<float>(old_h + d);
+                        rem_excess_d -= (static_cast<double>(row_heights[r]) - old_h);
+                        --rem_cnt;
+                    }
                 }
             }
         }
     }
 
     std::vector<float> row_y(num_rows, grid_content_y + v_gap);
-    float cur_ry = grid_content_y + (visible_row_cnt > 0U ? v_gap : kZeroPx);
+    double cur_ry_d = static_cast<double>(grid_content_y) +
+                      (visible_row_cnt > 0U ? static_cast<double>(v_gap) : 0.0);
+    double sum_vis_h_d = 0.0;
     for (size_t r = 0U; r < num_rows; ++r) {
-        row_y[r] = cur_ry;
+        row_y[r] = static_cast<float>(cur_ry_d);
         if (!row_collapsed[r]) {
-            cur_ry += row_heights[r] + v_gap;
+            cur_ry_d += static_cast<double>(row_heights[r]) + static_cast<double>(v_gap);
+            sum_vis_h_d += static_cast<double>(row_heights[r]);
         }
     }
 
@@ -2156,8 +2193,13 @@ void layout_table_container(GravityLayoutTree* tree,
     }
     const float grid_cells_w = std::max(kZeroPx, grid_cells_right - grid_cells_left);
     const float grid_rows_top = row_y.front();
-    const float grid_rows_bot = row_y.back() + row_heights.back();
-    const float grid_rows_h = std::max(kZeroPx, grid_rows_bot - grid_rows_top);
+    const double grid_rows_gaps_d =
+        (visible_row_cnt > 1U) ? (static_cast<double>(v_gap) * static_cast<double>(visible_row_cnt - 1U))
+                               : 0.0;
+    const float grid_rows_h =
+        (visible_row_cnt > 0U)
+            ? static_cast<float>(sum_vis_h_d + grid_rows_gaps_d)
+            : std::max(kZeroPx, (row_y.back() + row_heights.back()) - grid_rows_top);
 
     std::vector<GravityBoxId> unique_rowgroups;
     for (size_t r = 0U; r < rows.size(); ++r) {
@@ -2231,7 +2273,11 @@ void layout_table_container(GravityLayoutTree* tree,
         }
     }
 
-    const float grid_content_h = std::max(kZeroPx, cur_ry - grid_content_y);
+    const double grid_content_h_d =
+        sum_vis_h_d +
+        ((visible_row_cnt > 0U) ? (static_cast<double>(v_gap) * static_cast<double>(visible_row_cnt + 1U))
+                                : 0.0);
+    const float grid_content_h = std::max(kZeroPx, static_cast<float>(grid_content_h_d));
     const float tbl_cb_w = tree->boxes[container].content_box.width;
     const float tbl_cb_h = has_definite_height ? content_height : 0.0F;
 
@@ -2241,16 +2287,17 @@ void layout_table_container(GravityLayoutTree* tree,
         BoxRecord& cb = tree->boxes[ce.box];
         size_t span_vis = 0U;
         bool has_collapsed_in_span = false;
-        float target_h = 0.0F;
+        double target_h_d = 0.0;
         for (size_t r = ce.row; r < ce.row + ce.rowspan && r < num_rows; ++r) {
             if (row_collapsed[r]) {
                 has_collapsed_in_span = true;
             } else {
                 ++span_vis;
-                target_h += row_heights[r];
+                target_h_d += static_cast<double>(row_heights[r]);
             }
         }
-        if (span_vis > 1U) target_h += v_gap * static_cast<float>(span_vis - 1U);
+        if (span_vis > 1U) target_h_d += static_cast<double>(v_gap) * static_cast<double>(span_vis - 1U);
+        float target_h = static_cast<float>(target_h_d);
         if (span_vis == 0U) {
             cb.style.visibility = GRAVITY_VISIBILITY_COLLAPSE;
             target_h = kZeroPx;

@@ -1,10 +1,12 @@
 #include "dom_internal.hpp"
 #include "gravity/core/spec_constants.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -33,6 +35,7 @@ struct DomNodeRecord {
     GravityNodeId shadow_root;
     GravityNodeId shadow_host;
     GravityShadowMode shadow_mode;
+    GravityNodeId manual_slot;
     GravityNodeId form_owner;
     /* Text / Comment / PI / Doctype data */
     char* text_data;
@@ -48,6 +51,14 @@ struct DomNodeRecord {
     uint32_t dirty_flags;
     bool is_top_layer;
     bool is_custom_defined;
+    bool post_insert_deferred;
+    bool is_popover_open;
+    bool has_dirty_checked;
+    bool dirty_checked_value;
+    bool script_already_started;
+    bool shadow_manual;
+    bool shadow_delegates_focus;
+    bool is_indeterminate;
 };
 
 struct DomAttrSlot {
@@ -77,6 +88,11 @@ struct GravityDocument {
     size_t attr_capacity;
 
     gravity::dom_internal::DomRuntimeState* runtime_ext;
+    GravityNodeId focused_node;
+    bool focus_visible;
+    char* target_fragment;
+    size_t target_fragment_len;
+    std::unordered_map<GravityNodeId, std::vector<std::string>>* custom_states;
 };
 
 namespace gravity::dom_internal {
@@ -167,6 +183,7 @@ GravityStatus replace_node_text_buffer(GravityDocument* doc,
 bool can_insert_into_parent(const GravityDocument* doc,
                             GravityNodeId parent,
                             GravityNodeId child,
+                            GravityNodeId ref_child = GRAVITY_NODE_INVALID,
                             GravityNodeId ignore_existing = GRAVITY_NODE_INVALID) noexcept {
     const DomNodeRecord& p = doc->nodes[parent];
     if (p.kind != GRAVITY_NODE_DOCUMENT && p.kind != GRAVITY_NODE_DOCUMENT_FRAGMENT &&
@@ -182,20 +199,24 @@ bool can_insert_into_parent(const GravityDocument* doc,
             return false;
         }
         if (c.kind == GRAVITY_NODE_ELEMENT) {
+            bool at_or_after_ref = false;
             for (GravityNodeId it = p.first_child; it != GRAVITY_NODE_INVALID;
                  it = doc->nodes[it].next_sibling) {
-                if (it != child && it != ignore_existing &&
-                    doc->nodes[it].kind == GRAVITY_NODE_ELEMENT) {
-                    return false;
+                if (ref_child != GRAVITY_NODE_INVALID && it == ref_child) at_or_after_ref = true;
+                if (it != child && it != ignore_existing) {
+                    if (doc->nodes[it].kind == GRAVITY_NODE_ELEMENT) return false;
+                    if (at_or_after_ref && doc->nodes[it].kind == GRAVITY_NODE_DOCUMENT_TYPE) return false;
                 }
             }
         }
         if (c.kind == GRAVITY_NODE_DOCUMENT_TYPE) {
+            bool before_ref = true;
             for (GravityNodeId it = p.first_child; it != GRAVITY_NODE_INVALID;
                  it = doc->nodes[it].next_sibling) {
-                if (it != child && it != ignore_existing &&
-                    doc->nodes[it].kind == GRAVITY_NODE_DOCUMENT_TYPE) {
-                    return false;
+                if (it == ref_child) before_ref = false;
+                if (it != child && it != ignore_existing) {
+                    if (doc->nodes[it].kind == GRAVITY_NODE_DOCUMENT_TYPE) return false;
+                    if (before_ref && doc->nodes[it].kind == GRAVITY_NODE_ELEMENT) return false;
                 }
             }
         }
@@ -208,6 +229,7 @@ bool can_insert_into_parent(const GravityDocument* doc,
 bool can_insert_fragment_children(const GravityDocument* doc,
                                   GravityNodeId parent,
                                   GravityNodeId fragment,
+                                  GravityNodeId ref_child = GRAVITY_NODE_INVALID,
                                   GravityNodeId ignore_existing = GRAVITY_NODE_INVALID) noexcept {
     const DomNodeRecord& p = doc->nodes[parent];
     if (p.kind != GRAVITY_NODE_DOCUMENT && p.kind != GRAVITY_NODE_DOCUMENT_FRAGMENT &&
@@ -216,13 +238,21 @@ bool can_insert_fragment_children(const GravityDocument* doc,
     }
     size_t frag_elems = 0U;
     size_t frag_doctypes = 0U;
+    bool saw_elem_in_frag = false;
     for (GravityNodeId gc = doc->nodes[fragment].first_child; gc != GRAVITY_NODE_INVALID;
          gc = doc->nodes[gc].next_sibling) {
-        if (is_ancestor(doc, gc, parent) || !can_insert_into_parent(doc, parent, gc, ignore_existing)) {
+        if (is_ancestor(doc, gc, parent) ||
+            !can_insert_into_parent(doc, parent, gc, ref_child, ignore_existing)) {
             return false;
         }
-        if (doc->nodes[gc].kind == GRAVITY_NODE_ELEMENT) ++frag_elems;
-        if (doc->nodes[gc].kind == GRAVITY_NODE_DOCUMENT_TYPE) ++frag_doctypes;
+        if (doc->nodes[gc].kind == GRAVITY_NODE_ELEMENT) {
+            ++frag_elems;
+            saw_elem_in_frag = true;
+        }
+        if (doc->nodes[gc].kind == GRAVITY_NODE_DOCUMENT_TYPE) {
+            ++frag_doctypes;
+            if (saw_elem_in_frag && p.kind == GRAVITY_NODE_DOCUMENT) return false;
+        }
     }
     if (p.kind == GRAVITY_NODE_DOCUMENT && (frag_elems > 1U || frag_doctypes > 1U)) {
         return false;
@@ -332,7 +362,7 @@ GravityStatus insert_before_internal(GravityDocument* doc,
     }
 
     if (doc->nodes[child].kind == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
-        if (!can_insert_fragment_children(doc, parent, child)) {
+        if (!can_insert_fragment_children(doc, parent, child, ref_child)) {
             return GRAVITY_ERR_INVALID_STATE;
         }
         std::vector<GravityNodeId> moved;
@@ -392,7 +422,7 @@ GravityStatus insert_before_internal(GravityDocument* doc,
         return GRAVITY_OK;
     }
 
-    if (!can_insert_into_parent(doc, parent, child)) {
+    if (!can_insert_into_parent(doc, parent, child, ref_child)) {
         return doc->nodes[child].kind == GRAVITY_NODE_TEXT ? GRAVITY_ERR_INVALID_ARG
                                                            : GRAVITY_ERR_INVALID_STATE;
     }
@@ -551,6 +581,16 @@ GravityNodeId find_slot_for_child_internal(const GravityDocument* doc,
     const GravityNodeId sr = doc->nodes[host].shadow_root;
     if (sr == GRAVITY_NODE_INVALID) return GRAVITY_NODE_INVALID;
     if (respect_closed_for_caller && doc->nodes[sr].shadow_mode == GRAVITY_SHADOW_MODE_CLOSED) {
+        return GRAVITY_NODE_INVALID;
+    }
+    if (doc->nodes[sr].shadow_manual) {
+        const GravityNodeId mslot = doc->nodes[child].manual_slot;
+        if (is_valid_node(doc, mslot) && doc->nodes[mslot].kind == GRAVITY_NODE_ELEMENT &&
+            doc->nodes[mslot].ns == GRAVITY_NS_HTML &&
+            doc->nodes[mslot].local_name == GRAVITY_ATOM_SLOT &&
+            gravity_dom_tree_root(doc, mslot) == sr) {
+            return mslot;
+        }
         return GRAVITY_NODE_INVALID;
     }
     std::string_view wanted_name;
@@ -736,6 +776,8 @@ void gravity_document_destroy(GravityDocument* doc) {
     if (doc->runtime_ext != nullptr) {
         gravity::dom_internal::destroy_runtime_state(doc->runtime_ext, alloc);
     }
+    delete doc->custom_states;
+    doc->custom_states = nullptr;
     if (doc->arena != nullptr) {
         gravity_arena_destroy(doc->arena);
     }
@@ -937,17 +979,18 @@ GravityStatus gravity_dom_replace_child(GravityDocument* doc,
     if (new_child == old_child) {
         return GRAVITY_OK;
     }
+    const GravityNodeId raw_ref_after = doc->nodes[old_child].next_sibling;
     const bool new_is_frag = (doc->nodes[new_child].kind == GRAVITY_NODE_DOCUMENT_FRAGMENT);
     if (new_is_frag) {
-        if (!can_insert_fragment_children(doc, parent, new_child, old_child)) {
+        if (!can_insert_fragment_children(doc, parent, new_child, raw_ref_after, old_child)) {
             return GRAVITY_ERR_INVALID_STATE;
         }
-    } else if (!can_insert_into_parent(doc, parent, new_child, old_child)) {
+    } else if (!can_insert_into_parent(doc, parent, new_child, raw_ref_after, old_child)) {
         return doc->nodes[new_child].kind == GRAVITY_NODE_TEXT ? GRAVITY_ERR_INVALID_ARG
                                                                : GRAVITY_ERR_INVALID_STATE;
     }
 
-    GravityNodeId ref_after = doc->nodes[old_child].next_sibling;
+    GravityNodeId ref_after = raw_ref_after;
     if (ref_after == new_child) {
         ref_after = doc->nodes[new_child].next_sibling;
     }
@@ -990,6 +1033,42 @@ GravityStatus gravity_dom_replace_children(GravityDocument* doc,
         const GravityNodeId n = nodes[i];
         if (!is_valid_node(doc, n) || is_ancestor(doc, n, parent)) {
             return GRAVITY_ERR_INVALID_ARG;
+        }
+        const GravityNodeKind nk = doc->nodes[n].kind;
+        if (nk == GRAVITY_NODE_DOCUMENT || nk == GRAVITY_NODE_SHADOW_ROOT) {
+            return GRAVITY_ERR_INVALID_STATE;
+        }
+        if (pk != GRAVITY_NODE_DOCUMENT && nk == GRAVITY_NODE_DOCUMENT_TYPE) {
+            return GRAVITY_ERR_INVALID_STATE;
+        }
+    }
+    if (pk == GRAVITY_NODE_DOCUMENT) {
+        size_t el_cnt = 0U;
+        size_t dt_cnt = 0U;
+        bool saw_el = false;
+        auto check_doc_child = [&](GravityNodeId ch) -> bool {
+            const GravityNodeKind ck = doc->nodes[ch].kind;
+            if (ck == GRAVITY_NODE_TEXT) return false;
+            if (ck == GRAVITY_NODE_ELEMENT) {
+                ++el_cnt;
+                saw_el = true;
+            } else if (ck == GRAVITY_NODE_DOCUMENT_TYPE) {
+                ++dt_cnt;
+                if (saw_el) return false;
+            }
+            return el_cnt <= 1U && dt_cnt <= 1U;
+        };
+        for (size_t i = 0U; i < count; ++i) {
+            const GravityNodeId n = nodes[i];
+            if (doc->nodes[n].kind == GRAVITY_NODE_DOCUMENT_FRAGMENT) {
+                for (GravityNodeId gc = doc->nodes[n].first_child; gc != GRAVITY_NODE_INVALID;
+                     gc = doc->nodes[gc].next_sibling) {
+                    if (!check_doc_child(gc)) return GRAVITY_ERR_INVALID_STATE;
+                }
+            } else if (!check_doc_child(n)) {
+                return doc->nodes[n].kind == GRAVITY_NODE_TEXT ? GRAVITY_ERR_INVALID_ARG
+                                                               : GRAVITY_ERR_INVALID_STATE;
+            }
         }
     }
     std::vector<GravityNodeId> removed_old;
@@ -1055,9 +1134,12 @@ GravityStatus gravity_dom_move_before(GravityDocument* doc,
     if (!can_insert_into_parent(doc, parent, node, GRAVITY_NODE_INVALID)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
+    const GravityNodeId old_parent = doc->nodes[node].parent;
     const GravityStatus st = insert_before_internal(doc, parent, node, child, true);
     if (st == GRAVITY_OK) {
         gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_ALL);
+        if (is_valid_node(doc, old_parent)) gravity_dom_mark_dirty(doc, old_parent, GRAVITY_DIRTY_ALL);
+        gravity_dom_mark_dirty(doc, parent, GRAVITY_DIRTY_ALL);
     }
     return st;
 }
@@ -1321,6 +1403,58 @@ GravityShadowMode gravity_dom_shadow_mode(const GravityDocument* doc, GravityNod
         return GRAVITY_SHADOW_MODE_OPEN;
     }
     return doc->nodes[shadow_root].shadow_mode;
+}
+
+GravityStatus gravity_dom_shadow_set_manual_slotting(GravityDocument* doc,
+                                                   GravityNodeId shadow_root,
+                                                   bool manual) {
+    if (!is_valid_node(doc, shadow_root) ||
+        doc->nodes[shadow_root].kind != GRAVITY_NODE_SHADOW_ROOT) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    doc->nodes[shadow_root].shadow_manual = manual;
+    doc->mutation_version += 1U;
+    gravity_dom_mark_dirty(doc, doc->nodes[shadow_root].shadow_host, GRAVITY_DIRTY_ALL);
+    return GRAVITY_OK;
+}
+
+bool gravity_dom_shadow_is_manual_slotting(const GravityDocument* doc, GravityNodeId shadow_root) {
+    return is_valid_node(doc, shadow_root) &&
+           doc->nodes[shadow_root].kind == GRAVITY_NODE_SHADOW_ROOT &&
+           doc->nodes[shadow_root].shadow_manual;
+}
+
+GravityStatus gravity_dom_slot_assign_nodes(GravityDocument* doc,
+                                            GravityNodeId slot_elem,
+                                            const GravityNodeId* nodes,
+                                            size_t count) {
+    if (!is_valid_node(doc, slot_elem) || doc->nodes[slot_elem].kind != GRAVITY_NODE_ELEMENT ||
+        doc->nodes[slot_elem].ns != GRAVITY_NS_HTML ||
+        doc->nodes[slot_elem].local_name != GRAVITY_ATOM_SLOT ||
+        (count > 0U && nodes == nullptr)) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const size_t total = doc->node_count;
+    for (size_t i = 1U; i < total; ++i) {
+        if (doc->nodes[i].manual_slot == slot_elem) {
+            doc->nodes[i].manual_slot = GRAVITY_NODE_INVALID;
+        }
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        const GravityNodeId nid = nodes[i];
+        if (!is_valid_node(doc, nid)) continue;
+        const GravityNodeKind k = doc->nodes[nid].kind;
+        if (k != GRAVITY_NODE_ELEMENT && k != GRAVITY_NODE_TEXT) continue;
+        doc->nodes[nid].manual_slot = slot_elem;
+    }
+    doc->mutation_version += 1U;
+    const GravityNodeId sr = gravity_dom_tree_root(doc, slot_elem);
+    const GravityNodeId mark_root =
+        is_valid_node(doc, sr) && doc->nodes[sr].kind == GRAVITY_NODE_SHADOW_ROOT
+            ? doc->nodes[sr].shadow_host
+            : slot_elem;
+    gravity_dom_mark_dirty(doc, mark_root, GRAVITY_DIRTY_ALL);
+    return GRAVITY_OK;
 }
 
 GravityNodeId gravity_dom_assigned_slot(const GravityDocument* doc, GravityNodeId child_node) {
@@ -1747,7 +1881,7 @@ bool gravity_dom_element_get_attr(const GravityDocument* doc,
     }
     uint32_t idx = doc->nodes[elem].first_attr_idx;
     while (idx != kInvalidAttrIdx) {
-        if (doc->attrs[idx].attr.name == name) {
+        if (doc->attrs[idx].attr.name == name && doc->attrs[idx].attr.ns == GRAVITY_NS_NONE) {
             *out_value = doc->attrs[idx].attr.value;
             return true;
         }
@@ -1893,8 +2027,9 @@ GravityStatus gravity_dom_set_text(GravityDocument* doc,
     return GRAVITY_ERR_INVALID_ARG;
 }
 
-GravityStatus gravity_dom_element_remove_attr(GravityDocument* doc,
+static GravityStatus element_remove_attr_impl(GravityDocument* doc,
                                               GravityNodeId elem,
+                                              GravityNamespace ns,
                                               GravityAtom name) {
     if (!is_valid_node(doc, elem) || doc->nodes[elem].kind != GRAVITY_NODE_ELEMENT ||
         name == GRAVITY_ATOM_INVALID) {
@@ -1904,7 +2039,7 @@ GravityStatus gravity_dom_element_remove_attr(GravityDocument* doc,
     uint32_t prev = kInvalidAttrIdx;
     uint32_t idx = rec.first_attr_idx;
     while (idx != kInvalidAttrIdx) {
-        if (doc->attrs[idx].attr.name == name) {
+        if (doc->attrs[idx].attr.name == name && doc->attrs[idx].attr.ns == ns) {
             const GravityStrSpan old_val = doc->attrs[idx].attr.value;
             const uint32_t next = doc->attrs[idx].next_idx;
             if (prev != kInvalidAttrIdx) doc->attrs[prev].next_idx = next;
@@ -1924,6 +2059,19 @@ GravityStatus gravity_dom_element_remove_attr(GravityDocument* doc,
         idx = doc->attrs[idx].next_idx;
     }
     return GRAVITY_ERR_NOT_FOUND;
+}
+
+GravityStatus gravity_dom_element_remove_attr(GravityDocument* doc,
+                                              GravityNodeId elem,
+                                              GravityAtom name) {
+    return element_remove_attr_impl(doc, elem, GRAVITY_NS_NONE, name);
+}
+
+GravityStatus gravity_dom_element_remove_attr_ns(GravityDocument* doc,
+                                                 GravityNodeId elem,
+                                                 GravityNamespace ns,
+                                                 GravityAtom name) {
+    return element_remove_attr_impl(doc, elem, ns, name);
 }
 
 GravityStatus gravity_dom_class_list_toggle(GravityDocument* doc,
@@ -1970,16 +2118,242 @@ GravityStatus gravity_dom_class_list_toggle(GravityDocument* doc,
                                         GRAVITY_ATOM_ATTR_CLASS, rebuilt.data(), rebuilt.size());
 }
 
+void gravity_dom_set_post_insert_deferred(GravityDocument* doc, GravityNodeId node, bool deferred) {
+    if (is_valid_node(doc, node)) {
+        doc->nodes[node].post_insert_deferred = deferred;
+    }
+}
+
+bool gravity_dom_is_post_insert_deferred(const GravityDocument* doc, GravityNodeId node) {
+    return is_valid_node(doc, node) && doc->nodes[node].post_insert_deferred;
+}
+
+void gravity_dom_mark_script_started(GravityDocument* doc, GravityNodeId node) {
+    if (is_valid_node(doc, node)) doc->nodes[node].script_already_started = true;
+}
+
+bool gravity_dom_is_script_started(const GravityDocument* doc, GravityNodeId node) {
+    return is_valid_node(doc, node) && doc->nodes[node].script_already_started;
+}
+
+void gravity_dom_set_popover_open(GravityDocument* doc, GravityNodeId node, bool open) {
+    if (is_valid_node(doc, node)) {
+        doc->nodes[node].is_popover_open = open;
+        gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_STYLE);
+    }
+}
+
+bool gravity_dom_is_popover_open(const GravityDocument* doc, GravityNodeId node) {
+    return is_valid_node(doc, node) && doc->nodes[node].is_popover_open;
+}
+
+void gravity_dom_set_checked_override(GravityDocument* doc,
+                                      GravityNodeId node,
+                                      bool dirty,
+                                      bool checked) {
+    if (!is_valid_node(doc, node)) return;
+    doc->nodes[node].has_dirty_checked = dirty;
+    doc->nodes[node].dirty_checked_value = checked;
+    gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_STYLE);
+}
+
+bool gravity_dom_effective_checked(const GravityDocument* doc, GravityNodeId node) {
+    if (!is_valid_node(doc, node) || doc->nodes[node].kind != GRAVITY_NODE_ELEMENT) return false;
+    static constexpr std::string_view kAttrSelected = "selected";
+    static constexpr std::string_view kAttrChecked = "checked";
+    static constexpr std::string_view kAttrType = "type";
+    static constexpr std::string_view kTypeCheckbox = "checkbox";
+    static constexpr std::string_view kTypeRadio = "radio";
+
+    const GravityAtom local = doc->nodes[node].local_name;
+    const size_t cnt = gravity_dom_element_attr_count(doc, node);
+    if (local == GRAVITY_ATOM_OPTION) {
+        if (doc->nodes[node].has_dirty_checked) return doc->nodes[node].dirty_checked_value;
+        for (size_t i = 0U; i < cnt; ++i) {
+            GravityAttrView av{};
+            if (gravity_dom_element_attr_at(doc, node, i, &av) &&
+                av.ns == GRAVITY_NS_NONE &&
+                gravity_str_eq_ascii_ci(av.name_str, {kAttrSelected.data(), kAttrSelected.size()})) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (local == GRAVITY_ATOM_INPUT) {
+        bool is_checkable = false;
+        bool has_checked_attr = false;
+        for (size_t i = 0U; i < cnt; ++i) {
+            GravityAttrView av{};
+            if (!gravity_dom_element_attr_at(doc, node, i, &av) || av.ns != GRAVITY_NS_NONE) continue;
+            if (gravity_str_eq_ascii_ci(av.name_str, {kAttrType.data(), kAttrType.size()})) {
+                is_checkable =
+                    gravity_str_eq_ascii_ci(av.value, {kTypeCheckbox.data(), kTypeCheckbox.size()}) ||
+                    gravity_str_eq_ascii_ci(av.value, {kTypeRadio.data(), kTypeRadio.size()});
+            } else if (gravity_str_eq_ascii_ci(av.name_str, {kAttrChecked.data(), kAttrChecked.size()})) {
+                has_checked_attr = true;
+            }
+        }
+        if (!is_checkable) return false;
+        if (doc->nodes[node].has_dirty_checked) return doc->nodes[node].dirty_checked_value;
+        return has_checked_attr;
+    }
+    return false;
+}
+
+void gravity_dom_set_indeterminate(GravityDocument* doc, GravityNodeId node, bool indeterminate) {
+    if (!is_valid_node(doc, node)) return;
+    if (doc->nodes[node].is_indeterminate != indeterminate) {
+        doc->nodes[node].is_indeterminate = indeterminate;
+        gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_STYLE);
+    }
+}
+
+bool gravity_dom_is_indeterminate(const GravityDocument* doc, GravityNodeId node) {
+    return is_valid_node(doc, node) && doc->nodes[node].is_indeterminate;
+}
+
+void gravity_dom_shadow_set_delegates_focus(GravityDocument* doc,
+                                            GravityNodeId shadow_root,
+                                            bool delegates_focus) {
+    if (!is_valid_node(doc, shadow_root) ||
+        doc->nodes[shadow_root].kind != GRAVITY_NODE_SHADOW_ROOT) {
+        return;
+    }
+    doc->nodes[shadow_root].shadow_delegates_focus = delegates_focus;
+}
+
+bool gravity_dom_shadow_delegates_focus(const GravityDocument* doc, GravityNodeId shadow_root) {
+    return is_valid_node(doc, shadow_root) &&
+           doc->nodes[shadow_root].kind == GRAVITY_NODE_SHADOW_ROOT &&
+           doc->nodes[shadow_root].shadow_delegates_focus;
+}
+
+void gravity_dom_element_update_custom_state(GravityDocument* doc,
+                                             GravityNodeId node,
+                                             const char* state_utf8,
+                                             size_t state_len,
+                                             uint8_t op) {
+    if (!is_valid_node(doc, node) || doc->nodes[node].kind != GRAVITY_NODE_ELEMENT) return;
+    if (op == 2U) {
+        if (doc->custom_states != nullptr && doc->custom_states->erase(node) > 0U) {
+            gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_STYLE);
+        }
+        return;
+    }
+    if (state_utf8 == nullptr || state_len == 0U) return;
+    const std::string key(state_utf8, state_len);
+    if (op == 1U) {
+        if (doc->custom_states == nullptr) {
+            doc->custom_states = new std::unordered_map<GravityNodeId, std::vector<std::string>>();
+        }
+        auto& vec = (*doc->custom_states)[node];
+        if (std::find(vec.begin(), vec.end(), key) == vec.end()) {
+            vec.push_back(key);
+            gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_STYLE);
+        }
+    } else if (doc->custom_states != nullptr) {
+        auto it = doc->custom_states->find(node);
+        if (it != doc->custom_states->end()) {
+            auto vit = std::find(it->second.begin(), it->second.end(), key);
+            if (vit != it->second.end()) {
+                it->second.erase(vit);
+                if (it->second.empty()) doc->custom_states->erase(it);
+                gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_STYLE);
+            }
+        }
+    }
+}
+
+bool gravity_dom_element_has_custom_state(const GravityDocument* doc,
+                                          GravityNodeId node,
+                                          const char* state_utf8,
+                                          size_t state_len) {
+    if (!is_valid_node(doc, node) || doc->custom_states == nullptr ||
+        state_utf8 == nullptr || state_len == 0U) {
+        return false;
+    }
+    const auto it = doc->custom_states->find(node);
+    if (it == doc->custom_states->end()) return false;
+    const std::string_view sv(state_utf8, state_len);
+    for (const std::string& st : it->second) {
+        if (st == sv) return true;
+    }
+    return false;
+}
+
+void gravity_dom_set_focused_node(GravityDocument* doc, GravityNodeId node) {
+    if (doc == nullptr) return;
+    doc->focused_node = (node != GRAVITY_NODE_INVALID && is_valid_node(doc, node))
+                            ? node
+                            : GRAVITY_NODE_INVALID;
+    gravity_dom_mark_dirty(doc, doc->root_node, GRAVITY_DIRTY_STYLE);
+}
+
+GravityNodeId gravity_dom_focused_node(const GravityDocument* doc) {
+    if (doc == nullptr || doc->focused_node == GRAVITY_NODE_INVALID ||
+        !is_valid_node(doc, doc->focused_node)) {
+        return GRAVITY_NODE_INVALID;
+    }
+    return doc->focused_node;
+}
+
+void gravity_dom_set_focus_visible(GravityDocument* doc, bool focus_visible) {
+    if (doc == nullptr) return;
+    if (doc->focus_visible != focus_visible) {
+        doc->focus_visible = focus_visible;
+        gravity_dom_mark_dirty(doc, doc->root_node, GRAVITY_DIRTY_STYLE);
+    }
+}
+
+bool gravity_dom_is_focus_visible(const GravityDocument* doc) {
+    return doc != nullptr && doc->focus_visible;
+}
+
+uint64_t gravity_dom_style_epoch(const GravityDocument* doc) {
+    return doc != nullptr ? doc->mutation_version : 0ULL;
+}
+
+void gravity_dom_set_target_fragment(GravityDocument* doc, const char* frag_utf8, size_t frag_len) {
+    if (doc == nullptr) return;
+    if (frag_utf8 == nullptr || frag_len == 0U) {
+        if (doc->target_fragment != nullptr || doc->target_fragment_len != 0U) {
+            doc->target_fragment = nullptr;
+            doc->target_fragment_len = 0U;
+            gravity_dom_mark_dirty(doc, doc->root_node, GRAVITY_DIRTY_STYLE);
+        }
+        return;
+    }
+    char* cp = gravity_arena_strdup_n(doc->arena, frag_utf8, frag_len);
+    if (cp != nullptr) {
+        doc->target_fragment = cp;
+        doc->target_fragment_len = frag_len;
+        gravity_dom_mark_dirty(doc, doc->root_node, GRAVITY_DIRTY_STYLE);
+    }
+}
+
+GravityStrSpan gravity_dom_target_fragment(const GravityDocument* doc) {
+    if (doc == nullptr || doc->target_fragment == nullptr || doc->target_fragment_len == 0U) {
+        return GravityStrSpan{nullptr, 0U};
+    }
+    return GravityStrSpan{doc->target_fragment, doc->target_fragment_len};
+}
+
 uint32_t gravity_dom_node_dirty_flags(const GravityDocument* doc, GravityNodeId node) {
     return is_valid_node(doc, node) ? doc->nodes[node].dirty_flags : GRAVITY_DIRTY_NONE;
 }
 
 void gravity_dom_mark_dirty(GravityDocument* doc, GravityNodeId node, uint32_t dirty_flags) {
     if (doc == nullptr) return;
+    doc->mutation_version += 1U;
     GravityNodeId cur = node;
     while (is_valid_node(doc, cur)) {
         doc->nodes[cur].dirty_flags |= dirty_flags;
-        cur = doc->nodes[cur].parent;
+        if (doc->nodes[cur].kind == GRAVITY_NODE_SHADOW_ROOT &&
+            is_valid_node(doc, doc->nodes[cur].shadow_host)) {
+            cur = doc->nodes[cur].shadow_host;
+        } else {
+            cur = doc->nodes[cur].parent;
+        }
     }
 }
 

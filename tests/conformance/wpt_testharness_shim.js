@@ -79,6 +79,18 @@
       }
     }
   }
+  function assert_array_approx_equals(act, exp, epsilon, desc) {
+    state.assertCount++;
+    if (!act || !exp || act.length !== exp.length) {
+      throw AssertionError((desc ? desc + ": " : "") + "lengths differ: " + (act && act.length) + " vs " + (exp && exp.length));
+    }
+    for (let i = 0; i < exp.length; i++) {
+      const a = act[i], e = exp[i];
+      if (typeof a !== "number" || typeof e !== "number" || Number.isNaN(a) || Number.isNaN(e) || Math.abs(a - e) > epsilon) {
+        throw AssertionError((desc ? desc + ": " : "") + "at index " + i + " expected " + format_value(e) + " +/- " + epsilon + " got " + format_value(a));
+      }
+    }
+  }
   function assert_object_equals(act, exp, desc) {
     state.assertCount++;
     if (typeof act !== "object" || act === null || typeof exp !== "object" || exp === null) {
@@ -357,7 +369,11 @@
     };
   }
   if (typeof g.addEventListener === "function") {
-    g.addEventListener("load", () => { state.loadFired = true; tryEmitDone(); });
+    g.addEventListener("load", () => {
+      if (!state.armed && typeof g._gravityWptArm === "function") g._gravityWptArm();
+      state.loadFired = true;
+      tryEmitDone();
+    });
   }
   function generate_tests(fn, argSets, _props) {
     if (!Array.isArray(argSets)) return;
@@ -414,6 +430,7 @@
   g.assert_not_equals = assert_not_equals;
   g.assert_in_array = assert_in_array;
   g.assert_array_equals = assert_array_equals;
+  g.assert_array_approx_equals = assert_array_approx_equals;
   g.assert_object_equals = assert_object_equals;
   g.assert_own_property = assert_own_property;
   g.assert_throws_js = assert_throws_js;
@@ -450,7 +467,7 @@
   g._gravityWptArm = () => {
     state.armed = true;
     if (!state.safetyTimer) state.safetyTimer = g.setTimeout(() => { emitDone(); }, 800);
-    g.setTimeout(() => { if (!state.loadFired) { state.loadFired = true; } tryEmitDone(); }, 0);
+    tryEmitDone();
   };
   g.GravityWptFinalize = () => {
     maybeEmitSummary();

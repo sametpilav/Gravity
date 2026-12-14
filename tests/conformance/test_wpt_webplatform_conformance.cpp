@@ -36,8 +36,9 @@ constexpr uint32_t kWorkerThreadCount = 1U;
 constexpr size_t kDefaultSamplePerSuite = 25U;
 constexpr size_t kMaxWorkersCap = 64U;
 constexpr size_t kQuickJsTestMemLimitBytes = 32U * 1024U * 1024U;
-constexpr uint32_t kWptEvalTimeoutMs = 4000U;
-constexpr uint32_t kWptLongEvalTimeoutMs = 30000U;
+/* WPT harness defaults: 10 s for normal tests, 60 s for `<meta name=timeout content=long>`. */
+constexpr uint32_t kWptEvalTimeoutMs = 10000U;
+constexpr uint32_t kWptLongEvalTimeoutMs = 60000U;
 constexpr size_t kHeaderPeekBytes = 8192U;
 constexpr std::string_view kWptResMarker = "__WPT_RES__:";
 constexpr float kTestDefaultTextAdvanceEm = 0.5F;
@@ -165,6 +166,9 @@ constexpr std::string_view kRenderingUtilsShimJs =
 constexpr std::string_view kGcShimJs =
     "function garbageCollect(){ return Promise.resolve(); }\n";
 
+constexpr std::string_view kAutofocusUtilsShimJs =
+    "function waitUntilStableAutofocusState(){ return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0)))); }\n";
+
 constexpr std::string_view kUtilsShimJs =
     "function token(){ return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r=(Math.random()*16)|0; return (c==='x'?r:(r&3|8)).toString(16); }); }\n";
 
@@ -245,6 +249,20 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
         holder->body = "/* shim */";
         holder->ct = "application/javascript";
         out_resp->status_code = GRAVITY_REF_HTTP_OK;
+    } else if (url_path.ends_with("/echo-referrer-text.py")) {
+        std::string ref_val;
+        for (size_t hi = 0U; hi < req->header_count && req->headers != nullptr; ++hi) {
+            const GravityStrSpan kn = req->headers[hi].name;
+            if (kn.data != nullptr && kn.length == 7U &&
+                gravity_str_eq_ascii_ci(kn, {"Referer", 7U}) &&
+                req->headers[hi].value.data != nullptr) {
+                ref_val.assign(req->headers[hi].value.data, req->headers[hi].value.length);
+                break;
+            }
+        }
+        holder->body = std::move(ref_val);
+        holder->ct = "text/plain";
+        out_resp->status_code = GRAVITY_REF_HTTP_OK;
     } else {
         std::string rel = url_path;
         while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
@@ -254,8 +272,25 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
             out_resp->status_code = GRAVITY_REF_HTTP_OK;
             if (rel.ends_with(".js")) holder->ct = "application/javascript";
             else if (rel.ends_with(".css")) holder->ct = "text/css";
-            else if (rel.ends_with(".html")) holder->ct = "text/html";
+            else if (rel.ends_with(".html") || rel.ends_with(".htm")) holder->ct = "text/html";
+            else if (rel.ends_with(".xhtml")) holder->ct = "application/xhtml+xml";
+            else if (rel.ends_with(".xml")) holder->ct = "application/xml";
+            else if (rel.ends_with(".svg")) holder->ct = "image/svg+xml";
+            else if (rel.ends_with(".json")) holder->ct = "application/json";
+            else if (rel.ends_with(".txt")) holder->ct = "text/plain";
             else holder->ct = "application/octet-stream";
+        } else if (url_path == "/common/dummy.xml") {
+            holder->body = "<dummy>Dummy XML document</dummy>";
+            holder->ct = "application/xml";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/common/dummy.xhtml") {
+            holder->body = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Dummy XHTML document</title></head></html>";
+            holder->ct = "application/xhtml+xml";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/common/blank.html") {
+            holder->body = "<!DOCTYPE html><meta charset=utf-8><title></title><body></body>";
+            holder->ct = "text/html";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
         } else if (url_path == "/resources/check-layout-th.js") {
             holder->body = std::string(kCheckLayoutShimJs);
             holder->ct = "application/javascript";
@@ -270,6 +305,10 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
             out_resp->status_code = GRAVITY_REF_HTTP_OK;
         } else if (url_path == "/common/gc.js") {
             holder->body = std::string(kGcShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/html/interaction/focus/the-autofocus-attribute/resources/utils.js") {
+            holder->body = std::string(kAutofocusUtilsShimJs);
             holder->ct = "application/javascript";
             out_resp->status_code = GRAVITY_REF_HTTP_OK;
         } else if (url_path == "/common/utils.js") {
@@ -311,6 +350,7 @@ struct SingleWptOutcome {
     std::string rel_path;
     std::string suite;
     bool uses_testdriver = false;
+    bool is_tentative = false;
     bool file_passed = false;
     int subtests_total = 0;
     int subtests_passed = 0;
@@ -322,6 +362,7 @@ struct DiscoveredWptTarget {
     std::string suite;
     std::string rel_path;
     bool uses_testdriver = false;
+    bool is_tentative = false;
 };
 
 int extract_json_int_field(std::string_view json, std::string_view key, int fallback) noexcept {
@@ -344,11 +385,13 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
                                          const std::string& shim_js,
                                          const std::string& suite_name,
                                          const std::string& rel_path,
-                                         bool uses_testdriver) {
+                                         bool uses_testdriver,
+                                         bool is_tentative) {
     SingleWptOutcome out{};
     out.rel_path = rel_path;
     out.suite = suite_name;
     out.uses_testdriver = uses_testdriver;
+    out.is_tentative = is_tentative;
 
     std::string html;
     if (!read_file_bytes(wpt_root / utf8_to_path(rel_path), html)) {
@@ -450,6 +493,25 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
                     const size_t q0 = vpos + 9U;
                     const size_t q1 = html.find('"', q0);
                     if (q1 != std::string::npos) base_url.append(html.substr(q0, q1 - q0));
+                }
+            } else {
+                const size_t npos = html.find("name=\"variant\"");
+                const size_t npos2 = (npos == std::string::npos) ? html.find("name=variant") : npos;
+                if (npos2 != std::string::npos) {
+                    const size_t cpos = html.find("content=", npos2);
+                    if (cpos != std::string::npos && cpos < npos2 + 64U) {
+                        size_t q0 = cpos + 8U;
+                        char qch = '\0';
+                        if (q0 < html.size() && (html[q0] == '"' || html[q0] == '\'')) {
+                            qch = html[q0];
+                            ++q0;
+                        }
+                        if (q0 < html.size() && html[q0] == '?') {
+                            const size_t q1 = (qch != '\0') ? html.find(qch, q0)
+                                                            : html.find_first_of(" \t\r\n>", q0);
+                            if (q1 != std::string::npos) base_url.append(html.substr(q0, q1 - q0));
+                        }
+                    }
                 }
             }
 
@@ -553,10 +615,13 @@ std::vector<DiscoveredWptTarget> discover_wpt_js_tests(
     std::string_view suite_filter,
     bool full_pool,
     bool exclude_testdriver,
+    bool exclude_tentative,
     bool trace,
-    size_t* out_excluded_testdriver) {
+    size_t* out_excluded_testdriver,
+    size_t* out_excluded_tentative) {
     std::vector<DiscoveredWptTarget> items;
     if (out_excluded_testdriver != nullptr) *out_excluded_testdriver = 0U;
+    if (out_excluded_tentative != nullptr) *out_excluded_tentative = 0U;
     for (const auto& s : kSuites) {
         if (!suite_filter.empty() && suite_filter != "all" && suite_filter != s.name) continue;
         const fs::path dir = wpt_root / fs::path(s.rel_dir);
@@ -593,13 +658,19 @@ std::vector<DiscoveredWptTarget> discover_wpt_js_tests(
                         if (head.find("testharness.js") != std::string_view::npos) {
                             const bool uses_td =
                                 (body.find("testdriver.js") != std::string::npos);
+                            const fs::path relp = ent.path().lexically_relative(wpt_root);
+                            const std::string rel_u8 = path_to_utf8(relp);
+                            const bool is_tent =
+                                (fname.find(".tentative.") != std::string::npos ||
+                                 rel_u8.find("/tentative/") != std::string::npos);
                             if (exclude_testdriver && uses_td) {
                                 if (out_excluded_testdriver != nullptr) ++(*out_excluded_testdriver);
+                            } else if (exclude_tentative && is_tent) {
+                                if (out_excluded_tentative != nullptr) ++(*out_excluded_tentative);
                             } else {
-                                const fs::path relp = ent.path().lexically_relative(wpt_root);
-                                const std::string rel_u8 = path_to_utf8(relp);
                                 if (!rel_u8.empty() && !rel_u8.starts_with("..")) {
-                                    dir_files.push_back(DiscoveredWptTarget{s.name, rel_u8, uses_td});
+                                    dir_files.push_back(
+                                        DiscoveredWptTarget{s.name, rel_u8, uses_td, is_tent});
                                 }
                             }
                         }
@@ -657,6 +728,7 @@ void write_wpt_webplatform_reports(const fs::path& json_path,
         for (size_t si = 0U; si < std::size(kSuites); ++si) {
             int f_tot = 0, f_pass = 0, s_tot = 0, s_pass = 0;
             int cf_tot = 0, cf_pass = 0, cs_tot = 0, cs_pass = 0, td_tot = 0;
+            int nf_tot = 0, nf_pass = 0, ns_tot = 0, ns_pass = 0, tent_tot = 0;
             for (const auto& o : outcomes) {
                 if (o.suite == kSuites[si].name) {
                     ++f_tot;
@@ -671,6 +743,14 @@ void write_wpt_webplatform_reports(const fs::path& json_path,
                         cs_tot += o.subtests_total;
                         cs_pass += o.subtests_passed;
                     }
+                    if (o.is_tentative) {
+                        ++tent_tot;
+                    } else if (!o.uses_testdriver) {
+                        ++nf_tot;
+                        if (o.file_passed) ++nf_pass;
+                        ns_tot += o.subtests_total;
+                        ns_pass += o.subtests_passed;
+                    }
                 }
             }
             jout << "    \"" << kSuites[si].name << "\": {\"files_passed\": " << f_pass
@@ -680,6 +760,11 @@ void write_wpt_webplatform_reports(const fs::path& json_path,
                  << ", \"core_files_total\": " << cf_tot
                  << ", \"core_subtests_passed\": " << cs_pass
                  << ", \"core_subtests_total\": " << cs_tot
+                 << ", \"norm_files_passed\": " << nf_pass
+                 << ", \"norm_files_total\": " << nf_tot
+                 << ", \"norm_subtests_passed\": " << ns_pass
+                 << ", \"norm_subtests_total\": " << ns_tot
+                 << ", \"tentative_files_total\": " << tent_tot
                  << ", \"testdriver_files_total\": " << td_tot << "}";
             jout << (si + 1U < std::size(kSuites) ? ",\n" : "\n");
         }
@@ -692,6 +777,7 @@ void write_wpt_webplatform_reports(const fs::path& json_path,
             jout << "    {\"suite\": \"" << json_escape(o.suite)
                  << "\", \"file\": \"" << json_escape(o.rel_path)
                  << "\", \"uses_testdriver\": " << (o.uses_testdriver ? "true" : "false")
+                 << ", \"is_tentative\": " << (o.is_tentative ? "true" : "false")
                  << ", \"subtests_passed\": " << o.subtests_passed
                  << ", \"subtests_total\": " << o.subtests_total
                  << ", \"error\": \"" << json_escape(o.js_error) << "\"}";
@@ -707,6 +793,7 @@ int main(int argc, char** argv) {
     bool strict = false;
     bool trace = false;
     bool exclude_testdriver = false;
+    bool exclude_tentative = false;
     size_t jobs_override = 0U;
     std::string suite_filter = "all";
     std::string path_filter;
@@ -718,6 +805,7 @@ int main(int argc, char** argv) {
         else if (arg == "--strict") strict = true;
         else if (arg == "--trace") trace = true;
         else if (arg == "--exclude-testdriver") exclude_testdriver = true;
+        else if (arg == "--exclude-tentative") exclude_tentative = true;
         else if (arg == "--jobs" && i + 1 < argc) jobs_override = static_cast<size_t>(std::atoi(argv[++i]));
         else if (arg == "--suite" && i + 1 < argc) suite_filter = argv[++i];
         else if (arg == "--filter" && i + 1 < argc) path_filter = argv[++i];
@@ -734,8 +822,10 @@ int main(int argc, char** argv) {
     }
 
     size_t excluded_td = 0U;
+    size_t excluded_tent = 0U;
     auto targets = discover_wpt_js_tests(
-        wpt_root, suite_filter, full_pool, exclude_testdriver, trace, &excluded_td);
+        wpt_root, suite_filter, full_pool, exclude_testdriver, exclude_tentative, trace,
+        &excluded_td, &excluded_tent);
     if (!path_filter.empty()) {
         targets.erase(std::remove_if(targets.begin(), targets.end(),
                                      [&](const DiscoveredWptTarget& dt) {
@@ -743,8 +833,8 @@ int main(int argc, char** argv) {
                                      }),
                       targets.end());
     }
-    std::printf("[wpt-testharness] discovered %zu targets (suite=%s, full_pool=%d, excluded_testdriver=%zu)\n",
-                targets.size(), suite_filter.c_str(), full_pool ? 1 : 0, excluded_td);
+    std::printf("[wpt-testharness] discovered %zu targets (suite=%s, full_pool=%d, excluded_testdriver=%zu, excluded_tentative=%zu)\n",
+                targets.size(), suite_filter.c_str(), full_pool ? 1 : 0, excluded_td, excluded_tent);
     std::fflush(stdout);
     if (!targets.empty()) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -768,7 +858,7 @@ int main(int argc, char** argv) {
                     }
                     outcomes[idx] = run_single_wpt_js_file(
                         wpt_root, shim_js, targets[idx].suite, targets[idx].rel_path,
-                        targets[idx].uses_testdriver);
+                        targets[idx].uses_testdriver, targets[idx].is_tentative);
                     if (trace) {
                         std::printf("DONE [%zu]: %s\n", idx, targets[idx].rel_path.c_str());
                         std::fflush(stdout);
@@ -782,9 +872,11 @@ int main(int argc, char** argv) {
 
         int grand_files = 0, grand_pass = 0, grand_sub_t = 0, grand_sub_p = 0;
         int core_files = 0, core_pass = 0, core_sub_t = 0, core_sub_p = 0;
+        int norm_files = 0, norm_pass = 0, norm_sub_t = 0, norm_sub_p = 0;
         for (const auto& s : kSuites) {
             int f_tot = 0, f_pass = 0, s_tot = 0, s_pass = 0;
             int cf_tot = 0, cf_pass = 0, cs_tot = 0, cs_pass = 0;
+            int nf_tot = 0, nf_pass = 0, ns_tot = 0, ns_pass = 0;
             for (const auto& o : outcomes) {
                 if (o.suite == s.name) {
                     ++f_tot;
@@ -796,6 +888,12 @@ int main(int argc, char** argv) {
                         if (o.file_passed) ++cf_pass;
                         cs_tot += o.subtests_total;
                         cs_pass += o.subtests_passed;
+                        if (!o.is_tentative) {
+                            ++nf_tot;
+                            if (o.file_passed) ++nf_pass;
+                            ns_tot += o.subtests_total;
+                            ns_pass += o.subtests_passed;
+                        }
                     }
                 }
             }
@@ -808,11 +906,17 @@ int main(int argc, char** argv) {
                 core_pass += cf_pass;
                 core_sub_t += cs_tot;
                 core_sub_p += cs_pass;
+                norm_files += nf_tot;
+                norm_pass += nf_pass;
+                norm_sub_t += ns_tot;
+                norm_sub_p += ns_pass;
                 const double cf_pct = cf_tot > 0 ? (100.0 * cf_pass / cf_tot) : 0.0;
                 const double cs_pct = cs_tot > 0 ? (100.0 * cs_pass / cs_tot) : 0.0;
-                std::printf("[wpt-testharness] %-8s %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d (%.2f%%) files, %5d/%5d (%.2f%%) subtests\n",
+                const double nf_pct = nf_tot > 0 ? (100.0 * nf_pass / nf_tot) : 0.0;
+                std::printf("[wpt-testharness] %-8s %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d (%.2f%%) files, %5d/%5d (%.2f%%) subtests | norm: %4d/%4d (%.2f%%)\n",
                             s.name, f_pass, f_tot, s_pass, s_tot,
-                            cf_pass, cf_tot, cf_pct, cs_pass, cs_tot, cs_pct);
+                            cf_pass, cf_tot, cf_pct, cs_pass, cs_tot, cs_pct,
+                            nf_pass, nf_tot, nf_pct);
             }
         }
         if (trace && targets.size() <= 4U) {
@@ -824,9 +928,10 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        std::printf("[wpt-testharness] TOTAL    %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d files, %5d/%5d subtests in %.1f ms (%zu workers)\n",
+        std::printf("[wpt-testharness] TOTAL    %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d files, %5d/%5d subtests | norm: %4d/%4d files, %5d/%5d subtests in %.1f ms (%zu workers)\n",
                     grand_pass, grand_files, grand_sub_p, grand_sub_t,
-                    core_pass, core_files, core_sub_p, core_sub_t, elapsed_ms, hw);
+                    core_pass, core_files, core_sub_p, core_sub_t,
+                    norm_pass, norm_files, norm_sub_p, norm_sub_t, elapsed_ms, hw);
 
         if (!report_json.empty()) write_wpt_webplatform_reports(report_json, outcomes);
         if (strict && grand_pass != grand_files) return 1;

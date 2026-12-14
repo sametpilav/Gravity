@@ -243,6 +243,14 @@ GravityNodeId gravity_dom_template_content(const GravityDocument* doc, GravityNo
 GravityNodeId gravity_dom_attach_shadow(GravityDocument* doc,
                                         GravityNodeId host,
                                         GravityShadowMode mode);
+GravityStatus gravity_dom_shadow_set_manual_slotting(GravityDocument* doc,
+                                                   GravityNodeId shadow_root,
+                                                   bool manual);
+bool gravity_dom_shadow_is_manual_slotting(const GravityDocument* doc, GravityNodeId shadow_root);
+GravityStatus gravity_dom_slot_assign_nodes(GravityDocument* doc,
+                                            GravityNodeId slot_elem,
+                                            const GravityNodeId* nodes,
+                                            size_t count);
 GravityNodeId gravity_dom_shadow_root(const GravityDocument* doc, GravityNodeId host);
 GravityNodeId gravity_dom_shadow_host(const GravityDocument* doc, GravityNodeId shadow_root);
 GravityShadowMode gravity_dom_shadow_mode(const GravityDocument* doc, GravityNodeId shadow_root);
@@ -350,6 +358,10 @@ GravityStatus gravity_dom_set_text(GravityDocument* doc,
 GravityStatus gravity_dom_element_remove_attr(GravityDocument* doc,
                                               GravityNodeId elem,
                                               GravityAtom name);
+GravityStatus gravity_dom_element_remove_attr_ns(GravityDocument* doc,
+                                                 GravityNodeId elem,
+                                                 GravityNamespace ns,
+                                                 GravityAtom name);
 GravityStatus gravity_dom_class_list_toggle(GravityDocument* doc,
                                             GravityNodeId elem,
                                             const char* cls_name,
@@ -363,6 +375,40 @@ void gravity_dom_mark_dirty(GravityDocument* doc, GravityNodeId node, uint32_t d
 void gravity_dom_clear_dirty_subtree(GravityDocument* doc, GravityNodeId root);
 void gravity_dom_set_top_layer(GravityDocument* doc, GravityNodeId node, bool in_top_layer);
 bool gravity_dom_is_top_layer(const GravityDocument* doc, GravityNodeId node);
+void gravity_dom_set_post_insert_deferred(GravityDocument* doc, GravityNodeId node, bool deferred);
+bool gravity_dom_is_post_insert_deferred(const GravityDocument* doc, GravityNodeId node);
+void gravity_dom_mark_script_started(GravityDocument* doc, GravityNodeId node);
+bool gravity_dom_is_script_started(const GravityDocument* doc, GravityNodeId node);
+void gravity_dom_set_popover_open(GravityDocument* doc, GravityNodeId node, bool open);
+bool gravity_dom_is_popover_open(const GravityDocument* doc, GravityNodeId node);
+void gravity_dom_set_checked_override(GravityDocument* doc,
+                                      GravityNodeId node,
+                                      bool dirty,
+                                      bool checked);
+bool gravity_dom_effective_checked(const GravityDocument* doc, GravityNodeId node);
+void gravity_dom_set_indeterminate(GravityDocument* doc, GravityNodeId node, bool indeterminate);
+bool gravity_dom_is_indeterminate(const GravityDocument* doc, GravityNodeId node);
+void gravity_dom_shadow_set_delegates_focus(GravityDocument* doc,
+                                            GravityNodeId shadow_root,
+                                            bool delegates_focus);
+bool gravity_dom_shadow_delegates_focus(const GravityDocument* doc, GravityNodeId shadow_root);
+void gravity_dom_element_update_custom_state(GravityDocument* doc,
+                                             GravityNodeId node,
+                                             const char* state_utf8,
+                                             size_t state_len,
+                                             uint8_t op);
+bool gravity_dom_element_has_custom_state(const GravityDocument* doc,
+                                          GravityNodeId node,
+                                          const char* state_utf8,
+                                          size_t state_len);
+void gravity_dom_set_focused_node(GravityDocument* doc, GravityNodeId node);
+GravityNodeId gravity_dom_focused_node(const GravityDocument* doc);
+void gravity_dom_set_focus_visible(GravityDocument* doc, bool focus_visible);
+bool gravity_dom_is_focus_visible(const GravityDocument* doc);
+uint64_t gravity_dom_style_epoch(const GravityDocument* doc);
+void gravity_dom_set_target_fragment(GravityDocument* doc, const char* frag_utf8, size_t frag_len);
+GravityStrSpan gravity_dom_target_fragment(const GravityDocument* doc);
+GravityNodeId gravity_dom_flat_parent(const GravityDocument* doc, GravityNodeId node);
 void gravity_dom_set_custom_defined(GravityDocument* doc, GravityNodeId node, bool defined);
 bool gravity_dom_is_custom_defined(const GravityDocument* doc, GravityNodeId node);
 

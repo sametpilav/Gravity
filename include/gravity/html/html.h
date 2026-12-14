@@ -299,6 +299,19 @@ GravityStatus gravity_html_parse_utf8(const char* utf8,
                                       const GravityHtmlParseOptions* opts,
                                       GravityDocument** out_doc);
 
+/**
+ * Lightweight strict XML 1.0/Namespaces document parser for application/xml,
+ * text/xml, application/xhtml+xml, and image/svg+xml resources.
+ */
+GravityStatus gravity_xml_parse_utf8(const char* utf8,
+                                     size_t len,
+                                     const char* mime_utf8,
+                                     size_t mime_len,
+                                     const GravityAllocator* alloc,
+                                     void (*on_cdata)(GravityNodeId node, void* ctx),
+                                     void* cdata_ctx,
+                                     GravityDocument** out_doc);
+
 GravityStatus gravity_html_parse_fragment_utf8(GravityDocument* doc,
                                                GravityNodeId context_elem,
                                                const char* utf8,

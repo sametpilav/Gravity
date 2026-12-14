@@ -86,7 +86,7 @@ bool is_valid_escape_at(std::string_view input, size_t pos) noexcept {
         return false;
     }
     const uint8_t next = peek_at(input, pos + 1U);
-    return next != '\0' && next != '\n' && next != '\r' && next != '\f';
+    return next != '\n' && next != '\r' && next != '\f';
 }
 
 bool starts_ident_sequence(std::string_view input, size_t pos) noexcept {
@@ -338,8 +338,21 @@ std::string trim_ascii_ws(std::string_view s) {
     return std::string(s.substr(start, end - start));
 }
 
-void tokenize_css(std::string_view input, std::vector<Token>& out_tokens) {
+void tokenize_css(std::string_view raw_input, std::vector<Token>& out_tokens) {
     out_tokens.clear();
+    std::string nul_sanitized;
+    std::string_view input = raw_input;
+    if (raw_input.find('\0') != std::string_view::npos) {
+        nul_sanitized.reserve(raw_input.size() + 8U);
+        for (const char ch : raw_input) {
+            if (ch == '\0') {
+                nul_sanitized.append("\xEF\xBF\xBD");
+            } else {
+                nul_sanitized.push_back(ch);
+            }
+        }
+        input = nul_sanitized;
+    }
     size_t pos = 0U;
     while (pos < input.size()) {
         skip_comments(input, pos);

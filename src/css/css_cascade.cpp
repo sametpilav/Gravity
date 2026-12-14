@@ -57,6 +57,7 @@ dd { margin-left: 40px; }
 a[href] { color: #0000EE; text-decoration-line: underline; }
 hr { border-top-width: 1px; border-top-style: solid; }
 body { margin: 8px; }
+:focus-visible { outline-style: auto; }
 )CSS";
 
 struct CascadeKey {
@@ -71,6 +72,7 @@ struct CascadeKey {
     uint32_t source_order = 0U;
     uint32_t decl_index = 0U;
     bool from_visited = false;
+    bool from_part_rule = false;
 };
 
 struct GlobalLayerNode {
@@ -285,14 +287,318 @@ bool substitute_vars_and_attr(const std::vector<Token>& in_tokens,
                               size_t max_expansions,
                               size_t& expansion_count,
                               std::unordered_set<std::string>& visiting,
-                              std::vector<Token>& out_tokens) {
+                              std::vector<Token>& out_tokens,
+                              const VarMap* parent_vars = nullptr,
+                              const std::unordered_set<std::string>* inherited_flag_vars = nullptr);
+
+namespace {
+
+std::vector<Token> strip_ws_tokens(const std::vector<Token>& toks) {
+    std::vector<Token> out;
+    for (const Token& t : toks) {
+        if (t.kind != TokenKind::Whitespace && t.kind != TokenKind::Eof) out.push_back(t);
+    }
+    return out;
+}
+
+std::vector<Token> trim_ws_token_edges(const std::vector<Token>& toks) {
+    size_t s = 0U;
+    size_t e = toks.size();
+    while (s < e && toks[s].kind == TokenKind::Whitespace) ++s;
+    while (e > s && (toks[e - 1U].kind == TokenKind::Whitespace || toks[e - 1U].kind == TokenKind::Eof)) {
+        --e;
+    }
+    return std::vector<Token>(toks.begin() + static_cast<ptrdiff_t>(s),
+                              toks.begin() + static_cast<ptrdiff_t>(e));
+}
+
+bool eval_style_query_atom(const std::vector<Token>& toks,
+                           const VarMap& vars,
+                           const GravityDocument* doc,
+                           GravityNodeId elem,
+                           bool prefers_dark,
+                           size_t depth,
+                           size_t max_expansions,
+                           size_t& expansion_count,
+                           std::unordered_set<std::string>& visiting,
+                           const VarMap* parent_vars,
+                           const std::unordered_set<std::string>* inherited_flag_vars) {
+    const auto trimmed = trim_ws_token_edges(toks);
+    if (trimmed.empty()) return false;
+    /* Split on top-level ':' */
+    size_t colon_pos = SIZE_MAX;
+    size_t pdepth = 0U;
+    for (size_t i = 0U; i < trimmed.size(); ++i) {
+        if (trimmed[i].kind == TokenKind::Function || trimmed[i].kind == TokenKind::LeftParen) {
+            ++pdepth;
+        } else if (trimmed[i].kind == TokenKind::RightParen && pdepth > 0U) {
+            --pdepth;
+        } else if (trimmed[i].kind == TokenKind::Colon && pdepth == 0U) {
+            colon_pos = i;
+            break;
+        }
+    }
+    if (colon_pos == SIZE_MAX) {
+        /* style(--var) */
+        if (trimmed.size() != 1U || trimmed[0].kind != TokenKind::Ident ||
+            !trimmed[0].text.starts_with("--")) {
+            return false;
+        }
+        auto it = vars.find(trimmed[0].text);
+        return it != vars.end() && !trim_ws_token_edges(it->second).empty();
+    }
+    if (colon_pos == 0U) return false;
+    std::vector<Token> lhs(trimmed.begin(), trimmed.begin() + static_cast<ptrdiff_t>(colon_pos));
+    lhs = strip_ws_tokens(lhs);
+    if (lhs.size() != 1U || lhs[0].kind != TokenKind::Ident || !lhs[0].text.starts_with("--")) {
+        return false;
+    }
+    const std::string& prop_name = lhs[0].text;
+    std::vector<Token> rhs(trimmed.begin() + static_cast<ptrdiff_t>(colon_pos + 1U), trimmed.end());
+    rhs = trim_ws_token_edges(rhs);
+    if (rhs.empty()) {
+        auto it = vars.find(prop_name);
+        return it != vars.end() && trim_ws_token_edges(it->second).empty();
+    }
+    /* Expand var()/attr()/if() in query RHS cleanly */
+    std::vector<Token> rhs_exp;
+    if (!substitute_vars_and_attr(rhs, vars, doc, elem, prefers_dark, depth + 1U, max_expansions,
+                                  expansion_count, visiting, rhs_exp, parent_vars, inherited_flag_vars)) {
+        return false;
+    }
+    const std::vector<Token> rhs_clean = trim_ws_token_edges(rhs_exp);
+    auto vit = vars.find(prop_name);
+    if (rhs_clean.size() == 1U && rhs_clean[0].kind == TokenKind::Ident) {
+        const std::string rkw = ascii_lower(rhs_clean[0].text);
+        if (rkw == "initial") {
+            return vit == vars.end();
+        }
+        if (rkw == "inherit") {
+            if (inherited_flag_vars != nullptr && inherited_flag_vars->contains(prop_name)) {
+                return true;
+            }
+            if (parent_vars == nullptr) return vit == vars.end();
+            auto pit = parent_vars->find(prop_name);
+            if (pit == parent_vars->end()) return vit == vars.end();
+            if (vit == vars.end()) return false;
+            const auto ac = trim_ws_token_edges(vit->second);
+            const auto pc = trim_ws_token_edges(pit->second);
+            return serialize_token_slice(ac, 0U, ac.size()) ==
+                   serialize_token_slice(pc, 0U, pc.size());
+        }
+        if (rkw == "unset") {
+            if (inherited_flag_vars != nullptr && inherited_flag_vars->contains(prop_name)) {
+                return true;
+            }
+            if (parent_vars != nullptr) {
+                auto pit = parent_vars->find(prop_name);
+                if (pit != parent_vars->end() && vit != vars.end()) {
+                    const auto ac = trim_ws_token_edges(vit->second);
+                    const auto pc = trim_ws_token_edges(pit->second);
+                    if (serialize_token_slice(ac, 0U, ac.size()) ==
+                        serialize_token_slice(pc, 0U, pc.size())) {
+                        return true;
+                    }
+                }
+            }
+            return vit == vars.end();
+        }
+    }
+    if (vit == vars.end()) return false;
+    const auto ac = trim_ws_token_edges(vit->second);
+    return serialize_token_slice(ac, 0U, ac.size()) ==
+           serialize_token_slice(rhs_clean, 0U, rhs_clean.size());
+}
+
+bool eval_style_boolean_expr(const std::vector<Token>& toks,
+                             const VarMap& vars,
+                             const GravityDocument* doc,
+                             GravityNodeId elem,
+                             bool prefers_dark,
+                             size_t depth,
+                             size_t max_expansions,
+                             size_t& expansion_count,
+                             std::unordered_set<std::string>& visiting,
+                             const VarMap* parent_vars,
+                             const std::unordered_set<std::string>* inherited_flag_vars) {
+    const auto t = trim_ws_token_edges(toks);
+    if (t.empty()) return false;
+    /* Split top-level by boolean ops `or` / `and` or leading `not (...)` */
+    std::vector<std::vector<Token>> clauses;
+    std::vector<std::string> ops;
+    std::vector<Token> cur;
+    size_t d = 0U;
+    for (size_t i = 0U; i < t.size(); ++i) {
+        if (t[i].kind == TokenKind::Function || t[i].kind == TokenKind::LeftParen) {
+            ++d;
+            cur.push_back(t[i]);
+            continue;
+        }
+        if (t[i].kind == TokenKind::RightParen && d > 0U) {
+            --d;
+            cur.push_back(t[i]);
+            continue;
+        }
+        if (d == 0U && t[i].kind == TokenKind::Ident) {
+            const std::string lw = ascii_lower(t[i].text);
+            if ((lw == "and" || lw == "or") && !cur.empty()) {
+                clauses.push_back(cur);
+                ops.push_back(lw);
+                cur.clear();
+                continue;
+            }
+        }
+        cur.push_back(t[i]);
+    }
+    if (!cur.empty()) clauses.push_back(cur);
+    if (clauses.size() == 1U && ops.empty()) {
+        const auto c = trim_ws_token_edges(clauses[0]);
+        if (c.size() >= 3U && c[0].kind == TokenKind::Ident && ascii_lower(c[0].text) == "not") {
+            size_t nxt = 1U;
+            while (nxt < c.size() && c[nxt].kind == TokenKind::Whitespace) ++nxt;
+            if (nxt < c.size() && c[nxt].kind == TokenKind::LeftParen && c.back().kind == TokenKind::RightParen) {
+                std::vector<Token> inner(c.begin() + static_cast<ptrdiff_t>(nxt + 1U), c.end() - 1U);
+                return !eval_style_boolean_expr(inner, vars, doc, elem, prefers_dark, depth,
+                                                max_expansions, expansion_count, visiting,
+                                                parent_vars, inherited_flag_vars);
+            }
+            return false;
+        }
+        if (c.size() >= 2U && c[0].kind == TokenKind::LeftParen && c.back().kind == TokenKind::RightParen) {
+            std::vector<Token> inner(c.begin() + 1U, c.end() - 1U);
+            return eval_style_boolean_expr(inner, vars, doc, elem, prefers_dark, depth,
+                                           max_expansions, expansion_count, visiting,
+                                           parent_vars, inherited_flag_vars);
+        }
+        return eval_style_query_atom(c, vars, doc, elem, prefers_dark, depth, max_expansions,
+                                     expansion_count, visiting, parent_vars, inherited_flag_vars);
+    }
+    if (clauses.size() != ops.size() + 1U) return false;
+    bool res = eval_style_boolean_expr(clauses[0], vars, doc, elem, prefers_dark, depth,
+                                       max_expansions, expansion_count, visiting,
+                                       parent_vars, inherited_flag_vars);
+    for (size_t oi = 0U; oi < ops.size(); ++oi) {
+        const bool rhs_v = eval_style_boolean_expr(clauses[oi + 1U], vars, doc, elem, prefers_dark,
+                                                   depth, max_expansions, expansion_count,
+                                                   visiting, parent_vars, inherited_flag_vars);
+        if (ops[oi] == "and") res = res && rhs_v;
+        else res = res || rhs_v;
+    }
+    return res;
+}
+
+bool eval_if_condition(const std::vector<Token>& cond_toks,
+                       const VarMap& vars,
+                       const GravityDocument* doc,
+                       GravityNodeId elem,
+                       bool prefers_dark,
+                       size_t depth,
+                       size_t max_expansions,
+                       size_t& expansion_count,
+                       std::unordered_set<std::string>& visiting,
+                       const VarMap* parent_vars,
+                       const std::unordered_set<std::string>* inherited_flag_vars) {
+    const auto c = trim_ws_token_edges(cond_toks);
+    if (c.empty()) return false;
+    if (c.size() == 1U && c[0].kind == TokenKind::Ident && ascii_lower(c[0].text) == "else") {
+        return true;
+    }
+    std::vector<std::vector<Token>> clauses;
+    std::vector<std::string> ops;
+    std::vector<Token> cur;
+    size_t d = 0U;
+    for (size_t i = 0U; i < c.size(); ++i) {
+        if (c[i].kind == TokenKind::Function || c[i].kind == TokenKind::LeftParen) {
+            ++d;
+            cur.push_back(c[i]);
+            continue;
+        }
+        if (c[i].kind == TokenKind::RightParen && d > 0U) {
+            --d;
+            cur.push_back(c[i]);
+            continue;
+        }
+        if (d == 0U && c[i].kind == TokenKind::Ident) {
+            const std::string lw = ascii_lower(c[i].text);
+            if ((lw == "and" || lw == "or") && !cur.empty()) {
+                clauses.push_back(cur);
+                ops.push_back(lw);
+                cur.clear();
+                continue;
+            }
+        }
+        cur.push_back(c[i]);
+    }
+    if (!cur.empty()) clauses.push_back(cur);
+    if (clauses.size() == 1U && ops.empty()) {
+        const auto s = trim_ws_token_edges(clauses[0]);
+        if (s.size() >= 3U && s[0].kind == TokenKind::Ident && ascii_lower(s[0].text) == "not") {
+            size_t nxt = 1U;
+            while (nxt < s.size() && s[nxt].kind == TokenKind::Whitespace) ++nxt;
+            std::vector<Token> sub(s.begin() + static_cast<ptrdiff_t>(nxt), s.end());
+            return !eval_if_condition(sub, vars, doc, elem, prefers_dark, depth, max_expansions,
+                                      expansion_count, visiting, parent_vars, inherited_flag_vars);
+        }
+        if (s.size() >= 2U && s[0].kind == TokenKind::LeftParen && s.back().kind == TokenKind::RightParen) {
+            std::vector<Token> inner(s.begin() + 1U, s.end() - 1U);
+            return eval_if_condition(inner, vars, doc, elem, prefers_dark, depth, max_expansions,
+                                     expansion_count, visiting, parent_vars, inherited_flag_vars);
+        }
+        if (s.size() >= 2U && s[0].kind == TokenKind::Function && s.back().kind == TokenKind::RightParen) {
+            const std::string fn = ascii_lower(s[0].text);
+            std::vector<Token> inner(s.begin() + 1U, s.end() - 1U);
+            if (fn == "style") {
+                return eval_style_boolean_expr(inner, vars, doc, elem, prefers_dark, depth,
+                                               max_expansions, expansion_count, visiting,
+                                               parent_vars, inherited_flag_vars);
+            }
+            if (fn == "supports") {
+                const std::string cond_str = serialize_token_slice(inner, 0U, inner.size());
+                return gravity_css_supports_condition(cond_str.data(), cond_str.size());
+            }
+            if (fn == "media") {
+                GravityCssResolveOptions mopts = gravity_css_default_resolve_options();
+                mopts.prefers_dark_color_scheme = prefers_dark ? 1U : 0U;
+                const std::string mq = serialize_token_slice(inner, 0U, inner.size());
+                return gravity_css_eval_media_query(mq.data(), mq.size(), &mopts);
+            }
+        }
+        return false;
+    }
+    if (clauses.size() != ops.size() + 1U) return false;
+    bool res = eval_if_condition(clauses[0], vars, doc, elem, prefers_dark, depth, max_expansions,
+                                 expansion_count, visiting, parent_vars, inherited_flag_vars);
+    for (size_t oi = 0U; oi < ops.size(); ++oi) {
+        const bool rhs_v = eval_if_condition(clauses[oi + 1U], vars, doc, elem, prefers_dark, depth,
+                                             max_expansions, expansion_count, visiting,
+                                             parent_vars, inherited_flag_vars);
+        if (ops[oi] == "and") res = res && rhs_v;
+        else res = res || rhs_v;
+    }
+    return res;
+}
+
+} /* namespace */
+
+bool substitute_vars_and_attr(const std::vector<Token>& in_tokens,
+                              const VarMap& vars,
+                              const GravityDocument* doc,
+                              GravityNodeId elem,
+                              bool prefers_dark,
+                              size_t depth,
+                              size_t max_expansions,
+                              size_t& expansion_count,
+                              std::unordered_set<std::string>& visiting,
+                              std::vector<Token>& out_tokens,
+                              const VarMap* parent_vars,
+                              const std::unordered_set<std::string>* inherited_flag_vars) {
     if (depth > GRAVITY_CSS_VAR_DEPTH_LIMIT) return false;
     out_tokens.clear();
     for (size_t i = 0U; i < in_tokens.size(); ++i) {
         const Token& t = in_tokens[i];
         if (t.kind == TokenKind::Function) {
             const std::string fn = ascii_lower(t.text);
-            if (fn != "var" && fn != "attr") {
+            if (fn != "var" && fn != "attr" && fn != "if") {
                 out_tokens.push_back(t);
                 continue;
             }
@@ -313,6 +619,62 @@ bool substitute_vars_and_attr(const std::vector<Token>& in_tokens,
 
             std::vector<Token> inner(in_tokens.begin() + static_cast<ptrdiff_t>(i + 1U),
                                      in_tokens.begin() + static_cast<ptrdiff_t>(j));
+            if (fn == "if") {
+                std::vector<std::vector<Token>> branches;
+                std::vector<Token> cur_b;
+                size_t bd = 0U;
+                for (const Token& bt : inner) {
+                    if (bt.kind == TokenKind::Function || bt.kind == TokenKind::LeftParen) ++bd;
+                    else if (bt.kind == TokenKind::RightParen && bd > 0U) --bd;
+                    if (bd == 0U && bt.kind == TokenKind::Semicolon) {
+                        branches.push_back(std::move(cur_b));
+                        cur_b.clear();
+                    } else {
+                        cur_b.push_back(bt);
+                    }
+                }
+                if (!trim_ws_token_edges(cur_b).empty()) branches.push_back(std::move(cur_b));
+                bool matched_branch = false;
+                for (const auto& br : branches) {
+                    if (trim_ws_token_edges(br).empty()) continue;
+                    size_t col = SIZE_MAX;
+                    size_t cd = 0U;
+                    for (size_t k = 0U; k < br.size(); ++k) {
+                        if (br[k].kind == TokenKind::Function || br[k].kind == TokenKind::LeftParen) ++cd;
+                        else if (br[k].kind == TokenKind::RightParen && cd > 0U) --cd;
+                        else if (cd == 0U && br[k].kind == TokenKind::Colon) {
+                            col = k;
+                            break;
+                        }
+                    }
+                    if (col == SIZE_MAX) return false;
+                    std::vector<Token> cond_toks(br.begin(), br.begin() + static_cast<ptrdiff_t>(col));
+                    std::vector<Token> val_toks(br.begin() + static_cast<ptrdiff_t>(col + 1U), br.end());
+                    size_t vs = 0U;
+                    while (vs < val_toks.size() && val_toks[vs].kind == TokenKind::Whitespace) ++vs;
+                    val_toks.erase(val_toks.begin(), val_toks.begin() + static_cast<ptrdiff_t>(vs));
+                    if (eval_if_condition(cond_toks, vars, doc, elem, prefers_dark, depth,
+                                          max_expansions, expansion_count, visiting,
+                                          parent_vars, inherited_flag_vars)) {
+                        std::vector<Token> expanded;
+                        if (!substitute_vars_and_attr(val_toks, vars, doc, elem, prefers_dark,
+                                                      depth + 1U, max_expansions, expansion_count,
+                                                      visiting, expanded, parent_vars,
+                                                      inherited_flag_vars)) {
+                            return false;
+                        }
+                        for (auto& et : expanded) out_tokens.push_back(std::move(et));
+                        matched_branch = true;
+                        break;
+                    }
+                }
+                if (!matched_branch) {
+                    /* IACVT when no branch matched */
+                    return false;
+                }
+                i = j;
+                continue;
+            }
             const auto comma_split = split_tokens_by_comma(inner);
             bool substituted = false;
 
@@ -334,7 +696,8 @@ bool substitute_vars_and_attr(const std::vector<Token>& in_tokens,
                         std::vector<Token> expanded;
                         const bool ok = substitute_vars_and_attr(
                             it->second, vars, doc, elem, prefers_dark, depth + 1U,
-                            max_expansions, expansion_count, visiting, expanded);
+                            max_expansions, expansion_count, visiting, expanded,
+                            parent_vars, inherited_flag_vars);
                         visiting.erase(var_name);
                         if (ok) {
                             for (auto& et : expanded) out_tokens.push_back(std::move(et));
@@ -489,7 +852,20 @@ bool substitute_vars_and_attr(const std::vector<Token>& in_tokens,
                             if (!trimmed_toks.empty() &&
                                 (syntax_str == "*" ||
                                  validate_property_value_syntax(syntax_str, trimmed_toks, prefers_dark))) {
-                                for (auto& ct : trimmed_toks) out_tokens.push_back(std::move(ct));
+                                const bool norm_unit = (syntax_str != "*" && syntax_str != "<string>");
+                                for (auto& ct : trimmed_toks) {
+                                    if (norm_unit && ct.kind == TokenKind::Dimension) {
+                                        ct.unit = ascii_lower(ct.unit);
+                                        if (!ct.text.empty()) {
+                                            std::string num_part = ct.text;
+                                            if (num_part.size() > ct.unit.size()) {
+                                                num_part.resize(num_part.size() - ct.unit.size());
+                                                ct.text = num_part + ct.unit;
+                                            }
+                                        }
+                                    }
+                                    out_tokens.push_back(std::move(ct));
+                                }
                                 substituted = true;
                             }
                         }
@@ -511,7 +887,8 @@ bool substitute_vars_and_attr(const std::vector<Token>& in_tokens,
                 std::vector<Token> expanded;
                 if (!substitute_vars_and_attr(fallback_raw, vars, doc, elem, prefers_dark,
                                               depth + 1U, max_expansions, expansion_count,
-                                              visiting, expanded)) {
+                                              visiting, expanded, parent_vars,
+                                              inherited_flag_vars)) {
                     return false;
                 }
                 for (auto& et : expanded) out_tokens.push_back(std::move(et));
@@ -659,7 +1036,8 @@ void collect_expanded_declaration(PropMap& map,
     auto extract_line_box_parts = [](const std::vector<Token>& toks,
                                       std::vector<Token>& width_toks,
                                       std::vector<Token>& style_toks,
-                                      std::vector<Token>& color_toks) {
+                                      std::vector<Token>& color_toks,
+                                      bool allow_auto_style) {
         const auto parts = split_tokens_by_space(toks);
         for (const auto& grp : parts) {
             if (grp.empty()) continue;
@@ -669,7 +1047,7 @@ void collect_expanded_declaration(PropMap& map,
                 lw == "thin" || lw == "medium" || lw == "thick") {
                 width_toks = grp;
             } else if (!lw.empty() &&
-                       (lw == "none" || lw == "hidden" ||
+                       (lw == "none" || lw == "hidden" || (allow_auto_style && lw == "auto") ||
                         parse_border_style_kw(lw) != GRAVITY_BORDER_NONE)) {
                 style_toks = grp;
             } else if (parse_color_from_tokens(grp, GravityCssColor{0, 0, 0, 255}, dummy)) {
@@ -683,6 +1061,9 @@ void collect_expanded_declaration(PropMap& map,
         return lw == "initial" || lw == "inherit" || lw == "unset" ||
                lw == "revert" || lw == "revert-layer";
     };
+    auto make_ident_toks = [](std::string kw) {
+        return std::vector<Token>{Token{TokenKind::Ident, std::move(kw), {}, 0.0, false, false, '\0'}};
+    };
     if (name_lower == "outline") {
         if (is_css_wide_kw_toks(resolved_tokens)) {
             push_candidate(map, "outline-width", key, resolved_tokens);
@@ -691,10 +1072,12 @@ void collect_expanded_declaration(PropMap& map,
             return;
         }
         std::vector<Token> wt, st, ct;
-        extract_line_box_parts(resolved_tokens, wt, st, ct);
-        if (!wt.empty()) push_candidate(map, "outline-width", key, wt);
-        if (!st.empty()) push_candidate(map, "outline-style", key, st);
-        if (!ct.empty()) push_candidate(map, "outline-color", key, ct);
+        extract_line_box_parts(resolved_tokens, wt, st, ct, true);
+        if (!wt.empty() || !st.empty() || !ct.empty()) {
+            push_candidate(map, "outline-width", key, wt.empty() ? make_ident_toks("medium") : wt);
+            push_candidate(map, "outline-style", key, st.empty() ? make_ident_toks("none") : st);
+            push_candidate(map, "outline-color", key, ct.empty() ? make_ident_toks("currentcolor") : ct);
+        }
         return;
     }
     if (name_lower == "border" || name_lower == "border-top" || name_lower == "border-right" ||
@@ -730,7 +1113,7 @@ void collect_expanded_declaration(PropMap& map,
             return;
         }
         std::vector<Token> width_toks, style_toks, color_toks;
-        extract_line_box_parts(resolved_tokens, width_toks, style_toks, color_toks);
+        extract_line_box_parts(resolved_tokens, width_toks, style_toks, color_toks, false);
         auto emit_side = [&](const std::string& side_prefix) {
             if (!width_toks.empty()) push_candidate(map, side_prefix + "-width", key, width_toks);
             if (!style_toks.empty()) push_candidate(map, side_prefix + "-style", key, style_toks);
@@ -759,7 +1142,7 @@ void collect_expanded_declaration(PropMap& map,
             return;
         }
         std::vector<Token> width_toks, style_toks, color_toks;
-        extract_line_box_parts(resolved_tokens, width_toks, style_toks, color_toks);
+        extract_line_box_parts(resolved_tokens, width_toks, style_toks, color_toks, false);
         if (!width_toks.empty()) push_candidate(map, "column-rule-width", key, width_toks);
         if (!style_toks.empty()) push_candidate(map, "column-rule-style", key, style_toks);
         if (!color_toks.empty()) push_candidate(map, "column-rule-color", key, color_toks);
@@ -879,14 +1262,44 @@ void collect_expanded_declaration(PropMap& map,
         return;
     }
     if (name_lower == "border-radius") {
-        const auto parts = split_tokens_by_space(resolved_tokens);
-        if (parts.size() >= 1U && parts.size() <= 4U) {
-            const size_t n = parts.size();
-            push_candidate(map, "border-top-left-radius", key, parts[0]);
-            push_candidate(map, "border-top-right-radius", key, (n >= 2U) ? parts[1] : parts[0]);
-            push_candidate(map, "border-bottom-right-radius", key, (n >= 3U) ? parts[2] : parts[0]);
-            push_candidate(map, "border-bottom-left-radius", key,
-                           (n == 4U) ? parts[3] : ((n >= 2U) ? parts[1] : parts[0]));
+        std::vector<Token> left_toks, right_toks;
+        bool saw_slash = false;
+        size_t pd = 0U;
+        for (const Token& tk : resolved_tokens) {
+            if (tk.kind == TokenKind::Function || tk.kind == TokenKind::LeftParen) ++pd;
+            else if (tk.kind == TokenKind::RightParen && pd > 0U) --pd;
+            if (pd == 0U && tk.kind == TokenKind::Delim && tk.delim == '/') {
+                if (saw_slash) return;
+                saw_slash = true;
+            } else if (saw_slash) {
+                right_toks.push_back(tk);
+            } else {
+                left_toks.push_back(tk);
+            }
+        }
+        const auto hparts = split_tokens_by_space(left_toks);
+        const auto vparts = saw_slash ? split_tokens_by_space(right_toks) : hparts;
+        if (hparts.size() >= 1U && hparts.size() <= 4U &&
+            vparts.size() >= 1U && vparts.size() <= 4U) {
+            auto pick = [](const std::vector<std::vector<Token>>& p, size_t idx) -> const std::vector<Token>& {
+                const size_t n = p.size();
+                if (idx == 0U) return p[0];
+                if (idx == 1U) return (n >= 2U) ? p[1] : p[0];
+                if (idx == 2U) return (n >= 3U) ? p[2] : p[0];
+                return (n == 4U) ? p[3] : ((n >= 2U) ? p[1] : p[0]);
+            };
+            static constexpr const char* kCornerNames[4] = {
+                "border-top-left-radius", "border-top-right-radius",
+                "border-bottom-right-radius", "border-bottom-left-radius"
+            };
+            const Token sp_tok{TokenKind::Whitespace, " ", {}, 0.0, false, false, '\0'};
+            for (size_t ci = 0U; ci < 4U; ++ci) {
+                std::vector<Token> merged = pick(hparts, ci);
+                merged.push_back(sp_tok);
+                const auto& vp = pick(vparts, ci);
+                merged.insert(merged.end(), vp.begin(), vp.end());
+                push_candidate(map, kCornerNames[ci], key, merged);
+            }
         }
         return;
     }
@@ -1006,13 +1419,21 @@ void collect_expanded_declaration(PropMap& map,
             if (grp[0].kind == TokenKind::Number ||
                 (grp[0].kind == TokenKind::Ident && ascii_lower(grp[0].text) == "infinite")) {
                 push_candidate(map, "animation-iteration-count", key, grp);
+            } else if (grp[0].kind == TokenKind::Function) {
+                const std::string fn = ascii_lower(grp[0].text);
+                if (fn == "steps" || fn == "cubic-bezier") {
+                    push_candidate(map, "animation-timing-function", key, grp);
+                } else if (fn == "ident") {
+                    push_candidate(map, "animation-name", key, grp);
+                }
             } else if (grp[0].kind == TokenKind::Ident) {
                 const std::string lw = ascii_lower(grp[0].text);
-                if (lw != "linear" && lw != "ease" && lw != "ease-in" && lw != "ease-out" &&
-                    lw != "ease-in-out" && lw != "step-start" && lw != "step-end" &&
-                    lw != "normal" && lw != "reverse" && lw != "alternate" &&
-                    lw != "alternate-reverse" && lw != "forwards" && lw != "backwards" &&
-                    lw != "both" && lw != "running" && lw != "paused" && lw != "none") {
+                if (lw == "linear" || lw == "ease" || lw == "ease-in" || lw == "ease-out" ||
+                    lw == "ease-in-out" || lw == "step-start" || lw == "step-end") {
+                    push_candidate(map, "animation-timing-function", key, grp);
+                } else if (lw != "normal" && lw != "reverse" && lw != "alternate" &&
+                           lw != "alternate-reverse" && lw != "forwards" && lw != "backwards" &&
+                           lw != "both" && lw != "running" && lw != "paused" && lw != "none") {
                     push_candidate(map, "animation-name", key, grp);
                 }
             }
@@ -1390,11 +1811,27 @@ void collect_expanded_declaration(PropMap& map,
             }
         }
         if (slash < resolved_tokens.size()) {
-            std::vector<Token> r_toks(resolved_tokens.begin(),
-                                      resolved_tokens.begin() + static_cast<ptrdiff_t>(slash));
+            std::vector<Token> raw_r(resolved_tokens.begin(),
+                                     resolved_tokens.begin() + static_cast<ptrdiff_t>(slash));
             std::vector<Token> c_toks(resolved_tokens.begin() + static_cast<ptrdiff_t>(slash + 1U),
                                       resolved_tokens.end());
-            push_candidate(map, "grid-template-rows", key, r_toks);
+            std::vector<Token> areas_toks;
+            std::vector<Token> r_toks;
+            for (const Token& tk : raw_r) {
+                if (tk.kind == TokenKind::String) areas_toks.push_back(tk);
+                else r_toks.push_back(tk);
+            }
+            if (!areas_toks.empty()) {
+                push_candidate(map, "grid-template-areas", key, areas_toks);
+            }
+            bool any_track_tok = false;
+            for (const Token& tk : r_toks) {
+                if (tk.kind != TokenKind::Whitespace && tk.kind != TokenKind::Eof) {
+                    any_track_tok = true;
+                    break;
+                }
+            }
+            if (any_track_tok) push_candidate(map, "grid-template-rows", key, r_toks);
             push_candidate(map, "grid-template-columns", key, c_toks);
         }
         return;
@@ -1491,7 +1928,7 @@ std::string ident_lower(const std::vector<Token>& tokens) {
 }
 
 bool parse_int_val(const std::vector<Token>& tokens, int32_t& out) {
-    if (tokens.size() == 1U && tokens[0].kind == TokenKind::Number) {
+    if (tokens.size() == 1U && tokens[0].kind == TokenKind::Number && tokens[0].number_is_int) {
         out = static_cast<int32_t>(std::lround(tokens[0].number_value));
         return true;
     }
@@ -1531,12 +1968,61 @@ bool parse_display_kw(std::string_view kw, GravityCssDisplay& out) noexcept {
     return false;
 }
 
+bool parse_display_tokens(const std::vector<Token>& tokens,
+                          GravityCssDisplay& out,
+                          bool& out_grid_lanes,
+                          bool& out_legacy_box) noexcept {
+    out_grid_lanes = false;
+    out_legacy_box = false;
+    std::vector<std::string> kws;
+    for (const Token& t : tokens) {
+        if (t.kind == TokenKind::Ident) kws.push_back(ascii_lower(t.text));
+        else if (t.kind != TokenKind::Whitespace && t.kind != TokenKind::Eof) return false;
+    }
+    if (kws.size() == 1U) {
+        const std::string& kw = kws[0];
+        if (!parse_display_kw(kw, out)) return false;
+        out_grid_lanes = (kw == "grid-lanes" || kw == "inline-grid-lanes");
+        out_legacy_box = (kw == "-webkit-box" || kw == "-webkit-inline-box");
+        return true;
+    }
+    if (kws.size() == 2U) {
+        bool has_inline = false;
+        bool has_block = false;
+        std::string inner;
+        for (const std::string& w : kws) {
+            if (w == "inline") {
+                if (has_inline || has_block) return false;
+                has_inline = true;
+            } else if (w == "block") {
+                if (has_inline || has_block) return false;
+                has_block = true;
+            } else if (inner.empty()) {
+                inner = w;
+            } else {
+                return false;
+            }
+        }
+        if ((!has_inline && !has_block) || inner.empty()) return false;
+        if (inner == "flow") { out = has_inline ? GRAVITY_DISPLAY_INLINE : GRAVITY_DISPLAY_BLOCK; return true; }
+        if (inner == "flow-root") { out = has_inline ? GRAVITY_DISPLAY_INLINE_BLOCK : GRAVITY_DISPLAY_FLOW_ROOT; return true; }
+        if (inner == "flex") { out = has_inline ? GRAVITY_DISPLAY_INLINE_FLEX : GRAVITY_DISPLAY_FLEX; return true; }
+        if (inner == "table") { out = has_inline ? GRAVITY_DISPLAY_INLINE_TABLE : GRAVITY_DISPLAY_TABLE; return true; }
+        if (inner == "grid" || inner == "grid-lanes") {
+            out = has_inline ? GRAVITY_DISPLAY_INLINE_GRID : GRAVITY_DISPLAY_GRID;
+            out_grid_lanes = (inner == "grid-lanes");
+            return true;
+        }
+    }
+    return false;
+}
+
 GravityCssAlign parse_align_kw(std::string_view kw, GravityCssAlign fallback) noexcept {
     if (kw == "stretch" || kw == "normal") return GRAVITY_ALIGN_STRETCH;
-    if (kw == "flex-start" || kw == "start" || kw == "self-start" || kw == "left") {
+    if (kw == "flex-start" || kw == "flow-start" || kw == "start" || kw == "self-start" || kw == "left") {
         return GRAVITY_ALIGN_FLEX_START;
     }
-    if (kw == "flex-end" || kw == "end" || kw == "self-end" || kw == "right") {
+    if (kw == "flex-end" || kw == "flow-end" || kw == "end" || kw == "self-end" || kw == "right") {
         return GRAVITY_ALIGN_FLEX_END;
     }
     if (kw == "center") return GRAVITY_ALIGN_CENTER;
@@ -1613,7 +2099,7 @@ bool parse_align_value(const std::vector<Token>& tokens,
         out_flags |= GRAVITY_ALIGN_FLAG_LOGICAL_START_END;
         return true;
     }
-    if (kw == "flex-start" || kw == "flex-end" ||
+    if (kw == "flex-start" || kw == "flow-start" || kw == "flex-end" || kw == "flow-end" ||
         kw == "center" || kw == "space-between" || kw == "space-around" ||
         kw == "space-evenly" || kw == "baseline") {
         out_align = parse_align_kw(kw, fallback);
@@ -1691,7 +2177,8 @@ void parse_grid_line_side_tokens(const std::vector<Token>& toks,
         } else if (toks[k].kind == TokenKind::Number) {
             num_val = static_cast<int32_t>(std::lround(toks[k].number_value));
             saw_num = true;
-        } else if (toks[k].kind == TokenKind::Function && ascii_lower(toks[k].text) == "calc") {
+        } else if (toks[k].kind == TokenKind::Function &&
+                   is_css_math_function_name(ascii_lower(toks[k].text))) {
             size_t depth = 1U;
             size_t cp = k + 1U;
             while (cp < hi && depth > 0U) {
@@ -1713,9 +2200,11 @@ void parse_grid_line_side_tokens(const std::vector<Token>& toks,
                     cctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
                     cctx.font_px = cctx.root_font_px;
                 }
-                GravityCssLength clen{};
-                if (evaluate_calc_token_range(toks, k, cp, cctx, clen)) {
-                    num_val = static_cast<int32_t>(std::lround(clen.value));
+                const std::vector<Token> sub_toks(toks.begin() + static_cast<ptrdiff_t>(k),
+                                                  toks.begin() + static_cast<ptrdiff_t>(cp + 1U));
+                double dv = 0.0;
+                if (parse_scalar_number_ex(sub_toks, cctx, false, dv) && std::isfinite(dv)) {
+                    num_val = static_cast<int32_t>(std::lround(dv));
                     saw_num = true;
                 }
                 k = cp;
@@ -2143,7 +2632,8 @@ void apply_resolved_properties(PropMap& prop_map,
                                bool is_th_element = false,
                                const GravityDocument* doc = nullptr,
                                bool in_display_none = false,
-                               bool in_flex_or_grid_fc = false) {
+                               bool in_flex_or_grid_fc = false,
+                               float resolved_root_lh_px = 0.0F) {
     auto eval_keyword = [&](const std::string& name, bool inherited,
                             const CandidateDecl* winner) -> int {
         if (winner == nullptr) {
@@ -2254,16 +2744,26 @@ void apply_resolved_properties(PropMap& prop_map,
     const GravityCssCalcContext elem_ctx{
         opts.viewport_width_px, opts.viewport_height_px, elem_root_font, style.font_size_px, 0.0F,
         wm_is_vert_flag, upright_flag, sib_idx, sib_cnt};
-    auto parse_float_ctx = [&](const std::vector<Token>& tokens, float& out) -> bool {
+    auto ctx_for_cand = [&](const CandidateDecl* cd) noexcept -> GravityCssCalcContext {
+        GravityCssCalcContext c = elem_ctx;
+        if (cd != nullptr && cd->key.from_part_rule) {
+            c.sibling_index = 1U;
+            c.sibling_count = 1U;
+        }
+        return c;
+    };
+    auto parse_float_ctx = [&](const std::vector<Token>& tokens, float& out,
+                               const GravityCssCalcContext* custom_ctx = nullptr) -> bool {
         if (parse_float_val(tokens, out)) return true;
         double dv = 0.0;
-        if (parse_scalar_number_from_tokens(tokens, elem_ctx, dv)) {
+        if (parse_scalar_number_from_tokens(tokens, custom_ctx != nullptr ? *custom_ctx : elem_ctx, dv)) {
             out = static_cast<float>(dv);
             return true;
         }
         return false;
     };
-    auto parse_int_ctx = [&](const std::vector<Token>& tokens, int32_t& out) -> bool {
+    auto parse_int_ctx = [&](const std::vector<Token>& tokens, int32_t& out,
+                             const GravityCssCalcContext* custom_ctx = nullptr) -> bool {
         if (parse_int_val(tokens, out)) return true;
         bool starts_fn = false;
         for (const Token& tk : tokens) {
@@ -2273,8 +2773,18 @@ void apply_resolved_properties(PropMap& prop_map,
         }
         if (!starts_fn) return false;
         double dv = 0.0;
-        if (parse_scalar_number_from_tokens(tokens, elem_ctx, dv)) {
-            out = static_cast<int32_t>(std::lround(dv));
+        if (parse_scalar_number_ex(tokens, custom_ctx != nullptr ? *custom_ctx : elem_ctx, true, dv)) {
+            if (std::isnan(dv)) { out = 0; return true; }
+            if (std::isinf(dv)) {
+                out = (dv > 0.0) ? std::numeric_limits<int32_t>::max()
+                                 : std::numeric_limits<int32_t>::min();
+                return true;
+            }
+            const double clamped = std::clamp(
+                std::floor(dv + 0.5),
+                static_cast<double>(std::numeric_limits<int32_t>::min()),
+                static_cast<double>(std::numeric_limits<int32_t>::max()));
+            out = static_cast<int32_t>(clamped);
             return true;
         }
         return false;
@@ -2300,11 +2810,12 @@ void apply_resolved_properties(PropMap& prop_map,
         else if (mode == 2) style.font_weight = initial_style.font_weight;
         else {
             const std::string kw = ident_lower(w->tokens);
-            int32_t num = 0;
+            const GravityCssCalcContext cand_ctx = ctx_for_cand(w);
+            float fw = 0.0F;
             if (kw == "bold") style.font_weight = static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_BOLD);
             else if (kw == "normal") style.font_weight = static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
-            else if (parse_int_val(w->tokens, num)) {
-                style.font_weight = static_cast<uint16_t>(std::clamp(num, 1, 1000));
+            else if (parse_float_ctx(w->tokens, fw, &cand_ctx) && fw >= 1.0F && fw <= 1000.0F) {
+                style.font_weight = static_cast<uint16_t>(std::lround(fw));
             } else {
                 style.font_weight = parent_style.font_weight;
             }
@@ -2314,13 +2825,49 @@ void apply_resolved_properties(PropMap& prop_map,
         auto it = prop_map.find("font-style");
         const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
         const int mode = eval_keyword("font-style", true, w);
-        if (mode == 1) ext.font_italic = parent_ext.font_italic;
-        else if (mode == 2) ext.font_italic = initial_ext.font_italic;
-        else {
+        auto copy_parent_font_style = [&]() noexcept {
+            ext.font_italic = parent_ext.font_italic;
+            ext.has_font_style_oblique = parent_ext.has_font_style_oblique;
+            ext.has_font_style_oblique_angle = parent_ext.has_font_style_oblique_angle;
+            ext.font_style_oblique_deg = parent_ext.font_style_oblique_deg;
+        };
+        if (mode == 1) {
+            copy_parent_font_style();
+        } else if (mode == 2) {
+            ext.font_italic = initial_ext.font_italic;
+            ext.has_font_style_oblique = initial_ext.has_font_style_oblique;
+            ext.has_font_style_oblique_angle = initial_ext.has_font_style_oblique_angle;
+            ext.font_style_oblique_deg = initial_ext.font_style_oblique_deg;
+        } else {
+            const auto parts = split_tokens_by_space(w->tokens);
             const std::string kw = ident_lower(w->tokens);
-            if (kw == "italic" || kw == "oblique") ext.font_italic = true;
-            else if (kw == "normal") ext.font_italic = false;
-            else ext.font_italic = parent_ext.font_italic;
+            ext.font_italic = false;
+            ext.has_font_style_oblique = false;
+            ext.has_font_style_oblique_angle = false;
+            ext.font_style_oblique_deg = 0.0F;
+            if (kw == "italic") {
+                ext.font_italic = true;
+            } else if (kw == "oblique") {
+                ext.font_italic = true;
+                ext.has_font_style_oblique = true;
+            } else if (kw == "normal") {
+                /* normal */
+            } else if (parts.size() == 2U && parts[0].size() == 1U &&
+                       parts[0][0].kind == TokenKind::Ident &&
+                       ascii_lower(parts[0][0].text) == "oblique") {
+                double deg = 0.0;
+                if (evaluate_angle_calc_deg(parts[1], 0U, parts[1].size(), elem_ctx, deg) &&
+                    std::isfinite(deg) && deg >= -90.0 && deg <= 90.0) {
+                    ext.font_italic = true;
+                    ext.has_font_style_oblique = true;
+                    ext.has_font_style_oblique_angle = true;
+                    ext.font_style_oblique_deg = static_cast<float>(deg);
+                } else {
+                    copy_parent_font_style();
+                }
+            } else {
+                copy_parent_font_style();
+            }
         }
     }
     {
@@ -2366,7 +2913,7 @@ void apply_resolved_properties(PropMap& prop_map,
                                               ext.font_family, opts.measure_ch_user_ctx);
         if (ch_w > 0.0F) default_ch_ratio = ch_w / style.font_size_px;
     }
-    const CssFontMetricHint font_metric_hint{
+    CssFontMetricHint font_metric_hint{
         default_ch_ratio,
         is_ahem_font ? (static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
                         static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
@@ -2376,14 +2923,69 @@ void apply_resolved_properties(PropMap& prop_map,
         is_ahem_font ? (static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
                         static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
                      : (static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
-                        static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN))};
+                        static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN)),
+        0.0F,
+        resolved_root_lh_px};
+    {
+        auto it = prop_map.find("text-size-adjust");
+        const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
+        const int mode = eval_keyword("text-size-adjust", true, w);
+        if (mode == 1) {
+            ext.text_size_adjust_mode = parent_ext.text_size_adjust_mode;
+            ext.text_size_adjust_pct = parent_ext.text_size_adjust_pct;
+        } else if (mode == 2) {
+            ext.text_size_adjust_mode = initial_ext.text_size_adjust_mode;
+            ext.text_size_adjust_pct = initial_ext.text_size_adjust_pct;
+        } else {
+            const std::string kw = ident_lower(w->tokens);
+            if (kw == "auto") {
+                ext.text_size_adjust_mode = 0U;
+                ext.text_size_adjust_pct = 0.0F;
+            } else if (kw == "none") {
+                ext.text_size_adjust_mode = 1U;
+                ext.text_size_adjust_pct = 0.0F;
+            } else {
+                GravityCssLength len{};
+                if (parse_length_from_tokens(w->tokens, elem_ctx, true, len, &font_metric_hint) &&
+                    len.unit == GRAVITY_LEN_PERCENT && len.value >= 0.0F) {
+                    ext.text_size_adjust_mode = 2U;
+                    ext.text_size_adjust_pct = len.value;
+                } else if (!w->tokens.empty()) {
+                    GravityCssLength calc_l{};
+                    if (evaluate_calc_token_range(w->tokens, 0U, w->tokens.size() - 1U, elem_ctx,
+                                                  calc_l, &font_metric_hint)) {
+                        if (calc_l.unit == GRAVITY_LEN_PERCENT && calc_l.value >= 0.0F) {
+                            ext.text_size_adjust_mode = 2U;
+                            ext.text_size_adjust_pct = calc_l.value;
+                        } else if (calc_l.unit == GRAVITY_LEN_CALC && calc_l.percent >= 0.0F &&
+                                   std::fabs(calc_l.value) < 1e-4F) {
+                            ext.text_size_adjust_mode = 2U;
+                            ext.text_size_adjust_pct = calc_l.percent;
+                        } else {
+                            ext.text_size_adjust_mode = parent_ext.text_size_adjust_mode;
+                            ext.text_size_adjust_pct = parent_ext.text_size_adjust_pct;
+                        }
+                    } else {
+                        ext.text_size_adjust_mode = parent_ext.text_size_adjust_mode;
+                        ext.text_size_adjust_pct = parent_ext.text_size_adjust_pct;
+                    }
+                }
+            }
+        }
+    }
     {
         auto it = prop_map.find("line-height");
         const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
         const int mode = eval_keyword("line-height", true, w);
+        static_assert(GRAVITY_AHEM_ASCENT_DEN == GRAVITY_AHEM_DESCENT_DEN,
+                      "Ahem ascent and descent denominators must match");
         const float normal_lh =
-            style.font_size_px * static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_NUM) /
-            static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_DEN);
+            is_ahem_font
+                ? (style.font_size_px *
+                   static_cast<float>(GRAVITY_AHEM_ASCENT_NUM + GRAVITY_AHEM_DESCENT_NUM) /
+                   static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
+                : (style.font_size_px * static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_NUM) /
+                   static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_DEN));
         if (mode == 1) {
             if (w == nullptr && parent_ext.line_height_number > 0.0F) {
                 ext.line_height_number = parent_ext.line_height_number;
@@ -2423,6 +3025,10 @@ void apply_resolved_properties(PropMap& prop_map,
                 ext.line_height_number = -1.0F;
                 style.line_height_px = parent_style.line_height_px;
             }
+        }
+        font_metric_hint.line_height_px = style.line_height_px;
+        if (is_root_element) {
+            font_metric_hint.root_line_height_px = style.line_height_px;
         }
     }
     {
@@ -2571,6 +3177,19 @@ void apply_resolved_properties(PropMap& prop_map,
             else if (kw == "stable") ext.text_wrap = GRAVITY_TEXT_WRAP_STABLE;
         }
     }
+    {
+        auto it = prop_map.find("interpolate-size");
+        const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
+        const int mode = eval_keyword("interpolate-size", true, w);
+        if (mode == 1) ext.interpolate_size = parent_ext.interpolate_size;
+        else if (mode == 2) ext.interpolate_size = initial_ext.interpolate_size;
+        else {
+            const std::string kw = ident_lower(w->tokens);
+            if (kw == "allow-keywords") ext.interpolate_size = GRAVITY_INTERPOLATE_SIZE_ALLOW_KEYWORDS;
+            else if (kw == "numeric-only") ext.interpolate_size = GRAVITY_INTERPOLATE_SIZE_NUMERIC_ONLY;
+            else ext.interpolate_size = parent_ext.interpolate_size;
+        }
+    }
 
     /* Map writing-mode & direction logical properties onto physical properties cleanly */
     {
@@ -2673,10 +3292,93 @@ void apply_resolved_properties(PropMap& prop_map,
                     return;
                 }
             }
+            auto calc_size_slot_for_prop = [](std::string_view pname) noexcept -> int {
+                if (pname == "width") return GRAVITY_CALCSIZE_SLOT_WIDTH;
+                if (pname == "height") return GRAVITY_CALCSIZE_SLOT_HEIGHT;
+                if (pname == "min-width") return GRAVITY_CALCSIZE_SLOT_MIN_WIDTH;
+                if (pname == "max-width") return GRAVITY_CALCSIZE_SLOT_MAX_WIDTH;
+                if (pname == "min-height") return GRAVITY_CALCSIZE_SLOT_MIN_HEIGHT;
+                if (pname == "max-height") return GRAVITY_CALCSIZE_SLOT_MAX_HEIGHT;
+                if (pname == "flex-basis") return GRAVITY_CALCSIZE_SLOT_FLEX_BASIS;
+                return -1;
+            };
+            const GravityCssCalcContext cand_ctx = ctx_for_cand(&cand);
+            const int cs_slot = calc_size_slot_for_prop(prop);
+            if (cs_slot >= 0 && !cand.tokens.empty() &&
+                cand.tokens[0].kind == TokenKind::Function &&
+                ascii_lower(cand.tokens[0].text) == "calc-size") {
+                bool is_any = false;
+                GravityCssLength cs_basis{};
+                std::vector<Token> cs_expr;
+                std::vector<CalcSizeStep> cs_steps;
+                const bool allow_content = (prop == "flex-basis");
+                const bool allow_auto_kw = (prop != "max-width" && prop != "max-height");
+                if (extract_calc_size_parts(cand.tokens, cand_ctx, is_any, cs_basis, cs_expr,
+                                            allow_content, allow_auto_kw, &cs_steps)) {
+                    const bool is_single_any = (is_any && cs_steps.size() <= 1U);
+                    if (is_single_any) {
+                        double px = 0.0;
+                        bool has_def_pct = false;
+                        if (evaluate_calc_size_expr(cs_expr, cand_ctx, false, 0.0, px, &has_def_pct)) {
+                            if (has_def_pct && out_tree != nullptr && node != GRAVITY_NODE_INVALID) {
+                                auto& slot_data = out_tree->calc_size_extras[node].slots[cs_slot];
+                                slot_data.active = true;
+                                slot_data.is_any = true;
+                                slot_data.is_content = false;
+                                slot_data.basis = cs_basis;
+                                slot_data.expr_tokens = std::move(cs_expr);
+                                slot_data.steps = std::move(cs_steps);
+                                slot_data.calc_ctx = cand_ctx;
+                                ext.calc_size_mask |= static_cast<uint8_t>(1U << cs_slot);
+                                dst = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+                            } else {
+                                dst = GravityCssLength{GRAVITY_LEN_PX,
+                                                       static_cast<float>(std::max(0.0, px)), 0.0F};
+                            }
+                            if (out_explicit_non_auto != nullptr) *out_explicit_non_auto = true;
+                            return;
+                        }
+                    } else if (out_tree != nullptr && node != GRAVITY_NODE_INVALID) {
+                        auto& slot_data = out_tree->calc_size_extras[node].slots[cs_slot];
+                        slot_data.active = true;
+                        slot_data.is_any = is_any;
+                        slot_data.is_content = (!cs_steps.empty() && cs_steps[0].is_content);
+                        slot_data.basis = cs_basis;
+                        slot_data.expr_tokens = std::move(cs_expr);
+                        slot_data.steps = std::move(cs_steps);
+                        slot_data.calc_ctx = cand_ctx;
+                        ext.calc_size_mask |= static_cast<uint8_t>(1U << cs_slot);
+                        if (prop == "flex-basis" && slot_data.is_content) {
+                            ext.flex_basis_content = true;
+                        }
+                        dst = cs_basis;
+                        if (out_explicit_non_auto != nullptr) *out_explicit_non_auto = true;
+                        return;
+                    }
+                }
+            }
             bool is_deferred = false;
             GravityCssLength candidate_len{};
-            if (parse_length_or_deferred_calc(cand.tokens, elem_ctx, allow_auto, candidate_len,
+            if (parse_length_or_deferred_calc(cand.tokens, cand_ctx, allow_auto, candidate_len,
                                               is_deferred, &font_metric_hint)) {
+                constexpr float kCssInfLengthClampPx = 1.0e7F;
+                if (candidate_len.unit == GRAVITY_LEN_CALC &&
+                    (std::isnan(candidate_len.value) || std::isnan(candidate_len.percent))) {
+                    candidate_len = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
+                    is_deferred = false;
+                } else if (candidate_len.unit == GRAVITY_LEN_PX) {
+                    if (std::isnan(candidate_len.value)) {
+                        candidate_len.value = 0.0F;
+                    } else if (std::isinf(candidate_len.value)) {
+                        candidate_len.value = (candidate_len.value > 0.0F) ? kCssInfLengthClampPx : -kCssInfLengthClampPx;
+                    }
+                    if ((prop == "width" || prop == "height" || prop == "min-width" ||
+                         prop == "max-width" || prop == "min-height" || prop == "max-height" ||
+                         prop == "flex-basis" || prop.starts_with("padding")) &&
+                        candidate_len.value < 0.0F) {
+                        candidate_len.value = 0.0F;
+                    }
+                }
                 dst = candidate_len;
                 if (out_explicit_non_auto != nullptr &&
                     !is_keyword_token(cand.tokens, "auto") &&
@@ -2767,25 +3469,65 @@ void apply_resolved_properties(PropMap& prop_map,
     apply_len("left", true, style.inset.left, initial_style.inset.left, parent_style.inset.left,
               nullptr, &ext.anchor_insets[3], false);
 
-    auto apply_radius = [&](const std::string& prop, float& dst, float init_val, float parent_val) {
+    auto apply_radius = [&](const std::string& prop, size_t corner_idx,
+                            float& dst, float init_val, float parent_val) {
         auto it = prop_map.find(prop);
         const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
         const int mode = eval_keyword(prop, false, w);
-        if (mode == 1) dst = parent_val;
-        else if (mode == 2) dst = init_val;
-        else {
-            GravityCssLength len{GRAVITY_LEN_PX, dst, 0.0F};
-            if (parse_length_from_tokens(w->tokens, elem_ctx, false, len, &font_metric_hint)) dst = len.value;
-            else dst = init_val;
+        GravityCssLength h_len{GRAVITY_LEN_PX, init_val, 0.0F};
+        GravityCssLength v_len{GRAVITY_LEN_PX, init_val, 0.0F};
+        if (mode == 1) {
+            dst = parent_val;
+            h_len = GravityCssLength{GRAVITY_LEN_PX, dst, 0.0F};
+            v_len = h_len;
+        } else if (mode == 2) {
+            dst = init_val;
+            h_len = GravityCssLength{GRAVITY_LEN_PX, dst, 0.0F};
+            v_len = h_len;
+        } else {
+            const auto rparts = split_tokens_by_space(w->tokens);
+            GravityCssCalcContext r_ctx = elem_ctx;
+            r_ctx.percentage_basis_px = 0.0F;
+            auto parse_rad_part = [&](const std::vector<Token>& rtoks, GravityCssLength& out_rl) -> bool {
+                bool is_def = false;
+                if (!parse_length_or_deferred_calc(rtoks, r_ctx, false, out_rl, is_def, &font_metric_hint)) {
+                    return false;
+                }
+                if (out_rl.unit == GRAVITY_LEN_PX && out_rl.value < 0.0F) out_rl.value = 0.0F;
+                if (out_rl.unit == GRAVITY_LEN_PERCENT && out_rl.value < 0.0F) out_rl.value = 0.0F;
+                return true;
+            };
+            if (!rparts.empty() && rparts.size() <= 2U && parse_rad_part(rparts[0], h_len)) {
+                v_len = h_len;
+                GravityCssLength render_len{GRAVITY_LEN_PX, dst, 0.0F};
+                const bool ok_ren =
+                    parse_length_from_tokens(rparts[0], elem_ctx, false, render_len, &font_metric_hint);
+                if (rparts.size() == 2U && !parse_rad_part(rparts[1], v_len)) {
+                    h_len = GravityCssLength{GRAVITY_LEN_PX, init_val, 0.0F};
+                    v_len = h_len;
+                    dst = init_val;
+                } else {
+                    dst = ok_ren ? render_len.value : init_val;
+                }
+            } else {
+                h_len = GravityCssLength{GRAVITY_LEN_PX, init_val, 0.0F};
+                v_len = h_len;
+                dst = init_val;
+            }
+        }
+        if (out_tree != nullptr && node != GRAVITY_NODE_INVALID) {
+            auto& pairs = out_tree->border_radius_pairs[node];
+            pairs[corner_idx].horiz = h_len;
+            pairs[corner_idx].vert = v_len;
         }
     };
-    apply_radius("border-top-left-radius", style.border_radius.top_left,
+    apply_radius("border-top-left-radius", 0U, style.border_radius.top_left,
                  initial_style.border_radius.top_left, parent_style.border_radius.top_left);
-    apply_radius("border-top-right-radius", style.border_radius.top_right,
+    apply_radius("border-top-right-radius", 1U, style.border_radius.top_right,
                  initial_style.border_radius.top_right, parent_style.border_radius.top_right);
-    apply_radius("border-bottom-right-radius", style.border_radius.bottom_right,
+    apply_radius("border-bottom-right-radius", 2U, style.border_radius.bottom_right,
                  initial_style.border_radius.bottom_right, parent_style.border_radius.bottom_right);
-    apply_radius("border-bottom-left-radius", style.border_radius.bottom_left,
+    apply_radius("border-bottom-left-radius", 3U, style.border_radius.bottom_left,
                  initial_style.border_radius.bottom_left, parent_style.border_radius.bottom_left);
 
     auto apply_color_prop = [&](const std::string& prop, GravityCssColor& dst,
@@ -3355,6 +4097,108 @@ void apply_resolved_properties(PropMap& prop_map,
                 w->tokens, style.font_size_px, style.transform, ext.transform_3d, &elem_ctx);
         }
     }
+    if (auto it = prop_map.find("scale"); it != prop_map.end()) {
+        const CandidateDecl* w = select_winning_candidate(it->second);
+        const int mode = eval_keyword("scale", false, w);
+        if (mode == 1) {
+            ext.has_scale = parent_ext.has_scale;
+            ext.scale_x = parent_ext.scale_x;
+            ext.scale_y = parent_ext.scale_y;
+            ext.scale_z = parent_ext.scale_z;
+        } else if (mode == 2 || (w != nullptr && is_keyword_token(w->tokens, "none"))) {
+            ext.has_scale = false;
+            ext.scale_x = 1.0F;
+            ext.scale_y = 1.0F;
+            ext.scale_z = 1.0F;
+        } else if (w != nullptr) {
+            const auto parts = split_tokens_by_space(w->tokens);
+            auto parse_sc = [&](const std::vector<Token>& pts, float& out_s) -> bool {
+                if (pts.size() == 1U && pts[0].kind == TokenKind::Number) {
+                    out_s = static_cast<float>(pts[0].number_value);
+                    return true;
+                }
+                if (pts.size() == 1U && pts[0].kind == TokenKind::Percentage) {
+                    out_s = static_cast<float>(pts[0].number_value / 100.0);
+                    return true;
+                }
+                double dv = 0.0;
+                if (parse_scalar_number_ex(pts, elem_ctx, true, dv)) {
+                    out_s = static_cast<float>(dv);
+                    return true;
+                }
+                return false;
+            };
+            if (!parts.empty() && parts.size() <= 3U) {
+                float sx = 1.0F, sy = 1.0F, sz = 1.0F;
+                bool ok = parse_sc(parts[0], sx);
+                if (ok) sy = (parts.size() >= 2U) ? sy : sx;
+                if (ok && parts.size() >= 2U) ok = parse_sc(parts[1], sy);
+                if (ok && parts.size() == 3U) ok = parse_sc(parts[2], sz);
+                if (ok) {
+                    ext.has_scale = true;
+                    ext.scale_x = sx;
+                    ext.scale_y = sy;
+                    ext.scale_z = sz;
+                }
+            }
+        }
+    }
+    if (auto it = prop_map.find("rotate"); it != prop_map.end()) {
+        const CandidateDecl* w = select_winning_candidate(it->second);
+        const int mode = eval_keyword("rotate", false, w);
+        if (mode == 1) {
+            ext.has_rotate = parent_ext.has_rotate;
+            ext.rotate_angle_deg = parent_ext.rotate_angle_deg;
+            ext.rotate_x = parent_ext.rotate_x;
+            ext.rotate_y = parent_ext.rotate_y;
+            ext.rotate_z = parent_ext.rotate_z;
+            ext.rotate_has_axis = parent_ext.rotate_has_axis;
+        } else if (mode == 2 || (w != nullptr && is_keyword_token(w->tokens, "none"))) {
+            ext.has_rotate = false;
+            ext.rotate_angle_deg = 0.0F;
+            ext.rotate_x = 0.0F;
+            ext.rotate_y = 0.0F;
+            ext.rotate_z = 1.0F;
+            ext.rotate_has_axis = false;
+        } else if (w != nullptr) {
+            const auto parts = split_tokens_by_space(w->tokens);
+            double deg = 0.0;
+            if (parts.size() == 1U &&
+                evaluate_angle_calc_deg(parts[0], 0U, parts[0].size(), elem_ctx, deg)) {
+                ext.has_rotate = true;
+                ext.rotate_angle_deg = static_cast<float>(deg);
+                ext.rotate_x = 0.0F;
+                ext.rotate_y = 0.0F;
+                ext.rotate_z = 1.0F;
+                ext.rotate_has_axis = false;
+            } else if (parts.size() == 2U && parts[0].size() == 1U &&
+                       parts[0][0].kind == TokenKind::Ident &&
+                       evaluate_angle_calc_deg(parts[1], 0U, parts[1].size(), elem_ctx, deg)) {
+                const std::string ax = ascii_lower(parts[0][0].text);
+                if (ax == "x" || ax == "y" || ax == "z") {
+                    ext.has_rotate = true;
+                    ext.rotate_angle_deg = static_cast<float>(deg);
+                    ext.rotate_x = (ax == "x") ? 1.0F : 0.0F;
+                    ext.rotate_y = (ax == "y") ? 1.0F : 0.0F;
+                    ext.rotate_z = (ax == "z") ? 1.0F : 0.0F;
+                    ext.rotate_has_axis = (ax != "z");
+                }
+            } else if (parts.size() == 4U &&
+                       evaluate_angle_calc_deg(parts[3], 0U, parts[3].size(), elem_ctx, deg)) {
+                double rx = 0.0, ry = 0.0, rz = 1.0;
+                if (parse_scalar_number_ex(parts[0], elem_ctx, false, rx) &&
+                    parse_scalar_number_ex(parts[1], elem_ctx, false, ry) &&
+                    parse_scalar_number_ex(parts[2], elem_ctx, false, rz)) {
+                    ext.has_rotate = true;
+                    ext.rotate_angle_deg = static_cast<float>(deg);
+                    ext.rotate_x = static_cast<float>(rx);
+                    ext.rotate_y = static_cast<float>(ry);
+                    ext.rotate_z = static_cast<float>(rz);
+                    ext.rotate_has_axis = true;
+                }
+            }
+        }
+    }
     if (auto it = prop_map.find("table-layout"); it != prop_map.end()) {
         const CandidateDecl* w = select_winning_candidate(it->second);
         const int mode = eval_keyword("table-layout", false, w);
@@ -3410,12 +4254,13 @@ void apply_resolved_properties(PropMap& prop_map,
             const int mode = eval_keyword("display", false, &cand);
             if (mode == 1) { style.display = parent_style.display; break; }
             if (mode == 2) { style.display = initial_style.display; break; }
-            const std::string kw = ident_lower(cand.tokens);
             GravityCssDisplay parsed = style.display;
-            if (parse_display_kw(kw, parsed)) {
+            bool is_gl = false;
+            bool is_lwb = false;
+            if (parse_display_tokens(cand.tokens, parsed, is_gl, is_lwb)) {
                 style.display = parsed;
-                ext.is_grid_lanes = (kw == "grid-lanes" || kw == "inline-grid-lanes");
-                is_legacy_webkit_box = (kw == "-webkit-box" || kw == "-webkit-inline-box");
+                ext.is_grid_lanes = is_gl;
+                is_legacy_webkit_box = is_lwb;
                 break;
             }
         }
@@ -3629,10 +4474,18 @@ void apply_resolved_properties(PropMap& prop_map,
     }
     if (auto it = prop_map.find("outline-style"); it != prop_map.end()) {
         if (const CandidateDecl* w = select_winning_candidate(it->second)) {
-            ext.outline_style = parse_border_style_kw(ident_lower(w->tokens));
+            const int mode = eval_keyword("outline-style", false, w);
+            if (mode == 1) ext.outline_style = parent_ext.outline_style;
+            else if (mode == 2) ext.outline_style = initial_ext.outline_style;
+            else {
+                const std::string os = ident_lower(w->tokens);
+                ext.outline_style = (os == "auto") ? GRAVITY_BORDER_AUTO : parse_border_style_kw(os);
+            }
         }
     }
-    if (ext.outline_style != GRAVITY_BORDER_NONE && ext.outline_style != GRAVITY_BORDER_HIDDEN) {
+    if (ext.outline_style == GRAVITY_BORDER_NONE || ext.outline_style == GRAVITY_BORDER_HIDDEN) {
+        ext.outline_width = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
+    } else {
         if (!has_explicit_outline_w) {
             ext.outline_width = GravityCssLength{GRAVITY_LEN_PX, static_cast<float>(GRAVITY_CSS_BORDER_MEDIUM_PX), 0.0F};
         }
@@ -3755,7 +4608,8 @@ void apply_resolved_properties(PropMap& prop_map,
         else if (mode == 2) { style.z_index = 0; style.has_z_index = false; }
         else {
             int32_t zi = 0;
-            if (parse_int_ctx(w->tokens, zi)) {
+            const GravityCssCalcContext cand_ctx = ctx_for_cand(w);
+            if (parse_int_ctx(w->tokens, zi, &cand_ctx)) {
                 style.z_index = zi;
                 style.has_z_index = true;
             }
@@ -4090,7 +4944,8 @@ void apply_resolved_properties(PropMap& prop_map,
             const int mode = eval_keyword("order", false, &cand);
             if (mode == 1) { style.order = parent_style.order; break; }
             if (mode == 2) { style.order = initial_style.order; break; }
-            if (parse_int_ctx(cand.tokens, style.order)) break;
+            const GravityCssCalcContext cand_ctx = ctx_for_cand(&cand);
+            if (parse_int_ctx(cand.tokens, style.order, &cand_ctx)) break;
         }
     }
     apply_len("flex-basis", true, style.flex_basis, initial_style.flex_basis, parent_style.flex_basis);
@@ -4100,7 +4955,9 @@ void apply_resolved_properties(PropMap& prop_map,
         if (mode == 1) ext.flex_basis_content = parent_ext.flex_basis_content;
         else if (mode == 2) ext.flex_basis_content = false;
         else if (w != nullptr && is_keyword_token(w->tokens, "content")) ext.flex_basis_content = true;
-        else ext.flex_basis_content = false;
+        else if ((ext.calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_FLEX_BASIS)) == 0U) {
+            ext.flex_basis_content = false;
+        }
     } else {
         ext.flex_basis_content = false;
     }
@@ -4565,9 +5422,13 @@ void apply_resolved_properties(PropMap& prop_map,
     const bool parent_is_grid =
         (parent_style.display == GRAVITY_DISPLAY_GRID || parent_style.display == GRAVITY_DISPLAY_INLINE_GRID);
     if (ext.is_grid_lanes && !ext.grid_rows_masonry && !ext.grid_cols_masonry) {
-        if (style.grid_cols_count > 0U && style.grid_rows_count == 0U) {
+        const bool has_cols = (style.grid_cols_count > 0U || ext.grid_col_auto_repeat.mode != 0U ||
+                               ext.grid_is_subgrid_cols);
+        const bool has_rows = (style.grid_rows_count > 0U || ext.grid_row_auto_repeat.mode != 0U ||
+                               ext.grid_is_subgrid_rows);
+        if (has_cols && !has_rows) {
             ext.grid_rows_masonry = true;
-        } else if (style.grid_rows_count > 0U && style.grid_cols_count == 0U) {
+        } else if (has_rows && !has_cols) {
             ext.grid_cols_masonry = true;
         } else {
             ext.grid_rows_masonry = true;
@@ -4591,9 +5452,28 @@ void apply_resolved_properties(PropMap& prop_map,
     }
     if (auto it = prop_map.find("animation-name"); it != prop_map.end()) {
         if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            std::string nm;
             if (w->tokens.size() == 1U && w->tokens[0].kind == TokenKind::Ident &&
                 ascii_lower(w->tokens[0].text) != "none") {
-                const std::string& nm = w->tokens[0].text;
+                nm = w->tokens[0].text;
+            } else if (w->tokens.size() >= 2U && w->tokens[0].kind == TokenKind::Function &&
+                       ascii_lower(w->tokens[0].text) == "ident") {
+                for (size_t k = 1U; k + 1U < w->tokens.size(); ++k) {
+                    const Token& itk = w->tokens[k];
+                    if (itk.kind == TokenKind::RightParen) break;
+                    if (itk.kind == TokenKind::Whitespace) continue;
+                    if (itk.kind == TokenKind::String || itk.kind == TokenKind::Ident) {
+                        nm.append(itk.text);
+                    } else if (itk.kind == TokenKind::Number && itk.number_is_int) {
+                        nm.append(std::to_string(static_cast<long long>(std::llround(itk.number_value))));
+                    } else {
+                        nm.clear();
+                        break;
+                    }
+                }
+                if (ascii_lower(nm) == "none") nm.clear();
+            }
+            if (!nm.empty()) {
                 const size_t n = std::min(nm.size(), static_cast<size_t>(GRAVITY_CSS_ANIM_NAME_MAX - 1));
                 std::memcpy(style.animation_name, nm.data(), n);
                 style.animation_name[n] = '\0';
@@ -4618,11 +5498,181 @@ void apply_resolved_properties(PropMap& prop_map,
     float anim_delay_sec = 0.0F;
     if (auto it = prop_map.find("animation-delay"); it != prop_map.end()) {
         if (const CandidateDecl* w = select_winning_candidate(it->second)) {
-            parse_duration_sec(w->tokens, anim_delay_sec);
+            double calc_sec = 0.0;
+            if (evaluate_time_calc_sec(w->tokens, 0U, w->tokens.size(), elem_ctx, calc_sec) &&
+                std::isfinite(calc_sec)) {
+                anim_delay_sec = static_cast<float>(calc_sec);
+            } else {
+                parse_duration_sec(w->tokens, anim_delay_sec);
+            }
+        }
+    }
+    ext.animation_delay_s = anim_delay_sec;
+    if (auto it = prop_map.find("animation-timing-function"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            std::string tf;
+            for (const Token& tk : w->tokens) {
+                if (tk.kind == TokenKind::Whitespace) { if (!tf.empty() && tf.back() != ' ') tf.push_back(' '); }
+                else if (tk.kind == TokenKind::Function) { tf.append(tk.text); tf.push_back('('); }
+                else if (tk.kind == TokenKind::RightParen) { tf.push_back(')'); }
+                else if (tk.kind == TokenKind::Comma) { tf.append(", "); }
+                else if (tk.kind == TokenKind::Ident) { tf.append(tk.text); }
+                else if (tk.kind == TokenKind::Number) { tf.append(tk.text); }
+                else if (tk.kind == TokenKind::Delim) { tf.push_back(tk.delim); }
+            }
+            while (!tf.empty() && tf.back() == ' ') tf.pop_back();
+            const size_t n = std::min(tf.size(), static_cast<size_t>(GRAVITY_CSS_ANIM_NAME_MAX - 1));
+            std::memcpy(ext.animation_timing_fn, tf.data(), n);
+            ext.animation_timing_fn[n] = '\0';
+        }
+    }
+    if (auto it = prop_map.find("overlay"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            const std::string ov = ident_lower(w->tokens);
+            if (ov == "auto") ext.overlay_auto = true;
+            else if (ov == "none") ext.overlay_auto = false;
+        }
+    } else if (gravity_dom_is_popover_open(doc, node)) {
+        ext.overlay_auto = true;
+    }
+    if (auto it = prop_map.find("transition-property"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            std::string tp = serialize_token_slice(w->tokens, 0U, w->tokens.size());
+            if (!tp.empty()) {
+                std::snprintf(ext.transition_property, sizeof(ext.transition_property), "%s", tp.c_str());
+            }
+        }
+    }
+    if (auto it = prop_map.find("transition-timing-function"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            std::string tf = serialize_token_slice(w->tokens, 0U, w->tokens.size());
+            if (!tf.empty()) {
+                std::snprintf(ext.transition_timing_fn, sizeof(ext.transition_timing_fn), "%s", tf.c_str());
+            }
+        }
+    }
+    if (auto it = prop_map.find("transition-behavior"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            const std::string tb = ascii_lower(serialize_token_slice(w->tokens, 0U, w->tokens.size()));
+            ext.transition_behavior_discrete = (tb == "allow-discrete");
+        }
+    }
+    if (auto it = prop_map.find("transition-delay"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            double calc_sec = 0.0;
+            if (evaluate_time_calc_sec(w->tokens, 0U, w->tokens.size(), elem_ctx, calc_sec) &&
+                std::isfinite(calc_sec)) {
+                ext.has_transition_delay = true;
+                ext.transition_delay_s = static_cast<float>(calc_sec);
+            } else if (parse_duration_sec(w->tokens, ext.transition_delay_s)) {
+                ext.has_transition_delay = true;
+            }
+        }
+    }
+    if (auto it = prop_map.find("transition-duration"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            double calc_sec = 0.0;
+            if (evaluate_time_calc_sec(w->tokens, 0U, w->tokens.size(), elem_ctx, calc_sec) &&
+                std::isfinite(calc_sec) && calc_sec >= 0.0) {
+                ext.has_transition_duration = true;
+                ext.transition_duration_s = static_cast<float>(calc_sec);
+            } else if (parse_duration_sec(w->tokens, ext.transition_duration_s) &&
+                       ext.transition_duration_s >= 0.0F) {
+                ext.has_transition_duration = true;
+            }
+        }
+    } else if (auto it_tr = prop_map.find("transition"); it_tr != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it_tr->second)) {
+            std::vector<Token> single(1U);
+            bool saw_dur = false;
+            bool saw_delay = false;
+            for (size_t ti = 0U; ti < w->tokens.size(); ++ti) {
+                const Token& tk = w->tokens[ti];
+                if (tk.kind == TokenKind::Dimension) {
+                    single[0] = tk;
+                    float sec = 0.0F;
+                    if (parse_duration_sec(single, sec)) {
+                        if (!saw_dur && sec >= 0.0F) {
+                            saw_dur = true;
+                            ext.has_transition_duration = true;
+                            ext.transition_duration_s = sec;
+                        } else if (!saw_delay && !ext.has_transition_delay) {
+                            saw_delay = true;
+                            ext.has_transition_delay = true;
+                            ext.transition_delay_s = sec;
+                        }
+                    }
+                } else if (tk.kind == TokenKind::Ident) {
+                    const std::string lw = ascii_lower(tk.text);
+                    if (lw == "allow-discrete" || lw == "normal") {
+                        if (lw == "allow-discrete") ext.transition_behavior_discrete = true;
+                    } else if (lw == "ease" || lw == "linear" || lw == "ease-in" ||
+                               lw == "ease-out" || lw == "ease-in-out" ||
+                               lw == "step-start" || lw == "step-end") {
+                        if (ext.transition_timing_fn[0] == '\0') {
+                            std::snprintf(ext.transition_timing_fn, sizeof(ext.transition_timing_fn),
+                                          "%s", lw.c_str());
+                        }
+                    } else if (ext.transition_property[0] == '\0') {
+                        std::snprintf(ext.transition_property, sizeof(ext.transition_property),
+                                      "%s", tk.text.c_str());
+                    }
+                }
+            }
         }
     }
     apply_keyframe_animation(prop_map, sheets, opts, elem_ctx, font_metric_hint, anim_delay_sec,
                              node, out_tree, style, ext);
+    if (auto it = prop_map.find("scroll-snap-type"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            std::vector<std::string> kws;
+            for (const Token& tk : w->tokens) {
+                if (tk.kind == TokenKind::Ident) kws.push_back(ascii_lower(tk.text));
+            }
+            if (!kws.empty() && kws[0] != "none") {
+                const bool vert = (ext.writing_mode != GRAVITY_WM_HORIZONTAL_TB);
+                uint8_t ax = static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_AXIS_NONE);
+                if (kws[0] == "x") ax = static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_AXIS_X);
+                else if (kws[0] == "y") ax = static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_AXIS_Y);
+                else if (kws[0] == "inline") {
+                    ax = static_cast<uint8_t>(vert ? GRAVITY_SCROLL_SNAP_AXIS_Y
+                                                   : GRAVITY_SCROLL_SNAP_AXIS_X);
+                } else if (kws[0] == "block") {
+                    ax = static_cast<uint8_t>(vert ? GRAVITY_SCROLL_SNAP_AXIS_X
+                                                   : GRAVITY_SCROLL_SNAP_AXIS_Y);
+                } else if (kws[0] == "both") {
+                    ax = static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_AXIS_X |
+                                              GRAVITY_SCROLL_SNAP_AXIS_Y);
+                }
+                ext.scroll_snap_axis = ax;
+                ext.scroll_snap_strictness = static_cast<uint8_t>(
+                    (kws.size() >= 2U && kws[1] == "mandatory")
+                        ? GRAVITY_SCROLL_SNAP_STRICT_MANDATORY
+                        : GRAVITY_SCROLL_SNAP_STRICT_PROXIMITY);
+            }
+        }
+    }
+    if (auto it = prop_map.find("scroll-snap-align"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            auto parse_align = [](const std::string& s) -> uint8_t {
+                if (s == "start") return static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_ALIGN_START);
+                if (s == "center") return static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_ALIGN_CENTER);
+                if (s == "end") return static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_ALIGN_END);
+                return static_cast<uint8_t>(GRAVITY_SCROLL_SNAP_ALIGN_NONE);
+            };
+            std::vector<std::string> kws;
+            for (const Token& tk : w->tokens) {
+                if (tk.kind == TokenKind::Ident) kws.push_back(ascii_lower(tk.text));
+            }
+            if (!kws.empty()) {
+                const uint8_t b_al = parse_align(kws[0]);
+                const uint8_t i_al = (kws.size() >= 2U) ? parse_align(kws[1]) : b_al;
+                const bool vert = (ext.writing_mode != GRAVITY_WM_HORIZONTAL_TB);
+                ext.scroll_snap_align_y = vert ? i_al : b_al;
+                ext.scroll_snap_align_x = vert ? b_al : i_al;
+            }
+        }
+    }
 }
 
 using CounterTable = std::unordered_map<std::string, std::vector<int32_t>>;
@@ -4721,7 +5771,12 @@ std::string format_counter_value(int32_t value, std::string_view style_kw) {
 
 void apply_counter_ops(PropMap& prop_map,
                        CounterTable& counters,
-                       std::vector<std::string>& scope_created_names) {
+                       std::vector<std::string>& scope_created_names,
+                       const GravityCssCalcContext* calc_ctx = nullptr,
+                       std::string* out_counter_increment = nullptr) {
+    if (out_counter_increment != nullptr) out_counter_increment->clear();
+    const GravityCssCalcContext fallback_ctx{};
+    const GravityCssCalcContext& cctx = (calc_ctx != nullptr) ? *calc_ctx : fallback_ctx;
     auto parse_counter_pairs = [&](const std::vector<Token>& toks, int32_t default_val) {
         std::vector<std::pair<std::string, int32_t>> out;
         for (size_t i = 0U; i < toks.size(); ++i) {
@@ -4734,6 +5789,28 @@ void apply_counter_ops(PropMap& prop_map,
             if (j < toks.size() && toks[j].kind == TokenKind::Number) {
                 val = static_cast<int32_t>(std::lround(toks[j].number_value));
                 i = j;
+            } else if (j < toks.size() && toks[j].kind == TokenKind::Function) {
+                size_t end_j = j + 1U;
+                size_t pd = 1U;
+                while (end_j < toks.size() && pd > 0U) {
+                    if (toks[end_j].kind == TokenKind::Function ||
+                        toks[end_j].kind == TokenKind::LeftParen) {
+                        ++pd;
+                    } else if (toks[end_j].kind == TokenKind::RightParen) {
+                        --pd;
+                        if (pd == 0U) break;
+                    }
+                    ++end_j;
+                }
+                if (end_j < toks.size() && pd == 0U) {
+                    std::vector<Token> sub_toks(toks.begin() + static_cast<ptrdiff_t>(j),
+                                                toks.begin() + static_cast<ptrdiff_t>(end_j + 1U));
+                    double dval = 0.0;
+                    if (parse_scalar_number_ex(sub_toks, cctx, false, dval) && std::isfinite(dval)) {
+                        val = static_cast<int32_t>(std::lround(dval));
+                        i = end_j;
+                    }
+                }
             }
             out.emplace_back(nm, val);
         }
@@ -4763,13 +5840,21 @@ void apply_counter_ops(PropMap& prop_map,
     }
     if (auto it = prop_map.find("counter-increment"); it != prop_map.end()) {
         if (const CandidateDecl* w = select_winning_candidate(it->second)) {
-            for (const auto& [name, inc] : parse_counter_pairs(w->tokens, 1)) {
+            const auto pairs = parse_counter_pairs(w->tokens, 1);
+            for (size_t pi = 0U; pi < pairs.size(); ++pi) {
+                const auto& [name, inc] = pairs[pi];
                 auto& vec = counters[name];
                 if (vec.empty()) {
                     vec.push_back(inc);
                     scope_created_names.push_back(name);
                 } else {
                     vec.back() += inc;
+                }
+                if (out_counter_increment != nullptr) {
+                    if (pi > 0U) out_counter_increment->push_back(' ');
+                    out_counter_increment->append(name);
+                    out_counter_increment->push_back(' ');
+                    out_counter_increment->append(std::to_string(inc));
                 }
             }
         }
@@ -4921,6 +6006,16 @@ bool complex_contains_scope(const ComplexSelector& sel) noexcept {
     return false;
 }
 
+/* Shadow-including parent for @scope root search: a node directly under a shadow root continues
+ * at its host so that `@scope (:host)` roots are reachable (CSS Scoping 1 §3.2.1). */
+GravityNodeId scope_walk_parent(const GravityDocument* doc, GravityNodeId n) {
+    const GravityNodeId p = gravity_dom_node_parent(doc, n);
+    if (p != GRAVITY_NODE_INVALID && gravity_dom_node_kind(doc, p) == GRAVITY_NODE_SHADOW_ROOT) {
+        return gravity_dom_shadow_host(doc, p);
+    }
+    return p;
+}
+
 bool match_selector_list_raw_with_scope(const std::vector<ComplexSelector>& sels,
                                         const GravityDocument* doc,
                                         GravityNodeId elem,
@@ -4928,12 +6023,13 @@ bool match_selector_list_raw_with_scope(const std::vector<ComplexSelector>& sels
                                         const GravityCssResolveOptions& opts,
                                         std::string_view target_frag,
                                         GravityNodeId scope_root,
-                                        HasEvalCache* has_cache) {
+                                        HasEvalCache* has_cache,
+                                        GravityNodeId sheet_shadow_root = GRAVITY_NODE_INVALID) {
     for (const ComplexSelector& s : sels) {
         if (selector_matches_element_with_state(
                 s, doc, elem, elem_bloom, PseudoElementKind::None,
                 opts.interaction_states, opts.interaction_state_count, target_frag, scope_root,
-                GRAVITY_NODE_INVALID, has_cache)) {
+                sheet_shadow_root, has_cache)) {
             return true;
         }
     }
@@ -4947,24 +6043,30 @@ bool node_satisfies_scope_bound(const ScopeRuleBound& bound,
                                 GravityNodeId target_elem,
                                 const GravityCssResolveOptions& opts,
                                 std::string_view target_frag,
-                                HasEvalCache* has_cache) {
+                                HasEvalCache* has_cache,
+                                GravityNodeId sheet_shadow_root = GRAVITY_NODE_INVALID,
+                                GravityNodeId outer_scope_root = GRAVITY_NODE_INVALID) {
     if (bound.implicit_parent) {
-        if (cand_root != gravity_document_element(doc)) return false;
+        const GravityNodeId implicit_root = bound.implicit_root != GRAVITY_NODE_INVALID
+                                                ? bound.implicit_root
+                                                : gravity_document_element(doc);
+        if (cand_root != implicit_root) return false;
     } else {
         if (!match_selector_list_raw_with_scope(
                 bound.start_selectors, doc, cand_root, cand_root_bloom, opts, target_frag,
-                GRAVITY_NODE_INVALID, has_cache)) {
+                outer_scope_root, has_cache, sheet_shadow_root)) {
             return false;
         }
     }
     if (!bound.limit_selectors.empty()) {
         for (GravityNodeId x = target_elem;
-             x != GRAVITY_NODE_INVALID && x != cand_root;
-             x = gravity_dom_node_parent(doc, x)) {
+             x != GRAVITY_NODE_INVALID;
+             x = (x == cand_root) ? GRAVITY_NODE_INVALID : scope_walk_parent(doc, x)) {
             if (gravity_dom_node_kind(doc, x) != GRAVITY_NODE_ELEMENT) continue;
             const uint64_t xb = compute_ancestor_bloom(doc, x);
             if (match_selector_list_raw_with_scope(
-                    bound.limit_selectors, doc, x, xb, opts, target_frag, cand_root, has_cache)) {
+                    bound.limit_selectors, doc, x, xb, opts, target_frag, cand_root, has_cache,
+                    sheet_shadow_root)) {
                 return false;
             }
         }
@@ -5036,10 +6138,12 @@ bool match_style_rule_on_node(
     bool& out_visited,
     uint32_t& out_scope_prox,
     GravityNodeId stylesheet_shadow_root = GRAVITY_NODE_INVALID,
-    HasEvalCache* has_cache = nullptr) {
+    HasEvalCache* has_cache = nullptr,
+    bool* out_from_part = nullptr) {
     out_spec = GravityCssSpecificity{};
     out_visited = false;
     out_scope_prox = UINT32_MAX;
+    if (out_from_part != nullptr) *out_from_part = false;
     if (!rule.media_query.empty() && !eval_media_query(rule.media_query, opts)) {
         return false;
     }
@@ -5066,6 +6170,9 @@ bool match_style_rule_on_node(
                                     gravity_css_specificity_pack(out_spec)) {
                     out_spec = sel.specificity;
                     out_visited = selector_contains_visited(sel);
+                    if (out_from_part != nullptr) {
+                        *out_from_part = (sel.pseudo_element == PseudoElementKind::Part);
+                    }
                 }
                 matched = true;
             }
@@ -5073,40 +6180,46 @@ bool match_style_rule_on_node(
         return matched;
     }
 
-    const ScopeRuleBound& inner_scope = rule.scopes.back();
-    bool matched_any = false;
-    uint32_t dist = 0U;
+    std::vector<GravityNodeId> scope_ancs;
     for (GravityNodeId s_node = node;
          s_node != GRAVITY_NODE_INVALID && gravity_dom_node_kind(doc, s_node) == GRAVITY_NODE_ELEMENT;
-         s_node = gravity_dom_node_parent(doc, s_node), ++dist) {
-        const uint64_t s_bloom = (s_node == node) ? parent_bloom : compute_ancestor_bloom(doc, s_node);
-        if (!node_satisfies_scope_bound(inner_scope, doc, s_node, s_bloom, node, opts, target_frag,
-                                        has_cache)) {
-            continue;
+         s_node = scope_walk_parent(doc, s_node)) {
+        scope_ancs.push_back(s_node);
+    }
+    const size_t n_anc = scope_ancs.size();
+    if (n_anc == 0U) return false;
+    std::vector<uint64_t> anc_blooms(n_anc, 0ULL);
+    for (size_t ai = 0U; ai < n_anc; ++ai) {
+        anc_blooms[ai] = (ai == 0U) ? parent_bloom : compute_ancestor_bloom(doc, scope_ancs[ai]);
+    }
+    std::vector<uint8_t> prev_ok(n_anc, 0U);
+    for (size_t ai = 0U; ai < n_anc; ++ai) {
+        if (node_satisfies_scope_bound(rule.scopes[0], doc, scope_ancs[ai], anc_blooms[ai], node, opts,
+                                       target_frag, has_cache, eff_shadow_scope)) {
+            prev_ok[ai] = 1U;
         }
-        bool outer_ok = true;
-        GravityNodeId cur_target = s_node;
-        for (size_t si = rule.scopes.size() - 1U; si-- > 0U;) {
-            const ScopeRuleBound& ob = rule.scopes[si];
-            bool found_outer = false;
-            for (GravityNodeId o_node = cur_target;
-                 o_node != GRAVITY_NODE_INVALID &&
-                 gravity_dom_node_kind(doc, o_node) == GRAVITY_NODE_ELEMENT;
-                 o_node = gravity_dom_node_parent(doc, o_node)) {
-                const uint64_t ob_bloom = compute_ancestor_bloom(doc, o_node);
-                if (node_satisfies_scope_bound(ob, doc, o_node, ob_bloom, node, opts, target_frag,
-                                               has_cache)) {
-                    found_outer = true;
-                    cur_target = o_node;
+    }
+    for (size_t si = 1U; si < rule.scopes.size(); ++si) {
+        const ScopeRuleBound& bound = rule.scopes[si];
+        std::vector<uint8_t> cur_ok(n_anc, 0U);
+        for (size_t ai = 0U; ai < n_anc; ++ai) {
+            for (size_t oi = ai; oi < n_anc; ++oi) {
+                if (prev_ok[oi] == 0U) continue;
+                if (node_satisfies_scope_bound(bound, doc, scope_ancs[ai], anc_blooms[ai], node, opts,
+                                               target_frag, has_cache, eff_shadow_scope,
+                                               scope_ancs[oi])) {
+                    cur_ok[ai] = 1U;
                     break;
                 }
             }
-            if (!found_outer) {
-                outer_ok = false;
-                break;
-            }
         }
-        if (!outer_ok) continue;
+        prev_ok.swap(cur_ok);
+    }
+    bool matched_any = false;
+    for (size_t ai = 0U; ai < n_anc; ++ai) {
+        if (prev_ok[ai] == 0U) continue;
+        const GravityNodeId s_node = scope_ancs[ai];
+        const uint32_t dist = static_cast<uint32_t>(ai);
 
         for (const ComplexSelector& sel : rule.selectors) {
             if (!sel.has_leading_combinator && !complex_contains_scope(sel) && s_node == node) {
@@ -5295,9 +6408,12 @@ void resolve_pseudo_element_for_node(const GravityDocument* doc,
     out_pseudo_style.font_weight = parent_style.font_weight;
     out_pseudo_style.direction = parent_style.direction;
     GravityComputedStyleExt pseudo_ext = parent_ext;
-    apply_resolved_properties(prop_map, GRAVITY_NODE_INVALID, parent_style, parent_ext,
+    apply_resolved_properties(prop_map, node, parent_style, parent_ext,
                               initial_style, initial_ext, opts, parent_grid_areas, sheets,
-                              out_tree, nullptr, out_pseudo_style, pseudo_ext);
+                              nullptr, nullptr, out_pseudo_style, pseudo_ext,
+                              opts.root_font_px > 0.0F ? opts.root_font_px
+                                                       : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX),
+                              false, false, doc);
 }
 
 enum class HtmlTableRulesKind : uint8_t {
@@ -5543,11 +6659,12 @@ void resolve_single_node_styles(const GravityDocument* doc,
             for (const StyleRule& rule : sheet->rules) {
                 GravityCssSpecificity best_spec{};
                 bool best_visited = false;
+                bool best_from_part = false;
                 uint32_t scope_prox = UINT32_MAX;
                 if (!match_style_rule_on_node(
                         rule, doc, node, parent_bloom, PseudoElementKind::None, opts, target_frag,
                         out_tree, container_sizes, best_spec, best_visited, scope_prox, sh_scope,
-                        has_cache)) {
+                        has_cache, &best_from_part)) {
                     continue;
                 }
 
@@ -5576,6 +6693,7 @@ void resolve_single_node_styles(const GravityDocument* doc,
                     k.source_order = rule.source_order;
                     k.decl_index = di;
                     k.from_visited = best_visited;
+                    k.from_part_rule = best_from_part;
                     dst_vec.push_back({d.name_lower, RawCand{k, &d, {}, d.name_lower.starts_with("--")}});
                 }
             }
@@ -5601,7 +6719,7 @@ void resolve_single_node_styles(const GravityDocument* doc,
             }
         }
 
-        /* Pass A: resolve winning custom properties (--*) + validate @property syntax */
+        /* Pass A: resolve winning custom properties (--*) + validate @property syntax + expand var()/attr()/if() */
         std::unordered_map<std::string, std::vector<CandidateDecl>> custom_cands;
         for (const auto& entry : raw_decls) {
             if (!entry.second.is_custom) continue;
@@ -5609,14 +6727,92 @@ void resolve_single_node_styles(const GravityDocument* doc,
                                                                 : entry.second.inline_storage;
             custom_cands[entry.first].push_back(CandidateDecl{entry.second.key, d.value_tokens});
         }
+        auto has_subst_fn = [](const std::vector<Token>& toks) -> bool {
+            for (const Token& tk : toks) {
+                if (tk.kind == TokenKind::Function) {
+                    const std::string fn = ascii_lower(tk.text);
+                    if (fn == "var" || fn == "attr" || fn == "if") return true;
+                }
+            }
+            return false;
+        };
+        std::unordered_set<std::string> inherited_flag_vars;
+        std::vector<std::string> set_var_order;
         for (auto& [var_name, cvec] : custom_cands) {
             if (const CandidateDecl* w = select_winning_candidate(cvec)) {
                 auto prit = prop_rules.find(var_name);
+                const auto trimmed_wt = trim_ws_token_edges(w->tokens);
+                if (trimmed_wt.size() == 1U && trimmed_wt[0].kind == TokenKind::Ident) {
+                    const std::string kw = ascii_lower(trimmed_wt[0].text);
+                    if (kw == "initial") {
+                        if (prit != prop_rules.end() && !prit->second.initial_value.empty()) {
+                            node_vars[var_name] = prit->second.initial_value;
+                        } else {
+                            node_vars.erase(var_name);
+                        }
+                        continue;
+                    }
+                    if (kw == "inherit" || kw == "unset" || kw == "revert" || kw == "revert-layer") {
+                        const bool is_inh = (prit == prop_rules.end() || prit->second.inherits);
+                        if (kw == "inherit" || is_inh) {
+                            auto pit = parent_vars.find(var_name);
+                            if (pit != parent_vars.end()) {
+                                node_vars[var_name] = pit->second;
+                                inherited_flag_vars.insert(var_name);
+                            } else {
+                                node_vars.erase(var_name);
+                            }
+                        } else if (!prit->second.initial_value.empty()) {
+                            node_vars[var_name] = prit->second.initial_value;
+                        } else {
+                            node_vars.erase(var_name);
+                        }
+                        continue;
+                    }
+                }
                 if (prit == prop_rules.end() ||
                     validate_property_value_syntax(prit->second.syntax, w->tokens,
-                                                   opts.prefers_dark_color_scheme)) {
+                                                   opts.prefers_dark_color_scheme) ||
+                    has_subst_fn(w->tokens)) {
                     node_vars[var_name] = w->tokens;
+                    set_var_order.push_back(var_name);
                 }
+            }
+        }
+        for (size_t pass = 0U; pass < 4U && !set_var_order.empty(); ++pass) {
+            bool changed = false;
+            for (const std::string& vname : set_var_order) {
+                auto it = node_vars.find(vname);
+                if (it == node_vars.end()) continue;
+                if (!has_subst_fn(it->second)) continue;
+                std::vector<Token> expanded;
+                std::unordered_set<std::string> visiting_c;
+                visiting_c.insert(vname);
+                size_t exp_cnt = 0U;
+                if (substitute_vars_and_attr(it->second, node_vars, doc, node,
+                                             opts.prefers_dark_color_scheme, 0U,
+                                             opts.max_var_expansions, exp_cnt, visiting_c,
+                                             expanded, &parent_vars, &inherited_flag_vars)) {
+                    auto prit = prop_rules.find(vname);
+                    if (prit == prop_rules.end() ||
+                        validate_property_value_syntax(prit->second.syntax, expanded,
+                                                       opts.prefers_dark_color_scheme)) {
+                        it->second = std::move(expanded);
+                        changed = true;
+                    } else {
+                        node_vars.erase(it);
+                    }
+                } else {
+                    node_vars.erase(it);
+                }
+            }
+            if (!changed) break;
+        }
+        if (out_tree != nullptr && !node_vars.empty() && node != GRAVITY_NODE_INVALID) {
+            auto& cv_map = out_tree->custom_vars[node];
+            for (const auto& [vn, vtoks] : node_vars) {
+                const auto tc = trim_ws_token_edges(vtoks);
+                cv_map[vn] = serialize_token_slice(tc, 0U, tc.size());
             }
         }
 
@@ -5670,11 +6866,12 @@ void resolve_single_node_styles(const GravityDocument* doc,
                         uint32_t kf_sib_idx = 1U;
                         uint32_t kf_sib_cnt = 1U;
                         compute_elem_sibling_pos(doc, node, kf_sib_idx, kf_sib_cnt);
-                        GravityCssCalcContext cctx{opts.viewport_width_px, opts.viewport_height_px,
-                                                   kf_root_font, style.font_size_px, 0.0F,
-                                                   (ext.writing_mode != GRAVITY_WM_HORIZONTAL_TB) ? 1U : 0U,
-                                                   (ext.text_orientation == GRAVITY_TEXT_ORIENT_UPRIGHT) ? 1U : 0U,
-                                                   kf_sib_idx, kf_sib_cnt};
+                        GravityCssCalcContext cctx{
+                            opts.viewport_width_px, opts.viewport_height_px,
+                            kf_root_font, style.font_size_px, 0.0F,
+                            static_cast<uint8_t>((ext.writing_mode != GRAVITY_WM_HORIZONTAL_TB) ? 1U : 0U),
+                            static_cast<uint8_t>((ext.text_orientation == GRAVITY_TEXT_ORIENT_UPRIGHT) ? 1U : 0U),
+                            kf_sib_idx, kf_sib_cnt};
                         for (const Declaration& kd0 : ks0->declarations) {
                             if (!kd0.name_lower.starts_with("--")) continue;
                             const std::string& vname = kd0.name_lower;
@@ -5742,12 +6939,34 @@ void resolve_single_node_styles(const GravityDocument* doc,
             (gravity_dom_node_parent(doc, node) == gravity_document_root(doc));
         const bool is_th_elem =
             gravity_str_eq_ascii_ci(gravity_dom_node_tag_name(doc, node), GravityStrSpan{"th", 2U});
-        apply_counter_ops(prop_map, counters, parent_scope_created);
+        uint32_t cnt_sib_idx = 1U;
+        uint32_t cnt_sib_cnt = 1U;
+        compute_elem_sibling_pos(doc, node, cnt_sib_idx, cnt_sib_cnt);
+        const GravityCssCalcContext cnt_ctx{
+            opts.viewport_width_px, opts.viewport_height_px, resolved_root_font_px,
+            style.font_size_px, 0.0F, 0U, 0U, cnt_sib_idx, cnt_sib_cnt};
+        std::string counter_inc_text;
+        apply_counter_ops(prop_map, counters, parent_scope_created, &cnt_ctx, &counter_inc_text);
+        if (!counter_inc_text.empty() && out_tree != nullptr) {
+            out_tree->counter_increment_texts[node] = std::move(counter_inc_text);
+        }
+        float root_lh_px = 0.0F;
+        if (!is_root_elem && out_tree != nullptr && doc != nullptr) {
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, gravity_document_root(doc));
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT &&
+                    ch < out_tree->styles.size()) {
+                    root_lh_px = out_tree->styles[ch].line_height_px;
+                    break;
+                }
+            }
+        }
         apply_resolved_properties(prop_map, node, inherited_base, inherited_ext_base,
                                   initial_style, initial_ext, opts, parent_grid_areas, sheets,
                                   out_tree, &own_grid_areas, style, ext,
                                   resolved_root_font_px, is_root_elem, is_th_elem, doc,
-                                  in_display_none, in_flex_or_grid_fc);
+                                  in_display_none, in_flex_or_grid_fc, root_lh_px);
         if (is_root_elem) {
             child_root_font_px = style.font_size_px;
         }
@@ -5862,6 +7081,11 @@ void resolve_single_node_styles(const GravityDocument* doc,
         ext.letter_spacing_px = parent_ext.letter_spacing_px;
         ext.word_spacing_px = parent_ext.word_spacing_px;
         ext.font_italic = parent_ext.font_italic;
+        ext.has_font_style_oblique = parent_ext.has_font_style_oblique;
+        ext.has_font_style_oblique_angle = parent_ext.has_font_style_oblique_angle;
+        ext.font_style_oblique_deg = parent_ext.font_style_oblique_deg;
+        ext.text_size_adjust_mode = parent_ext.text_size_adjust_mode;
+        ext.text_size_adjust_pct = parent_ext.text_size_adjust_pct;
         std::memcpy(ext.font_family, parent_ext.font_family, sizeof(ext.font_family));
         ext.unicode_bidi_override = parent_ext.unicode_bidi_override;
         ext.list_style_type = parent_ext.list_style_type;
@@ -6088,7 +7312,18 @@ void resolve_node_iterative(const GravityDocument* doc,
 struct ScopedStyleText {
     std::string css;
     GravityNodeId shadow_root = GRAVITY_NODE_INVALID;
+    GravityNodeId owner_parent = GRAVITY_NODE_INVALID;
 };
+
+/* Binds prelude-less `@scope` rules to the parent element of their owner <style>. */
+void bind_implicit_scope_roots(GravityCssStylesheet* sheet, GravityNodeId owner_parent) {
+    if (sheet == nullptr || owner_parent == GRAVITY_NODE_INVALID) return;
+    for (auto& rule : sheet->rules) {
+        for (auto& sb : rule.scopes) {
+            if (sb.implicit_parent) sb.implicit_root = owner_parent;
+        }
+    }
+}
 
 void collect_style_elements_scoped(const GravityDocument* doc,
                                    GravityNodeId root_node,
@@ -6111,7 +7346,20 @@ void collect_style_elements_scoped(const GravityDocument* doc,
                     if (sp.data != nullptr && sp.length > 0U) buf.append(sp.data, sp.length);
                 }
             }
-            if (!buf.empty()) out_css.push_back(ScopedStyleText{std::move(buf), next_sr});
+            if (!buf.empty()) {
+                const GravityNodeId par0 = gravity_dom_node_parent(doc, node);
+                const GravityNodeId par =
+                    (par0 != GRAVITY_NODE_INVALID &&
+                     gravity_dom_node_kind(doc, par0) == GRAVITY_NODE_SHADOW_ROOT)
+                        ? gravity_dom_shadow_host(doc, par0)
+                        : par0;
+                out_css.push_back(ScopedStyleText{
+                    std::move(buf), next_sr,
+                    (par != GRAVITY_NODE_INVALID &&
+                     gravity_dom_node_kind(doc, par) == GRAVITY_NODE_ELEMENT)
+                        ? par
+                        : GRAVITY_NODE_INVALID});
+            }
         }
         std::vector<GravityNodeId> kids;
         for (GravityNodeId ch = gravity_dom_node_first_child(doc, node);
@@ -6221,10 +7469,21 @@ GravityStatus resolve_styles_core(
     layer_reg.build(merged_sheets);
 
     PropertyRuleMap prop_rules;
-    for (const GravityCssStylesheet* sh : merged_sheets) {
+    std::unordered_map<std::string, uint32_t> prop_rule_ranks;
+    for (size_t si = 0U; si < merged_sheets.size(); ++si) {
+        const GravityCssStylesheet* sh = merged_sheets[si];
         if (sh == nullptr) continue;
         for (const auto& pr : sh->property_rules) {
-            prop_rules[pr.name] = pr;
+            uint32_t rank = UINT32_MAX;
+            if (!pr.layer.empty() && si < layer_reg.sheet_layer_ranks.size()) {
+                auto rit = layer_reg.sheet_layer_ranks[si].find(pr.layer);
+                rank = (rit != layer_reg.sheet_layer_ranks[si].end()) ? rit->second : 0U;
+            }
+            auto prev_it = prop_rule_ranks.find(pr.name);
+            if (prev_it == prop_rule_ranks.end() || rank >= prev_it->second) {
+                prop_rules[pr.name] = pr;
+                prop_rule_ranks[pr.name] = rank;
+            }
         }
         for (const auto& r : sh->rules) {
             if (!r.container_queries.empty()) {
@@ -6391,6 +7650,7 @@ GravityStatus gravity_css_resolve_styles_with_containers(
             GravityCssStylesheet* s = nullptr;
             if (gravity_css_parse_stylesheet(entry.css.data(), entry.css.size(),
                                              GRAVITY_CSS_ORIGIN_AUTHOR, alloc, &s) == GRAVITY_OK) {
+                gravity::css_internal::bind_implicit_scope_roots(s, entry.owner_parent);
                 parsed_doc_sheets.push_back(s);
                 combined.push_back(s);
                 combined_scopes.push_back(entry.shadow_root);
@@ -6406,6 +7666,56 @@ GravityStatus gravity_css_resolve_styles_with_containers(
     }
     return gravity::css_internal::resolve_styles_core(
         doc, sheets, nullptr, sheet_count, options, container_sizes, container_size_count, alloc, out_styles);
+}
+
+void gravity_css_stylesheet_set_implicit_scope_root(GravityCssStylesheet* sheet,
+                                                    GravityNodeId owner_parent) {
+    gravity::css_internal::bind_implicit_scope_roots(sheet, owner_parent);
+}
+
+bool gravity_css_stylesheet_import_has_scope(const GravityCssStylesheet* sheet, size_t index) {
+    return sheet != nullptr && index < sheet->import_metas.size() &&
+           sheet->import_metas[index].has_scope;
+}
+
+GravityCssStylesheet* gravity_css_stylesheet_clone_with_import_scope(
+    const GravityCssStylesheet* imported_sheet,
+    const GravityCssStylesheet* importer_sheet,
+    size_t import_index,
+    GravityNodeId implicit_root_node,
+    const GravityAllocator* alloc) {
+    if (imported_sheet == nullptr || importer_sheet == nullptr ||
+        import_index >= importer_sheet->import_metas.size() || alloc == nullptr) {
+        return nullptr;
+    }
+    const auto& meta = importer_sheet->import_metas[import_index];
+    if (!meta.has_scope) return nullptr;
+    const GravityAllocator* eff_alloc = alloc != nullptr ? alloc : gravity_default_allocator();
+    void* mem = gravity_alloc_aligned(eff_alloc, sizeof(GravityCssStylesheet), alignof(GravityCssStylesheet));
+    if (mem == nullptr) return nullptr;
+    auto* cloned = new (mem) GravityCssStylesheet();
+    cloned->allocator = eff_alloc;
+    cloned->origin = imported_sheet->origin;
+    cloned->rules = imported_sheet->rules;
+    cloned->keyframes = imported_sheet->keyframes;
+    cloned->imports = imported_sheet->imports;
+    cloned->import_metas = imported_sheet->import_metas;
+    cloned->layer_order = imported_sheet->layer_order;
+    cloned->layer_ops = imported_sheet->layer_ops;
+    cloned->property_rules = imported_sheet->property_rules;
+    cloned->font_faces = imported_sheet->font_faces;
+    cloned->page_rules = imported_sheet->page_rules;
+    gravity::css_internal::ScopeRuleBound bound = meta.scope_bound;
+    if (bound.implicit_parent && implicit_root_node != GRAVITY_NODE_INVALID) {
+        bound.implicit_root = implicit_root_node;
+    }
+    for (auto& r : cloned->rules) {
+        r.scopes.insert(r.scopes.begin(), bound);
+    }
+    if (implicit_root_node != GRAVITY_NODE_INVALID) {
+        gravity::css_internal::bind_implicit_scope_roots(cloned, implicit_root_node);
+    }
+    return cloned;
 }
 
 bool gravity_css_page_rule_info(const GravityStyleTree* tree, GravityCssPageRuleInfo* out_info) {
@@ -6441,6 +7751,7 @@ GravityStatus gravity_css_resolve_document_styles(const GravityDocument* doc,
         GravityCssStylesheet* s = nullptr;
         if (gravity_css_parse_stylesheet(entry.css.data(), entry.css.size(), GRAVITY_CSS_ORIGIN_AUTHOR,
                                          alloc, &s) == GRAVITY_OK) {
+            gravity::css_internal::bind_implicit_scope_roots(s, entry.owner_parent);
             parsed_doc_sheets.push_back(s);
             combined.push_back(s);
             combined_scopes.push_back(entry.shadow_root);
@@ -6828,6 +8139,9 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
                                           float used_height_px,
                                           bool has_used_width,
                                           bool has_used_height,
+                                          float inset_basis_w_px,
+                                          float inset_basis_h_px,
+                                          bool has_inset_basis,
                                           char* out_buf,
                                           size_t out_cap,
                                           size_t* out_len) {
@@ -6981,6 +8295,7 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
             case GRAVITY_BORDER_RIDGE: return "ridge";
             case GRAVITY_BORDER_INSET: return "inset";
             case GRAVITY_BORDER_OUTSET: return "outset";
+            case GRAVITY_BORDER_AUTO: return "auto";
             default: return "none";
         }
     };
@@ -7104,7 +8419,28 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
         }
     }
     append_kv(ser, "writing-mode", wm_s);
-    append_kv(ser, "font-style", (ext != nullptr && ext->font_italic) ? "italic" : "normal");
+    if (ext != nullptr && ext->has_font_style_oblique) {
+        if (ext->has_font_style_oblique_angle) {
+            std::string fs_s = "oblique ";
+            append_num(fs_s, ext->font_style_oblique_deg);
+            fs_s.append("deg");
+            append_kv(ser, "font-style", fs_s);
+        } else {
+            append_kv(ser, "font-style", "oblique");
+        }
+    } else {
+        append_kv(ser, "font-style", (ext != nullptr && ext->font_italic) ? "italic" : "normal");
+    }
+    if (ext != nullptr && ext->text_size_adjust_mode == 1U) {
+        append_kv(ser, "text-size-adjust", "none");
+    } else if (ext != nullptr && ext->text_size_adjust_mode == 2U) {
+        std::string tsa_s;
+        append_num(tsa_s, ext->text_size_adjust_pct);
+        tsa_s.push_back('%');
+        append_kv(ser, "text-size-adjust", tsa_s);
+    } else {
+        append_kv(ser, "text-size-adjust", "auto");
+    }
     ser.append("font-size: "); append_num(ser, style->font_size_px); ser.append("px; ");
     ser.append("font-weight: "); ser.append(std::to_string(style->font_weight)); ser.append("; ");
     if (ext != nullptr && ext->line_height_number > 0.0F) {
@@ -7253,10 +8589,27 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
     append_kv(ser, "padding-bottom", pb); append_kv(ser, "padding-left", pl);
     append_kv(ser, "padding", pt + " " + pr + " " + pb + " " + pl);
 
-    const std::string it = format_len_str(style->inset.top, "auto");
-    const std::string ir = format_len_str(style->inset.right, "auto");
-    const std::string ib = format_len_str(style->inset.bottom, "auto");
-    const std::string il = format_len_str(style->inset.left, "auto");
+    auto format_inset_str = [&](GravityCssLength l, float basis_px) -> std::string {
+        static constexpr float kInsetPctDiv = 100.0F;
+        if (has_inset_basis && basis_px >= 0.0F) {
+            if (l.unit == GRAVITY_LEN_PERCENT) {
+                return format_len_str(
+                    GravityCssLength{GRAVITY_LEN_PX, (l.value / kInsetPctDiv) * basis_px, 0.0F},
+                    "auto");
+            }
+            if (l.unit == GRAVITY_LEN_CALC) {
+                return format_len_str(
+                    GravityCssLength{GRAVITY_LEN_PX,
+                                     l.value + (l.percent / kInsetPctDiv) * basis_px, 0.0F},
+                    "auto");
+            }
+        }
+        return format_len_str(l, "auto");
+    };
+    const std::string it = format_inset_str(style->inset.top, inset_basis_h_px);
+    const std::string ir = format_inset_str(style->inset.right, inset_basis_w_px);
+    const std::string ib = format_inset_str(style->inset.bottom, inset_basis_h_px);
+    const std::string il = format_inset_str(style->inset.left, inset_basis_w_px);
     append_kv(ser, "top", it); append_kv(ser, "right", ir);
     append_kv(ser, "bottom", ib); append_kv(ser, "left", il);
     append_kv(ser, "inset", it + " " + ir + " " + ib + " " + il);
@@ -7289,10 +8642,65 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
         s.append("px");
         return s;
     };
-    append_kv(ser, "border-top-left-radius", format_px_str(style->border_radius.top_left));
-    append_kv(ser, "border-top-right-radius", format_px_str(style->border_radius.top_right));
-    append_kv(ser, "border-bottom-right-radius", format_px_str(style->border_radius.bottom_right));
-    append_kv(ser, "border-bottom-left-radius", format_px_str(style->border_radius.bottom_left));
+    if (tree != nullptr && node != GRAVITY_NODE_INVALID) {
+        if (const auto brit = tree->border_radius_pairs.find(node);
+            brit != tree->border_radius_pairs.end()) {
+            const auto& ps = brit->second;
+            std::array<std::string, 4> hs{};
+            std::array<std::string, 4> vs{};
+            for (size_t i = 0U; i < 4U; ++i) {
+                hs[i] = format_len_str(ps[i].horiz, "0px");
+                vs[i] = format_len_str(ps[i].vert, "0px");
+            }
+            static constexpr const char* kBrNames[4] = {
+                "border-top-left-radius", "border-top-right-radius",
+                "border-bottom-right-radius", "border-bottom-left-radius"
+            };
+            for (size_t i = 0U; i < 4U; ++i) {
+                append_kv(ser, kBrNames[i], (hs[i] == vs[i]) ? hs[i] : (hs[i] + " " + vs[i]));
+            }
+            auto collapse_4 = [](const std::array<std::string, 4>& v) -> std::string {
+                size_t n = 4U;
+                if (v[3] == v[1]) {
+                    n = 3U;
+                    if (v[2] == v[0]) {
+                        n = 2U;
+                        if (v[1] == v[0]) n = 1U;
+                    }
+                }
+                std::string s = v[0];
+                for (size_t i = 1U; i < n; ++i) {
+                    s.push_back(' ');
+                    s.append(v[i]);
+                }
+                return s;
+            };
+            const std::string h_str = collapse_4(hs);
+            const std::string v_str = collapse_4(vs);
+            append_kv(ser, "border-radius", (hs == vs) ? h_str : (h_str + " / " + v_str));
+        } else {
+            append_kv(ser, "border-top-left-radius", format_px_str(style->border_radius.top_left));
+            append_kv(ser, "border-top-right-radius", format_px_str(style->border_radius.top_right));
+            append_kv(ser, "border-bottom-right-radius", format_px_str(style->border_radius.bottom_right));
+            append_kv(ser, "border-bottom-left-radius", format_px_str(style->border_radius.bottom_left));
+        }
+    } else {
+        append_kv(ser, "border-top-left-radius", format_px_str(style->border_radius.top_left));
+        append_kv(ser, "border-top-right-radius", format_px_str(style->border_radius.top_right));
+        append_kv(ser, "border-bottom-right-radius", format_px_str(style->border_radius.bottom_right));
+        append_kv(ser, "border-bottom-left-radius", format_px_str(style->border_radius.bottom_left));
+    }
+    if (ext != nullptr) {
+        append_kv(ser, "outline-style", border_style_str(ext->outline_style));
+        append_kv(ser, "outline-width", format_len_str(ext->outline_width, "0px"));
+        append_color(ser, "outline-color", ext->outline_color);
+        append_kv(ser, "outline-offset", format_px_str(ext->outline_offset_px));
+    } else {
+        append_kv(ser, "outline-style", "none");
+        append_kv(ser, "outline-width", "0px");
+        append_color(ser, "outline-color", style->color);
+        append_kv(ser, "outline-offset", "0px");
+    }
 
     /* CSS Grid placement & tracks */
     const std::string cs_s = format_placement_side(true, false, style->grid_col_start, false);
@@ -7428,6 +8836,35 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
             }
         }
         append_kv(ser, "grid-template-areas", areas_v);
+        auto fmt_track_spec = [&](const GravityCssGridTrack* trs, size_t cnt, std::string& out_s) {
+            for (size_t i = 0U; i < cnt; ++i) {
+                if (i > 0U) out_s.push_back(' ');
+                const auto& t = trs[i];
+                if (t.max_size.unit == GRAVITY_LEN_MIN_CONTENT) out_s.append("min-content");
+                else if (t.max_size.unit == GRAVITY_LEN_MAX_CONTENT) out_s.append("max-content");
+                else if (t.max_size.unit == GRAVITY_LEN_AUTO) out_s.append("auto");
+                else if (t.max_size.unit == GRAVITY_LEN_FR) { append_num(out_s, t.max_size.value); out_s.append("fr"); }
+                else if (t.max_size.unit == GRAVITY_LEN_PERCENT) { append_num(out_s, t.max_size.value); out_s.push_back('%'); }
+                else { append_num(out_s, t.max_size.value); out_s.append("px"); }
+            }
+        };
+        if (areas_v != "none" || gc_cnt > 0U || gr_cnt > 0U) {
+            std::string gt;
+            if (areas_v != "none") {
+                gt = areas_v;
+                if (gr_cnt > 0U) { gt.push_back(' '); fmt_track_spec(gr_trs, gr_cnt, gt); }
+            } else if (gr_cnt > 0U) {
+                fmt_track_spec(gr_trs, gr_cnt, gt);
+            } else {
+                gt = "none";
+            }
+            gt.append(" / ");
+            if (gc_cnt > 0U) fmt_track_spec(gc_trs, gc_cnt, gt);
+            else gt.append("none");
+            append_kv(ser, "grid-template", gt);
+        } else {
+            append_kv(ser, "grid-template", "none");
+        }
     }
 
     /* Transforms, filters, and misc visual */
@@ -7443,10 +8880,137 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
     } else {
         append_kv(ser, "transform", "none");
     }
+    auto append_calc_float = [&](std::string& dst, double v, const char* unit) {
+        if (std::isnan(v)) { dst.append("calc(NaN"); if (unit) dst.append(unit); dst.push_back(')'); return; }
+        if (std::isinf(v)) { dst.append(v > 0.0 ? "calc(infinity" : "calc(-infinity"); if (unit) dst.append(unit); dst.push_back(')'); return; }
+        if (v == 0.0 && std::signbit(v)) { dst.append("0"); if (unit) dst.append(unit); return; }
+        append_num(dst, v);
+        if (unit) dst.append(unit);
+    };
+    if (ext != nullptr && ext->has_scale) {
+        std::string sc_s;
+        append_calc_float(sc_s, ext->scale_x, nullptr);
+        const bool same_xy = (std::isnan(ext->scale_x) && std::isnan(ext->scale_y)) ||
+                             (std::isinf(ext->scale_x) && std::isinf(ext->scale_y) &&
+                              std::signbit(ext->scale_x) == std::signbit(ext->scale_y)) ||
+                             (std::isfinite(ext->scale_x) && std::isfinite(ext->scale_y) &&
+                              std::abs(ext->scale_x - ext->scale_y) < kSerIntEps);
+        const bool unit_z = std::isfinite(ext->scale_z) && std::abs(ext->scale_z - 1.0F) < kSerIntEps;
+        if (!same_xy || !unit_z) {
+            sc_s.push_back(' ');
+            append_calc_float(sc_s, ext->scale_y, nullptr);
+            if (!unit_z) {
+                sc_s.push_back(' ');
+                append_calc_float(sc_s, ext->scale_z, nullptr);
+            }
+        }
+        append_kv(ser, "scale", sc_s);
+    } else {
+        append_kv(ser, "scale", "none");
+    }
+    if (ext != nullptr && ext->has_rotate) {
+        std::string rot_s;
+        if (ext->rotate_has_axis) {
+            const bool is_x = (std::abs(ext->rotate_x - 1.0F) < kSerIntEps &&
+                               std::abs(ext->rotate_y) < kSerIntEps &&
+                               std::abs(ext->rotate_z) < kSerIntEps);
+            const bool is_y = (std::abs(ext->rotate_x) < kSerIntEps &&
+                               std::abs(ext->rotate_y - 1.0F) < kSerIntEps &&
+                               std::abs(ext->rotate_z) < kSerIntEps);
+            const bool is_z = (std::abs(ext->rotate_x) < kSerIntEps &&
+                               std::abs(ext->rotate_y) < kSerIntEps &&
+                               std::abs(ext->rotate_z - 1.0F) < kSerIntEps);
+            if (is_x) {
+                rot_s.append("x ");
+            } else if (is_y) {
+                rot_s.append("y ");
+            } else if (!is_z) {
+                append_num(rot_s, ext->rotate_x); rot_s.push_back(' ');
+                append_num(rot_s, ext->rotate_y); rot_s.push_back(' ');
+                append_num(rot_s, ext->rotate_z); rot_s.push_back(' ');
+            }
+        }
+        append_calc_float(rot_s, ext->rotate_angle_deg, "deg");
+        append_kv(ser, "rotate", rot_s);
+    } else {
+        append_kv(ser, "rotate", "none");
+    }
     append_kv(ser, "box-shadow", style->box_shadow.has_shadow ? "rgb(0, 0, 0) 0px 0px 0px 0px" : "none");
     append_kv(ser, "text-shadow", (ext != nullptr && ext->text_shadow.has_shadow) ? "rgb(0, 0, 0) 0px 0px 0px" : "none");
     if (ext != nullptr && ext->font_family[0] != '\0') {
         append_kv(ser, "font-family", ext->font_family);
+    }
+    append_kv(ser, "interpolate-size",
+              (ext != nullptr && ext->interpolate_size == GRAVITY_INTERPOLATE_SIZE_ALLOW_KEYWORDS)
+                  ? "allow-keywords"
+                  : "numeric-only");
+    if (tree != nullptr && node != GRAVITY_NODE_INVALID) {
+        auto ci_it = tree->counter_increment_texts.find(node);
+        append_kv(ser, "counter-increment",
+                  (ci_it != tree->counter_increment_texts.end() && !ci_it->second.empty())
+                      ? ci_it->second
+                      : "none");
+    } else {
+        append_kv(ser, "counter-increment", "none");
+    }
+    {
+        std::string td_s;
+        append_num(td_s, ext != nullptr ? ext->transition_delay_s : 0.0F);
+        td_s.push_back('s');
+        append_kv(ser, "transition-delay", td_s);
+        std::string tdur_s;
+        append_num(tdur_s, ext != nullptr ? ext->transition_duration_s : 0.0F);
+        tdur_s.push_back('s');
+        append_kv(ser, "transition-duration", tdur_s);
+        append_kv(ser, "transition-property",
+                  (ext != nullptr && ext->transition_property[0] != '\0') ? ext->transition_property
+                                                                          : "all");
+        append_kv(ser, "transition-timing-function",
+                  (ext != nullptr && ext->transition_timing_fn[0] != '\0') ? ext->transition_timing_fn
+                                                                           : "ease");
+        append_kv(ser, "transition-behavior",
+                  (ext != nullptr && ext->transition_behavior_discrete) ? "allow-discrete"
+                                                                        : "normal");
+        {
+            const std::string tp_s =
+                (ext != nullptr && ext->transition_property[0] != '\0') ? ext->transition_property : "all";
+            const std::string tf_s =
+                (ext != nullptr && ext->transition_timing_fn[0] != '\0') ? ext->transition_timing_fn : "ease";
+            const bool is_default_tf = (tf_s == "ease");
+            const bool is_zero_delay = (ext == nullptr || ext->transition_delay_s == 0.0F);
+            std::string tr_sh = tp_s + " " + tdur_s;
+            if (!is_default_tf || !is_zero_delay) {
+                tr_sh += " " + tf_s;
+                if (!is_zero_delay) {
+                    tr_sh += " " + td_s;
+                }
+            }
+            append_kv(ser, "transition", tr_sh);
+        }
+        append_kv(ser, "overlay", (ext != nullptr && ext->overlay_auto) ? "auto" : "none");
+    }
+    append_kv(ser, "animation-name",
+              (style->animation_name[0] != '\0') ? style->animation_name : "none");
+    {
+        std::string ad_s;
+        append_num(ad_s, style->animation_duration_sec);
+        ad_s.push_back('s');
+        append_kv(ser, "animation-duration", ad_s);
+        std::string adly_s;
+        append_num(adly_s, ext != nullptr ? ext->animation_delay_s : 0.0F);
+        adly_s.push_back('s');
+        append_kv(ser, "animation-delay", adly_s);
+        append_kv(ser, "animation-timing-function",
+                  (ext != nullptr && ext->animation_timing_fn[0] != '\0')
+                      ? ext->animation_timing_fn
+                      : "ease");
+    }
+    if (tree != nullptr && node != GRAVITY_NODE_INVALID) {
+        if (const auto cv_it = tree->custom_vars.find(node); cv_it != tree->custom_vars.end()) {
+            for (const auto& [cv_name, cv_val] : cv_it->second) {
+                append_kv(ser, cv_name.c_str(), cv_val);
+            }
+        }
     }
 
     const size_t copy_n = std::min(ser.size(), out_cap - 1U);
@@ -7465,7 +9029,7 @@ GravityStatus gravity_css_serialize_computed_style(const GravityComputedStyle* s
                                                    size_t* out_len) {
     return serialize_computed_style_impl(nullptr, GRAVITY_NODE_INVALID, style, ext,
                                          nullptr, 0U, nullptr, 0U, 0.0F, 0.0F, false, false,
-                                         out_buf, out_cap, out_len);
+                                         0.0F, 0.0F, false, out_buf, out_cap, out_len);
 }
 
 GravityStatus gravity_css_serialize_node_computed_style(const GravityStyleTree* tree,
@@ -7506,6 +9070,28 @@ GravityStatus gravity_css_serialize_node_computed_style_full(const GravityStyleT
                                                              char* out_buf,
                                                              size_t out_cap,
                                                              size_t* out_len) {
+    return gravity_css_serialize_node_computed_style_with_insets(
+        tree, node, resolved_cols_px, resolved_col_count, resolved_rows_px, resolved_row_count,
+        used_width_px, used_height_px, has_used_width, has_used_height, 0.0F, 0.0F, false,
+        out_buf, out_cap, out_len);
+}
+
+GravityStatus gravity_css_serialize_node_computed_style_with_insets(const GravityStyleTree* tree,
+                                                                    GravityNodeId node,
+                                                                    const float* resolved_cols_px,
+                                                                    size_t resolved_col_count,
+                                                                    const float* resolved_rows_px,
+                                                                    size_t resolved_row_count,
+                                                                    float used_width_px,
+                                                                    float used_height_px,
+                                                                    bool has_used_width,
+                                                                    bool has_used_height,
+                                                                    float inset_basis_w_px,
+                                                                    float inset_basis_h_px,
+                                                                    bool has_inset_basis,
+                                                                    char* out_buf,
+                                                                    size_t out_cap,
+                                                                    size_t* out_len) {
     if (tree == nullptr) return GRAVITY_ERR_INVALID_ARG;
     const GravityComputedStyle* st = gravity_css_style_for_node(tree, node);
     const GravityComputedStyleExt* ext = gravity_css_style_ext_for_node(tree, node);
@@ -7514,7 +9100,156 @@ GravityStatus gravity_css_serialize_node_computed_style_full(const GravityStyleT
                                          resolved_rows_px, resolved_row_count,
                                          used_width_px, used_height_px,
                                          has_used_width, has_used_height,
+                                         inset_basis_w_px, inset_basis_h_px, has_inset_basis,
                                          out_buf, out_cap, out_len);
+}
+
+bool gravity_css_calc_size_basis(const GravityStyleTree* tree,
+                                 GravityNodeId node,
+                                 uint8_t slot,
+                                 GravityCssLength* out_basis,
+                                 bool* out_is_any) {
+    if (out_basis != nullptr) *out_basis = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+    if (out_is_any != nullptr) *out_is_any = false;
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID || slot >= GRAVITY_CALCSIZE_SLOT_COUNT) {
+        return false;
+    }
+    const GravityComputedStyleExt* ext = gravity_css_style_ext_for_node(tree, node);
+    if (ext == nullptr || (ext->calc_size_mask & static_cast<uint8_t>(1U << slot)) == 0U) {
+        return false;
+    }
+    const auto it = tree->calc_size_extras.find(node);
+    if (it == tree->calc_size_extras.end()) return false;
+    const auto& sd = it->second.slots[slot];
+    if (!sd.active) return false;
+    if (out_basis != nullptr) *out_basis = sd.basis;
+    if (out_is_any != nullptr) *out_is_any = sd.is_any;
+    return true;
+}
+
+bool gravity_css_eval_calc_size_slot(const GravityStyleTree* tree,
+                                     GravityNodeId node,
+                                     uint8_t slot,
+                                     float basis_resolved_px,
+                                     float percentage_basis_px,
+                                     float* out_px) {
+    if (out_px == nullptr || tree == nullptr || node == GRAVITY_NODE_INVALID ||
+        slot >= GRAVITY_CALCSIZE_SLOT_COUNT) {
+        return false;
+    }
+    const GravityComputedStyleExt* ext = gravity_css_style_ext_for_node(tree, node);
+    if (ext == nullptr || (ext->calc_size_mask & static_cast<uint8_t>(1U << slot)) == 0U) {
+        return false;
+    }
+    const auto it = tree->calc_size_extras.find(node);
+    if (it == tree->calc_size_extras.end()) return false;
+    const auto& sd = it->second.slots[slot];
+    if (!sd.active) return false;
+    GravityCssCalcContext ctx = sd.calc_ctx;
+    ctx.percentage_basis_px = std::max(0.0F, percentage_basis_px);
+    double cur = static_cast<double>(basis_resolved_px);
+    if (!sd.steps.empty()) {
+        for (size_t si = 0U; si < sd.steps.size(); ++si) {
+            const auto& step = sd.steps[si];
+            const bool use_size = (si > 0U) || !step.is_any;
+            double step_out = 0.0;
+            if (!gravity::css_internal::evaluate_calc_size_expr(
+                    step.expr_tokens, ctx, use_size, cur, step_out)) {
+                return false;
+            }
+            cur = step_out;
+        }
+    } else {
+        if (!gravity::css_internal::evaluate_calc_size_expr(
+                sd.expr_tokens, ctx, !sd.is_any, cur, cur)) {
+            return false;
+        }
+    }
+    *out_px = static_cast<float>(std::max(0.0, cur));
+    return std::isfinite(*out_px);
+}
+
+GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree* tree,
+                                                          GravityNodeId node,
+                                                          const char* pseudo_utf8,
+                                                          size_t pseudo_len,
+                                                          char* out_buf,
+                                                          size_t out_cap,
+                                                          size_t* out_len) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID || out_len == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    if (pseudo_utf8 == nullptr || pseudo_len == 0U) {
+        return gravity_css_serialize_node_computed_style(tree, node, out_buf, out_cap, out_len);
+    }
+    std::string p;
+    p.reserve(pseudo_len);
+    for (size_t i = 0U; i < pseudo_len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(pseudo_utf8[i]);
+        p.push_back(static_cast<char>(std::tolower(c)));
+    }
+    while (!p.empty() && p.front() == ':') p.erase(p.begin());
+    const GravityComputedStyle* pst = nullptr;
+    if (p == "before") {
+        if (node < tree->has_before.size() && tree->has_before[node] && node < tree->before_styles.size()) {
+            pst = &tree->before_styles[node];
+        }
+    } else if (p == "after") {
+        if (node < tree->has_after.size() && tree->has_after[node] && node < tree->after_styles.size()) {
+            pst = &tree->after_styles[node];
+        }
+    } else if (p == "marker") {
+        auto mit = tree->marker_styles.find(node);
+        if (mit != tree->marker_styles.end()) pst = &mit->second;
+    } else if (p == "placeholder") {
+        auto pit = tree->placeholder_styles.find(node);
+        if (pit != tree->placeholder_styles.end()) pst = &pit->second;
+    } else if (p == "first-line") {
+        auto flit = tree->first_line_styles.find(node);
+        if (flit != tree->first_line_styles.end()) pst = &flit->second;
+    } else if (p == "first-letter") {
+        auto flet = tree->first_letter_styles.find(node);
+        if (flet != tree->first_letter_styles.end()) pst = &flet->second;
+    }
+    const GravityComputedStyle* orig_st = gravity_css_style_for_node(tree, node);
+    const GravityComputedStyleExt* orig_ext = gravity_css_style_ext_for_node(tree, node);
+    GravityComputedStyle fallback_pseudo = tree->fallback_style;
+    if (pst == nullptr && orig_st != nullptr) {
+        fallback_pseudo.color = orig_st->color;
+        fallback_pseudo.font_size_px = orig_st->font_size_px;
+        fallback_pseudo.line_height_px = orig_st->line_height_px;
+        fallback_pseudo.font_weight = orig_st->font_weight;
+        fallback_pseudo.direction = orig_st->direction;
+        pst = &fallback_pseudo;
+    }
+    if (pst == nullptr) pst = &tree->fallback_style;
+    return serialize_computed_style_impl(nullptr, GRAVITY_NODE_INVALID, pst,
+                                         orig_ext != nullptr ? orig_ext : &tree->fallback_ext,
+                                         nullptr, 0U, nullptr, 0U, 0.0F, 0.0F, false, false,
+                                         0.0F, 0.0F, false, out_buf, out_cap, out_len);
+}
+
+bool gravity_css_resolve_border_radius_px(const GravityStyleTree* tree,
+                                          GravityNodeId node,
+                                          float border_box_width_px,
+                                          GravityCssCornerRadii* out_radii) {
+    if (tree == nullptr || out_radii == nullptr || node == GRAVITY_NODE_INVALID) return false;
+    const auto it = tree->border_radius_pairs.find(node);
+    if (it == tree->border_radius_pairs.end()) return false;
+    const float w = std::max(0.0F, border_box_width_px);
+    constexpr float kPctScale = 100.0F;
+    auto eval_rad = [&](const GravityCssLength& l, float cur_px) noexcept -> float {
+        if (l.unit == GRAVITY_LEN_PX) return std::max(0.0F, l.value);
+        if (l.unit == GRAVITY_LEN_PERCENT) return std::max(0.0F, l.value * w / kPctScale);
+        if (l.unit == GRAVITY_LEN_CALC) return std::max(0.0F, l.value + l.percent * w / kPctScale);
+        return cur_px;
+    };
+    const auto& ps = it->second;
+    out_radii->top_left = eval_rad(ps[0].horiz, out_radii->top_left);
+    out_radii->top_right = eval_rad(ps[1].horiz, out_radii->top_right);
+    out_radii->bottom_right = eval_rad(ps[2].horiz, out_radii->bottom_right);
+    out_radii->bottom_left = eval_rad(ps[3].horiz, out_radii->bottom_left);
+    return true;
 }
 
 } /* extern "C" */

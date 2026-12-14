@@ -14,11 +14,24 @@
 extern "C" {
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+#define GRAVITY_INTERNAL_ASAN_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define GRAVITY_INTERNAL_ASAN_ACTIVE 1
+#endif
+#endif
+
 enum GravityQuickJsDefaults {
-    GRAVITY_QUICKJS_DEFAULT_MEMORY_LIMIT_BYTES = 16U * 1024U * 1024U,
+    GRAVITY_QUICKJS_DEFAULT_MEMORY_LIMIT_BYTES = 128U * 1024U * 1024U,
+#ifdef GRAVITY_INTERNAL_ASAN_ACTIVE
+    GRAVITY_QUICKJS_DEFAULT_MAX_STACK_BYTES = 2U * 1024U * 1024U,
+#else
     GRAVITY_QUICKJS_DEFAULT_MAX_STACK_BYTES = 512U * 1024U,
+#endif
     GRAVITY_QUICKJS_DEFAULT_EVAL_TIMEOUT_MS = 2000U
 };
+#undef GRAVITY_INTERNAL_ASAN_ACTIVE
 
 typedef struct GravityQuickJsConfig {
     const GravityAllocator* allocator;
