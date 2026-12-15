@@ -67,6 +67,7 @@ struct StoredMutation {
     GravityMutationKind kind = GRAVITY_MUTATION_CHILD_LIST;
     GravityNodeId target = GRAVITY_NODE_INVALID;
     std::string attr_name;
+    GravityNamespace attr_ns = GRAVITY_NS_NONE;
     bool has_old_val = false;
     std::string old_val;
     std::vector<GravityNodeId> added_nodes;
@@ -186,7 +187,8 @@ void notify_mutation(GravityDocument* doc,
                      const char* attr_name,
                      size_t attr_len,
                      const char* old_val,
-                     size_t old_len) {
+                     size_t old_len,
+                     GravityNamespace attr_ns) {
     if (doc == nullptr || state == nullptr || state->observers.empty()) return;
     state->doc = doc;
     const std::string_view attr_sv(attr_name != nullptr ? attr_name : "", attr_len);
@@ -208,6 +210,7 @@ void notify_mutation(GravityDocument* doc,
             m.kind = kind;
             m.target = target;
             if (!attr_sv.empty()) m.attr_name.assign(attr_sv);
+            m.attr_ns = attr_ns;
             if (want_old && old_val != nullptr) {
                 m.has_old_val = true;
                 m.old_val.assign(old_val, old_len);
@@ -904,6 +907,7 @@ GravityStatus gravity_dom_mutation_observer_take_records(GravityMutationObserver
         recs[i].target = m.target;
         recs[i].previous_sibling = m.previous_sibling;
         recs[i].next_sibling = m.next_sibling;
+        recs[i].attribute_ns = m.attr_ns;
         if (!m.attr_name.empty()) {
             char* s = gravity_arena_strdup_n(
                 observer->doc != nullptr ? gravity_document_arena(observer->doc) : nullptr,

@@ -31,7 +31,8 @@ void notify_mutation(GravityDocument* doc,
                      const char* attr_name,
                      size_t attr_len,
                      const char* old_val,
-                     size_t old_len);
+                     size_t old_len,
+                     GravityNamespace attr_ns = GRAVITY_NS_NONE);
 
 void notify_child_list_mutation(GravityDocument* doc,
                                 DomRuntimeState* state,

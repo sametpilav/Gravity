@@ -1,0 +1,12 @@
+{
+  "suites": {
+    "dom": {"files_passed": 0, "files_total": 0, "subtests_passed": 0, "subtests_total": 0, "core_files_passed": 0, "core_files_total": 0, "core_subtests_passed": 0, "core_subtests_total": 0, "testdriver_files_total": 0},
+    "html": {"files_passed": 64, "files_total": 66, "subtests_passed": 2812, "subtests_total": 2822, "core_files_passed": 64, "core_files_total": 66, "core_subtests_passed": 2812, "core_subtests_total": 2822, "testdriver_files_total": 0},
+    "fetch": {"files_passed": 0, "files_total": 0, "subtests_passed": 0, "subtests_total": 0, "core_files_passed": 0, "core_files_total": 0, "core_subtests_passed": 0, "core_subtests_total": 0, "testdriver_files_total": 0},
+    "css": {"files_passed": 0, "files_total": 0, "subtests_passed": 0, "subtests_total": 0, "core_files_passed": 0, "core_files_total": 0, "core_subtests_passed": 0, "core_subtests_total": 0, "testdriver_files_total": 0}
+  },
+  "failures": [
+    {"suite": "html", "file": "html/syntax/parsing/DOMContentLoaded-defer-task-order.tentative.html", "uses_testdriver": false, "subtests_passed": 0, "subtests_total": 1, "error": "SUBTEST: lengths differ: 2 vs 3"},
+    {"suite": "html", "file": "html/syntax/parsing/parser-text-node-coalescing-and-mutations.html", "uses_testdriver": false, "subtests_passed": 20, "subtests_total": 29, "error": "SUBTEST: expected 1 but got 3"}
+  ]
+}

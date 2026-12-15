@@ -103,6 +103,7 @@ struct JsMutationObserverWrap {
     std::shared_ptr<DetachedDocRc> obs_rc;
     JSValue cb = JS_UNDEFINED;
     JSValue js_obj = JS_UNDEFINED; /* non-owning weak ref cleared on finalize */
+    JSValue pinned_js_obj = JS_UNDEFINED; /* pins active observer until disconnect() or VM teardown */
     bool has_attr_filter = false;
     std::vector<std::string> attr_filter;
 };
@@ -2203,14 +2204,11 @@ JSValue js_elem_set_outer_html(JSContext* ctx, JSValueConst this_val, int argc, 
             doc, parent, html.data(), html.size(), &opts, &tmp) == GRAVITY_OK &&
         tmp != GRAVITY_NODE_INVALID) {
         std::vector<GravityNodeId> inserted;
-        while (true) {
-            const GravityNodeId ch = gravity_dom_node_first_child(doc, tmp);
-            if (ch == GRAVITY_NODE_INVALID) break;
-            if (gravity_dom_insert_before(doc, parent, ch, node) == GRAVITY_OK) {
-                inserted.push_back(ch);
-            }
+        for (GravityNodeId ch = gravity_dom_node_first_child(doc, tmp); ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(doc, ch)) {
+            inserted.push_back(ch);
         }
-        (void)gravity_dom_remove_child(doc, node);
+        (void)gravity_dom_replace_child(doc, parent, tmp, node);
         gravity_dom_mark_dirty(doc, parent, GRAVITY_DIRTY_ALL);
         if (!rc && is_node_connected_doc(doc, parent)) {
             for (const GravityNodeId ch : inserted) notify_subtree_connection(vm, doc, ch, true);
@@ -4862,6 +4860,33 @@ JSValue js_elem_closest(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     return hit != GRAVITY_NODE_INVALID ? make_doc_node_js(ctx, doc, rc, hit) : JS_NULL;
 }
 
+JSValue js_elem_get_client_rects(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
+    JSValue arr = JS_NewArray(ctx);
+    if (vm == nullptr || vm->host.get_client_rects == nullptr || node == GRAVITY_NODE_INVALID) {
+        return arr;
+    }
+    const size_t n = vm->host.get_client_rects(node, nullptr, 0U, vm->host.host_ctx);
+    if (n == 0U) return arr;
+    std::vector<float> quads(n * 4U, 0.0F);
+    const size_t got = vm->host.get_client_rects(node, quads.data(), n, vm->host.host_ctx);
+    for (size_t i = 0U; i < got; ++i) {
+        const float* r = &quads[i * 4U];
+        JSValue obj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, obj, "x", JS_NewFloat64(ctx, r[0]));
+        JS_SetPropertyStr(ctx, obj, "y", JS_NewFloat64(ctx, r[1]));
+        JS_SetPropertyStr(ctx, obj, "left", JS_NewFloat64(ctx, r[0]));
+        JS_SetPropertyStr(ctx, obj, "top", JS_NewFloat64(ctx, r[1]));
+        JS_SetPropertyStr(ctx, obj, "width", JS_NewFloat64(ctx, r[2]));
+        JS_SetPropertyStr(ctx, obj, "height", JS_NewFloat64(ctx, r[3]));
+        JS_SetPropertyStr(ctx, obj, "right", JS_NewFloat64(ctx, r[0] + r[2]));
+        JS_SetPropertyStr(ctx, obj, "bottom", JS_NewFloat64(ctx, r[1] + r[3]));
+        JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), obj);
+    }
+    return arr;
+}
+
 JSValue js_elem_get_bounding_rect(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
@@ -5362,6 +5387,7 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
     }
 
     GravityDomEvent ev{};
+    ev.related_target = GRAVITY_NODE_INVALID;
     std::string type_buf;
     uintptr_t detail_key = 0U;
     const bool ev_is_obj = JS_IsObject(argv[0]);
@@ -5402,6 +5428,13 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
         JSValue cmp_v = JS_GetPropertyStr(ctx, argv[0], "composed");
         ev.composed = JS_IsUndefined(cmp_v) ? false : (JS_ToBool(ctx, cmp_v) > 0);
         JS_FreeValue(ctx, cmp_v);
+        JSValue rtv = JS_GetPropertyStr(ctx, argv[0], "relatedTarget");
+        GravityDocument* rdoc = nullptr;
+        const GravityNodeId rnode = resolve_doc_node(vm, rtv, &rdoc);
+        if (rdoc == doc && rnode != GRAVITY_NODE_INVALID) {
+            ev.related_target = rnode;
+        }
+        JS_FreeValue(ctx, rtv);
     } else {
         return JS_ThrowTypeError(ctx, "dispatchEvent argument must be Event");
     }
@@ -5453,6 +5486,19 @@ JSValue js_elem_dispatch_event(JSContext* ctx, JSValueConst this_val, int argc, 
             JS_SetPropertyUint32(wc->ctx, cp_arr, cpi++, JS_DupValue(wc->ctx, wc->global_obj));
         }
         JS_SetPropertyStr(wc->ctx, wc->ev_obj, "_composedPathArr", cp_arr);
+        JSValue w_tgt = (dr != GRAVITY_NODE_INVALID && ev_ptr->target == dr)
+                            ? JS_GetPropertyStr(wc->ctx, wc->global_obj, "document")
+                            : (ev_ptr->target != GRAVITY_NODE_INVALID
+                                   ? make_element_js(wc->ctx, ev_ptr->target)
+                                   : JS_NULL);
+        JS_SetPropertyStr(wc->ctx, wc->ev_obj, "target", JS_DupValue(wc->ctx, w_tgt));
+        JS_SetPropertyStr(wc->ctx, wc->ev_obj, "srcElement", w_tgt);
+        if (ev_ptr->related_target != GRAVITY_NODE_INVALID) {
+            JSValue w_rel = (dr != GRAVITY_NODE_INVALID && ev_ptr->related_target == dr)
+                                ? JS_GetPropertyStr(wc->ctx, wc->global_obj, "document")
+                                : make_element_js(wc->ctx, ev_ptr->related_target);
+            JS_SetPropertyStr(wc->ctx, wc->ev_obj, "relatedTarget", w_rel);
+        }
         JS_SetPropertyStr(wc->ctx, wc->ev_obj, "_stopped", JS_NewBool(wc->ctx, ev_ptr->propagation_stopped));
         JS_SetPropertyStr(wc->ctx, wc->ev_obj, "_stopped_imm", JS_NewBool(wc->ctx, ev_ptr->stop_immediate_propagation));
         JS_SetPropertyStr(wc->ctx, wc->ev_obj, "_prevented", JS_NewBool(wc->ctx, ev_ptr->default_prevented));
@@ -5747,13 +5793,72 @@ JSValue js_elem_get_context(JSContext* ctx, JSValueConst this_val, int argc, JSV
 }
 
 /* Native CSS inline style helper called by JS el.style Proxy */
+static std::string canonicalize_css_prop_str(const std::string& raw) {
+    if (raw.empty()) return {};
+    char buf[128];
+    size_t out_len = 0U;
+    if (gravity_css_canonical_property_name(raw.data(), raw.size(), buf, sizeof(buf), &out_len) &&
+        out_len < sizeof(buf)) {
+        return std::string(buf, out_len);
+    }
+    std::vector<char> big(out_len + 1U, '\0');
+    (void)gravity_css_canonical_property_name(raw.data(), raw.size(), big.data(), big.size(), &out_len);
+    return std::string(big.data(), out_len);
+}
+
+static std::vector<std::string> split_css_top_level_ws(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0U;
+    int depth = 0;
+    char q = '\0';
+    std::string cur;
+    while (i < s.size()) {
+        const char ch = s[i];
+        if (q != '\0') {
+            cur.push_back(ch);
+            if (ch == q && (i == 0U || s[i - 1U] != '\\')) q = '\0';
+        } else if (ch == '"' || ch == '\'') {
+            q = ch;
+            cur.push_back(ch);
+        } else if (ch == '(' || ch == '[') {
+            ++depth;
+            cur.push_back(ch);
+        } else if ((ch == ')' || ch == ']') && depth > 0) {
+            --depth;
+            cur.push_back(ch);
+        } else if (depth == 0 && std::isspace(static_cast<unsigned char>(ch))) {
+            if (!cur.empty()) {
+                out.push_back(std::move(cur));
+                cur.clear();
+            }
+        } else {
+            cur.push_back(ch);
+        }
+        ++i;
+    }
+    if (!cur.empty()) out.push_back(std::move(cur));
+    return out;
+}
+
+static bool is_css_wide_or_var_inline(const std::string& v) {
+    std::string lw;
+    lw.reserve(v.size());
+    for (char ch : v) lw.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (lw == "inherit" || lw == "initial" || lw == "unset" ||
+        lw == "revert" || lw == "revert-layer" || lw == "revert-rule") {
+        return true;
+    }
+    return lw.find("var(") != std::string::npos || lw.find("env(") != std::string::npos;
+}
+
 JSValue js_native_set_inline_style(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 3) return JS_UNDEFINED;
     QuickJsVmState* vm = vm_from_ctx(ctx);
     GravityDocument* doc = nullptr;
     const GravityNodeId node = resolve_doc_node(vm, argv[0], &doc);
     if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
-    const std::string prop = js_to_std_string(ctx, argv[1]);
+    const std::string raw_prop = js_to_std_string(ctx, argv[1]);
+    const std::string prop = canonicalize_css_prop_str(raw_prop);
     const std::string val = js_to_std_string(ctx, argv[2]);
     std::string prio = (argc >= 4 && !JS_IsUndefined(argv[3]) && !JS_IsNull(argv[3]))
                            ? js_to_std_string(ctx, argv[3])
@@ -5779,8 +5884,137 @@ JSValue js_native_set_inline_style(JSContext* ctx, JSValueConst, int argc, JSVal
                                                        cbuf.data(), cbuf.size(), &clen);
         }
         validated_val.assign(cbuf.data(), clen);
-        if (prio == "important") validated_val.append(" !important");
     }
+
+    std::vector<std::pair<std::string, std::string>> to_emit;
+    std::vector<std::string> drop_props;
+    drop_props.push_back(prop);
+    if (prop == "flex") {
+        drop_props.push_back("flex-grow");
+        drop_props.push_back("flex-shrink");
+        drop_props.push_back("flex-basis");
+        if (!validated_val.empty() && !is_css_wide_or_var_inline(validated_val)) {
+            const auto parts = split_css_top_level_ws(validated_val);
+            if (parts.size() == 3U) {
+                to_emit.emplace_back("flex-grow", parts[0]);
+                to_emit.emplace_back("flex-shrink", parts[1]);
+                to_emit.emplace_back("flex-basis", parts[2]);
+            }
+        }
+    } else if (prop == "flex-flow") {
+        drop_props.push_back("flex-direction");
+        drop_props.push_back("flex-wrap");
+        if (!validated_val.empty() && !is_css_wide_or_var_inline(validated_val)) {
+            const auto parts = split_css_top_level_ws(validated_val);
+            std::string dir = "row";
+            bool has_wrap_rev = false;
+            bool has_wrap = false;
+            bool has_balance = false;
+            for (const std::string& p : parts) {
+                if (p == "row" || p == "row-reverse" || p == "column" || p == "column-reverse") {
+                    dir = p;
+                } else if (p == "wrap-reverse") {
+                    has_wrap_rev = true;
+                } else if (p == "wrap") {
+                    has_wrap = true;
+                } else if (p == "balance") {
+                    has_balance = true;
+                }
+            }
+            std::string wrap = "nowrap";
+            if (has_wrap_rev && has_balance) wrap = "wrap-reverse balance";
+            else if (has_balance) wrap = "balance";
+            else if (has_wrap_rev) wrap = "wrap-reverse";
+            else if (has_wrap) wrap = "wrap";
+            to_emit.emplace_back("flex-direction", dir);
+            to_emit.emplace_back("flex-wrap", wrap);
+        }
+    } else if (prop == "flex-grow" || prop == "flex-shrink" || prop == "flex-basis") {
+        drop_props.push_back("flex");
+    } else if (prop == "flex-direction" || prop == "flex-wrap") {
+        drop_props.push_back("flex-flow");
+    } else if (prop == "grid-area") {
+        drop_props.push_back("grid-row-start");
+        drop_props.push_back("grid-column-start");
+        drop_props.push_back("grid-row-end");
+        drop_props.push_back("grid-column-end");
+        drop_props.push_back("grid-row");
+        drop_props.push_back("grid-column");
+        if (!validated_val.empty() && !is_css_wide_or_var_inline(validated_val)) {
+            auto trim_slice = [](std::string_view sv) -> std::string {
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1U);
+                while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1U);
+                return std::string(sv);
+            };
+            std::vector<std::string> parts;
+            size_t seg_start = 0U;
+            int paren_d = 0;
+            const std::string_view val_sv(validated_val);
+            for (size_t i = 0U; i < val_sv.size(); ++i) {
+                const char c = val_sv[i];
+                if (c == '(' || c == '[') ++paren_d;
+                else if ((c == ')' || c == ']') && paren_d > 0) --paren_d;
+                else if (c == '/' && paren_d == 0) {
+                    parts.push_back(trim_slice(val_sv.substr(seg_start, i - seg_start)));
+                    seg_start = i + 1U;
+                }
+            }
+            parts.push_back(trim_slice(val_sv.substr(seg_start)));
+            auto is_grid_ident = [](const std::string& s) -> bool {
+                if (s.empty() || s == "auto") return false;
+                /* Unescape CSS hex/char escapes (e.g. `\31 st`) before ident validity checks. */
+                std::string u;
+                u.reserve(s.size());
+                for (size_t i = 0U; i < s.size(); ++i) {
+                    if (s[i] == '\\' && i + 1U < s.size()) {
+                        ++i;
+                        size_t hex_cnt = 0U;
+                        while (i < s.size() && hex_cnt < 6U &&
+                               std::isxdigit(static_cast<unsigned char>(s[i]))) {
+                            ++i;
+                            ++hex_cnt;
+                        }
+                        if (hex_cnt > 0U) {
+                            if (i < s.size() && s[i] == ' ') ++i;
+                            --i;
+                        }
+                        u.push_back('x');
+                        continue;
+                    }
+                    u.push_back(s[i]);
+                }
+                const char c0 = u[0];
+                if (c0 == '+' || c0 == '-' || c0 == '.' ||
+                    std::isdigit(static_cast<unsigned char>(c0))) {
+                    if (c0 != '-' || u.size() == 1U ||
+                        std::isdigit(static_cast<unsigned char>(u[1])) || u[1] == '.') {
+                        return false;
+                    }
+                }
+                if (u == "span" || u.rfind("span ", 0U) == 0U) return false;
+                for (char ch : u) {
+                    if (std::isspace(static_cast<unsigned char>(ch)) || ch == '(') return false;
+                }
+                return true;
+            };
+            const std::string& rs = parts[0];
+            const std::string cs =
+                (parts.size() > 1U) ? parts[1] : (is_grid_ident(rs) ? rs : std::string("auto"));
+            const std::string re =
+                (parts.size() > 2U) ? parts[2] : (is_grid_ident(rs) ? rs : std::string("auto"));
+            const std::string ce =
+                (parts.size() > 3U) ? parts[3] : (is_grid_ident(cs) ? cs : std::string("auto"));
+            to_emit.emplace_back("grid-row-start", rs);
+            to_emit.emplace_back("grid-column-start", cs);
+            to_emit.emplace_back("grid-row-end", re);
+            to_emit.emplace_back("grid-column-end", ce);
+        }
+    }
+
+    if (to_emit.empty() && !prop.empty() && !validated_val.empty()) {
+        to_emit.emplace_back(prop, validated_val);
+    }
+
     GravityStrSpan cur{};
     std::string style_str;
     if (gravity_dom_element_get_attr(doc, node, GRAVITY_ATOM_ATTR_STYLE, &cur) &&
@@ -5797,17 +6031,18 @@ JSValue js_native_set_inline_style(JSContext* ctx, JSValueConst, int argc, JSVal
                 std::string_view k = decl.substr(0U, col);
                 while (!k.empty() && std::isspace(static_cast<unsigned char>(k.front()))) k.remove_prefix(1U);
                 while (!k.empty() && std::isspace(static_cast<unsigned char>(k.back()))) k.remove_suffix(1U);
-                if (k.size() == prop.size() &&
-                    std::equal(k.begin(), k.end(), prop.begin(), [](char a, char b) {
-                        return std::tolower(static_cast<unsigned char>(a)) ==
-                               std::tolower(static_cast<unsigned char>(b));
-                    })) {
-                    drop = true;
+                const std::string kc = canonicalize_css_prop_str(std::string(k));
+                for (const std::string& dp : drop_props) {
+                    if (kc == dp) {
+                        drop = true;
+                        break;
+                    }
                 }
             }
             if (!drop) {
                 while (!decl.empty() && std::isspace(static_cast<unsigned char>(decl.front()))) decl.remove_prefix(1U);
                 if (!decl.empty()) {
+                    if (!style_str.empty()) style_str.push_back(' ');
                     style_str.append(decl);
                     style_str.push_back(';');
                 }
@@ -5815,10 +6050,12 @@ JSValue js_native_set_inline_style(JSContext* ctx, JSValueConst, int argc, JSVal
             pos = semi + 1U;
         }
     }
-    if (!prop.empty() && !validated_val.empty()) {
-        style_str.append(prop);
-        style_str.push_back(':');
-        style_str.append(validated_val);
+    for (const auto& [ep_name, ep_val] : to_emit) {
+        if (!style_str.empty()) style_str.push_back(' ');
+        style_str.append(ep_name);
+        style_str.append(": ");
+        style_str.append(ep_val);
+        if (prio == "important") style_str.append(" !important");
         style_str.push_back(';');
     }
     gravity_dom_element_set_attr(doc, node, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID,
@@ -5849,12 +6086,15 @@ JSValue js_native_css_supports_cond(JSContext* ctx, JSValueConst, int argc, JSVa
 JSValue js_native_canonicalize_selector(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 1) return JS_NULL;
     const std::string s = js_to_std_string(ctx, argv[0]);
+    const bool allow_relative = (argc >= 2 && JS_ToBool(ctx, argv[1]) > 0);
     std::vector<char> buf(std::max<size_t>(s.size() * 2U + 64U, 256U), '\0');
     size_t out_len = 0U;
-    GravityStatus st = gravity_css_canonicalize_selector(s.data(), s.size(), buf.data(), buf.size(), &out_len);
+    GravityStatus st = gravity_css_canonicalize_selector_ex(
+        s.data(), s.size(), allow_relative, buf.data(), buf.size(), &out_len);
     if (st == GRAVITY_ERR_OVERFLOW && out_len < kComputedStyleBufSize) {
         buf.resize(out_len + 1U, '\0');
-        st = gravity_css_canonicalize_selector(s.data(), s.size(), buf.data(), buf.size(), &out_len);
+        st = gravity_css_canonicalize_selector_ex(
+            s.data(), s.size(), allow_relative, buf.data(), buf.size(), &out_len);
     }
     if (st != GRAVITY_OK) return JS_NULL;
     return JS_NewStringLen(ctx, buf.data(), out_len);
@@ -6851,16 +7091,35 @@ JSValue js_doc_head_single(JSContext* ctx, JSValueConst this_val, int, JSValueCo
     return make_doc_node_js(ctx, doc, rc, head);
 }
 
-JSValue js_doc_active_element(JSContext* ctx, JSValueConst, int, JSValueConst*) {
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    if (vm == nullptr) return JS_NULL;
-    GravityDocument* doc = get_host_doc(vm);
+static GravityNodeId raw_active_node(QuickJsVmState* vm, GravityDocument* doc) noexcept {
+    if (vm == nullptr) return GRAVITY_NODE_INVALID;
     GravityNodeId focused =
         (vm->host.get_focus_node != nullptr) ? vm->host.get_focus_node(vm->host.host_ctx) : GRAVITY_NODE_INVALID;
     if (focused == GRAVITY_NODE_INVALID && doc != nullptr) {
         focused = gravity_dom_focused_node(doc);
     }
     if (focused != GRAVITY_NODE_INVALID && doc != nullptr && is_node_connected_doc(doc, focused)) {
+        return focused;
+    }
+    return GRAVITY_NODE_INVALID;
+}
+
+static GravityNodeId retarget_to_doc_tree(const GravityDocument* doc, GravityNodeId node) noexcept {
+    GravityNodeId cur = node;
+    while (doc != nullptr && cur != GRAVITY_NODE_INVALID) {
+        const GravityNodeId r = gravity_dom_tree_root(doc, cur);
+        if (gravity_dom_node_kind(doc, r) != GRAVITY_NODE_SHADOW_ROOT) break;
+        cur = gravity_dom_shadow_host(doc, r);
+    }
+    return cur;
+}
+
+JSValue js_doc_active_element(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr) return JS_NULL;
+    GravityDocument* doc = get_host_doc(vm);
+    const GravityNodeId focused = retarget_to_doc_tree(doc, raw_active_node(vm, doc));
+    if (focused != GRAVITY_NODE_INVALID) {
         return make_element_js(ctx, focused);
     }
     if (doc != nullptr) {
@@ -7521,7 +7780,11 @@ JSValue build_mutation_records_js(JSContext* jctx,
             recs[i].attribute_name.data != nullptr
                 ? JS_NewStringLen(jctx, recs[i].attribute_name.data, recs[i].attribute_name.length)
                 : JS_NULL);
-        JS_SetPropertyStr(jctx, r, "attributeNamespace", JS_NULL);
+        const std::string attr_ns_uri =
+            (recs[i].kind == GRAVITY_MUTATION_ATTRIBUTES) ? ns_uri_vm(vm, recs[i].attribute_ns) : std::string{};
+        JS_SetPropertyStr(
+            jctx, r, "attributeNamespace",
+            !attr_ns_uri.empty() ? JS_NewStringLen(jctx, attr_ns_uri.data(), attr_ns_uri.size()) : JS_NULL);
         JS_SetPropertyStr(
             jctx, r, "oldValue",
             recs[i].old_value.data != nullptr
@@ -7661,13 +7924,23 @@ JSValue js_mo_ctor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
         }
         mw->has_attr_filter = has_attr_filter;
         mw->attr_filter = std::move(filter_vals);
-        (void)gravity_dom_mutation_observer_observe(mw->obs, tn, init);
+        if (gravity_dom_mutation_observer_observe(mw->obs, tn, init) == GRAVITY_OK &&
+            JS_IsUndefined(mw->pinned_js_obj)) {
+            mw->pinned_js_obj = JS_DupValue(c, tv);
+        }
         return JS_UNDEFINED;
     };
     auto mo_dis = [](JSContext* c, JSValueConst tv, int, JSValueConst*) -> JSValue {
         auto* vm2 = vm_from_ctx(c);
         auto* mw = static_cast<JsMutationObserverWrap*>(JS_GetOpaque(tv, vm2->mo_class_id));
-        if (mw != nullptr && mw->obs != nullptr) gravity_dom_mutation_observer_disconnect(mw->obs);
+        if (mw != nullptr) {
+            if (mw->obs != nullptr) gravity_dom_mutation_observer_disconnect(mw->obs);
+            if (!JS_IsUndefined(mw->pinned_js_obj)) {
+                JSValue rel = mw->pinned_js_obj;
+                mw->pinned_js_obj = JS_UNDEFINED;
+                JS_FreeValue(c, rel);
+            }
+        }
         return JS_UNDEFINED;
     };
     auto mo_take = [](JSContext* c, JSValueConst tv, int, JSValueConst*) -> JSValue {
@@ -8113,6 +8386,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, proto, "removeEventListener", JS_NewCFunction(ctx, &js_elem_remove_event_listener, "removeEventListener", 3));
     JS_SetPropertyStr(ctx, proto, "dispatchEvent", JS_NewCFunction(ctx, &js_elem_dispatch_event, "dispatchEvent", 1));
     JS_SetPropertyStr(ctx, proto, "getBoundingClientRect", JS_NewCFunction(ctx, &js_elem_get_bounding_rect, "getBoundingClientRect", 0));
+    JS_SetPropertyStr(ctx, proto, "getClientRects", JS_NewCFunction(ctx, &js_elem_get_client_rects, "getClientRects", 0));
     JS_SetPropertyStr(ctx, proto, "focus", JS_NewCFunction(ctx, &js_elem_focus, "focus", 0));
     JS_SetPropertyStr(ctx, proto, "blur", JS_NewCFunction(ctx, &js_elem_blur, "blur", 0));
     JS_SetPropertyStr(ctx, proto, "click", JS_NewCFunction(ctx, &js_elem_click, "click", 0));
@@ -8353,7 +8627,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "_gravityHasCssProp", JS_NewCFunction(ctx, &js_native_css_has_prop, "_gravityHasCssProp", 1));
     JS_SetPropertyStr(ctx, global, "_gravityCssSupportsProp", JS_NewCFunction(ctx, &js_native_css_supports_prop, "_gravityCssSupportsProp", 2));
     JS_SetPropertyStr(ctx, global, "_gravityCssSupportsCond", JS_NewCFunction(ctx, &js_native_css_supports_cond, "_gravityCssSupportsCond", 1));
-    JS_SetPropertyStr(ctx, global, "_gravityCanonicalizeSelector", JS_NewCFunction(ctx, &js_native_canonicalize_selector, "_gravityCanonicalizeSelector", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityCanonicalizeSelector", JS_NewCFunction(ctx, &js_native_canonicalize_selector, "_gravityCanonicalizeSelector", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNativeReplaceChildren", JS_NewCFunction(ctx, &js_native_replace_children, "_gravityNativeReplaceChildren", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNativeMoveBefore", JS_NewCFunction(ctx, &js_native_move_before, "_gravityNativeMoveBefore", 3));
     JS_SetPropertyStr(ctx, global, "_gravityElProto", JS_DupValue(ctx, proto));
@@ -8852,6 +9126,15 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "_gravitySyncIndet", JS_NewCFunction(ctx, native_sync_indet, "_gravitySyncIndet", 2));
     JS_SetPropertyStr(ctx, global, "_gravityCustomState", JS_NewCFunction(ctx, native_custom_state, "_gravityCustomState", 3));
     JS_SetPropertyStr(ctx, global, "_gravitySetPopoverOpen", JS_NewCFunction(ctx, native_set_popover_open, "_gravitySetPopoverOpen", 2));
+    auto native_raw_active = [](JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = (v != nullptr) ? get_host_doc(v) : nullptr;
+        const GravityNodeId raw = raw_active_node(v, doc);
+        return (raw != GRAVITY_NODE_INVALID) ? make_element_js(c, raw) : JS_NULL;
+    };
+    JS_SetPropertyStr(ctx, global, "_gravityRawActiveElement",
+                      JS_NewCFunction(ctx, native_raw_active, "_gravityRawActiveElement", 0));
+
     JS_SetPropertyStr(ctx, global, "_gravityClearFocus", JS_NewCFunction(ctx, native_clear_focus, "_gravityClearFocus", 0));
     JS_SetPropertyStr(ctx, global, "_gravitySetTargetFrag", JS_NewCFunction(ctx, native_set_target_frag, "_gravitySetTargetFrag", 1));
     JS_SetPropertyStr(ctx, global, "_gravityRegisterDocRealm", JS_NewCFunction(ctx, native_register_doc_realm, "_gravityRegisterDocRealm", 2));
@@ -8889,6 +9172,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
     static constexpr std::string_view kBootJs =
         "(function(ep, ddProto, setS, te, td){\n"
         "  const toKebab = k => { const s = String(k); return s.startsWith('--') ? s : s.replace(/[A-Z]/g, m => '-' + m.toLowerCase()); };\n"
+        "  const LEG_CSS_ALIAS = { '-webkit-align-content':'align-content','-webkit-align-items':'align-items','-webkit-align-self':'align-self','-webkit-flex':'flex','-webkit-flex-basis':'flex-basis','-webkit-flex-direction':'flex-direction','-webkit-flex-flow':'flex-flow','-webkit-flex-grow':'flex-grow','-webkit-flex-shrink':'flex-shrink','-webkit-flex-wrap':'flex-wrap','-webkit-justify-content':'justify-content','-webkit-order':'order' };\n"
+        "  const canonCssProp = p => { const pk = toKebab(p).toLowerCase(); if (LEG_CSS_ALIAS[pk]) return LEG_CSS_ALIAS[pk]; if (pk.startsWith('webkit-') && LEG_CSS_ALIAS['-' + pk]) return LEG_CSS_ALIAS['-' + pk]; return pk; };\n"
         "  const camelCache = new Map();\n"
         "  const kebabProp = p => { const s = String(p); if (s.startsWith('--')) return s; let c = camelCache.get(s); if (c === undefined) { c = s.replace(/[A-Z]/g, m => '-' + m.toLowerCase()); camelCache.set(s, c); } return c; };\n"
         "  globalThis._gravityMakeCS = function(rawCss, targetEl, pseudoElt) {\n"
@@ -8919,7 +9204,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      if (!pseudoStr && targetEl && globalThis._gravityOverlayCS && !globalThis._gravitySkipOverlay) globalThis._gravityOverlayCS(targetEl, map, keys);\n"
         "    };\n"
-        "    const gpv = k => { ensure(); const pk = kebabProp(k); return map.has(pk) ? map.get(pk) : ''; };\n"
+        "    const gpv = k => { ensure(); const raw = kebabProp(k).toLowerCase(); const pk = LEG_CSS_ALIAS[raw] || (raw.startsWith('webkit-') && LEG_CSS_ALIAS['-' + raw]) || raw; return map.has(pk) ? map.get(pk) : ''; };\n"
         "    return new Proxy({}, {\n"
         "      get(_, p) {\n"
         "        if (p === Symbol.iterator) return function*(){ ensure(); for(let i=0;i<keys.length;i++) yield keys[i]; };\n"
@@ -8930,11 +9215,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (p === 'length') { ensure(); return keys.length; }\n"
         "        if (p === 'item') return idx => { ensure(); const i = idx | 0; return (i >= 0 && i < keys.length) ? keys[i] : ''; };\n"
         "        if (p === 'setProperty' || p === 'removeProperty') return () => { throw new DOMException('NoModificationAllowedError', 'NoModificationAllowedError'); };\n"
-        "        ensure(); const pk = kebabProp(p); return map.has(pk) ? map.get(pk) : '';\n"
+        "        return gpv(p);\n"
         "      },\n"
-        "      has(_, p) { if (typeof p === 'symbol') return false; if (p === 'cssText' || p === 'length' || p === 'item' || p === 'getPropertyValue' || p === 'getPropertyPriority') return true; ensure(); return map.has(kebabProp(p)); },\n"
+        "      has(_, p) { if (typeof p === 'symbol') return false; if (p === 'cssText' || p === 'length' || p === 'item' || p === 'getPropertyValue' || p === 'getPropertyPriority') return true; ensure(); const raw = kebabProp(p).toLowerCase(); const pk = LEG_CSS_ALIAS[raw] || (raw.startsWith('webkit-') && LEG_CSS_ALIAS['-' + raw]) || raw; return map.has(pk); },\n"
         "      ownKeys() { ensure(); return keys.slice(); },\n"
-        "      getOwnPropertyDescriptor(_, p) { ensure(); const pk = kebabProp(p); if (map.has(pk)) return { value: map.get(pk), writable: false, enumerable: true, configurable: true }; return undefined; }\n"
+        "      getOwnPropertyDescriptor(_, p) { ensure(); const raw = kebabProp(p).toLowerCase(); const pk = LEG_CSS_ALIAS[raw] || (raw.startsWith('webkit-') && LEG_CSS_ALIAS['-' + raw]) || raw; if (map.has(pk)) return { value: map.get(pk), writable: false, enumerable: true, configurable: true }; return undefined; }\n"
         "    });\n"
         "  };\n"
         "  const DOM_CODES = { IndexSizeError:1, INDEX_SIZE_ERR:1, DOMStringSizeError:2, DOMSTRING_SIZE_ERR:2, HierarchyRequestError:3, HIERARCHY_REQUEST_ERR:3, WrongDocumentError:4, WRONG_DOCUMENT_ERR:4, InvalidCharacterError:5, INVALID_CHARACTER_ERR:5, NoDataAllowedError:6, NO_DATA_ALLOWED_ERR:6, NoModificationAllowedError:7, NO_MODIFICATION_ALLOWED_ERR:7, NotFoundError:8, NOT_FOUND_ERR:8, NotSupportedError:9, NOT_SUPPORTED_ERR:9, InUseAttributeError:10, INUSE_ATTRIBUTE_ERR:10, InvalidStateError:11, INVALID_STATE_ERR:11, SyntaxError:12, SYNTAX_ERR:12, InvalidModificationError:13, INVALID_MODIFICATION_ERR:13, NamespaceError:14, NAMESPACE_ERR:14, InvalidAccessError:15, INVALID_ACCESS_ERR:15, ValidationError:16, VALIDATION_ERR:16, TypeMismatchError:17, TYPE_MISMATCH_ERR:17, SecurityError:18, SECURITY_ERR:18, NetworkError:19, NETWORK_ERR:19, AbortError:20, ABORT_ERR:20, URLMismatchError:21, URL_MISMATCH_ERR:21, QuotaExceededError:22, QUOTA_EXCEEDED_ERR:22, TimeoutError:23, TIMEOUT_ERR:23, InvalidNodeTypeError:24, INVALID_NODE_TYPE_ERR:24, DataCloneError:25, DATA_CLONE_ERR:25 };\n"
@@ -8962,16 +9247,16 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  const stripImp = v => { const m = String(v).match(/^(.*?)!important\\s*$/i); return m ? [m[1].trim(), 'important'] : [String(v), '']; };\n"
         "  const parseDeclsMap = s => {\n"
         "    const m = new Map(), pr = new Map(); const parts = String(s||'').split(';');\n"
-        "    for (const part of parts) { const c = part.indexOf(':'); if (c < 0) continue; const k = part.slice(0,c).trim().toLowerCase(); const [v, p] = stripImp(part.slice(c+1).trim()); if (k) { m.set(k, v); pr.set(k, p); } }\n"
+        "    for (const part of parts) { const c = part.indexOf(':'); if (c < 0) continue; const rawK = part.slice(0,c).trim().toLowerCase(); const k = rawK.startsWith('--') ? rawK : (LEG_CSS_ALIAS[rawK] || rawK); const [v, p] = stripImp(part.slice(c+1).trim()); if (k) { m.set(k, v); pr.set(k, p); } }\n"
         "    return [m, pr];\n"
         "  };\n"
         "  globalThis._gravityParseDeclsMap = parseDeclsMap;\n"
         "  const splitSlash = v => { const out=[]; let d=0, q=0, cur=''; for(let i=0;i<v.length;i++){ const ch=v[i]; if(q){ cur+=ch; if(ch===q&&v[i-1]!=='\\\\') q=0; } else if(ch==='\"'||ch==='\\''){ q=ch; cur+=ch; } else if(ch==='('||ch==='['){ d++; cur+=ch; } else if((ch===')'||ch===']')&&d>0){ d--; cur+=ch; } else if(ch==='/'&&d===0){ out.push(cur.trim()); cur=''; } else cur+=ch; } out.push(cur.trim()); return out; };\n"
-        "  const isGridIdentOnly = v => !!v && v!=='auto' && !/^-?\\d/.test(v) && !/^span\\b/i.test(v);\n"
+        "  const isGridIdentOnly = v => { if (!v || v === 'auto') return false; const u = v.replace(/\\\\[0-9a-fA-F]{1,6}\\s?/g, 'x').replace(/\\\\./g, 'x'); return !/^(?:\\+|\\.|\\d|-\\d|-\\.)/.test(u) && !/^span(?:\\s|$)/i.test(u) && !/[\\s(]/.test(u); };\n"
         "  const canonGridSide = v => { const t = v ? v.replace(/\\s+/g,' ').trim() : 'auto'; const m = t.match(/^span\\s+1\\s+(.+)$/i); return (m && isGridIdentOnly(m[1])) ? ('span ' + m[1]) : t; };\n"
         "  const canonGridPair = (a, b) => {\n"
         "    a = canonGridSide(a); b = canonGridSide(b);\n"
-        "    if (b === 'auto') return a;\n"
+        "    if (b === 'auto' && !isGridIdentOnly(a)) return a;\n"
         "    if (isGridIdentOnly(a) && a === b) return a;\n"
         "    return a + ' / ' + b;\n"
         "  };\n"
@@ -8986,16 +9271,34 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    return rs + ' / ' + cs + ' / ' + re + ' / ' + ce;\n"
         "  };\n"
         "  const getDecl = (s, prop) => {\n"
-        "    const pk = toKebab(prop).toLowerCase();\n"
-        "    const [m] = parseDeclsMap(s);\n"
+        "    const pk = canonCssProp(prop);\n"
+        "    const [m, pr] = parseDeclsMap(s);\n"
+        "    if (pk === 'flex') {\n"
+        "      if (m.has('flex')) return m.get('flex');\n"
+        "      if (m.has('flex-grow') && m.has('flex-shrink') && m.has('flex-basis') &&\n"
+        "          pr.get('flex-grow') === pr.get('flex-shrink') && pr.get('flex-shrink') === pr.get('flex-basis')) {\n"
+        "        return m.get('flex-grow') + ' ' + m.get('flex-shrink') + ' ' + m.get('flex-basis');\n"
+        "      }\n"
+        "      return '';\n"
+        "    }\n"
+        "    if (pk === 'flex-flow') {\n"
+        "      if (m.has('flex-flow')) return m.get('flex-flow');\n"
+        "      if (m.has('flex-direction') && m.has('flex-wrap') && pr.get('flex-direction') === pr.get('flex-wrap')) {\n"
+        "        const fd = m.get('flex-direction'), fw = m.get('flex-wrap');\n"
+        "        if (fw === 'nowrap') return fd;\n"
+        "        if (fd === 'row') return fw;\n"
+        "        return fd + ' ' + fw;\n"
+        "      }\n"
+        "      return '';\n"
+        "    }\n"
         "    if (pk === 'grid-column') {\n"
-        "      if (m.has('grid-column')) return canonGridPair(...(splitSlash(m.get('grid-column')).concat(['auto']).slice(0,2)));\n"
+        "      if (m.has('grid-column')) { const p = splitSlash(m.get('grid-column')); const a=p[0]||'auto'; const b=p.length>1?(p[1]||'auto'):(isGridIdentOnly(canonGridSide(a))?a:'auto'); return canonGridPair(a, b); }\n"
         "      if (m.has('grid-column-start') || m.has('grid-column-end')) return canonGridPair(m.get('grid-column-start')||'auto', m.get('grid-column-end')||'auto');\n"
         "      if (m.has('grid-area')) { const p = splitSlash(m.get('grid-area')); const rs=p[0]||'auto', cs=p[1]||(isGridIdentOnly(rs)?rs:'auto'), ce=p[3]||(isGridIdentOnly(cs)?cs:'auto'); return canonGridPair(cs, ce); }\n"
         "      return '';\n"
         "    }\n"
         "    if (pk === 'grid-row') {\n"
-        "      if (m.has('grid-row')) return canonGridPair(...(splitSlash(m.get('grid-row')).concat(['auto']).slice(0,2)));\n"
+        "      if (m.has('grid-row')) { const p = splitSlash(m.get('grid-row')); const a=p[0]||'auto'; const b=p.length>1?(p[1]||'auto'):(isGridIdentOnly(canonGridSide(a))?a:'auto'); return canonGridPair(a, b); }\n"
         "      if (m.has('grid-row-start') || m.has('grid-row-end')) return canonGridPair(m.get('grid-row-start')||'auto', m.get('grid-row-end')||'auto');\n"
         "      if (m.has('grid-area')) { const p = splitSlash(m.get('grid-area')); const rs=p[0]||'auto', re=p[2]||(isGridIdentOnly(rs)?rs:'auto'); return canonGridPair(rs, re); }\n"
         "      return '';\n"
@@ -9033,8 +9336,17 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    return m.has(pk) ? m.get(pk) : '';\n"
         "  };\n"
         "  const getPrio = (s, prop) => {\n"
-        "    const pk = toKebab(prop).toLowerCase();\n"
-        "    const [, pr] = parseDeclsMap(s); return pr.has(pk) ? pr.get(pk) : '';\n"
+        "    const pk = canonCssProp(prop);\n"
+        "    const [m, pr] = parseDeclsMap(s);\n"
+        "    if (pk === 'flex' && !m.has('flex') && m.has('flex-grow') && m.has('flex-shrink') && m.has('flex-basis')) {\n"
+        "      const p = pr.get('flex-grow');\n"
+        "      return (p === pr.get('flex-shrink') && p === pr.get('flex-basis')) ? p : '';\n"
+        "    }\n"
+        "    if (pk === 'flex-flow' && !m.has('flex-flow') && m.has('flex-direction') && m.has('flex-wrap')) {\n"
+        "      const p = pr.get('flex-direction');\n"
+        "      return (p === pr.get('flex-wrap')) ? p : '';\n"
+        "    }\n"
+        "    return pr.has(pk) ? pr.get(pk) : '';\n"
         "  };\n"
         "  const SH_CLEAR = {\n"
         "    'grid-column':['grid-column-start','grid-column-end'],\n"
@@ -9042,8 +9354,6 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    'grid-area':['grid-row-start','grid-column-start','grid-row-end','grid-column-end','grid-row','grid-column'],\n"
         "    'grid-template':['grid-template-rows','grid-template-columns','grid-template-areas'],\n"
         "    'grid':['grid-template-rows','grid-template-columns','grid-template-areas','grid-auto-rows','grid-auto-columns','grid-auto-flow','grid-template'],\n"
-        "    'flex':['flex-grow','flex-shrink','flex-basis'],\n"
-        "    'flex-flow':['flex-direction','flex-wrap'],\n"
         "    'gap':['row-gap','column-gap'],\n"
         "    'overflow':['overflow-x','overflow-y'],\n"
         "    'place-content':['align-content','justify-content'],\n"
@@ -9051,7 +9361,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    'place-self':['align-self','justify-self']\n"
         "  };\n"
         "  const setStyleVal = (el, k, vv, pr) => {\n"
-        "    const lk = String(k||'').toLowerCase();\n"
+        "    const lk = canonCssProp(k);\n"
         "    if (globalThis._gravityOnStyleSet) globalThis._gravityOnStyleSet(el, lk, vv);\n"
         "    if (SH_CLEAR[lk]) { for (const lh of SH_CLEAR[lk]) setS(el, lh, '', ''); }\n"
         "    if (lk === 'grid-column-start' || lk === 'grid-column-end') setS(el, 'grid-column', '', '');\n"
@@ -9063,6 +9373,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      set(_, p, v){ if(p==='cssText'){ el.setAttributeNS(null, 'style', v==null?'':String(v)); } else { const [vv, pr] = stripImp(v==null?'':String(v)); setStyleVal(el, toKebab(p), vv, pr); } return true; },\n"
         "      get(_, p){\n"
         "        if (p === 'cssText') return el.getAttributeNS(null, 'style') || '';\n"
+        "        if (p === 'length') return parseDeclsMap(el.getAttributeNS(null, 'style') || '')[0].size;\n"
+        "        if (p === 'item') return idx => { const ks = Array.from(parseDeclsMap(el.getAttributeNS(null, 'style') || '')[0].keys()); const i = idx | 0; return (i >= 0 && i < ks.length) ? ks[i] : ''; };\n"
         "        if (p === 'setProperty') return (k,v,pr='')=>setStyleVal(el, toKebab(k), v==null?'':String(v), pr==null?'':String(pr));\n"
         "        if (p === 'getPropertyValue') return k => getDecl(el.getAttributeNS(null, 'style')||'', k);\n"
         "        if (p === 'getPropertyPriority') return k => getPrio(el.getAttributeNS(null, 'style')||'', k);\n"
@@ -9703,7 +10015,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  if (ihDesc && ihDesc.set) Object.defineProperty(ep, 'innerHTML', { get: ihDesc.get, set(v){ ihDesc.set.call(this, v); if(this.isConnected && globalThis._gravitySyncIds) globalThis._gravitySyncIds(); }, configurable: true });\n"
         "  const _clearRemovedFocus = n => {\n"
         "    if (!n || typeof n !== 'object') return;\n"
-        "    const ae = globalThis.document && globalThis.document.activeElement;\n"
+        "    const ae = globalThis._gravityRawActiveElement ? globalThis._gravityRawActiveElement() : (globalThis.document && globalThis.document.activeElement);\n"
         "    if (!ae || ae === globalThis.document.body || ae === globalThis.document.documentElement) return;\n"
         "    let cur = ae;\n"
         "    while (cur) {\n"
@@ -9749,78 +10061,191 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  ep.replaceWith = function(...a){ const p=this.parentNode; if(!p) return; ensureNoCycle(p, a); const s=new Set(a.filter(x=>x&&typeof x==='object')); const vnCands=[]; let nxtC=this.nextSibling; while(nxtC){ if(!s.has(nxtC)) vnCands.push(nxtC); nxtC=nxtC.nextSibling; } const f=toNodes(this, a); const vn=vnCands.find(x=>x.parentNode===p)||null; if(this.parentNode===p) p.removeChild(this); if(f.firstChild) p.insertBefore(f, vn); };\n"
         "  ddProto.append = ep.append; ddProto.prepend = ep.prepend; ddProto.replaceChildren = ep.replaceChildren; ddProto.moveBefore = ep.moveBefore;\n"
         "  document.append = ep.append; document.prepend = ep.prepend; document.replaceChildren = ep.replaceChildren; document.moveBefore = ep.moveBefore;\n"
+        "  const _makeRuleList = (arr) => { const a = arr || []; if (!a.item) a.item = function(i){ return (i>=0&&i<this.length)?this[i]:null; }; return a; };\n"
         "  class CSSRule { constructor(){ this.type=0; this.cssText=''; this._parent=null; } }\n"
-        "  const _makeRuleStyle = (rule) => ({\n"
-        "    get cssText(){ return rule._rhs || ''; },\n"
-        "    getPropertyValue(prop){\n"
-        "      const pk = String(prop||'').trim().toLowerCase();\n"
-        "      const [m] = globalThis._gravityParseDeclsMap(rule._rhs || '');\n"
-        "      if (m.has(pk)) return m.get(pk);\n"
-        "      const kw = new Set(['inherit','initial','unset','revert','revert-layer']);\n"
-        "      const chk = sh => (m.has(sh) && kw.has(m.get(sh).toLowerCase())) ? m.get(sh) : null;\n"
-        "      if (pk.startsWith('border')) {\n"
-        "        let v = chk('border'); if (v !== null) return v;\n"
-        "        for (const s of ['top','right','bottom','left']) { if (pk.startsWith('border-' + s)) { v = chk('border-' + s); if (v !== null) return v; } }\n"
-        "        for (const k of ['width','style','color']) { if (pk.endsWith('-' + k)) { v = chk('border-' + k); if (v !== null) return v; } }\n"
-        "      }\n"
-        "      if (pk.startsWith('margin-')) { const v = chk('margin'); if (v !== null) return v; }\n"
-        "      if (pk.startsWith('padding-')) { const v = chk('padding'); if (v !== null) return v; }\n"
-        "      return '';\n"
-        "    },\n"
-        "    setProperty(p,v){ const pk=String(p||'').trim().toLowerCase(); const [m,pr]=globalThis._gravityParseDeclsMap(rule._rhs||''); m.set(pk,String(v||'')); const out=[]; for(const [k,val] of m.entries()) out.push(k+': '+val+';'); rule._rhs=out.join(' '); if(rule._rebuildSelf) rule._rebuildSelf(); if(rule._parent&&rule._parent._onMutate) rule._parent._onMutate(); },\n"
-        "    removeProperty(p){ const pk=String(p||'').trim().toLowerCase(); const [m]=globalThis._gravityParseDeclsMap(rule._rhs||''); const prev=m.get(pk)||''; m.delete(pk); const out=[]; for(const [k,val] of m.entries()) out.push(k+': '+val+';'); rule._rhs=out.join(' '); if(rule._rebuildSelf) rule._rebuildSelf(); if(rule._parent&&rule._parent._onMutate) rule._parent._onMutate(); return prev; }\n"
-        "  });\n"
-        "  class CSSStyleRule extends CSSRule { constructor(sel,rhs,txt){ super(); this.type=1; this.selectorText=sel; this._rhs=rhs||''; this.cssText=txt; this.style=_makeRuleStyle(this); } _rebuildSelf(){ this.cssText=this._rhs?(this.selectorText+' { '+this._rhs+' }'):(this.selectorText+' { }'); } }\n"
-        "  class CSSGroupingRule extends CSSRule { constructor(txt,rules){ super(); this.cssText=txt; this._rules=rules||[]; for(const cr of this._rules){ if(cr) cr._parent=this; } } get cssRules(){ return this._rules; } _rebuildCssText(){ const b=this._rules.map(r=>r.cssText||'').join('\\n'); if(this instanceof CSSLayerBlockRule) return (this.name?'@layer '+this.name:'@layer')+' {\\n'+b+'\\n}'; if(this instanceof CSSScopeRule){ const h='@scope'+(this.start?' ('+this.start+')':'')+(this.end?' to ('+this.end+')':''); return this._rules.length ? (h+' {\\n'+this._rules.map(r=>'  '+(r.cssText||'')).join('\\n')+'\\n}') : (h+' {\\n}'); } if(this instanceof CSSMediaRule) return '@media '+this.conditionText+' {\\n'+b+'\\n}'; if(this instanceof CSSSupportsRule) return '@supports '+this.conditionText+' {\\n'+b+'\\n}'; return this.cssText; } _onMutate(){ this.cssText=this._rebuildCssText(); if(this._parent&&this._parent._onMutate) this._parent._onMutate(); } insertRule(r,idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const p=CSSStyleSheet._parseRuleStr(r,true); if(p) p._parent=this; this._rules.splice(i,0,p); this._onMutate(); return i; } deleteRule(idx){ const i=idx|0; if(i<0||i>=this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); this._rules.splice(i,1); this._onMutate(); } }\n"
-        "  class CSSConditionRule extends CSSGroupingRule { constructor(c,txt,rules){ super(txt,rules); this.conditionText=c; } }\n"
-        "  class CSSMediaRule extends CSSConditionRule { constructor(c,txt,rules){ super(c,txt,rules); this.type=4; } }\n"
-        "  class CSSSupportsRule extends CSSConditionRule { constructor(c,txt,rules){ super(c,txt,rules); this.type=12; } }\n"
-        "  class CSSLayerBlockRule extends CSSGroupingRule { constructor(n,txt,rules){ super(txt,rules); this.name=n||''; } }\n"
+        "  const _POS_TRY_PROPS = new Set(['margin','margin-top','margin-right','margin-bottom','margin-left','margin-block','margin-block-start','margin-block-end','margin-inline','margin-inline-start','margin-inline-end','inset','inset-block','inset-block-start','inset-block-end','inset-inline','inset-inline-start','inset-inline-end','top','right','bottom','left','width','height','min-width','min-height','max-width','max-height','block-size','inline-size','min-block-size','min-inline-size','max-block-size','max-inline-size','align-self','justify-self','place-self','position-anchor','position-area']);\n"
+        "  const _KF_BAD_PROPS = new Set(['animation','animation-name','animation-duration','animation-delay','animation-iteration-count','animation-direction','animation-fill-mode','animation-play-state','animation-timeline','animation-range','animation-range-start','animation-range-end','all']);\n"
+        "  const _PAGE_BAD_PROPS = new Set(['display','position','float','clear','all','z-index','top','right','bottom','left','inset','inset-block','inset-block-start','inset-block-end','inset-inline','inset-inline-start','inset-inline-end','flex','flex-direction','flex-wrap','flex-flow','flex-grow','flex-shrink','flex-basis','grid','grid-template','grid-template-rows','grid-template-columns','grid-template-areas','grid-auto-rows','grid-auto-columns','grid-auto-flow','grid-area','grid-row','grid-row-start','grid-row-end','grid-column','grid-column-start','grid-column-end','align-items','align-content','justify-items','justify-content','place-items','place-content']);\n"
+        "  const _allowDeclInFilter = (flt, pk, rawPrio) => {\n"
+        "    if (!pk) return false;\n"
+        "    if (flt === 'pos-try') return !rawPrio && !pk.startsWith('--') && _POS_TRY_PROPS.has(pk);\n"
+        "    if (flt === 'keyframe') return !_KF_BAD_PROPS.has(pk);\n"
+        "    if (flt === 'page') return !_PAGE_BAD_PROPS.has(pk);\n"
+        "    return true;\n"
+        "  };\n"
+        "  const _filterRuleDecls = (rhs, flt) => {\n"
+        "    const [m, pr] = globalThis._gravityParseDeclsMap(rhs || '');\n"
+        "    const out = [];\n"
+        "    for (const [k, val] of m.entries()) { const prio = pr.get(k) || ''; if (_allowDeclInFilter(flt, k, prio)) out.push(k + ': ' + val + (prio ? ' !' + prio : '') + ';'); }\n"
+        "    return out.join(' ');\n"
+        "  };\n"
+        "  const _prependAmpIfRel = (sel) => {\n"
+        "    const out=[]; let q=null, pd=0, bd=0, start=0;\n"
+        "    const pushSeg = (seg) => { const t=seg.trim(); if(!t) return; out.push(/^[>+~]/.test(t) ? ('& ' + t) : t); };\n"
+        "    for(let i=0;i<sel.length;i++){ const c=sel[i]; if(q){ if(c==='\\\\'){i++;continue;} if(c===q) q=null; } else if(c==='\"'||c===\"'\"){ q=c; } else if(c==='(') pd++; else if(c===')'&&pd>0) pd--; else if(c==='[') bd++; else if(c===']'&&bd>0) bd--; else if(pd===0&&bd===0&&c===','){ pushSeg(sel.slice(start,i)); start=i+1; } }\n"
+        "    pushSeg(sel.slice(start)); return out.join(', ');\n"
+        "  };\n"
+        "  const _makeRuleStyle = (rule) => {\n"
+        "    const base = {\n"
+        "      get cssText(){ return rule._rhs || ''; },\n"
+        "      set cssText(v){ rule._rhs = _filterRuleDecls(String(v||''), rule._declFilter||''); if(rule._rebuildSelf) rule._rebuildSelf(); if(rule._parent&&rule._parent._onMutate) rule._parent._onMutate(); },\n"
+        "      getPropertyValue(prop){\n"
+        "        const rawPk = String(prop||'').trim();\n"
+        "        const pk = rawPk.startsWith('--') ? rawPk : rawPk.toLowerCase();\n"
+        "        const [m] = globalThis._gravityParseDeclsMap(rule._rhs || '');\n"
+        "        if (m.has(pk)) return m.get(pk);\n"
+        "        if (!pk.startsWith('--')) {\n"
+        "          const kw = new Set(['inherit','initial','unset','revert','revert-layer','revert-rule']);\n"
+        "          const chk = sh => (m.has(sh) && kw.has(m.get(sh).toLowerCase())) ? m.get(sh) : null;\n"
+        "          if (pk.startsWith('border')) {\n"
+        "            let v = chk('border'); if (v !== null) return v;\n"
+        "            for (const s of ['top','right','bottom','left']) { if (pk.startsWith('border-' + s)) { v = chk('border-' + s); if (v !== null) return v; } }\n"
+        "            for (const k of ['width','style','color']) { if (pk.endsWith('-' + k)) { v = chk('border-' + k); if (v !== null) return v; } }\n"
+        "          }\n"
+        "          if (pk.startsWith('margin-')) { const v = chk('margin'); if (v !== null) return v; }\n"
+        "          if (pk.startsWith('padding-')) { const v = chk('padding'); if (v !== null) return v; }\n"
+        "          if (pk === 'animation-name' && m.has('animation') && _allowDeclInFilter(rule._declFilter||'', 'animation-name', '')) { const av = m.get('animation').trim().split(/\\s+/); if (av.length === 1 && (av[0].toLowerCase() === 'none' || !/^\\d/.test(av[0]))) return av[0]; }\n"
+        "        }\n"
+        "        return '';\n"
+        "      },\n"
+        "      setProperty(p,v,prio=''){\n"
+        "        const rawPk = String(p||'').trim(); const pk = rawPk.startsWith('--') ? rawPk : rawPk.toLowerCase();\n"
+        "        const prioS = String(prio||'').trim().toLowerCase();\n"
+        "        if (!_allowDeclInFilter(rule._declFilter||'', pk, prioS)) return;\n"
+        "        const [m, pr] = globalThis._gravityParseDeclsMap(rule._rhs||'');\n"
+        "        m.set(pk, String(v==null?'':v)); pr.set(pk, prioS);\n"
+        "        const out=[]; for(const [k,val] of m.entries()){ const pe=pr.get(k)||''; out.push(k+': '+val+(pe?' !'+pe:'')+';'); }\n"
+        "        rule._rhs=out.join(' '); if(rule._rebuildSelf) rule._rebuildSelf(); if(rule._parent&&rule._parent._onMutate) rule._parent._onMutate();\n"
+        "      },\n"
+        "      removeProperty(p){ const rawPk=String(p||'').trim(); const pk=rawPk.startsWith('--')?rawPk:rawPk.toLowerCase(); const [m,pr]=globalThis._gravityParseDeclsMap(rule._rhs||''); const prev=m.get(pk)||''; m.delete(pk); const out=[]; for(const [k,val] of m.entries()){ const pe=pr.get(k)||''; out.push(k+': '+val+(pe?' !'+pe:'')+';'); } rule._rhs=out.join(' '); if(rule._rebuildSelf) rule._rebuildSelf(); if(rule._parent&&rule._parent._onMutate) rule._parent._onMutate(); return prev; }\n"
+        "    };\n"
+        "    return new Proxy(base, {\n"
+        "      get(t, p){ if (typeof p !== 'string') return Reflect.get(t, p); if (p in t) return t[p]; return t.getPropertyValue(p.replace(/[A-Z]/g, m => '-' + m.toLowerCase())); },\n"
+        "      set(t, p, v){ if (typeof p === 'string' && !(p in t)) { t.setProperty(p.replace(/[A-Z]/g, m => '-' + m.toLowerCase()), v); return true; } return Reflect.set(t, p, v); }\n"
+        "    });\n"
+        "  };\n"
+        "  class CSSStyleRule extends CSSRule { constructor(sel,rhs,txt,rules,inNested=0){ super(); this.type=1; this._sel=sel; this._rhs=rhs||''; this._rules=_makeRuleList(rules); this._inNested=inNested|0; for(const cr of this._rules){ if(cr) cr._parent=this; } this.cssText=txt; this.style=_makeRuleStyle(this); } get selectorText(){ return this._sel; } set selectorText(v){ const nsSet=this._nsSet||null; const raw=String(v||''); const c=CSSStyleSheet._canonicalizeWithNs(raw, this._inNested, nsSet); if(c===null) return; this._sel=c; this._rebuildSelf(); if(this._parent&&this._parent._onMutate) this._parent._onMutate(); } get cssRules(){ return this._rules; } _rebuildSelf(){ const parts=[]; if(this._rhs) parts.push(this._rhs); for(const cr of this._rules){ if(cr&&cr.cssText) parts.push(cr.cssText); } this.cssText=parts.length?(this._sel+' { '+parts.join(' ')+' }'):(this._sel+' { }'); } _onMutate(){ this._rebuildSelf(); if(this._parent&&this._parent._onMutate) this._parent._onMutate(); } insertRule(r,idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const p=CSSStyleSheet._parseRuleStr(r,true,2,this._nsSet||null); if(p) p._parent=this; this._rules.splice(i,0,p); this._onMutate(); return i; } deleteRule(idx){ const i=idx|0; if(i<0||i>=this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); this._rules.splice(i,1); this._onMutate(); } }\n"
+        "  class CSSGroupingRule extends CSSRule { constructor(txt,rules,inNested=0){ super(); this.cssText=txt; this._rules=_makeRuleList(rules); this._inNested=inNested|0; for(const cr of this._rules){ if(cr) cr._parent=this; } } get cssRules(){ return this._rules; } _rebuildCssText(){ const b=this._rules.map(r=>r.cssText||'').join('\\n'); if(this instanceof CSSLayerBlockRule) return (this.name?'@layer '+this.name:'@layer')+' {\\n'+b+'\\n}'; if(this instanceof CSSScopeRule){ const h='@scope'+(this.start?' ('+this.start+')':'')+(this.end?' to ('+this.end+')':''); return this._rules.length ? (h+' {\\n'+this._rules.map(r=>'  '+(r.cssText||'')).join('\\n')+'\\n}') : (h+' {\\n}'); } if(this instanceof CSSMediaRule) return '@media '+this.conditionText+' {\\n'+b+'\\n}'; if(this instanceof CSSSupportsRule) return '@supports '+this.conditionText+' {\\n'+b+'\\n}'; return this.cssText; } _onMutate(){ this.cssText=this._rebuildCssText(); if(this._parent&&this._parent._onMutate) this._parent._onMutate(); } insertRule(r,idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const nest=(this instanceof CSSScopeRule)?1:(this._inNested|0); const p=CSSStyleSheet._parseRuleStr(r,true,nest,this._nsSet||null); if(p) p._parent=this; this._rules.splice(i,0,p); this._onMutate(); return i; } deleteRule(idx){ const i=idx|0; if(i<0||i>=this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); this._rules.splice(i,1); this._onMutate(); } }\n"
+        "  class CSSConditionRule extends CSSGroupingRule { constructor(c,txt,rules,inNested=0){ super(txt,rules,inNested); this.conditionText=c; } }\n"
+        "  class CSSMediaRule extends CSSConditionRule { constructor(c,txt,rules,inNested=0){ super(c,txt,rules,inNested); this.type=4; } }\n"
+        "  class CSSSupportsRule extends CSSConditionRule { constructor(c,txt,rules,inNested=0){ super(c,txt,rules,inNested); this.type=12; } }\n"
+        "  class CSSLayerBlockRule extends CSSGroupingRule { constructor(n,txt,rules,inNested=0){ super(txt,rules,inNested); this.name=n||''; } }\n"
         "  class CSSLayerStatementRule extends CSSRule { constructor(nl,txt){ super(); this.nameList=nl||[]; this.cssText=txt; } }\n"
-        "  class CSSScopeRule extends CSSGroupingRule { constructor(st,en,txt,rules){ super(txt,rules); this.start=st; this.end=en; this.cssText=this._rebuildCssText(); } }\n"
-        "  class CSSNestedDeclarations extends CSSRule { constructor(txt){ super(); this.cssText=txt; this.style={}; } }\n"
+        "  class CSSScopeRule extends CSSGroupingRule { constructor(st,en,txt,rules){ super(txt,rules,1); this.start=st; this.end=en; this.cssText=this._rebuildCssText(); } }\n"
+        "  class CSSNestedDeclarations extends CSSRule { constructor(txt){ super(); this.cssText=txt; this.style=_makeRuleStyle({ _rhs:txt, _declFilter:'' }); } }\n"
         "  class CSSPropertyRule extends CSSRule { constructor(n,txt){ super(); this.name=n; this.cssText=txt; } }\n"
-        "  class CSSImportRule extends CSSRule { constructor(h,txt){ super(); this.type=3; this.href=h; this.cssText=txt; } }\n"
-        "  globalThis.CSSRule=CSSRule; globalThis.CSSStyleRule=CSSStyleRule; globalThis.CSSGroupingRule=CSSGroupingRule; globalThis.CSSConditionRule=CSSConditionRule; globalThis.CSSMediaRule=CSSMediaRule; globalThis.CSSSupportsRule=CSSSupportsRule; globalThis.CSSLayerBlockRule=CSSLayerBlockRule; globalThis.CSSLayerStatementRule=CSSLayerStatementRule; globalThis.CSSScopeRule=CSSScopeRule; globalThis.CSSNestedDeclarations=CSSNestedDeclarations; globalThis.CSSPropertyRule=CSSPropertyRule; globalThis.CSSImportRule=CSSImportRule;\n"
+        "  class CSSPositionTryRule extends CSSRule { constructor(n,rhs,txt){ super(); this.name=n||''; this._declFilter='pos-try'; this._rhs=_filterRuleDecls(rhs||'', 'pos-try'); this.style=_makeRuleStyle(this); this.cssText=txt||('@position-try '+this.name+' { '+this._rhs+' }'); } _rebuildSelf(){ this.cssText='@position-try '+this.name+' { '+this._rhs+' }'; } }\n"
+        "  class CSSKeyframeRule extends CSSRule { constructor(keyText,rhs,txt){ super(); this.type=8; this.keyText=keyText||''; this._declFilter='keyframe'; this._rhs=_filterRuleDecls(rhs||'', 'keyframe'); this.style=_makeRuleStyle(this); this.cssText=txt||(this.keyText+' { '+this._rhs+' }'); } _rebuildSelf(){ this.cssText=this.keyText+' { '+this._rhs+' }'; } }\n"
+        "  class CSSKeyframesRule extends CSSRule { constructor(name,txt,rules){ super(); this.type=7; this.name=name||''; this._rules=_makeRuleList(rules); for(const cr of this._rules){ if(cr) cr._parent=this; } this.cssText=txt; } get cssRules(){ return this._rules; } _onMutate(){ this.cssText='@keyframes '+this.name+' {\\n'+this._rules.map(r=>r.cssText||'').join('\\n')+'\\n}'; if(this._parent&&this._parent._onMutate) this._parent._onMutate(); } }\n"
+        "  class CSSPageRule extends CSSRule { constructor(sel,rhs,txt){ super(); this.type=6; this.selectorText=sel||''; this._declFilter='page'; this._rhs=_filterRuleDecls(rhs||'', 'page'); this.style=_makeRuleStyle(this); this.cssText=txt; } _rebuildSelf(){ this.cssText=(this.selectorText?'@page '+this.selectorText:'@page')+' { '+this._rhs+' }'; } }\n"
+        "  class CSSNamespaceRule extends CSSRule { constructor(p,u,txt){ super(); this.type=10; this.prefix=p||''; this.namespaceURI=u||''; this.cssText=txt; } }\n"
+        "  class CSSImportRule extends CSSRule { constructor(h,txt,layerName=null,supportsText=null,mediaText=''){ super(); this.type=3; this.href=h; this.layerName=layerName; this.supportsText=supportsText; const ml=mediaText?mediaText.split(',').map(x=>x.trim()).filter(Boolean):[]; this.media={ _list:ml, get length(){ return this._list.length; }, item(i){ return (i>=0&&i<this._list.length)?this._list[i]:null; }, get mediaText(){ return this._list.join(', '); } }; this.cssText=txt; } }\n"
+        "  globalThis.CSSRule=CSSRule; globalThis.CSSStyleRule=CSSStyleRule; globalThis.CSSGroupingRule=CSSGroupingRule; globalThis.CSSConditionRule=CSSConditionRule; globalThis.CSSMediaRule=CSSMediaRule; globalThis.CSSSupportsRule=CSSSupportsRule; globalThis.CSSLayerBlockRule=CSSLayerBlockRule; globalThis.CSSLayerStatementRule=CSSLayerStatementRule; globalThis.CSSScopeRule=CSSScopeRule; globalThis.CSSNestedDeclarations=CSSNestedDeclarations; globalThis.CSSPropertyRule=CSSPropertyRule; globalThis.CSSPositionTryRule=CSSPositionTryRule; globalThis.CSSKeyframeRule=CSSKeyframeRule; globalThis.CSSKeyframesRule=CSSKeyframesRule; globalThis.CSSPageRule=CSSPageRule; globalThis.CSSNamespaceRule=CSSNamespaceRule; globalThis.CSSImportRule=CSSImportRule;\n"
         "  const _isValidLayerName = nm => { if(!nm||/\\s/.test(nm)) return false; const segs=nm.split('.'); for(const sg of segs){ if(!sg||sg==='-'||/^[0-9]/.test(sg)||!/^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(sg)) return false; } return true; };\n"
         "  class CSSStyleSheet {\n"
-        "    constructor(text=''){ this._rules=[]; this._cssText=''; this._owners=new Set(); this._ownerEl=null; this.disabled=false; if(text) this.replaceSync(text); }\n"
+        "    constructor(text=''){ this._rules=_makeRuleList([]); this._cssText=''; this._owners=new Set(); this._ownerEl=null; this._nsSet=new Set(); this.disabled=false; if(text) this.replaceSync(text); }\n"
         "    get cssRules(){ return this._rules; }\n"
         "    get rules(){ return this._rules; }\n"
-        "    static _stripComments(s){ return String(s||'').replace(/\\/\\*[\\s\\S]*?\\*\\//g,''); }\n"
-        "    static _parseScopeBounds(pre){ const p=String(pre||'').trim(); if(!p) return {start:null,end:null,ok:true}; const readParen=(s,idx)=>{ if(s[idx]!=='(') return null; let d=1,i=idx+1,q=null; while(i<s.length&&d>0){ const ch=s[i]; if(q){ if(ch==='\\\\'){i+=2;continue;} if(ch===q) q=null; } else { if(ch==='\"'||ch===\"'\") q=ch; else if(ch==='(') d++; else if(ch===')') d--; } i++; } if(d!==0) return null; return { inner:s.slice(idx+1,i-1).trim(), next:i }; }; let pos=0,st=null,en=null; if(p[pos]==='('){ const r=readParen(p,pos); if(!r||!r.inner) return {ok:false}; st=r.inner; pos=r.next; while(pos<p.length&&/\\s/.test(p[pos])) pos++; } if(pos<p.length){ if(!p.slice(pos).toLowerCase().startsWith('to')) return {ok:false}; pos+=2; while(pos<p.length&&/\\s/.test(p[pos])) pos++; const r2=readParen(p,pos); if(!r2||!r2.inner) return {ok:false}; en=r2.inner; pos=r2.next; while(pos<p.length&&/\\s/.test(p[pos])) pos++; if(pos<p.length) return {ok:false}; } return {start:st,end:en,ok:true}; }\n"
-        "    static _parseOne(rawRule, strictThrow){\n"
+        "    static _stripComments(s){ const str=String(s||''); let out='', q=null, i=0; while(i<str.length){ const c=str[i]; if(q){ out+=c; if(c==='\\\\'&&i+1<str.length){ out+=str[i+1]; i+=2; continue; } if(c===q) q=null; i++; continue; } if(c==='\"'||c===\"'\"){ q=c; out+=c; i++; continue; } if(c==='/'&&str[i+1]==='*'){ const e=str.indexOf('*/',i+2); if(e<0) break; out+=' '; i=e+2; continue; } out+=c; i++; } return out; }\n"
+        "    static _findTopLevelCurly(str){ let q=null, pd=0, bd=0; for(let i=0;i<str.length;i++){ const c=str[i]; if(q){ if(c==='\\\\'){i++;continue;} if(c===q) q=null; continue; } if(c==='\"'||c===\"'\"){ q=c; continue; } if(c==='(') pd++; else if(c===')'&&pd>0) pd--; else if(c==='[') bd++; else if(c===']'&&bd>0) bd--; else if(pd===0&&bd===0&&c==='{') return i; } return -1; }\n"
+        "    static _canonicalizeWithNs(sel, inNested, nsSet){\n"
+        "      const s=String(sel||''); const mode=inNested|0;\n"
+        "      const c0=globalThis._gravityCanonicalizeSelector(s, mode>0);\n"
+        "      if(c0!==null) return mode===2 ? _prependAmpIfRel(c0) : c0;\n"
+        "      if(!nsSet || nsSet.size===0) return null;\n"
+        "      const ph='*';\n"
+        "      const rewritten=s.replace(/\\[\\s*([a-zA-Z_-][a-zA-Z0-9_-]*)\\|/g, (m,p)=>nsSet.has(p)?'['+ph+'|':m).replace(/(^|[\\s>+~(,])([a-zA-Z_-][a-zA-Z0-9_-]*)\\|/g, (m,pre,p)=>nsSet.has(p)?pre+ph+'|':m);\n"
+        "      if(rewritten===s) return null;\n"
+        "      const ok=globalThis._gravityCanonicalizeSelector(rewritten, mode>0);\n"
+        "      if(ok===null) return null;\n"
+        "      const clean=s.trim().replace(/\\s+/g,' '); return mode===2 ? _prependAmpIfRel(clean) : clean;\n"
+        "    }\n"
+        "    static _parseScopeBounds(pre, inNested=false, nsSet=null){\n"
+        "      const p=String(pre||'').trim(); if(!p) return {start:null,end:null,ok:true};\n"
+        "      const readParen=(s,idx)=>{ if(s[idx]!=='(') return null; let d=1,i=idx+1,q=null; while(i<s.length&&d>0){ const ch=s[i]; if(q){ if(ch==='\\\\'){i+=2;continue;} if(ch===q) q=null; } else { if(ch==='\"'||ch===\"'\") q=ch; else if(ch==='(') d++; else if(ch===')') d--; } i++; } if(d!==0) return null; return { inner:s.slice(idx+1,i-1).trim(), next:i }; };\n"
+        "      const stripAttrAndStr=sel=>{ let o='',q=null,bd=0; for(let i=0;i<sel.length;i++){ const c=sel[i]; if(q){ if(c==='\\\\'){i++;continue;} if(c===q) q=null; continue; } if(c==='\"'||c===\"'\"){ q=c; continue; } if(c==='['){ bd++; continue; } if(c===']'&&bd>0){ bd--; continue; } if(bd===0) o+=c; } return o; };\n"
+        "      const hasPseudoEl=sel=>{ const u=stripAttrAndStr(sel); return u.includes('::')||/(^|[^:])(:before|:after|:first-line|:first-letter)(?![a-zA-Z0-9_-])/i.test(u); };\n"
+        "      let pos=0,st=null,en=null;\n"
+        "      if(p[pos]==='('){ const r=readParen(p,pos); if(!r||!r.inner) return {ok:false}; const cs=CSSStyleSheet._canonicalizeWithNs(r.inner, !!inNested, nsSet); if(cs===null||hasPseudoEl(cs)) return {ok:false}; st=cs; pos=r.next; while(pos<p.length&&/\\s/.test(p[pos])) pos++; }\n"
+        "      if(pos<p.length){ const rest=p.slice(pos); if(!/^to(?:[\\s(]|$)/i.test(rest)) return {ok:false}; pos+=2; while(pos<p.length&&/\\s/.test(p[pos])) pos++; const r2=readParen(p,pos); if(!r2||!r2.inner) return {ok:false}; const ce=CSSStyleSheet._canonicalizeWithNs(r2.inner, true, nsSet); if(ce===null||hasPseudoEl(ce)) return {ok:false}; en=ce; pos=r2.next; while(pos<p.length&&/\\s/.test(p[pos])) pos++; if(pos<p.length) return {ok:false}; }\n"
+        "      return {start:st,end:en,ok:true};\n"
+        "    }\n"
+        "    static _parseImportRule(pre, strictThrow){\n"
+        "      const p=String(pre||'').trim(); let pos=0, href=null;\n"
+        "      const readStr=(s,i)=>{ const q=s[i]; i++; let out=''; while(i<s.length){ const c=s[i]; if(c==='\\\\'){ if(i+1<s.length){ out+=s[i+1]; i+=2; continue; } return null; } if(c===q) return {val:out,next:i+1}; out+=c; i++; } return null; };\n"
+        "      const readPar=(s,i)=>{ if(s[i]!=='(') return null; let d=1,j=i+1,q=null; while(j<s.length&&d>0){ const c=s[j]; if(q){ if(c==='\\\\'){j+=2;continue;} if(c===q) q=null; } else { if(c==='\"'||c===\"'\") q=c; else if(c==='(') d++; else if(c===')') d--; } j++; } if(d!==0) return null; return {inner:s.slice(i+1,j-1).trim(),next:j}; };\n"
+        "      if(p.startsWith('\"')||p.startsWith(\"'\")){ const r=readStr(p,0); if(!r) return null; href=r.val; pos=r.next; }\n"
+        "      else if(p.slice(0,4).toLowerCase()==='url('){ const r=readPar(p,3); if(!r) return null; const ins=r.inner; if((ins.startsWith('\"')||ins.startsWith(\"'\"))){ const sr=readStr(ins,0); if(!sr||ins.slice(sr.next).trim()) return null; href=sr.val; } else { if(!ins||/[\\s\"'()]/.test(ins)) return null; href=ins; } pos=r.next; }\n"
+        "      else { if(strictThrow) throw new DOMException('Invalid @import','SyntaxError'); return null; }\n"
+        "      let layerName=null, supportsText=null;\n"
+        "      const skipWs=()=>{ while(pos<p.length&&/\\s/.test(p[pos])) pos++; };\n"
+        "      skipWs();\n"
+        "      let invalidMedia='';\n"
+        "      if(p.slice(pos,pos+6).toLowerCase()==='layer('){ const r=readPar(p,pos+5); if(r&&_isValidLayerName(r.inner)){ layerName=r.inner; pos=r.next; skipWs(); } else { invalidMedia='layer(...)'; pos=r?r.next:p.length; } }\n"
+        "      else if(p.slice(pos,pos+5).toLowerCase()==='layer'&&(pos+5===p.length||/[\\s(]/.test(p[pos+5]))){ layerName=''; pos+=5; skipWs(); }\n"
+        "      if(!invalidMedia&&p.slice(pos,pos+9).toLowerCase()==='supports('){ const r=readPar(p,pos+8); if(r&&r.inner){ supportsText=r.inner.replace(/\\s+/g,' ').trim(); pos=r.next; skipWs(); } else { invalidMedia='supports(...)'; pos=r?r.next:p.length; } }\n"
+        "      const restMed=p.slice(pos).replace(/\\s+/g,' ').trim();\n"
+        "      const mediaText=invalidMedia ? (restMed ? invalidMedia+' '+restMed : invalidMedia) : restMed;\n"
+        "      const escHref=href.replace(/\\\\/g,'\\\\\\\\').replace(/\"/g,'\\\\\"');\n"
+        "      let css='@import url(\"'+escHref+'\")';\n"
+        "      if(layerName!==null) css+=(layerName===''?' layer':' layer('+layerName+')');\n"
+        "      if(supportsText!==null) css+=' supports('+supportsText+')';\n"
+        "      if(mediaText) css+=' '+mediaText;\n"
+        "      return new CSSImportRule(href, css+';', layerName, supportsText, mediaText);\n"
+        "    }\n"
+        "    static _parseOne(rawRule, strictThrow, inNested=false, nsSet=null){\n"
         "      const str = String(rawRule || '').trim(); if(!str) return null;\n"
-        "      if(str.startsWith('@') && !str.includes('{')){\n"
-        "        const body = str.replace(/;+$/,'').trim();\n"
-        "        const sp = body.search(/\\s/);\n"
-        "        const kw = (sp<0 ? body.slice(1) : body.slice(1,sp)).toLowerCase();\n"
-        "        const pre = sp<0 ? '' : body.slice(sp).trim();\n"
-        "        if(kw==='layer'){ const parts=pre.split(',').map(x=>x.trim()); if(!pre||parts.some(x=>!_isValidLayerName(x))){ if(strictThrow) throw new DOMException('Invalid layer','SyntaxError'); return null; } return new CSSLayerStatementRule(parts, body+';'); }\n"
-        "        if(kw==='import') return new CSSImportRule(pre, body+';');\n"
-        "        return new CSSRule();\n"
+        "      if(CSSStyleSheet._findTopLevelCurly(str) < 0){\n"
+        "        if(str.startsWith('@')){\n"
+        "          const body = str.replace(/;+$/,'').trim();\n"
+        "          const sp = body.search(/\\s/);\n"
+        "          const kw = (sp<0 ? body.slice(1) : body.slice(1,sp)).toLowerCase();\n"
+        "          const pre = sp<0 ? '' : body.slice(sp).trim();\n"
+        "          if(kw==='layer'){ const parts=pre.split(',').map(x=>x.trim()); if(!pre||parts.some(x=>!_isValidLayerName(x))){ if(strictThrow) throw new DOMException('Invalid layer','SyntaxError'); return null; } return new CSSLayerStatementRule(parts, body+';'); }\n"
+        "          if(kw==='import') return CSSStyleSheet._parseImportRule(pre, strictThrow);\n"
+        "          if(kw==='namespace'){ const m=pre.match(/^(?:([a-zA-Z_-][a-zA-Z0-9_-]*)\\s+)?(?:url\\(\\s*['\"]?([^)'\"]*)['\"]?\\s*\\)|['\"]([^'\"]*)['\"])$/i); if(m){ const pfx=m[1]||''; const uri=(m[2]!==undefined?m[2]:m[3])||''; if(nsSet&&pfx) nsSet.add(pfx); return new CSSNamespaceRule(pfx, uri, body+';'); } if(strictThrow) throw new DOMException('Invalid @namespace','SyntaxError'); return null; }\n"
+        "          return new CSSRule();\n"
+        "        }\n"
+        "        if(inNested && str.includes(':')){ const clean=str.replace(/;+$/,'').trim().replace(/\\s+/g,' '); if(clean) return new CSSNestedDeclarations(clean); }\n"
+        "        if(strictThrow) throw new DOMException('Invalid rule','SyntaxError'); return null;\n"
         "      }\n"
-        "      const lb = str.indexOf('{'); const rb = str.lastIndexOf('}');\n"
+        "      const lb = CSSStyleSheet._findTopLevelCurly(str); const rb = str.lastIndexOf('}');\n"
         "      if (lb < 0 || rb <= lb || str.slice(rb + 1).trim() !== '') { if (strictThrow) throw new DOMException('Invalid rule', 'SyntaxError'); return null; }\n"
         "      const lhs = str.slice(0, lb).trim(); const rhs = str.slice(lb + 1, rb).trim();\n"
         "      if (lhs.startsWith('@')) {\n"
         "        const sp = lhs.search(/[\\s(]/);\n"
         "        const kw = (sp<0 ? lhs.slice(1) : lhs.slice(1,sp)).toLowerCase();\n"
         "        const pre = sp<0 ? '' : lhs.slice(sp).trim();\n"
-        "        if (kw==='layer') { if(pre && !_isValidLayerName(pre)){ if(strictThrow) throw new DOMException('Invalid layer','SyntaxError'); return null; } return new CSSLayerBlockRule(pre, str, CSSStyleSheet._parseCssText(rhs, false)); }\n"
-        "        if (kw==='scope') { const sb=CSSStyleSheet._parseScopeBounds(pre); if(!sb.ok){ if(strictThrow) throw new DOMException('Invalid @scope','SyntaxError'); return null; } return new CSSScopeRule(sb.start, sb.end, str, CSSStyleSheet._parseCssText(rhs, true)); }\n"
-        "        if (kw==='media') return new CSSMediaRule(pre, str, CSSStyleSheet._parseCssText(rhs, false));\n"
-        "        if (kw==='supports') return new CSSSupportsRule(pre, str, CSSStyleSheet._parseCssText(rhs, false));\n"
+        "        if (kw==='layer') { if(pre && !_isValidLayerName(pre)){ if(strictThrow) throw new DOMException('Invalid layer','SyntaxError'); return null; } return new CSSLayerBlockRule(pre, str, CSSStyleSheet._parseCssText(rhs, inNested, nsSet), inNested); }\n"
+        "        if (kw==='scope') { const sb=CSSStyleSheet._parseScopeBounds(pre, inNested, nsSet); if(!sb.ok){ if(strictThrow) throw new DOMException('Invalid @scope','SyntaxError'); return null; } return new CSSScopeRule(sb.start, sb.end, str, CSSStyleSheet._parseCssText(rhs, 1, nsSet)); }\n"
+        "        if (kw==='media') return new CSSMediaRule(pre, str, CSSStyleSheet._parseCssText(rhs, inNested, nsSet), inNested);\n"
+        "        if (kw==='supports') return new CSSSupportsRule(pre, str, CSSStyleSheet._parseCssText(rhs, inNested, nsSet), inNested);\n"
         "        if (kw==='property') return new CSSPropertyRule(pre, str);\n"
-        "        return new CSSGroupingRule(str, []);\n"
+        "        if (kw==='position-try') return new CSSPositionTryRule(pre, rhs, str);\n"
+        "        if (kw==='page') return new CSSPageRule(pre, rhs, str);\n"
+        "        if (kw==='keyframes' || kw==='-webkit-keyframes') {\n"
+        "          const kfRules=[]; const kRx=/([^{}]+)\\{([^{}]*)\\}/g; let km;\n"
+        "          while((km=kRx.exec(rhs))!==null){ kfRules.push(new CSSKeyframeRule(km[1].trim(), km[2].trim(), km[0].trim())); }\n"
+        "          return new CSSKeyframesRule(pre, str, kfRules);\n"
+        "        }\n"
+        "        return new CSSGroupingRule(str, [], inNested);\n"
         "      }\n"
-        "      const canonSel = globalThis._gravityCanonicalizeSelector(lhs);\n"
+        "      const canonSel = CSSStyleSheet._canonicalizeWithNs(lhs, inNested, nsSet);\n"
         "      if (canonSel === null) { if (strictThrow) throw new DOMException('Invalid selector', 'SyntaxError'); return null; }\n"
+        "      if (rhs.includes('{')) {\n"
+        "        const items = CSSStyleSheet._parseCssText(rhs, 2, nsSet);\n"
+        "        const declParts = []; const childRules = [];\n"
+        "        for(const it of items){ if(it instanceof CSSNestedDeclarations) declParts.push(it.cssText); else childRules.push(it); }\n"
+        "        const canonDecl = declParts.join(' ');\n"
+        "        const bodyParts = []; if(canonDecl) bodyParts.push(canonDecl); for(const cr of childRules) if(cr&&cr.cssText) bodyParts.push(cr.cssText);\n"
+        "        const fullTxt = bodyParts.length ? (canonSel + ' { ' + bodyParts.join(' ') + ' }') : (canonSel + ' { }');\n"
+        "        const sr=new CSSStyleRule(canonSel, canonDecl, fullTxt, childRules, inNested); sr._nsSet=nsSet; return sr;\n"
+        "      }\n"
         "      const canonRhs = rhs.replace(/\\s+/g, ' ').trim();\n"
-        "      return new CSSStyleRule(canonSel, canonRhs, canonRhs ? (canonSel + ' { ' + canonRhs + ' }') : (canonSel + ' { }'));\n"
+        "      const sr=new CSSStyleRule(canonSel, canonRhs, canonRhs ? (canonSel + ' { ' + canonRhs + ' }') : (canonSel + ' { }'), [], inNested); sr._nsSet=nsSet; return sr;\n"
         "    }\n"
-        "    static _parseRuleStr(r, strictThrow){ return CSSStyleSheet._parseOne(CSSStyleSheet._stripComments(r), strictThrow); }\n"
-        "    static _parseCssText(txt, inNested=false){\n"
+        "    static _parseRuleStr(r, strictThrow, inNested=false, nsSet=null){ return CSSStyleSheet._parseOne(CSSStyleSheet._stripComments(r), strictThrow, inNested, nsSet); }\n"
+        "    static _parseCssText(txt, inNested=false, nsSet=null){\n"
         "      const out=[]; const s=CSSStyleSheet._stripComments(txt); let i=0, declStart=-1;\n"
         "      const flushDecls = (endIdx) => { if(declStart>=0){ const d=s.slice(declStart,endIdx).trim().replace(/\\s+/g,' '); if(d) out.push(new CSSNestedDeclarations(d)); declStart=-1; } };\n"
         "      while(i<s.length){\n"
@@ -9840,7 +10265,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if(i>=s.length){ if(inNested){ const rem=s.slice(start).trim(); if(rem){ if(declStart<0) declStart=start; flushDecls(s.length); } } break; }\n"
         "        if(s[i]===';'){\n"
         "          const chunk=s.slice(start,i+1).trim();\n"
-        "          if(chunk.startsWith('@')){ flushDecls(start); const r=CSSStyleSheet._parseOne(chunk,false); if(r) out.push(r); }\n"
+        "          if(chunk.startsWith('@')){ flushDecls(start); const r=CSSStyleSheet._parseOne(chunk,false,inNested,nsSet); if(r) out.push(r); }\n"
         "          else if(inNested){ if(declStart<0) declStart=start; }\n"
         "          i++; continue;\n"
         "        }\n"
@@ -9849,17 +10274,17 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "          let d=1, j=i+1, q2=null;\n"
         "          while(j<s.length&&d>0){ const c=s[j]; if(q2){ if(c==='\\\\'){j+=2;continue;} if(c===q2) q2=null; } else { if(c==='\"'||c===\"'\") q2=c; else if(c==='{') d++; else if(c==='}') d--; } j++; }\n"
         "          if(d!==0) break;\n"
-        "          const r=CSSStyleSheet._parseOne(s.slice(start,j), false); if(r) out.push(r); i=j; continue;\n"
+        "          const r=CSSStyleSheet._parseOne(s.slice(start,j), false, inNested, nsSet); if(r) out.push(r); i=j; continue;\n"
         "        }\n"
         "      }\n"
         "      if(inNested) flushDecls(s.length);\n"
-        "      return out;\n"
+        "      return _makeRuleList(out);\n"
         "    }\n"
             "    _notifyChanged(){ if(this._ownerEl){ this._ownerEl.textContent=this._cssText; } for(const ow of this._owners){ if(ow&&ow._syncAdoptedSheets) ow._syncAdoptedSheets(); } }\n"
         "    _onMutate(){ for(const r of this._rules){ if(r) r._parent=this; } this._cssText=this._rules.map(r=>r.cssText||'').join('\\n'); this._notifyChanged(); }\n"
-        "    replaceSync(txt){ this._cssText=String(txt||''); this._rules=CSSStyleSheet._parseCssText(this._cssText,false); for(const r of this._rules){ if(r) r._parent=this; } this._notifyChanged(); return this; }\n"
+        "    replaceSync(txt){ this._cssText=String(txt||''); this._nsSet=new Set(); this._rules=CSSStyleSheet._parseCssText(this._cssText,false,this._nsSet); for(const r of this._rules){ if(r) { r._parent=this; r._nsSet=this._nsSet; } } this._notifyChanged(); return this; }\n"
         "    replace(txt){ return Promise.resolve(this.replaceSync(txt)); }\n"
-        "    insertRule(rule, idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const parsed=CSSStyleSheet._parseRuleStr(rule, true); if(parsed) parsed._parent=this; this._rules.splice(i, 0, parsed); this._onMutate(); return i; }\n"
+        "    insertRule(rule, idx){ const i=(idx===undefined)?0:(idx|0); if(i<0||i>this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); const parsed=CSSStyleSheet._parseRuleStr(rule, true, false, this._nsSet); if(parsed){ parsed._parent=this; parsed._nsSet=this._nsSet; } this._rules.splice(i, 0, parsed); this._onMutate(); return i; }\n"
         "    deleteRule(idx){ const i=idx|0; if(i<0||i>=this._rules.length) throw new DOMException('IndexSizeError','IndexSizeError'); this._rules.splice(i, 1); this._onMutate(); }\n"
         "  }\n"
         "  globalThis.CSSStyleSheet = CSSStyleSheet;\n"
@@ -10166,7 +10591,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    Object.defineProperty(FrameCharacterData.prototype, 'constructor', { value: FrameCharacterData, writable: true, configurable: true });\n"
         "    function FrameElement(){}; FrameElement.prototype = Object.create(FrameNode.prototype); _copyOwn(globalThis.Element.prototype, FrameElement.prototype);\n"
         "    Object.defineProperty(FrameElement.prototype, 'constructor', { value: FrameElement, writable: true, configurable: true });\n"
-        "    function FrameHTMLElement(){ if(globalThis._gravityAllocCustom) return globalThis._gravityAllocCustom(new.target); }\n"
+        "    function FrameHTMLElement(){ if(globalThis._gravityPendingUpgrade){ const u=globalThis._gravityPendingUpgrade; globalThis._gravityPendingUpgrade=null; return u; } if(globalThis._gravityAllocCustom) return globalThis._gravityAllocCustom(new.target); }\n"
         "    FrameHTMLElement.prototype = Object.create(FrameElement.prototype); _copyOwn(globalThis.HTMLElement.prototype, FrameHTMLElement.prototype);\n"
         "    Object.defineProperty(FrameHTMLElement.prototype, 'constructor', { value: FrameHTMLElement, writable: true, configurable: true });\n"
         "    function FrameHTMLMediaElement(){}; FrameHTMLMediaElement.prototype = Object.create(FrameHTMLElement.prototype); _copyOwn(globalThis.HTMLMediaElement.prototype, FrameHTMLMediaElement.prototype);\n"
@@ -10582,7 +11007,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    };\n"
         "    ep.webkitMatchesSelector = ep.matches;\n"
         "  }\n"
-        "  Object.defineProperty(globalThis.ShadowRoot.prototype, 'activeElement', { get(){ let c=document.activeElement; while(c){ const r=c.getRootNode?c.getRootNode():null; if(r===this) return c; if(r&&r.host){ c=r.host; continue; } break; } return null; }, configurable: true });\n"
+        "  Object.defineProperty(globalThis.ShadowRoot.prototype, 'activeElement', { get(){ let c=globalThis._gravityRawActiveElement?globalThis._gravityRawActiveElement():document.activeElement; while(c){ const r=c.getRootNode?c.getRootNode():null; if(r===this) return c; if(r&&r.host){ c=r.host; continue; } break; } return null; }, configurable: true });\n"
         "  const _hitInRect = (r, x, y) => r && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];\n"
         "  const _elemFromPoint = (root, x, y) => {\n"
         "    if (!root || !root.querySelectorAll) return null;\n"
@@ -10620,7 +11045,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  }\n"
         "  (function(){\n"
         "    const BEZIER_EPS = 1e-7, BEZIER_BISECT = 24, MS_PER_SEC = 1000;\n"
-        "    const NONNEG_PROPS = new Set(['flex-grow','flex-shrink','width','height','min-width','max-width','min-height','max-height','padding-top','padding-right','padding-bottom','padding-left','row-gap','column-gap','font-size','border-top-width','border-right-width','border-bottom-width','border-left-width']);\n"
+        "    const NONNEG_PROPS = new Set(['flex-grow','flex-shrink','flex-basis','width','height','min-width','max-width','min-height','max-height','padding-top','padding-right','padding-bottom','padding-left','row-gap','column-gap','font-size','border-top-width','border-right-width','border-bottom-width','border-left-width']);\n"
+        "    const INITIAL_VAL = { 'flex-grow':'0','flex-shrink':'1','flex-basis':'auto','order':'0','opacity':'1','z-index':'auto','row-gap':'0px','column-gap':'0px','padding-top':'0px','padding-right':'0px','padding-bottom':'0px','padding-left':'0px','margin-top':'0px','margin-right':'0px','margin-bottom':'0px','margin-left':'0px' };\n"
         "    const INT_PROPS = new Set(['order','z-index']);\n"
         "    const NAMED_COLORS = { transparent:[0,0,0,0], black:[0,0,0,1], white:[255,255,255,1], red:[255,0,0,1], lime:[0,255,0,1], blue:[0,0,255,1], green:[0,128,0,1], yellow:[255,255,0,1], orange:[255,165,0,1], purple:[128,0,128,1], rebeccapurple:[102,51,153,1], gray:[128,128,128,1], grey:[128,128,128,1] };\n"
         "    const toKebab = k => { let s=String(k); if(s==='cssOffset') return 'offset'; if(s==='cssFloat') return 'float'; return s.startsWith('--')?s:s.replace(/[A-Z]/g,m=>'-'+m.toLowerCase()); };\n"
@@ -10655,7 +11081,40 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    const parseColorVal = v => { const s=String(v).trim().toLowerCase(); if(NAMED_COLORS[s]) return NAMED_COLORS[s]; let m=s.match(/^rgb\\(([^)]+)\\)$/); if(m){ const p=m[1].split(',').map(Number); return [p[0],p[1],p[2],1]; } m=s.match(/^rgba\\(([^)]+)\\)$/); if(m){ const p=m[1].split(',').map(Number); return p; } return null; };\n"
         "    const parseDimVal = v => { const s=String(v).trim(); if(s==='0') return {num:0, unit:''}; const m=s.match(/^(-?\\d*\\.?\\d+(?:e-?\\d+)?)(px|%|em|rem|fr)?$/i); return m ? { num: parseFloat(m[1]), unit: (m[2]||'').toLowerCase() } : null; };\n"
         "    const fmtNum = v => { const r = Math.round(v*10000)/10000; return String(Object.is(r, -0) ? 0 : r); };\n"
+        "    const parseCalcLin = v => {\n"
+        "      const d = parseDimVal(v);\n"
+        "      if (d) {\n"
+        "        if (d.unit === '' && d.num === 0) return { px: 0, pct: 0 };\n"
+        "        if (d.unit === 'px') return { px: d.num, pct: 0 };\n"
+        "        if (d.unit === '%') return { px: 0, pct: d.num };\n"
+        "        return null;\n"
+        "      }\n"
+        "      const m = String(v).trim().match(/^calc\\(\\s*([^\\s+-]+)\\s*([+-])\\s*([^\\s)]+)\\s*\\)$/i);\n"
+        "      if (!m) return null;\n"
+        "      const a = parseDimVal(m[1]), b = parseDimVal(m[3]);\n"
+        "      if (!a || !b) return null;\n"
+        "      const sb = m[2] === '-' ? -1 : 1;\n"
+        "      let px = 0, pct = 0;\n"
+        "      for (const [x, sg] of [[a, 1], [b, sb]]) {\n"
+        "        if (x.unit === 'px') px += sg * x.num;\n"
+        "        else if (x.unit === '%') pct += sg * x.num;\n"
+        "        else if (x.num !== 0) return null;\n"
+        "      }\n"
+        "      return { px, pct };\n"
+        "    };\n"
+        "    const fmtCalcLin = (px, pct, nn, zeroUnit) => {\n"
+        "      const hasPx = Math.abs(px) > 1e-6, hasPct = Math.abs(pct) > 1e-6;\n"
+        "      if (nn && !(hasPx && hasPct)) { px = Math.max(0, px); pct = Math.max(0, pct); }\n"
+        "      const fPx = Math.abs(px) > 1e-6, fPct = Math.abs(pct) > 1e-6;\n"
+        "      if (!fPx && !fPct) return '0' + (zeroUnit || 'px');\n"
+        "      if (!fPct) return fmtNum(px) + 'px';\n"
+        "      if (!fPx) return fmtNum(pct) + '%';\n"
+        "      const apx = Math.abs(px);\n"
+        "      return px >= 0 ? `calc(${fmtNum(pct)}% + ${fmtNum(apx)}px)` : `calc(${fmtNum(pct)}% - ${fmtNum(apx)}px)`;\n"
+        "    };\n"
+        "    const normKfVal = (prop, v) => { const s=String(v).trim().toLowerCase(); return ((s==='initial'||s==='unset') && INITIAL_VAL[prop]!==undefined) ? INITIAL_VAL[prop] : v; };\n"
         "    const interpVal = (prop, fromStr, toStr, p) => {\n"
+        "      fromStr = normKfVal(prop, fromStr); toStr = normKfVal(prop, toStr);\n"
         "      if (fromStr === toStr) return fromStr;\n"
         "      const c0 = parseColorVal(fromStr), c1 = parseColorVal(toStr);\n"
         "      if (c0 && c1) {\n"
@@ -10671,6 +11130,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (INT_PROPS.has(prop)) val = Math.round(val);\n"
         "        return fmtNum(val) + unit;\n"
         "      }\n"
+        "      const l0 = parseCalcLin(fromStr), l1 = parseCalcLin(toStr);\n"
+        "      if (l0 && l1) {\n"
+        "        const zu = (String(p >= 0.5 ? toStr : fromStr).indexOf('%') >= 0) ? '%' : 'px';\n"
+        "        return fmtCalcLin(l0.px + p*(l1.px - l0.px), l0.pct + p*(l1.pct - l0.pct), NONNEG_PROPS.has(prop), zu);\n"
+        "      }\n"
         "      const fp = String(fromStr).trim().split(/\\s+/), tp = String(toStr).trim().split(/\\s+/);\n"
         "      if (fp.length > 1 && fp.length === tp.length) {\n"
         "        const out = []; for (let i = 0; i < fp.length; i++) out.push(interpVal(prop, fp[i], tp[i], p));\n"
@@ -10678,30 +11142,90 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      return p < 0.5 ? fromStr : toStr;\n"
         "    };\n"
+        "    const composeVal = (prop, baseStr, addStr) => {\n"
+        "      const d0 = parseDimVal(baseStr), d1 = parseDimVal(addStr);\n"
+        "      if (d0 && d1 && (d0.unit === d1.unit || d0.num === 0 || d1.num === 0)) {\n"
+        "        return fmtNum(d0.num + d1.num) + (d0.unit || d1.unit);\n"
+        "      }\n"
+        "      const l0 = parseCalcLin(baseStr), l1 = parseCalcLin(addStr);\n"
+        "      if (l0 && l1) return fmtCalcLin(l0.px + l1.px, l0.pct + l1.pct, false);\n"
+        "      if (d0 && d1 && d0.unit !== d1.unit) return `calc(${baseStr} + ${addStr})`;\n"
+        "      return addStr;\n"
+        "    };\n"
     "    let cachedStyleKey = '', kfCache = new Map();\n"
     "    const findKeyframes = name => {\n"
     "      if (!name || name === 'none' || !document || !document.querySelectorAll) return null;\n"
     "      const styles = document.querySelectorAll('style');\n"
     "      let sig = ''; for (const st of styles) sig += String((st.textContent||'').length) + ';';\n"
     "      if (sig !== cachedStyleKey) {\n"
-    "        kfCache.clear();\n"
-    "        for (const st of styles) {\n"
-    "          const txt = st.textContent || ''; let pos = 0;\n"
-    "          while (pos < txt.length) {\n"
-    "            const idx = txt.indexOf('@keyframes', pos); if (idx < 0) break;\n"
-    "            const lb = txt.indexOf('{', idx); if (lb < 0) break;\n"
-    "            const nm = txt.slice(idx + 10, lb).trim();\n"
-    "            let d = 1, j = lb + 1;\n"
-    "            while (j < txt.length && d > 0) { if (txt[j] === '{') d++; else if (txt[j] === '}') d--; j++; }\n"
-    "            const stops = []; const bRx = /([^{}]+)\\{([^{}]*)\\}/g; let bm; const bodyTxt = txt.slice(lb + 1, j - 1);\n"
-    "            while ((bm = bRx.exec(bodyTxt)) !== null) {\n"
-    "              const body = {}; for (const decl of bm[2].split(';')) { const ci = decl.indexOf(':'); if (ci > 0) body[toKebab(decl.slice(0,ci).trim())] = decl.slice(ci+1).trim(); }\n"
-    "              for (const sp of bm[1].split(',')) { const k = sp.trim().toLowerCase(); const off = k==='from'?0:(k==='to'?1:(k.endsWith('%')?parseFloat(k)/100:NaN)); if (isFinite(off)) stops.push({offset:off, props:body}); }\n"
+    "        kfCache.clear(); const layerList=[]; const seenLay=new Set(); const anonSeq=[0];\n"
+    "        const kfRankMap=new Map();\n"
+    "        const regLay = nm => { if(!seenLay.has(nm)){ seenLay.add(nm); layerList.push(nm); } };\n"
+    "        const scanLay = (src, prefix) => {\n"
+    "          let p=0;\n"
+    "          while(p<src.length){\n"
+    "            while(p<src.length&&/\\s/.test(src[p])) p++; if(p>=src.length) break;\n"
+    "            if(src.startsWith('@layer', p)){\n"
+    "              const sep=src.slice(p+6).search(/[{;]/); if(sep<0) break;\n"
+    "              const hdr=src.slice(p+6, p+6+sep).trim();\n"
+    "              const term=src[p+6+sep];\n"
+    "              if(term===';'){\n"
+    "                for(const part of hdr.split(',')){ const nm=part.trim(); if(nm) regLay(prefix?prefix+'.'+nm:nm); }\n"
+    "                p=p+6+sep+1; continue;\n"
+    "              } else {\n"
+    "                const seg=hdr || ('__a'+(anonSeq[0]++));\n"
+    "                const full=prefix?prefix+'.'+seg:seg;\n"
+    "                const b0=p+6+sep; let d=1, j=b0+1;\n"
+    "                while(j<src.length&&d>0){ if(src[j]==='{') d++; else if(src[j]==='}') d--; j++; }\n"
+    "                scanLay(src.slice(b0+1, j-1), full);\n"
+    "                regLay(full);\n"
+    "                p=j; continue;\n"
+    "              }\n"
     "            }\n"
-    "            kfCache.set(nm, stops.sort((a,b)=>a.offset-b.offset));\n"
-    "            pos = j;\n"
+    "            const nb=src.indexOf('{', p); const ns=src.indexOf(';', p);\n"
+    "            if(nb>=0&&(ns<0||nb<ns)){ let d=1,j=nb+1; while(j<src.length&&d>0){ if(src[j]==='{') d++; else if(src[j]==='}') d--; j++; } p=j; }\n"
+    "            else if(ns>=0){ p=ns+1; } else break;\n"
     "          }\n"
-    "        }\n"
+    "        };\n"
+    "        const allTxt = Array.from(styles).map(s=>s.textContent||'').join('\\n');\n"
+    "        scanLay(allTxt, '');\n"
+    "        let scanAnon=0;\n"
+    "        const scanKfs = (src, prefix) => {\n"
+    "          let p=0;\n"
+    "          while(p<src.length){\n"
+    "            while(p<src.length&&/\\s/.test(src[p])) p++; if(p>=src.length) break;\n"
+    "            if(src.startsWith('@layer', p)||src.startsWith('@scope', p)||src.startsWith('@media', p)||src.startsWith('@supports', p)){\n"
+    "              const isLyr=src.startsWith('@layer', p); const kwLen=isLyr?6:(src.startsWith('@scope', p)?6:(src.startsWith('@media', p)?6:9));\n"
+    "              const sep=src.slice(p+kwLen).search(/[{;]/); if(sep<0) break;\n"
+    "              const hdr=src.slice(p+kwLen, p+kwLen+sep).trim();\n"
+    "              if(src[p+kwLen+sep]===';') { p=p+kwLen+sep+1; continue; }\n"
+    "              const seg=hdr || ('__a'+(scanAnon++));\n"
+    "              const full=isLyr ? (prefix?prefix+'.'+seg:seg) : prefix;\n"
+    "              const b0=p+kwLen+sep; let d=1, j=b0+1;\n"
+    "              while(j<src.length&&d>0){ if(src[j]==='{') d++; else if(src[j]==='}') d--; j++; }\n"
+    "              scanKfs(src.slice(b0+1, j-1), full); p=j; continue;\n"
+    "            }\n"
+    "            if(src.startsWith('@keyframes', p)){\n"
+    "              const lb=src.indexOf('{', p); if(lb<0) break;\n"
+    "              const nm=src.slice(p+10, lb).trim();\n"
+    "              let d=1, j=lb+1;\n"
+    "              while(j<src.length&&d>0){ if(src[j]==='{') d++; else if(src[j]==='}') d--; j++; }\n"
+    "              const stops=[]; const bRx=/([^{}]+)\\{([^{}]*)\\}/g; let bm; const bodyTxt=src.slice(lb+1, j-1);\n"
+    "              while((bm=bRx.exec(bodyTxt))!==null){\n"
+    "                const body={}; let comp=null; for(const decl of bm[2].split(';')){ const ci=decl.indexOf(':'); if(ci>0){ const pk=toKebab(decl.slice(0,ci).trim()); const pv=decl.slice(ci+1).trim(); if(pk==='animation-composition') comp=pv.toLowerCase(); else body[pk]=pv; } }\n"
+    "                for(const sp of bm[1].split(',')){ const k=sp.trim().toLowerCase(); const off=k==='from'?0:(k==='to'?1:(k.endsWith('%')?parseFloat(k)/100:NaN)); if(isFinite(off)) stops.push({offset:off, composite:comp, props:body}); }\n"
+    "              }\n"
+    "              const rk=prefix ? layerList.indexOf(prefix) : 1e9;\n"
+    "              const prevRk=kfRankMap.has(nm) ? kfRankMap.get(nm) : -2;\n"
+    "              if(rk>=prevRk){ kfRankMap.set(nm, rk); kfCache.set(nm, stops.sort((a,b)=>a.offset-b.offset)); }\n"
+    "              p=j; continue;\n"
+    "            }\n"
+    "            const nb=src.indexOf('{', p); const ns=src.indexOf(';', p);\n"
+    "            if(nb>=0&&(ns<0||nb<ns)){ let d=1,j=nb+1; while(j<src.length&&d>0){ if(src[j]==='{') d++; else if(src[j]==='}') d--; j++; } p=j; }\n"
+    "            else if(ns>=0){ p=ns+1; } else break;\n"
+    "          }\n"
+    "        };\n"
+    "        scanKfs(allTxt, '');\n"
     "        cachedStyleKey = sig;\n"
     "      }\n"
     "      return kfCache.get(name) || null;\n"
@@ -10722,11 +11246,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "    const resolveKw = (el, pr, v, under) => {\n"
     "      if (v === 'initial') return getInitVal(pr);\n"
     "      if (v === 'inherit' && el && el.parentElement) return globalThis.getComputedStyle(el.parentElement).getPropertyValue(pr);\n"
-    "      if (v === 'revert' || v === 'revert-layer') return getUaVal(el, pr);\n"
+    "      if (v === 'revert' || v === 'revert-layer' || v === 'revert-rule') return getUaVal(el, pr);\n"
     "      if (v === 'unset') return getInitVal(pr);\n"
     "      return v;\n"
     "    };\n"
-    "    const isKw = v => v==='inherit'||v==='initial'||v==='unset'||v==='revert'||v==='revert-layer';\n"
+    "    const isKw = v => v==='inherit'||v==='initial'||v==='unset'||v==='revert'||v==='revert-layer'||v==='revert-rule';\n"
     "    const SIZING_KWS = new Set(['auto','min-content','max-content','fit-content','stretch','-webkit-fill-available','content']);\n"
     "    const parseSizeBasis = v => {\n"
     "      const s = String(v||'').trim().toLowerCase();\n"
@@ -10745,7 +11269,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      return { kind:'num', kw:'', calcSize:false };\n"
     "    };\n"
     "    const canInterpolateSize = (el, pr, raw0, raw1, map) => {\n"
-    "      const b0 = parseSizeBasis(raw0), b1 = parseSizeBasis(raw1);\n"
+    "      const b0 = parseSizeBasis(normKfVal(pr, raw0)), b1 = parseSizeBasis(normKfVal(pr, raw1));\n"
     "      if (b0.kind === 'kw' && b1.kind === 'kw') return b0.kw === b1.kw && (b0.calcSize || b1.calcSize || (map && map.get('interpolate-size') === 'allow-keywords'));\n"
     "      if ((b0.kind === 'kw') !== (b1.kind === 'kw')) {\n"
     "        if (b0.calcSize || b1.calcSize) return (b0.kind === 'any' || b1.kind === 'any') || (map && map.get('interpolate-size') === 'allow-keywords') || (b0.calcSize && b1.calcSize);\n"
@@ -10761,10 +11285,36 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      if (b.kind === 'kw' || b.calcSize || hasSib) {\n"
     "        const hasKids = !!(el && el.children && el.children.length > 0);\n"
     "        const pEl = el ? el.parentElement : null;\n"
-    "        const cacheOk = !hasSib && !hasKids && el && (!el.getAttribute || !el.getAttribute('style'));\n"
+    "        let ownStyle = '';\n"
+    "        if (el && el.getAttribute) {\n"
+    "          const rawSt = el.getAttribute('style') || '';\n"
+    "          if (rawSt) {\n"
+    "            const kept = [];\n"
+    "            for (const decl of rawSt.split(';')) {\n"
+    "              const ci = decl.indexOf(':'); if (ci < 0) continue;\n"
+    "              const dk = decl.slice(0, ci).trim().toLowerCase();\n"
+    "              if (!dk || dk === pr || dk.startsWith('animation') || dk.startsWith('transition')) continue;\n"
+    "              kept.push(dk + ':' + decl.slice(ci + 1).trim());\n"
+    "            }\n"
+    "            ownStyle = kept.join(';');\n"
+    "          }\n"
+    "        }\n"
+    "        const cacheOk = !hasSib && !hasKids && el;\n"
     "        let cKey = '';\n"
     "        if (cacheOk) {\n"
-    "          cKey = cachedStyleKey + '|' + (el.tagName||'') + '|' + (el.className||'') + '|' + (pEl ? ((pEl.tagName||'') + '|' + (pEl.className||'') + '|' + (pEl.getAttribute('style')||'')) : '') + '|' + pr + '|' + v;\n"
+    "          let sheetSig = '';\n"
+    "          if (document && document.querySelectorAll) {\n"
+    "            for (const st of document.querySelectorAll('style')) {\n"
+    "              const tx = st.textContent || '';\n"
+    "              if (tx.startsWith('@keyframes ')) continue;\n"
+    "              sheetSig += tx.length + ':' + tx + '|';\n"
+    "            }\n"
+    "          }\n"
+    "          let ancSig = '';\n"
+    "          for (let cur = pEl; cur && cur.nodeType === 1; cur = cur.parentElement) {\n"
+    "            ancSig += (cur.tagName||'') + '.' + (cur.className||'') + '[' + (cur.getAttribute('style')||'') + ']>';\n"
+    "          }\n"
+    "          cKey = sheetSig + '|' + (el.tagName||'') + '|' + (el.className||'') + '|' + (el.previousElementSibling ? '1' : '0') + '|' + ownStyle + '|' + ancSig + '|' + pr + '|' + v;\n"
     "          if (sizeResCache.has(cKey)) return sizeResCache.get(cKey);\n"
     "        }\n"
     "        const prev = el.getAttribute('style');\n"
@@ -10785,6 +11335,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "    const animMap = new WeakMap(); const transMap = new WeakMap(); const snapMap = new WeakMap();\n"
     "    const getArr = (wm, el) => { let a = wm.get(el); if (!a) { a = []; wm.set(el, a); } return a; };\n"
     "    globalThis._gravityOnStyleSet = (el, prop, nextRaw) => {\n"
+    "      if (globalThis._gravitySkipOverlay) return;\n"
+    "      if (!prop || prop.startsWith('animation') || prop.startsWith('transition')) return;\n"
     "      let snap = snapMap.get(el);\n"
     "      if (!snap && el && el.isConnected && globalThis.getComputedStyle) { globalThis.getComputedStyle(el); snap = snapMap.get(el); }\n"
     "      if (!snap) return;\n"
@@ -10806,11 +11358,16 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      const tps = tp ? tp.split(',').map(x=>x.trim()) : ['all'];\n"
     "      if (!tps.includes('all') && !tps.includes(prop)) return;\n"
     "      const prev = snap.has(prop) ? snap.get(prop) : '';\n"
+    "      const tbv = el.style.getPropertyValue('transition-behavior') || snap.get('transition-behavior') || '';\n"
+    "      const allowDisc = (tbv.toLowerCase() === 'allow-discrete');\n"
+    "      const prevN = normKfVal(prop, prev), nextN = normKfVal(prop, nextRaw);\n"
+    "      const isNumOrCol = !!(parseColorVal(prevN) && parseColorVal(nextN)) || !!(parseDimVal(prevN) && parseDimVal(nextN));\n"
+    "      if (!isNumOrCol && !allowDisc) return;\n"
     "      const prevRaw = el.style.getPropertyValue(prop);\n"
     "      const delay = parseTimeMs(el.style.getPropertyValue('transition-delay') || snap.get('transition-delay') || shDelay);\n"
     "      const easing = el.style.getPropertyValue('transition-timing-function') || snap.get('transition-timing-function') || shEase || 'ease';\n"
     "      const trs = getArr(transMap, el);\n"
-    "      const idx = trs.findIndex(t=>t.prop===prop); const rec = { prop, from: prev, fromRaw: prevRaw, to: nextRaw, dur: td, delay, easing, _animObj: idx>=0 ? trs[idx]._animObj : null };\n"
+    "      const idx = trs.findIndex(t=>t.prop===prop); const rec = { prop, from: prevN, fromRaw: prevRaw, to: nextN, dur: td, delay, easing, _animObj: idx>=0 ? trs[idx]._animObj : null };\n"
     "      if (!rec._animObj) rec._animObj = { transitionProperty: prop, playState: 'running', finished: Promise.resolve(), ready: Promise.resolve(), _el: el };\n"
     "      if (idx >= 0) trs[idx] = rec; else trs.push(rec);\n"
     "    };\n"
@@ -10822,7 +11379,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "        return kfs.map((kf, idx) => {\n"
     "          const pObj = {}; let off = (kf.offset !== undefined && kf.offset !== null) ? Number(kf.offset) : (kfs.length > 1 ? idx/(kfs.length-1) : 1);\n"
     "          for (const k of Object.keys(kf)) { if (k !== 'offset' && k !== 'easing' && k !== 'composite') pObj[toKebab(k)] = String(kf[k]); }\n"
-    "          return { offset: off, easing: kf.easing || easing, props: pObj };\n"
+    "          return { offset: off, easing: kf.easing || easing, composite: kf.composite || o.composite || 'replace', props: pObj };\n"
     "        }).sort((a,b)=>a.offset-b.offset);\n"
     "      };\n"
     "      const anim = { currentTime: 0, startTime: 0, playState: 'running', playbackRate: 1, id: o.id || '', finished: Promise.resolve(), ready: Promise.resolve(),\n"
@@ -10875,7 +11432,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "          const curTrs = getArr(transMap, el);\n"
     "          for (const cp of candProps) {\n"
     "            if (cp.startsWith('transition') || cp.startsWith('animation')) continue;\n"
-    "            const pv = prevSnap.get(cp); const nv = map.get(cp);\n"
+    "            const pv = normKfVal(cp, prevSnap.get(cp)); const nv = normKfVal(cp, map.get(cp));\n"
     "            if (!pv || !nv || pv === nv) continue;\n"
     "            const allowDisc = (map.get('transition-behavior') === 'allow-discrete' || (el.style && el.style.getPropertyValue('transition-behavior') === 'allow-discrete'));\n"
     "            const isNumOrCol = !!(parseColorVal(pv) && parseColorVal(nv)) || !!(parseDimVal(pv) && parseDimVal(nv));\n"
@@ -10889,12 +11446,12 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "        }\n"
     "      }\n"
     "      const trs = transMap.get(el);\n"
-    "      if (trs) { for (const tr of trs) { if (!tr.dur) continue; const rawT = (-tr.delay)/tr.dur; if (rawT >= 0 && rawT < 1) { const p = evalEasing(tr.easing, rawT); const compTo = map.has(tr.prop)?map.get(tr.prop):''; const tb = parseSizeBasis(tr.to); const toV = (!tr.to || isKw(tr.to) || tb.kind==='kw' || tb.calcSize) ? compTo : (parseColorVal(compTo)&&!parseColorVal(tr.to)?compTo:tr.to); if (!canInterpolateSize(el, tr.prop, tr.fromRaw||'', tr.to||'', map)) { setOut(tr.prop, p < 0.5 ? tr.from : toV); } else { setOut(tr.prop, interpVal(tr.prop, tr.from, toV, p)); } } } }\n"
+    "      if (trs) { for (const tr of trs) { if (!tr.dur) continue; const rawT = (-tr.delay)/tr.dur; if (rawT >= 0 && rawT < 1) { const p = evalEasing(tr.easing, rawT); const compTo = map.has(tr.prop)?map.get(tr.prop):''; const tb = parseSizeBasis(tr.to); const toV = (!tr.to || isKw(tr.to) || tb.kind==='kw' || tb.calcSize) ? compTo : (parseColorVal(compTo)&&!parseColorVal(tr.to)?compTo:tr.to); if (tr.prop === 'overlay') { const ovKeepAuto = (tr.from === 'auto' && p < 1) || (toV === 'auto' && p > 0); setOut(tr.prop, ovKeepAuto ? 'auto' : 'none'); } else if (!canInterpolateSize(el, tr.prop, tr.fromRaw||'', tr.to||'', map)) { setOut(tr.prop, p < 0.5 ? tr.from : toV); } else { setOut(tr.prop, interpVal(tr.prop, tr.from, toV, p)); } } } }\n"
     "      const applyStopList = (stopList, easeFn, rawT) => {\n"
     "        if (!stopList || !stopList.length) return;\n"
     "        let eff = stopList;\n"
-    "        if (eff[0].offset > 0) eff = [{ offset: 0, easing: easeFn, props: {} }, ...eff];\n"
-    "        if (eff[eff.length - 1].offset < 1) eff = [...eff, { offset: 1, easing: easeFn, props: {} }];\n"
+    "        if (eff[0].offset > 0) eff = [{ offset: 0, easing: easeFn, composite: 'replace', props: {} }, ...eff];\n"
+    "        if (eff[eff.length - 1].offset < 1) eff = [...eff, { offset: 1, easing: easeFn, composite: 'replace', props: {} }];\n"
     "        let si0 = 0, si1 = eff.length - 1;\n"
     "        for (let si = 0; si < eff.length - 1; si++) {\n"
     "          if (rawT >= eff[si].offset && rawT <= eff[si+1].offset) { si0 = si; si1 = si + 1; break; }\n"
@@ -10904,18 +11461,32 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "        const segRaw = (si0 === si1 || span <= 0) ? 0 : Math.max(0, Math.min(1, (rawT - fStop.offset) / span));\n"
     "        const p = evalEasing(fStop.easing || easeFn, segRaw);\n"
     "        const allP = new Set([...Object.keys(fStop.props), ...Object.keys(tStop.props)]);\n"
+    "        const defComp = (el.style && el.style.getPropertyValue('animation-composition')) || map.get('animation-composition') || 'replace';\n"
     "        for (const pr of allP) {\n"
     "          const under = map.has(pr) ? map.get(pr) : '';\n"
     "          const has0 = (pr in fStop.props); const has1 = (pr in tStop.props);\n"
     "          const raw0 = has0 ? fStop.props[pr] : under;\n"
     "          const raw1 = has1 ? tStop.props[pr] : under;\n"
-    "          const auth = el.style ? el.style.getPropertyValue(pr) : '';\n"
-    "          const cmp0 = (!has0 && !auth) ? 'auto' : raw0; const cmp1 = (!has1 && !auth) ? 'auto' : raw1;\n"
+    "          const cmp0 = (!has0 && !under) ? 'auto' : raw0; const cmp1 = (!has1 && !under) ? 'auto' : raw1;\n"
     "          let v0 = raw0, v1 = raw1;\n"
     "          if (isKw(v0)) v0 = resolveKw(el, pr, v0, under);\n"
     "          if (isKw(v1)) v1 = resolveKw(el, pr, v1, under);\n"
-    "          if (!canInterpolateSize(el, pr, cmp0, cmp1, map)) { setOut(pr, resolveCssValDirect(el, pr, p < 0.5 ? v0 : v1)); }\n"
-    "          else { v0 = resolveCssValDirect(el, pr, v0); v1 = resolveCssValDirect(el, pr, v1); setOut(pr, interpVal(pr, v0, v1, p)); }\n"
+    "          const c0 = (has0 && fStop.composite) ? fStop.composite : defComp;\n"
+    "          const c1 = (has1 && tStop.composite) ? tStop.composite : defComp;\n"
+    "          if (pr === 'overlay') {\n"
+    "            if (!(el.matches && (el.matches(':popover-open') || el.matches(':modal')))) continue;\n"
+    "            const ovKeepAuto = (v0 === 'auto' && p < 1) || (v1 === 'auto' && p > 0);\n"
+    "            setOut(pr, ovKeepAuto ? 'auto' : 'none');\n"
+    "          } else {\n"
+    "            v0 = resolveCssValDirect(el, pr, v0); v1 = resolveCssValDirect(el, pr, v1);\n"
+    "            if (has0 && (c0 === 'add' || c0 === 'accumulate') && under && parseCalcLin(v0) && parseCalcLin(under)) v0 = composeVal(pr, under, v0);\n"
+    "            if (has1 && (c1 === 'add' || c1 === 'accumulate') && under && parseCalcLin(v1) && parseCalcLin(under)) v1 = composeVal(pr, under, v1);\n"
+    "            if (!canInterpolateSize(el, pr, v0, v1, map)) {\n"
+    "              setOut(pr, p < 0.5 ? v0 : v1);\n"
+    "            } else {\n"
+    "              setOut(pr, interpVal(pr, v0, v1, p));\n"
+    "            }\n"
+    "          }\n"
     "        }\n"
     "      };\n"
     "      const aname = (el.style ? el.style.getPropertyValue('animation-name') : '') || (map.get('animation-name') || '');\n"
@@ -11035,7 +11606,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    if (globalThis.HTMLBodyElement) defEH(globalThis.HTMLBodyElement.prototype, wn, true);\n"
         "    if (globalThis.HTMLFrameSetElement) defEH(globalThis.HTMLFrameSetElement.prototype, wn, true);\n"
         "  }\n"
-        "  for (const en of ['click','dblclick','mousedown','mouseup','mousemove','mouseover','mouseout','keydown','keyup','keypress','input','change','submit','reset','toggle','scrollend','animationstart','animationend','animationiteration','transitionend','webkitanimationstart','webkitanimationend','webkitanimationiteration','webkittransitionend']) {\n"
+        "  for (const en of ['blur','focus','focusin','focusout','click','dblclick','mousedown','mouseup','mousemove','mouseover','mouseout','keydown','keyup','keypress','input','change','submit','reset','toggle','scrollend','animationstart','animationend','animationiteration','transitionend','webkitanimationstart','webkitanimationend','webkitanimationiteration','webkittransitionend']) {\n"
         "    if (!(('on'+en) in globalThis)) defEH(globalThis, en, false);\n"
         "    if (globalThis.HTMLElement) defEH(globalThis.HTMLElement.prototype, en, false);\n"
         "    if (globalThis.SVGElement) defEH(globalThis.SVGElement.prototype, en, false);\n"
@@ -11148,7 +11719,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    Object.defineProperty(ip, 'name', { get(){ return this.getAttributeNS(null, 'name')||''; }, set(v){ this.setAttributeNS(null, 'name', String(v)); }, configurable: true });\n"
         "    Object.defineProperty(ip, 'required', { get(){ return this.hasAttributeNS(null, 'required'); }, set(v){ if(v) this.setAttributeNS(null, 'required', ''); else this.removeAttributeNS(null, 'required'); }, configurable: true });\n"
         "    const _radioGroup = rad => { const nm = rad.getAttributeNS(null, 'name'); if (!nm) return [rad]; const root = rad.getRootNode ? rad.getRootNode() : (rad.ownerDocument || document); if (!root || !root.querySelectorAll) return [rad]; return Array.from(root.querySelectorAll('input')).filter(e => e.type === 'radio' && e.getAttributeNS(null, 'name') === nm && e.form === rad.form); };\n"
-        "    Object.defineProperty(ip, 'validity', { get(){ const el=this; return { get valueMissing(){ const tp=el.type; if(tp==='radio'){ const grp=_radioGroup(el); const anyReq=grp.some(r=>r.required); const anyChk=grp.some(r=>r.checked); return anyReq && !anyChk; } if(tp==='checkbox') return el.required && !el.checked; return el.required && !el.value; }, get valid(){ return !this.valueMissing; } }; }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'validity', { get(){ const el=this; return { get valueMissing(){ const tp=el.type; if(tp==='radio'){ const grp=_radioGroup(el); const anyReq=grp.some(r=>r.required); const anyChk=grp.some(r=>r.checked); return anyReq && !anyChk; } if(tp==='checkbox') return el.required && !el.checked; return el.required && !el.value; }, get badInput(){ const tp=el.type; if(tp==='number'&&el.value!==''){ return !Number.isFinite(Number(el.value)); } return false; }, get rangeUnderflow(){ const tp=el.type; if((tp==='number'||tp==='range')&&el.value!==''){ const v=Number(el.value), mn=Number(el.getAttributeNS(null,'min')); if(el.hasAttributeNS(null,'min')&&Number.isFinite(v)&&Number.isFinite(mn)&&v<mn) return true; } return false; }, get rangeOverflow(){ const tp=el.type; if((tp==='number'||tp==='range')&&el.value!==''){ const v=Number(el.value), mx=Number(el.getAttributeNS(null,'max')); if(el.hasAttributeNS(null,'max')&&Number.isFinite(v)&&Number.isFinite(mx)&&v>mx) return true; } return false; }, get valid(){ return !this.valueMissing && !this.badInput && !this.rangeUnderflow && !this.rangeOverflow; } }; }, configurable: true });\n"
         "    ip.checkValidity = function(){ return this.validity.valid; };\n"
         "    ip.reportValidity = ip.checkValidity;\n"
         "    for (const cn of ['HTMLInputElement','HTMLTextAreaElement']) {\n"
@@ -11198,7 +11769,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      while (c) {\n"
         "        if (c.nodeType === 1 && (c.namespaceURI==='http://www.w3.org/1999/xhtml'||c.namespaceURI==='http://www.w3.org/2000/svg')) {\n"
         "          const attrV = c.getAttributeNS(null, prop);\n"
-        "          if (attrV !== null && c[prop] === null) { try{ c[prop] = new Function('event', 'with(this.ownerDocument||document){with(this){'+attrV+'}}'); }catch(_){} }\n"
+        "          if (attrV !== null && (c[prop] === null || c[prop] === undefined)) { try{ c[prop] = new Function('event', 'with(this.ownerDocument||document){with(this){'+attrV+'}}'); }catch(_){} }\n"
         "        }\n"
         "        c = c.parentNode;\n"
         "      }\n"
@@ -11290,7 +11861,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  };\n"
         "  const _queueScroll = el => { const curL=_slDesc?_slDesc.get.call(el):0; const curT=_stDesc?_stDesc.get.call(el):0; _knownScrollers.set(el, {l:curL, t:curT}); _pendingScrolls.add(el); if(!_scrollScheduled){ _scrollScheduled = true; globalThis.setTimeout(_flushScrolls, 0); } };\n"
         "  const _fixupInertFocus = () => {\n"
-        "    const ae = document.activeElement;\n"
+        "    const ae = globalThis._gravityRawActiveElement ? globalThis._gravityRawActiveElement() : document.activeElement;\n"
         "    if (!ae || ae === document.body || ae === document.documentElement) return;\n"
         "    let cur = ae; let bad = !ae.isConnected;\n"
         "    while (cur && !bad) {\n"
@@ -11300,10 +11871,37 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      cur = cur.parentNode || cur.host;\n"
         "    }\n"
-        "    if (bad && globalThis._gravityClearFocus) globalThis._gravityClearFocus();\n"
+        "    if (bad) {\n"
+        "      if (globalThis._gravityClearFocus) globalThis._gravityClearFocus();\n"
+        "      ae.dispatchEvent(new globalThis.FocusEvent('blur', { bubbles: false, composed: true, relatedTarget: null }));\n"
+        "      ae.dispatchEvent(new globalThis.FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null }));\n"
+        "    }\n"
+        "  };\n"
+        "  const _origFocus = ep.focus;\n"
+        "  if (_origFocus) ep.focus = function(){\n"
+        "    if (!this || !this.isConnected) return;\n"
+        "    const ln = this.localName;\n"
+        "    const canFocus = (ln==='input'||ln==='textarea'||ln==='select'||ln==='button'||((ln==='a'||ln==='area')&&this.hasAttribute('href'))||this.hasAttribute('tabindex')||this.isContentEditable);\n"
+        "    if (!canFocus) { _origFocus.call(this); return; }\n"
+        "    const prev = globalThis._gravityRawActiveElement ? globalThis._gravityRawActiveElement() : document.activeElement;\n"
+        "    if (prev === this) return;\n"
+        "    if (prev && prev !== document.body && prev !== document.documentElement) {\n"
+        "      if (globalThis._gravityClearFocus) globalThis._gravityClearFocus();\n"
+        "      prev.dispatchEvent(new globalThis.FocusEvent('blur', { bubbles: false, composed: true, relatedTarget: this }));\n"
+        "      prev.dispatchEvent(new globalThis.FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this }));\n"
+        "      const nowAe = globalThis._gravityRawActiveElement ? globalThis._gravityRawActiveElement() : document.activeElement;\n"
+        "      if ((nowAe && nowAe !== document.body && nowAe !== document.documentElement) || !this.isConnected) return;\n"
+        "    }\n"
+        "    _origFocus.call(this);\n"
+        "    const curAe = globalThis._gravityRawActiveElement ? globalThis._gravityRawActiveElement() : document.activeElement;\n"
+        "    if (curAe === this) {\n"
+        "      this.dispatchEvent(new globalThis.FocusEvent('focus', { bubbles: false, composed: true, relatedTarget: prev || null }));\n"
+        "      this.dispatchEvent(new globalThis.FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: prev || null }));\n"
+        "    }\n"
         "  };\n"
         "  const _origRAF = globalThis.requestAnimationFrame;\n"
-        "  if (_origRAF) globalThis.requestAnimationFrame = cb => _origRAF(ts => { _fixupInertFocus(); _flushScrolls(); return cb(ts); });\n"
+        "  let _lastRafTs = -1;\n"
+        "  if (_origRAF) globalThis.requestAnimationFrame = cb => _origRAF(ts => { if (ts !== _lastRafTs) { _lastRafTs = ts; _fixupInertFocus(); _flushScrolls(); } return cb(ts); });\n"
         "  class XPathException extends Error { constructor(code, msg){ super(msg||'XPathException'); this.code=code; this.name='XPathException'; } }\n"
         "  XPathException.INVALID_EXPRESSION_ERR = 51; XPathException.TYPE_ERR = 52;\n"
         "  globalThis.XPathException = XPathException;\n"
@@ -11674,6 +12272,18 @@ void port_destroy_vm(void* raw_vm, void* port_ctx) {
         vm->realm_wins_by_id.clear();
         for (auto& kv : vm->active_workers) JS_FreeValue(vm->ctx, kv.second);
         vm->active_workers.clear();
+        {
+            const std::vector<JsMutationObserverWrap*> obs_snap = vm->active_observers;
+            for (JsMutationObserverWrap* mw : obs_snap) {
+                if (mw == nullptr) continue;
+                mw->obs_rc.reset();
+                if (!JS_IsUndefined(mw->pinned_js_obj)) {
+                    JSValue rel = mw->pinned_js_obj;
+                    mw->pinned_js_obj = JS_UNDEFINED;
+                    JS_FreeValue(vm->ctx, rel);
+                }
+            }
+        }
         JS_FreeValue(vm->ctx, vm->notify_observers_fn);
         vm->notify_observers_fn = JS_UNDEFINED;
         JS_FreeValue(vm->ctx, vm->dispatch_channel_fn);

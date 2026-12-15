@@ -505,15 +505,10 @@ GravityStatus gravity_html_set_inner_html(GravityDocument* doc,
             target_container = tpl;
         }
     }
-    while (true) {
-        const GravityNodeId first = gravity_dom_node_first_child(doc, target_container);
-        if (first == GRAVITY_NODE_INVALID) break;
-        gravity_dom_remove_child(doc, first);
-    }
     if (frag != GRAVITY_NODE_INVALID) {
-        return gravity_dom_append_child(doc, target_container, frag);
+        return gravity_dom_replace_children(doc, target_container, &frag, 1U);
     }
-    return GRAVITY_OK;
+    return gravity_dom_replace_children(doc, target_container, nullptr, 0U);
 }
 
 GravityStatus gravity_html_get_outer_html(const GravityDocument* doc,

@@ -83,6 +83,14 @@ struct AttrMatcher {
     AttrOp op = AttrOp::Exists;
     AttrCaseMode case_mode = AttrCaseMode::Default;
     bool allow_any_ns = false;
+    bool has_ns_filter = false;
+    std::string required_ns;
+};
+
+struct CssNamespaceTable {
+    bool has_default = false;
+    std::string default_uri;
+    std::unordered_map<std::string, std::string> prefixes;
 };
 
 enum class PseudoKind {
@@ -128,6 +136,7 @@ enum class PseudoKind {
     Modal,
     PopoverOpen,
     Scope,
+    Nesting,
     Host,
     HostFn,
     HostContext,
@@ -137,7 +146,14 @@ enum class PseudoKind {
     OutOfRange,
     Indeterminate,
     Default,
-    CustomState
+    CustomState,
+    MediaPlaying,
+    MediaPaused,
+    MediaSeeking,
+    MediaBuffering,
+    MediaStalled,
+    MediaMuted,
+    MediaVolumeLocked
 };
 
 enum class PseudoElementKind {
@@ -149,8 +165,11 @@ enum class PseudoElementKind {
     Placeholder,
     Marker,
     Selection,
+    Backdrop,
     Slotted,
-    Part
+    Part,
+    FileSelectorButton,
+    WebkitUnknown
 };
 
 struct ComplexSelector;
@@ -160,19 +179,26 @@ struct PseudoMatcher {
     int32_t nth_a = 0;
     int32_t nth_b = 0;
     uint16_t heading_levels_mask = 0U;
+    std::vector<int32_t> heading_levels;
     std::vector<ComplexSelector> sub_selectors;
     std::vector<ComplexSelector> of_selectors;
     std::string arg_text;
+    std::string raw_forgiving_arg;
 };
 
 struct CompoundSelector {
     bool has_universal = false;
     PseudoElementKind pseudo_element = PseudoElementKind::None;
+    PseudoElementKind part_sub_pseudo = PseudoElementKind::None;
     std::string type_lower;
     bool require_no_ns = false;
+    bool has_type_ns_filter = false;
+    std::string required_type_ns;
     std::vector<std::string> ids;
     std::vector<std::string> classes;
     std::vector<std::string> part_names;
+    std::string webkit_pseudo_raw;
+    size_t part_pseudo_split = 0U;
     std::vector<AttrMatcher> attrs;
     std::vector<PseudoMatcher> pseudos;
 };
@@ -191,6 +217,7 @@ struct ComplexSelector {
     Combinator leading_combinator = Combinator::Descendant;
     bool has_leading_combinator = false;
     bool has_shadow_scoping_pseudo = false;
+    bool has_invalid_forgiving = false;
 };
 
 struct KeyframeStop {
@@ -201,6 +228,17 @@ struct KeyframeStop {
 struct KeyframeRule {
     std::string name;
     std::vector<KeyframeStop> stops;
+    std::string layer_name;
+    uint32_t source_order = 0U;
+};
+
+struct CounterStyleRule {
+    std::string name;
+    std::string system;
+    std::string extends_name;
+    std::vector<std::string> symbols;
+    std::string layer_name;
+    uint32_t source_order = 0U;
 };
 
 struct LayerOp {
@@ -290,7 +328,9 @@ std::string ascii_lower(std::string_view s);
 bool parse_selector_list_from_tokens(const std::vector<Token>& tokens,
                                      size_t max_depth,
                                      std::vector<ComplexSelector>& out_selectors,
-                                     bool allow_relative = false);
+                                     bool allow_relative = false,
+                                     bool allow_forgiving = true,
+                                     const CssNamespaceTable* namespaces = nullptr);
 bool selector_matches_element(const ComplexSelector& sel,
                               const GravityDocument* doc,
                               GravityNodeId element,
@@ -454,7 +494,41 @@ bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
                                   GravityCssAnchorSpec& out_spec,
                                   GravityCssLength& out_fallback,
                                   bool& out_has_fallback);
+enum class CalcValueDomain : uint8_t {
+    Any = 0,
+    Number,
+    Integer,
+    Length,
+    LengthPercentage,
+    Percentage,
+    Angle,
+    Time,
+    Resolution,
+    Flex
+};
+
 bool is_css_math_function_name(std::string_view fn_lower) noexcept;
+bool evaluate_resolution_calc_dppx(const std::vector<Token>& tokens,
+                                   size_t start,
+                                   size_t end,
+                                   const GravityCssCalcContext& ctx,
+                                   double& out_dppx);
+bool canonicalize_css_math_value(const std::vector<Token>& tokens,
+                                 CalcValueDomain domain,
+                                 bool allow_pct,
+                                 bool allow_neg,
+                                 std::string& out_canonical,
+                                 bool* out_is_constant = nullptr,
+                                 double* out_constant_val = nullptr);
+bool canonicalize_calc_size_value(const std::vector<Token>& tokens,
+                                  bool allow_pct,
+                                  bool allow_content,
+                                  bool allow_auto,
+                                  std::string& out_canonical);
+bool format_deferred_calc_computed(const std::vector<Token>& tokens,
+                                   const GravityCssCalcContext& ctx,
+                                   const CssFontMetricHint* metric_hint,
+                                   std::string& out_computed);
 bool evaluate_angle_calc_deg(const std::vector<Token>& tokens,
                              size_t start,
                              size_t end,
@@ -501,6 +575,8 @@ bool parse_scalar_number_ex(const std::vector<Token>& tokens,
 bool parse_scalar_number_from_tokens(const std::vector<Token>& tokens,
                                      const GravityCssCalcContext& ctx,
                                      double& out_val);
+std::string_view resolve_css_property_alias(std::string_view prop_lower) noexcept;
+bool token_slice_is_calc(const std::vector<Token>& toks) noexcept;
 
 struct ImportEntry {
     std::string url;
@@ -517,6 +593,7 @@ struct GravityCssStylesheet {
     GravityCssOrigin origin = GRAVITY_CSS_ORIGIN_AUTHOR;
     std::vector<gravity::css_internal::StyleRule> rules;
     std::vector<gravity::css_internal::KeyframeRule> keyframes;
+    std::vector<gravity::css_internal::CounterStyleRule> counter_styles;
     std::vector<std::string> imports;
     std::vector<gravity::css_internal::ImportEntry> import_metas;
     std::vector<std::string> layer_order;
@@ -553,15 +630,39 @@ struct GravityStyleTree {
     std::unordered_map<GravityNodeId, GravityComputedStyle> placeholder_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyle> first_line_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyle> first_letter_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyle> backdrop_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyleExt> backdrop_ext_styles;
+    std::unordered_map<GravityNodeId, std::unordered_map<std::string, std::string>> backdrop_vars;
+    std::unordered_map<GravityNodeId, GravityComputedStyle> pre_anim_styles;
+    std::unordered_map<GravityNodeId, std::string> content_values;
     std::unordered_map<GravityNodeId,
                        std::unordered_map<std::string, gravity::css_internal::DeferredCalcEntry>>
         deferred_calcs;
     GravityComputedStyle fallback_style{};
     GravityComputedStyleExt fallback_ext{};
     GravityCssPageRuleInfo page_info{};
+    GravityStyleTree* cssom_unvisited_tree = nullptr;
+    uint32_t active_pseudo_mask = 0U;
     bool has_container_queries = false;
     std::unordered_map<GravityNodeId, GravityComputedStyle> starting_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyleExt> starting_ext_styles;
+    struct ExtraCssValues {
+        bool has_tab_size = false;
+        bool tab_size_is_len = false;
+        float tab_size_val = 8.0F;
+        bool has_letter_spacing = false;
+        GravityCssLength letter_spacing_len{};
+        bool has_word_spacing = false;
+        int32_t orphans = 2;
+        int32_t widows = 2;
+        bool has_image_resolution = false;
+        float image_resolution_dppx = 1.0F;
+        bool has_translate = false;
+        GravityCssLength translate_x{};
+        GravityCssLength translate_y{};
+        float translate_z_px = 0.0F;
+    };
+    std::unordered_map<GravityNodeId, ExtraCssValues> extra_css_values;
 
     struct NodeGridAxisNamedLines {
         std::vector<std::string> owned_names;

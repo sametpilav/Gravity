@@ -999,7 +999,7 @@ int test_fazb_body_onload_attribute_runs_once_and_flex_image_cross_min_transfer(
         ".f>*{min-width:0;min-height:0}"
         "</style></head>"
         "<body onload=\"window.__onloadRuns=(window.__onloadRuns||0)+1\">"
-        "<div class='f'><img id='i' width='16' height='16' style='min-height:34px'></div>"
+        "<div class='f'><img id='i' width='16' height='16' style='width:auto;height:auto;min-height:34px'></div>"
         "<div class='f'><img id='i2' width='16' height='16' style='width:10px;min-height:30px'></div>"
         "<style>@scope (.sq) { & { z-index: 4; } }</style><div class='sq' id='sq'></div>"
         "<div id='si'><style>@scope { :scope { z-index: 7; } }</style></div>"
@@ -1026,6 +1026,56 @@ int test_fazb_body_onload_attribute_runs_once_and_flex_image_cross_min_transfer(
     GRAVITY_TEST_CHECK(qjs.console_log().find("SCOPE=4,7") != std::string::npos);
     return 0;
 }
+
+int test_iframe_custom_element_pending_text_and_shadow_focus_related() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    constexpr uint32_t kVpWidthPx = 640U;
+    constexpr uint32_t kVpHeightPx = 480U;
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kVpWidthPx;
+    cfg.viewport_height = kVpHeightPx;
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><body>"
+        "<div id='host'></div><input id='lightInput'>"
+        "<script>"
+        "const iframe = document.createElement('iframe');"
+        "document.body.appendChild(iframe);"
+        "const doc = iframe.contentDocument; const win = iframe.contentWindow;"
+        "doc.open(); doc.write('<!DOCTYPE html><body>');"
+        "let observed = 'INIT';"
+        "win.customElements.define('x-sync-inspect', class extends win.HTMLElement {"
+        "  constructor() { super(); const c = doc.getElementById('target'); observed = c ? (c.firstChild ? c.firstChild.data : 'NO_FC') : 'NO_C'; }"
+        "});"
+        "doc.write('<div id=\"target\">before<x-sync-inspect></x-sync-inspect>after</div>');"
+        "doc.close();"
+        "const fc = doc.getElementById('target') && doc.getElementById('target').firstChild;"
+        "console.log('OBS=' + String(observed) + '|FC_AFTER=' + (fc ? fc.data + ':' + fc.nodeType : 'NONE'));"
+        "const root = host.attachShadow({ mode: 'closed' });"
+        "root.innerHTML = '<input id=\"shadowInput\">';"
+        "let winRel = null; let tgtRel = null;"
+        "root.getElementById('shadowInput').focus();"
+        "window.addEventListener('focus', e => { if (winRel === null) winRel = (e.relatedTarget === host); }, true);"
+        "lightInput.addEventListener('focus', e => { tgtRel = (e.relatedTarget === host); }, true);"
+        "lightInput.focus();"
+        "console.log('REL=' + winRel + ',' + tgtRel);"
+        "</script></body></html>";
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://focus-ce.local/") == GRAVITY_OK);
+    if (qjs.console_log().find("OBS=before|") == std::string::npos) {
+        std::printf("[diag] console=%.*s err=%.*s\n",
+                    static_cast<int>(qjs.console_log().size()), qjs.console_log().data(),
+                    static_cast<int>(qjs.last_error().size()), qjs.last_error().data());
+    }
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(qjs.console_log().find("OBS=before|") != std::string::npos);
+    GRAVITY_TEST_CHECK(qjs.console_log().find("REL=true,true") != std::string::npos);
+    return 0;
+}
 #endif
 
 } /* namespace */
@@ -1044,6 +1094,7 @@ int main() {
     GRAVITY_RUN_TEST(test_batch12_movebefore_state_scroll_snap_and_xpath);
     GRAVITY_RUN_TEST(test_faz_a_defer_script_timer_and_domcontentloaded_order);
     GRAVITY_RUN_TEST(test_fazb_body_onload_attribute_runs_once_and_flex_image_cross_min_transfer);
+    GRAVITY_RUN_TEST(test_iframe_custom_element_pending_text_and_shadow_focus_related);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

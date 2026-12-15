@@ -196,6 +196,10 @@ typedef struct GravityScriptHostCallbacks {
     GravityStatus (*iframe_doc_close)(GravityNodeId iframe_node, void* host_ctx);
     GravityStrSpan (*iframe_content_type)(GravityNodeId iframe_node, void* host_ctx);
     bool (*scroll_node_into_view)(GravityNodeId node, bool align_top, void* host_ctx);
+    size_t (*get_client_rects)(GravityNodeId node,
+                               float* out_xywh_quads,
+                               size_t max_rects,
+                               void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 

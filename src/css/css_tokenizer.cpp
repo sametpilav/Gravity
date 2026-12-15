@@ -217,6 +217,7 @@ double consume_number(std::string_view input, size_t& pos, std::string& raw, boo
 Token consume_string_token(std::string_view input, size_t& pos, uint8_t quote) {
     Token tok;
     tok.kind = TokenKind::String;
+    tok.delim = static_cast<char>(quote);
     ++pos;
     while (pos < input.size()) {
         const uint8_t c = peek_at(input, pos);

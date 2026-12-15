@@ -237,6 +237,7 @@
       }
     }
     step(fn, this_obj, ...args) {
+      if (this._doneOnce) return undefined;
       try {
         return fn.apply(this_obj || this, args);
       } catch (e) {
@@ -254,6 +255,7 @@
       const t = this;
       const ctx = arguments.length >= 2 ? this_obj : t;
       return function(...args) {
+        if (t._doneOnce) return;
         if (fn) t.step(fn, ctx, ...args);
         t.done();
       };

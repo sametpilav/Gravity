@@ -1193,6 +1193,61 @@ int test_phase25_arabic_contextual_indic_and_mark_shaping() {
     return 0;
 }
 
+int test_abspos_flex_data_uri_image_percentage_min_height() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = 800U;
+    cfg.viewport_height = 600U;
+    cfg.image_port = codecs.image_port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "#container { position: relative; }"
+        "#image-wrapper { display: flex; position: absolute; height: 100%; background: green; }"
+        "#content-wrapper { margin-left: 30%; }"
+        "#target { display: block; min-height: 100%; opacity: 0.5; }"
+        "</style></head><body>"
+        "<div id='container'>"
+        "  <div id='image-wrapper'>"
+        "    <img id='target' src='data:image/gif;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAEBgIApD5fRAAAAABJRU5ErkJggg=='>"
+        "  </div>"
+        "  <div id='content-wrapper'>Lorem ipsum dolor sit amet, consetetur sadipscing elitr, sed diam nonumy eirmod tempor invidunt ut labore et dolore magna aliquyam erat, sed diam voluptua.</div>"
+        "</div>"
+        "</body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml) == GRAVITY_OK);
+    const GravityLayoutTree* lay = gravity_page_layout(page.handle());
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    auto get_box = [&](std::string_view s) {
+        GravityCssSelectorList* sel = nullptr;
+        gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel);
+        const GravityNodeId nid = gravity_css_query_selector(sel, doc, GRAVITY_NODE_INVALID);
+        gravity_css_selector_destroy(sel);
+        GravityLayoutBoxView v{};
+        gravity_layout_get_box(lay, gravity_layout_box_for_node(lay, nid), &v);
+        return v;
+    };
+    const GravityLayoutBoxView c_v = get_box("#container");
+    const GravityLayoutBoxView w_v = get_box("#image-wrapper");
+    const GravityLayoutBoxView t_v = get_box("#target");
+    const GravityLayoutBoxView r_v = get_box("#content-wrapper");
+    if (std::fabs(t_v.border_box.height - r_v.border_box.height) > 1.0F ||
+        std::fabs(t_v.border_box.width - t_v.border_box.height) > 1.0F) {
+        std::printf("[diag page-abs] c=(%.2f,%.2f) w=(%.2f,%.2f) t=(%.2f,%.2f) r=(%.2f,%.2f)\n",
+                    c_v.border_box.width, c_v.border_box.height,
+                    w_v.border_box.width, w_v.border_box.height,
+                    t_v.border_box.width, t_v.border_box.height,
+                    r_v.border_box.width, r_v.border_box.height);
+    }
+    GRAVITY_TEST_CHECK(r_v.border_box.height > 10.0F);
+    GRAVITY_TEST_CHECK(std::fabs(t_v.border_box.height - r_v.border_box.height) <= 1.0F);
+    GRAVITY_TEST_CHECK(std::fabs(t_v.border_box.width - t_v.border_box.height) <= 1.0F);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1202,5 +1257,6 @@ int main() {
     GRAVITY_RUN_TEST(test_decoupled_codec_registry_apng_animgif_webp_and_prog_jpeg);
     GRAVITY_RUN_TEST(test_woff1_woff2_otf_cff_shaping_and_page_font_face);
     GRAVITY_RUN_TEST(test_phase25_arabic_contextual_indic_and_mark_shaping);
+    GRAVITY_RUN_TEST(test_abspos_flex_data_uri_image_percentage_min_height);
     GRAVITY_TEST_SUMMARY();
 }

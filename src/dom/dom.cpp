@@ -976,9 +976,6 @@ GravityStatus gravity_dom_replace_child(GravityDocument* doc,
         is_ancestor(doc, new_child, parent)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
-    if (new_child == old_child) {
-        return GRAVITY_OK;
-    }
     const GravityNodeId raw_ref_after = doc->nodes[old_child].next_sibling;
     const bool new_is_frag = (doc->nodes[new_child].kind == GRAVITY_NODE_DOCUMENT_FRAGMENT);
     if (new_is_frag) {
@@ -994,10 +991,19 @@ GravityStatus gravity_dom_replace_child(GravityDocument* doc,
     if (ref_after == new_child) {
         ref_after = doc->nodes[new_child].next_sibling;
     }
+    /* WHATWG DOM §4.2.3: adopting/removing existing new_child emits its removal record before replace */
+    if (!new_is_frag && doc->nodes[new_child].parent != GRAVITY_NODE_INVALID) {
+        const GravityStatus ast = remove_child_internal(doc, new_child, true);
+        if (ast != GRAVITY_OK) return ast;
+    }
     const GravityNodeId prev_sib = doc->nodes[old_child].prev_sibling;
 
-    const GravityStatus rst = remove_child_internal(doc, old_child, false);
-    if (rst != GRAVITY_OK) return rst;
+    GravityNodeId removed_node = GRAVITY_NODE_INVALID;
+    if (doc->nodes[old_child].parent == parent) {
+        const GravityStatus rst = remove_child_internal(doc, old_child, false);
+        if (rst != GRAVITY_OK) return rst;
+        removed_node = old_child;
+    }
 
     std::vector<GravityNodeId> added;
     const GravityStatus ist = insert_before_internal(
@@ -1008,9 +1014,15 @@ GravityStatus gravity_dom_replace_child(GravityDocument* doc,
         gravity::dom_internal::ChildListMutationInfo info{};
         info.added_nodes = added.empty() ? nullptr : added.data();
         info.added_count = added.size();
-        info.removed_nodes = &old_child;
-        info.removed_count = 1U;
-        info.prev_sibling = prev_sib;
+        info.removed_nodes = (removed_node != GRAVITY_NODE_INVALID) ? &removed_node : nullptr;
+        info.removed_count = (removed_node != GRAVITY_NODE_INVALID) ? 1U : 0U;
+        info.prev_sibling = (removed_node != GRAVITY_NODE_INVALID)
+                                ? prev_sib
+                                : (ref_after != GRAVITY_NODE_INVALID ? doc->nodes[ref_after].prev_sibling
+                                                                     : doc->nodes[parent].last_child);
+        if (removed_node == GRAVITY_NODE_INVALID && !added.empty()) {
+            info.prev_sibling = doc->nodes[added.front()].prev_sibling;
+        }
         info.next_sibling = ref_after;
         gravity::dom_internal::notify_child_list_mutation(doc, doc->runtime_ext, parent, info);
     }
@@ -1717,7 +1729,7 @@ GravityStatus gravity_dom_element_set_attr(GravityDocument* doc,
                 const GravityStrSpan an = gravity_atom_name(doc->atoms, name);
                 gravity::dom_internal::notify_mutation(doc, doc->runtime_ext, elem,
                                                        GRAVITY_MUTATION_ATTRIBUTES, an.data, an.length,
-                                                       old_val.data, old_val.length);
+                                                       old_val.data, old_val.length, ns);
             }
             return GRAVITY_OK;
         }
@@ -1743,7 +1755,7 @@ GravityStatus gravity_dom_element_set_attr(GravityDocument* doc,
         const GravityStrSpan an = gravity_atom_name(doc->atoms, name);
         gravity::dom_internal::notify_mutation(doc, doc->runtime_ext, elem,
                                                GRAVITY_MUTATION_ATTRIBUTES, an.data, an.length,
-                                               nullptr, 0U);
+                                               nullptr, 0U, ns);
     }
     return GRAVITY_OK;
 }
@@ -2051,7 +2063,7 @@ static GravityStatus element_remove_attr_impl(GravityDocument* doc,
                 const GravityStrSpan an = gravity_atom_name(doc->atoms, name);
                 gravity::dom_internal::notify_mutation(doc, doc->runtime_ext, elem,
                                                        GRAVITY_MUTATION_ATTRIBUTES, an.data, an.length,
-                                                       old_val.data, old_val.length);
+                                                       old_val.data, old_val.length, ns);
             }
             return GRAVITY_OK;
         }

@@ -5,7 +5,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <memory>
 #include <string_view>
 
 namespace gravity::css_internal {
@@ -382,6 +384,8 @@ bool dimension_unit_to_px(std::string_view u,
     const double cur_font = ctx.font_px > 0.0F ? static_cast<double>(ctx.font_px) : root_font;
     const double vw = static_cast<double>(ctx.viewport_width_px);
     const double vh = static_cast<double>(ctx.viewport_height_px);
+    const double cqw_px = (ctx.container_width_px > 0.0F) ? static_cast<double>(ctx.container_width_px) : vw;
+    const double cqh_px = (ctx.container_height_px > 0.0F) ? static_cast<double>(ctx.container_height_px) : vh;
     const double dpi = static_cast<double>(GRAVITY_CSS_DPI_BASE);
 
     if (u == "px") { out_px = val; return true; }
@@ -420,6 +424,28 @@ bool dimension_unit_to_px(std::string_view u,
                                  : (static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
                                     static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN));
         out_px = val * cur_font * cap_r;
+        return true;
+    }
+    if (u == "rcap") {
+        const double cap_r = static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
+                             static_cast<double>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN);
+        out_px = val * root_font * cap_r;
+        return true;
+    }
+    if (u == "rch") {
+        const double ch_r = static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
+                            static_cast<double>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN);
+        out_px = val * root_font * ch_r;
+        return true;
+    }
+    if (u == "rex") {
+        const double ex_r = static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
+                            static_cast<double>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN);
+        out_px = val * root_font * ex_r;
+        return true;
+    }
+    if (u == "ric") {
+        out_px = val * root_font;
         return true;
     }
     if (u == "lh") {
@@ -464,28 +490,52 @@ bool dimension_unit_to_px(std::string_view u,
                  static_cast<double>(GRAVITY_CSS_Q_PER_INCH_NUM);
         return true;
     }
-    if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw" || u == "cqw") {
+    if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw") {
         out_px = val * vw / kPercentDivisor;
         return true;
     }
-    if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh" || u == "cqh") {
+    if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh") {
         out_px = val * vh / kPercentDivisor;
         return true;
     }
-    if (u == "vi" || u == "cqi") {
+    if (u == "cqw") {
+        out_px = val * cqw_px / kPercentDivisor;
+        return true;
+    }
+    if (u == "cqh") {
+        out_px = val * cqh_px / kPercentDivisor;
+        return true;
+    }
+    if (u == "vi" || u == "svi" || u == "lvi" || u == "dvi") {
         out_px = val * ((ctx.vertical_writing_mode != 0U) ? vh : vw) / kPercentDivisor;
         return true;
     }
-    if (u == "vb" || u == "cqb") {
+    if (u == "cqi") {
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? cqh_px : cqw_px) / kPercentDivisor;
+        return true;
+    }
+    if (u == "vb" || u == "svb" || u == "lvb" || u == "dvb") {
         out_px = val * ((ctx.vertical_writing_mode != 0U) ? vw : vh) / kPercentDivisor;
         return true;
     }
-    if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin" || u == "cqmin") {
+    if (u == "cqb") {
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? cqw_px : cqh_px) / kPercentDivisor;
+        return true;
+    }
+    if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin") {
         out_px = val * std::min(vw, vh) / kPercentDivisor;
         return true;
     }
-    if (u == "vmax" || u == "dvmax" || u == "svmax" || u == "lvmax" || u == "cqmax") {
+    if (u == "cqmin") {
+        out_px = val * std::min(cqw_px, cqh_px) / kPercentDivisor;
+        return true;
+    }
+    if (u == "vmax" || u == "dvmax" || u == "svmax" || u == "lvmax") {
         out_px = val * std::max(vw, vh) / kPercentDivisor;
+        return true;
+    }
+    if (u == "cqmax") {
+        out_px = val * std::max(cqw_px, cqh_px) / kPercentDivisor;
         return true;
     }
     if (u == "fr") {
@@ -938,16 +988,128 @@ bool parse_color_function(const std::vector<Token>& tokens,
     return true;
 }
 
-/* Affine algebraic quantity for CSS calc(): px_part + pct_part% or pure scalar */
+constexpr double kEulerConst = 2.71828182845904523536;
+constexpr double kMsPerSec = 1000.0;
+constexpr double kCmPerInch =
+    static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM) /
+    static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN);
+constexpr double kDppxPerDpi = static_cast<double>(GRAVITY_CSS_DPI_BASE);
+constexpr double kCanonRoundScale = 100000.0;
+constexpr double kCanonIntEps = 1e-6;
+constexpr double kCanonMaxExactInt = 1e15;
+constexpr size_t kCalcNumFmtBufSize = 48U;
+
+/* Dimensional signature vector for CSS Values Level 4 §10.4 Type Checking */
+struct CalcDim {
+    int8_t len = 0;
+    int8_t pct = 0;
+    int8_t angle = 0;
+    int8_t time = 0;
+    int8_t res = 0;
+    int8_t fr = 0;
+
+    bool operator==(const CalcDim&) const noexcept = default;
+    bool is_scalar() const noexcept {
+        return len == 0 && pct == 0 && angle == 0 && time == 0 && res == 0 && fr == 0;
+    }
+    bool is_pure_len() const noexcept {
+        return len == 1 && pct == 0 && angle == 0 && time == 0 && res == 0 && fr == 0;
+    }
+    bool is_pure_pct() const noexcept {
+        return len == 0 && pct == 1 && angle == 0 && time == 0 && res == 0 && fr == 0;
+    }
+    bool is_pure_angle() const noexcept {
+        return len == 0 && pct == 0 && angle == 1 && time == 0 && res == 0 && fr == 0;
+    }
+    bool is_pure_time() const noexcept {
+        return len == 0 && pct == 0 && angle == 0 && time == 1 && res == 0 && fr == 0;
+    }
+    bool is_pure_res() const noexcept {
+        return len == 0 && pct == 0 && angle == 0 && time == 0 && res == 1 && fr == 0;
+    }
+    bool is_pure_fr() const noexcept {
+        return len == 0 && pct == 0 && angle == 0 && time == 0 && res == 0 && fr == 1;
+    }
+    CalcDim operator+(const CalcDim& o) const noexcept {
+        return CalcDim{static_cast<int8_t>(len + o.len), static_cast<int8_t>(pct + o.pct),
+                       static_cast<int8_t>(angle + o.angle), static_cast<int8_t>(time + o.time),
+                       static_cast<int8_t>(res + o.res), static_cast<int8_t>(fr + o.fr)};
+    }
+    CalcDim operator-(const CalcDim& o) const noexcept {
+        return CalcDim{static_cast<int8_t>(len - o.len), static_cast<int8_t>(pct - o.pct),
+                       static_cast<int8_t>(angle - o.angle), static_cast<int8_t>(time - o.time),
+                       static_cast<int8_t>(res - o.res), static_cast<int8_t>(fr - o.fr)};
+    }
+};
+
+/* Affine algebraic quantity for CSS calc(): px_part + pct_part% or pure scalar/dim */
 struct CalcVal {
     double px = 0.0;
     double pct = 0.0;
-    bool is_scalar = true;
-    bool is_angle = false;
+    CalcDim dim{};
     bool has_deferred = false;
     bool has_pct_operand = false;
-    bool is_time = false;
+    bool has_non_affine_pct = false;
+    bool is_none = false;
+
+    bool is_scalar() const noexcept { return !is_none && dim.is_scalar(); }
+    bool is_angle() const noexcept { return !is_none && dim.is_pure_angle(); }
+    bool is_time() const noexcept { return !is_none && dim.is_pure_time(); }
+    bool is_res() const noexcept { return !is_none && dim.is_pure_res(); }
 };
+
+bool try_parse_resolution_dppx(std::string_view u, double val, double& out_dppx) noexcept {
+    if (u == "dppx" || u == "x") {
+        out_dppx = val;
+        return true;
+    }
+    if (u == "dpi") {
+        out_dppx = val / kDppxPerDpi;
+        return true;
+    }
+    if (u == "dpcm") {
+        out_dppx = (val * kCmPerInch) / kDppxPerDpi;
+        return true;
+    }
+    return false;
+}
+
+bool try_parse_math_ident_const(std::string_view kw, double& out_val) noexcept {
+    if (kw == "pi") { out_val = kPiConst; return true; }
+    if (kw == "-pi") { out_val = -kPiConst; return true; }
+    if (kw == "e") { out_val = kEulerConst; return true; }
+    if (kw == "-e") { out_val = -kEulerConst; return true; }
+    if (kw == "infinity") { out_val = std::numeric_limits<double>::infinity(); return true; }
+    if (kw == "-infinity") { out_val = -std::numeric_limits<double>::infinity(); return true; }
+    if (kw == "nan") { out_val = std::numeric_limits<double>::quiet_NaN(); return true; }
+    return false;
+}
+
+bool combine_dims_additive(CalcVal& a,
+                           CalcVal& b,
+                           bool pct_resolves_to_len,
+                           CalcDim& out_dim) noexcept {
+    if (a.dim == b.dim) {
+        out_dim = a.dim;
+        return true;
+    }
+    if (pct_resolves_to_len) {
+        auto coerce_len = [](CalcVal& v) {
+            if (v.dim.is_pure_pct()) {
+                v.dim = CalcDim{1, 0, 0, 0, 0, 0};
+                v.has_pct_operand = true;
+            }
+        };
+        if ((a.dim.is_pure_len() && b.dim.is_pure_pct()) ||
+            (a.dim.is_pure_pct() && b.dim.is_pure_len())) {
+            coerce_len(a);
+            coerce_len(b);
+            out_dim = CalcDim{1, 0, 0, 0, 0, 0};
+            return true;
+        }
+    }
+    return false;
+}
 
 class CalcParser {
 public:
@@ -957,17 +1119,32 @@ public:
                const GravityCssCalcContext& ctx,
                const CssFontMetricHint* metric_hint,
                bool has_size_var = false,
-               double size_var_px = 0.0)
+               double size_var_px = 0.0,
+               bool pct_resolves_to_len = true)
         : tokens_(tokens),
           pos_(start),
           end_(end),
           ctx_(ctx),
           metric_hint_(metric_hint),
           has_size_var_(has_size_var),
-          size_var_px_(size_var_px) {}
+          size_var_px_(size_var_px),
+          pct_resolves_to_len_(pct_resolves_to_len) {}
 
-    bool parse_expr(CalcVal& out, int depth) {
+    bool parse_expr(CalcVal& out, int depth, bool allow_none_kw = false) {
         if (depth > kMaxCalcRecursion) return false;
+        skip_ws();
+        if (allow_none_kw && pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident &&
+            ascii_lower(tokens_[pos_].text) == "none") {
+            const size_t next = skip_ws_from(pos_ + 1U);
+            if (next >= end_ || tokens_[next].kind == TokenKind::Comma ||
+                tokens_[next].kind == TokenKind::RightParen ||
+                tokens_[next].kind == TokenKind::Eof) {
+                pos_ = next;
+                out = CalcVal{};
+                out.is_none = true;
+                return true;
+            }
+        }
         if (!parse_term(out, depth)) return false;
         while (pos_ < end_) {
             skip_ws();
@@ -978,9 +1155,8 @@ public:
                 ++pos_;
                 CalcVal rhs;
                 if (!parse_term(rhs, depth)) return false;
-                if (out.is_scalar != rhs.is_scalar || out.is_angle != rhs.is_angle ||
-                    out.is_time != rhs.is_time) {
-                    /* CSS Values 4 §10.4: adding/subtracting mismatched dimensions or <number> is invalid */
+                CalcDim unified{};
+                if (!combine_dims_additive(out, rhs, pct_resolves_to_len_, unified)) {
                     return false;
                 }
                 if (op == '+') {
@@ -990,11 +1166,10 @@ public:
                     out.px -= rhs.px;
                     out.pct -= rhs.pct;
                 }
-                out.is_scalar = out.is_scalar && rhs.is_scalar;
-                out.is_angle = out.is_angle || rhs.is_angle;
-                out.is_time = out.is_time || rhs.is_time;
+                out.dim = unified;
                 out.has_deferred = out.has_deferred || rhs.has_deferred;
                 out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
+                out.has_non_affine_pct = out.has_non_affine_pct || rhs.has_non_affine_pct;
             } else {
                 break;
             }
@@ -1008,12 +1183,20 @@ public:
     }
 
 private:
-    void skip_ws() noexcept {
-        while (pos_ < end_ && tokens_[pos_].kind == TokenKind::Whitespace) ++pos_;
+    size_t skip_ws_from(size_t idx) const noexcept {
+        while (idx < end_ && tokens_[idx].kind == TokenKind::Whitespace) ++idx;
+        return idx;
     }
+
+    void skip_ws() noexcept { pos_ = skip_ws_from(pos_); }
 
     double to_px(const CalcVal& v) const noexcept {
         return v.px + (v.pct / kPercentDivisor) * static_cast<double>(ctx_.percentage_basis_px);
+    }
+
+    bool pct_unresolved(const CalcVal& v) const noexcept {
+        return (v.has_pct_operand || v.dim.pct != 0 || v.pct != 0.0) &&
+               ctx_.percentage_basis_px < 0.0F;
     }
 
     bool parse_term(CalcVal& out, int depth) {
@@ -1028,25 +1211,40 @@ private:
                 CalcVal rhs;
                 if (!parse_factor(rhs, depth)) return false;
                 if (op == '*') {
-                    if (out.is_scalar) {
+                    if (out.is_scalar()) {
                         const double s = out.px;
                         out.px = rhs.px * s;
                         out.pct = rhs.has_pct_operand ? (rhs.pct * s) : 0.0;
-                        out.is_scalar = rhs.is_scalar;
-                        out.is_angle = rhs.is_angle;
-                        out.is_time = rhs.is_time;
+                        out.dim = rhs.dim;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
-                        out.has_pct_operand = rhs.has_pct_operand;
-                    } else if (rhs.is_scalar) {
+                        out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
+                        out.has_non_affine_pct = out.has_non_affine_pct || rhs.has_non_affine_pct;
+                    } else if (rhs.is_scalar()) {
                         out.px *= rhs.px;
                         out.pct = out.has_pct_operand ? (out.pct * rhs.px) : 0.0;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
                         out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
+                        out.has_non_affine_pct = out.has_non_affine_pct || rhs.has_non_affine_pct;
                     } else {
-                        return false;
+                        /* Typed arithmetic (CSS Values 4): length * length etc. */
+                        const double lv = (out.pct != 0.0 && ctx_.percentage_basis_px >= 0.0F)
+                                              ? to_px(out)
+                                              : (out.dim.is_pure_pct() ? out.pct : out.px);
+                        const double rv = (rhs.pct != 0.0 && ctx_.percentage_basis_px >= 0.0F)
+                                              ? to_px(rhs)
+                                              : (rhs.dim.is_pure_pct() ? rhs.pct : rhs.px);
+                        const bool need_def = (out.pct != 0.0 || rhs.pct != 0.0) &&
+                                              ctx_.percentage_basis_px < 0.0F;
+                        out.dim = out.dim + rhs.dim;
+                        out.px = lv * rv;
+                        out.pct = 0.0;
+                        out.has_deferred = out.has_deferred || rhs.has_deferred || need_def;
+                        out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
+                        out.has_non_affine_pct =
+                            out.has_non_affine_pct || rhs.has_non_affine_pct || need_def;
                     }
                 } else {
-                    if (rhs.is_scalar) {
+                    if (rhs.is_scalar()) {
                         const double den = rhs.px;
                         out.px = (out.px == 0.0 && den == 0.0)
                                      ? std::numeric_limits<double>::quiet_NaN()
@@ -1058,22 +1256,73 @@ private:
                                       : 0.0;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
                         out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
-                    } else if ((out.is_angle && rhs.is_angle) || (out.is_time && rhs.is_time)) {
-                        const double res = (out.px == 0.0 && rhs.px == 0.0)
-                                               ? std::numeric_limits<double>::quiet_NaN()
-                                               : (out.px / rhs.px);
-                        out = CalcVal{res, 0.0, true, false,
-                                      out.has_deferred || rhs.has_deferred};
-                    } else if (!out.is_scalar && !out.is_angle && !out.is_time &&
-                               !rhs.is_scalar && !rhs.is_angle && !rhs.is_time &&
-                               std::fabs(out.pct) < kZeroEpsilon && std::fabs(rhs.pct) < kZeroEpsilon) {
-                        const double res = (out.px == 0.0 && rhs.px == 0.0)
-                                               ? std::numeric_limits<double>::quiet_NaN()
-                                               : (out.px / rhs.px);
-                        out = CalcVal{res, 0.0, true, false,
-                                      out.has_deferred || rhs.has_deferred};
+                        out.has_non_affine_pct = out.has_non_affine_pct || rhs.has_non_affine_pct;
                     } else {
-                        return false;
+                        const bool same_nonpct = (out.dim == rhs.dim && !out.dim.is_pure_pct());
+                        const bool len_and_pct = pct_resolves_to_len_ &&
+                                                 ((out.dim.is_pure_len() && rhs.dim.is_pure_pct()) ||
+                                                  (out.dim.is_pure_pct() && rhs.dim.is_pure_len()) ||
+                                                  (out.dim.is_pure_pct() && rhs.dim.is_pure_pct()));
+                        const bool both_pct = (out.dim.is_pure_pct() && rhs.dim.is_pure_pct());
+                        if (both_pct) {
+                            const double den = rhs.pct;
+                            const double res = (rhs.has_non_affine_pct && rhs.pct == 0.0)
+                                                   ? 1.0
+                                                   : ((out.pct == 0.0 && den == 0.0)
+                                                          ? std::numeric_limits<double>::quiet_NaN()
+                                                          : (out.pct / den));
+                            out = CalcVal{res, 0.0, CalcDim{},
+                                          out.has_deferred || rhs.has_deferred,
+                                          out.has_pct_operand || rhs.has_pct_operand,
+                                          out.has_non_affine_pct || rhs.has_non_affine_pct};
+                        } else if (len_and_pct && ctx_.percentage_basis_px < 0.0F) {
+                            out = CalcVal{1.0, 0.0, CalcDim{}, true, true, true};
+                        } else if (pct_resolves_to_len_ && ctx_.percentage_basis_px < 0.0F &&
+                                   (out.dim.is_pure_pct() || rhs.dim.is_pure_pct())) {
+                            const CalcDim out_ld = out.dim.is_pure_pct() ? CalcDim{1, 0, 0, 0, 0, 0} : out.dim;
+                            const CalcDim rhs_ld = rhs.dim.is_pure_pct() ? CalcDim{1, 0, 0, 0, 0, 0} : rhs.dim;
+                            out = CalcVal{1.0, 0.0, out_ld - rhs_ld, true, true, true};
+                        } else if (len_and_pct || same_nonpct ||
+                                   (std::fabs(out.pct) < kZeroEpsilon &&
+                                    std::fabs(rhs.pct) < kZeroEpsilon) ||
+                                   (pct_resolves_to_len_ && ctx_.percentage_basis_px >= 0.0F &&
+                                    (out.dim.is_pure_pct() || rhs.dim.is_pure_pct()))) {
+                            const CalcDim out_ld =
+                                (pct_resolves_to_len_ && out.dim.is_pure_pct())
+                                    ? CalcDim{1, 0, 0, 0, 0, 0}
+                                    : out.dim;
+                            const CalcDim rhs_ld =
+                                (pct_resolves_to_len_ && rhs.dim.is_pure_pct())
+                                    ? CalcDim{1, 0, 0, 0, 0, 0}
+                                    : rhs.dim;
+                            const double num = to_px(out);
+                            const double den = to_px(rhs);
+                            const bool defer_div_zero = (out.has_non_affine_pct || rhs.has_non_affine_pct) &&
+                                                        ctx_.percentage_basis_px < 0.0F;
+                            const double res = defer_div_zero
+                                                   ? 1.0
+                                                   : ((num == 0.0 && den == 0.0)
+                                                          ? std::numeric_limits<double>::quiet_NaN()
+                                                          : (num / den));
+                            out = CalcVal{res, 0.0, out_ld - rhs_ld,
+                                          out.has_deferred || rhs.has_deferred,
+                                          out.has_pct_operand || rhs.has_pct_operand,
+                                          out.has_non_affine_pct || rhs.has_non_affine_pct};
+                        } else {
+                            const double num = out.dim.is_pure_pct() ? out.pct : to_px(out);
+                            const double den = rhs.dim.is_pure_pct() ? rhs.pct : to_px(rhs);
+                            const bool defer_div_zero = (out.has_non_affine_pct || rhs.has_non_affine_pct) &&
+                                                        ctx_.percentage_basis_px < 0.0F;
+                            const double res = defer_div_zero
+                                                   ? 1.0
+                                                   : ((num == 0.0 && den == 0.0)
+                                                          ? std::numeric_limits<double>::quiet_NaN()
+                                                          : (num / den));
+                            out = CalcVal{res, 0.0, out.dim - rhs.dim,
+                                          out.has_deferred || rhs.has_deferred,
+                                          out.has_pct_operand || rhs.has_pct_operand,
+                                          out.has_non_affine_pct || rhs.has_non_affine_pct};
+                        }
                     }
                 }
             } else {
@@ -1089,6 +1338,9 @@ private:
         const Token& t = tokens_[pos_];
 
         if (t.kind == TokenKind::Delim && (t.delim == '+' || t.delim == '-')) {
+            if (t.delim == '+' && pos_ + 1U < end_ && tokens_[pos_ + 1U].kind == TokenKind::Whitespace) {
+                return false;
+            }
             const double sign = (t.delim == '-') ? -1.0 : 1.0;
             ++pos_;
             if (!parse_factor(out, depth + 1)) return false;
@@ -1100,8 +1352,10 @@ private:
             ++pos_;
             if (!parse_expr(out, depth + 1)) return false;
             skip_ws();
-            if (pos_ >= end_ || tokens_[pos_].kind != TokenKind::RightParen) return false;
-            ++pos_;
+            if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                if (tokens_[pos_].kind != TokenKind::RightParen) return false;
+                ++pos_;
+            }
             return true;
         }
         if (t.kind == TokenKind::Function) {
@@ -1109,15 +1363,18 @@ private:
             ++pos_;
             if (fn == "sibling-index" || fn == "sibling-count") {
                 skip_ws();
-                if (pos_ >= end_ || tokens_[pos_].kind != TokenKind::RightParen) return false;
-                ++pos_;
+                if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                    if (tokens_[pos_].kind != TokenKind::RightParen) return false;
+                    ++pos_;
+                }
                 const uint32_t raw = (fn == "sibling-index") ? ctx_.sibling_index : ctx_.sibling_count;
                 const double val = static_cast<double>(raw > 0U ? raw : 1U);
-                out = CalcVal{val, 0.0, true, false, false};
+                out = CalcVal{val, 0.0, CalcDim{}, false, false, false};
                 return true;
             }
             std::vector<CalcVal> args;
             std::string round_mode = "nearest";
+            bool progress_no_clamp = false;
             if (fn == "round") {
                 skip_ws();
                 if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident) {
@@ -1130,214 +1387,387 @@ private:
                         ++pos_;
                     }
                 }
+            } else if (fn == "progress") {
+                skip_ws();
+                if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident &&
+                    ascii_lower(tokens_[pos_].text) == "no-clamp") {
+                    progress_no_clamp = true;
+                    ++pos_;
+                    skip_ws();
+                }
             }
+            const bool allow_none = (fn == "clamp");
             while (pos_ < end_) {
                 skip_ws();
+                if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                    tokens_[pos_].kind == TokenKind::Eof || tokens_[pos_].kind == TokenKind::Comma) {
+                    return false;
+                }
                 CalcVal arg;
-                if (!parse_expr(arg, depth + 1)) return false;
+                if (!parse_expr(arg, depth + 1, allow_none)) return false;
                 args.push_back(arg);
                 skip_ws();
                 if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Comma) {
                     ++pos_;
+                    skip_ws();
+                    if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                        tokens_[pos_].kind == TokenKind::Eof) {
+                        return false;
+                    }
                     continue;
                 }
                 break;
             }
-            if (pos_ >= end_ || tokens_[pos_].kind != TokenKind::RightParen || args.empty()) {
+            if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                if (tokens_[pos_].kind != TokenKind::RightParen || args.empty()) return false;
+                ++pos_;
+            } else if (args.empty()) {
                 return false;
             }
-            ++pos_;
             auto any_deferred = [&]() noexcept {
                 for (const CalcVal& cv : args) {
-                    if (cv.has_deferred || (cv.pct != 0.0 && ctx_.percentage_basis_px <= 0.0F)) {
-                        return true;
-                    }
+                    if (cv.has_deferred || pct_unresolved(cv)) return true;
                 }
                 return false;
             };
             if (fn == "calc" && args.size() == 1U) {
+                if (args[0].is_none) return false;
                 out = args[0];
                 return true;
             }
-            auto all_args_same_kind = [&]() noexcept -> bool {
-                for (size_t i = 1U; i < args.size(); ++i) {
-                    if (args[i].is_scalar != args[0].is_scalar ||
-                        args[i].is_angle != args[0].is_angle ||
-                        args[i].is_time != args[0].is_time) {
-                        return false;
+            for (size_t i = 0U; i < args.size(); ++i) {
+                if (args[i].is_none && !(fn == "clamp" && (i == 0U || i == 2U))) {
+                    return false;
+                }
+            }
+            auto unify_all_args = [&](CalcDim& unified_dim) noexcept -> bool {
+                bool set = false;
+                CalcVal rep{};
+                for (CalcVal& cv : args) {
+                    if (cv.is_none) continue;
+                    if (!set) {
+                        rep = cv;
+                        unified_dim = cv.dim;
+                        set = true;
+                    } else {
+                        if (!combine_dims_additive(rep, cv, pct_resolves_to_len_, unified_dim)) {
+                            return false;
+                        }
+                        rep.dim = unified_dim;
                     }
+                }
+                return set;
+            };
+            auto all_pure_pct = [&]() noexcept -> bool {
+                for (const CalcVal& cv : args) {
+                    if (cv.is_none) continue;
+                    if (std::fabs(cv.px) >= kZeroEpsilon || !cv.has_pct_operand) return false;
                 }
                 return true;
             };
             auto val_of = [&](const CalcVal& c) noexcept -> double {
-                return c.is_scalar ? c.px : to_px(c);
+                return c.is_scalar() ? c.px : (all_pure_pct() && ctx_.percentage_basis_px < 0.0F ? c.pct : to_px(c));
             };
             auto any_nan = [&]() noexcept -> bool {
                 for (const CalcVal& cv : args) {
-                    if (std::isnan(cv.px) || std::isnan(cv.pct)) return true;
+                    if (!cv.is_none && (std::isnan(cv.px) || std::isnan(cv.pct))) return true;
                 }
                 return false;
             };
             if (fn == "min" || fn == "max") {
-                if (!all_args_same_kind()) return false;
+                CalcDim udim{};
+                if (!unify_all_args(udim)) return false;
                 if (any_nan()) {
-                    out = CalcVal{std::numeric_limits<double>::quiet_NaN(), 0.0,
-                                  args[0].is_scalar, args[0].is_angle, false, false, args[0].is_time};
+                    out = CalcVal{std::numeric_limits<double>::quiet_NaN(), 0.0, udim,
+                                  false, false, false};
+                    return true;
+                }
+                const bool pure_pct_unresolved = all_pure_pct() && ctx_.percentage_basis_px < 0.0F;
+                if (pure_pct_unresolved && args.size() > 1U) {
+                    out = args[0];
+                    out.dim = udim;
+                    out.has_deferred = true;
+                    out.has_pct_operand = true;
+                    out.has_non_affine_pct = true;
+                    return true;
+                }
+                const bool mixed_unresolved = !pure_pct_unresolved && any_deferred();
+                if (mixed_unresolved) {
+                    /* Preserve non-finite extrema if present, else defer evaluation to layout */
+                    bool saw_dominant_inf = false;
+                    CalcVal inf_winner{};
+                    for (const CalcVal& cv : args) {
+                        const double probe = (cv.pct != 0.0) ? cv.pct : cv.px;
+                        if (std::isinf(probe) &&
+                            ((fn == "max" && probe > 0.0) || (fn == "min" && probe < 0.0))) {
+                            saw_dominant_inf = true;
+                            inf_winner = cv;
+                            break;
+                        }
+                    }
+                    if (saw_dominant_inf) {
+                        out = inf_winner;
+                        return true;
+                    }
+                    out = args[0];
+                    out.dim = udim;
+                    out.has_deferred = true;
+                    out.has_pct_operand = true;
+                    out.has_non_affine_pct = true;
                     return true;
                 }
                 out = args[0];
-                const bool has_pct_or_def = any_deferred();
+                out.dim = udim;
                 for (size_t i = 1U; i < args.size(); ++i) {
-                    const double a = val_of(out);
-                    const double b = val_of(args[i]);
-                    const bool lt_zero = (a == 0.0 && b == 0.0) && (std::signbit(b) && !std::signbit(a));
-                    const bool gt_zero = (a == 0.0 && b == 0.0) && (!std::signbit(b) && std::signbit(a));
+                    const double a = pure_pct_unresolved ? out.pct : val_of(out);
+                    const double b = pure_pct_unresolved ? args[i].pct : val_of(args[i]);
+                    const bool lt_zero =
+                        (a == 0.0 && b == 0.0) && (std::signbit(b) && !std::signbit(a));
+                    const bool gt_zero =
+                        (a == 0.0 && b == 0.0) && (!std::signbit(b) && std::signbit(a));
                     if ((fn == "min" && (b < a || lt_zero)) ||
                         (fn == "max" && (b > a || gt_zero))) {
                         out = args[i];
+                        out.dim = udim;
                     }
                 }
-                if (args.size() > 1U && has_pct_or_def) out.has_deferred = true;
                 return true;
             }
             if (fn == "clamp" && args.size() == 3U) {
-                if (!all_args_same_kind()) return false;
+                CalcDim udim{};
+                if (!unify_all_args(udim) || args[1].is_none) return false;
                 if (any_nan()) {
-                    out = CalcVal{std::numeric_limits<double>::quiet_NaN(), 0.0,
-                                  args[0].is_scalar, args[0].is_angle, false, false, args[0].is_time};
+                    out = CalcVal{std::numeric_limits<double>::quiet_NaN(), 0.0, udim,
+                                  false, false, false};
                     return true;
                 }
-                const double lo = val_of(args[0]);
-                const double val = val_of(args[1]);
-                const double hi = val_of(args[2]);
+                if (args[0].is_none && args[2].is_none) {
+                    out = args[1];
+                    out.dim = udim;
+                    return true;
+                }
+                const bool pure_pct_unresolved = all_pure_pct() && ctx_.percentage_basis_px < 0.0F;
+                if (pure_pct_unresolved && !args[0].is_none && !args[2].is_none) {
+                    out = args[1];
+                    out.dim = udim;
+                    out.has_deferred = true;
+                    out.has_pct_operand = true;
+                    out.has_non_affine_pct = true;
+                    return true;
+                }
+                if (!pure_pct_unresolved && any_deferred()) {
+                    out = args[1];
+                    out.dim = udim;
+                    out.has_deferred = true;
+                    out.has_pct_operand = true;
+                    out.has_non_affine_pct = true;
+                    return true;
+                }
                 auto css_less = [](double x, double y) noexcept -> bool {
                     if (x < y) return true;
                     return (x == 0.0 && y == 0.0 && std::signbit(x) && !std::signbit(y));
                 };
-                if (css_less(hi, val)) out = args[2];
-                else out = args[1];
-                const double mid_v = val_of(out);
-                if (css_less(mid_v, lo)) out = args[0];
-                if (any_deferred()) out.has_deferred = true;
+                auto pick_v = [&](const CalcVal& c) noexcept -> double {
+                    return pure_pct_unresolved ? c.pct : val_of(c);
+                };
+                out = args[1];
+                if (!args[2].is_none && css_less(pick_v(args[2]), pick_v(out))) {
+                    out = args[2];
+                }
+                if (!args[0].is_none && css_less(pick_v(out), pick_v(args[0]))) {
+                    out = args[0];
+                }
+                out.dim = udim;
                 return true;
             }
             if (fn == "abs" && args.size() == 1U) {
-                if (args[0].pct != 0.0 && ctx_.percentage_basis_px <= 0.0F) {
-                    const bool pure_pct = (std::fabs(args[0].px) < kZeroEpsilon);
-                    out = CalcVal{pure_pct ? 0.0 : std::fabs(args[0].px), std::fabs(args[0].pct),
-                                  args[0].is_scalar, args[0].is_angle, !pure_pct, true, args[0].is_time};
+                if (pct_unresolved(args[0])) {
+                    if (std::fabs(args[0].px) < kZeroEpsilon) {
+                        out = args[0];
+                        out.pct = std::fabs(args[0].pct);
+                        return true;
+                    }
+                    out = CalcVal{std::fabs(args[0].px), std::fabs(args[0].pct), args[0].dim,
+                                  true, true, true};
                 } else {
                     const double v = val_of(args[0]);
-                    out = CalcVal{std::fabs(v), 0.0, args[0].is_scalar, args[0].is_angle,
-                                  false, false, args[0].is_time};
+                    out = CalcVal{std::fabs(v), 0.0, args[0].dim, false, false, false};
                 }
                 return true;
             }
             if (fn == "sign" && args.size() == 1U) {
+                if (pct_unresolved(args[0])) {
+                    if (std::fabs(args[0].px) < kZeroEpsilon && args[0].has_pct_operand) {
+                        const double p = args[0].pct;
+                        const double s = std::isnan(p) ? p : ((p > 0.0) ? 1.0 : ((p < 0.0) ? -1.0 : p));
+                        out = CalcVal{s, 0.0, CalcDim{}, true, true, true};
+                        return true;
+                    }
+                    out = CalcVal{1.0, 0.0, CalcDim{}, true, true, true};
+                    return true;
+                }
                 const double v = val_of(args[0]);
                 const double s = std::isnan(v) ? v : ((v > 0.0) ? 1.0 : ((v < 0.0) ? -1.0 : v));
-                out = CalcVal{s, 0.0, true, false, any_deferred()};
+                out = CalcVal{s, 0.0, CalcDim{}, args[0].has_deferred, false, false};
                 return true;
             }
             if ((fn == "sin" || fn == "cos" || fn == "tan") && args.size() == 1U) {
-                if (!args[0].is_scalar && !args[0].is_angle) return false;
+                if (!args[0].is_scalar() && !args[0].is_angle()) return false;
                 const double rad = args[0].px;
                 const double v = (fn == "sin") ? std::sin(rad)
                                                : (fn == "cos" ? std::cos(rad) : std::tan(rad));
-                out = CalcVal{v, 0.0, true, false, false};
+                out = CalcVal{v, 0.0, CalcDim{}, args[0].has_deferred, false, false};
                 return true;
             }
             if ((fn == "asin" || fn == "acos" || fn == "atan") && args.size() == 1U) {
-                if (!args[0].is_scalar) return false;
+                if (!args[0].is_scalar()) return false;
                 const double x = args[0].px;
                 const double v = (fn == "asin") ? std::asin(x)
                                                 : (fn == "acos" ? std::acos(x) : std::atan(x));
-                out = CalcVal{v, 0.0, false, true, false};
+                CalcDim adim{};
+                adim.angle = 1;
+                out = CalcVal{v, 0.0, adim, args[0].has_deferred, false, false};
                 return true;
             }
             if (fn == "atan2" && args.size() == 2U) {
-                if (args[0].is_scalar != args[1].is_scalar || args[0].is_angle != args[1].is_angle) {
-                    return false;
+                CalcDim udim{};
+                if (!unify_all_args(udim)) return false;
+                CalcDim adim{};
+                adim.angle = 1;
+                if (any_deferred() && !all_pure_pct()) {
+                    out = CalcVal{0.0, 0.0, adim, true, true, true};
+                    return true;
                 }
-                const double y = val_of(args[0]);
-                const double x = val_of(args[1]);
-                out = CalcVal{std::atan2(y, x), 0.0, false, true, any_deferred()};
+                const double y = all_pure_pct() && ctx_.percentage_basis_px < 0.0F ? args[0].pct : val_of(args[0]);
+                const double x = all_pure_pct() && ctx_.percentage_basis_px < 0.0F ? args[1].pct : val_of(args[1]);
+                out = CalcVal{std::atan2(y, x), 0.0, adim, any_deferred(), false, false};
                 return true;
             }
-            if (fn == "sqrt" && args.size() == 1U && args[0].is_scalar) {
-                out = CalcVal{std::sqrt(args[0].px), 0.0, true, false, false};
+            if (fn == "sqrt" && args.size() == 1U && args[0].is_scalar()) {
+                out = CalcVal{std::sqrt(args[0].px), 0.0, CalcDim{}, args[0].has_deferred, false, false};
                 return true;
             }
-            if (fn == "pow" && args.size() == 2U && args[0].is_scalar && args[1].is_scalar) {
-                out = CalcVal{std::pow(args[0].px, args[1].px), 0.0, true, false, false};
+            if (fn == "pow" && args.size() == 2U && args[0].is_scalar() && args[1].is_scalar()) {
+                out = CalcVal{std::pow(args[0].px, args[1].px), 0.0, CalcDim{},
+                              args[0].has_deferred || args[1].has_deferred, false, false};
                 return true;
             }
-            if (fn == "exp" && args.size() == 1U && args[0].is_scalar) {
-                out = CalcVal{std::exp(args[0].px), 0.0, true, false, false};
+            if (fn == "exp" && args.size() == 1U && args[0].is_scalar()) {
+                out = CalcVal{std::exp(args[0].px), 0.0, CalcDim{}, args[0].has_deferred, false, false};
                 return true;
             }
-            if (fn == "log" && (args.size() == 1U || args.size() == 2U) && args[0].is_scalar) {
-                double v = std::log(args[0].px);
+            if (fn == "log" && (args.size() == 1U || args.size() == 2U) && args[0].is_scalar()) {
+                const double a = args[0].px;
+                double v = std::log(a);
                 if (args.size() == 2U) {
-                    if (!args[1].is_scalar) return false;
-                    v /= std::log(args[1].px);
+                    if (!args[1].is_scalar()) return false;
+                    const double b = args[1].px;
+                    if (std::isnan(a) || std::isnan(b) || a < 0.0 || b <= 0.0 || b == 1.0) {
+                        v = std::numeric_limits<double>::quiet_NaN();
+                    } else if (a == 1.0 && std::isfinite(b)) {
+                        v = 0.0; /* CSS Values 4: log(1, B) is always +0 for valid finite B */
+                    } else {
+                        v = std::log(a) / std::log(b);
+                    }
                 }
-                out = CalcVal{v, 0.0, true, false, false};
+                out = CalcVal{v, 0.0, CalcDim{}, any_deferred(), false, false};
                 return true;
             }
             if (fn == "hypot") {
-                double sum_sq = 0.0;
-                const bool all_scalar = args[0].is_scalar;
-                for (const CalcVal& a : args) {
-                    if (a.is_scalar != all_scalar || a.is_angle != args[0].is_angle ||
-                        a.is_time != args[0].is_time) {
-                        return false;
-                    }
-                    const double val = val_of(a);
-                    sum_sq += val * val;
+                CalcDim udim{};
+                if (!unify_all_args(udim)) return false;
+                if (any_deferred() && !all_pure_pct()) {
+                    out = CalcVal{1.0, 0.0, udim, true, true, true};
+                    return true;
                 }
-                out = CalcVal{std::sqrt(sum_sq), 0.0, all_scalar, args[0].is_angle,
-                              any_deferred(), false, args[0].is_time};
+                const bool pp = all_pure_pct() && ctx_.percentage_basis_px < 0.0F;
+                double acc = pp ? std::fabs(args[0].pct) : std::fabs(val_of(args[0]));
+                for (size_t i = 1U; i < args.size(); ++i) {
+                    const double v = pp ? args[i].pct : val_of(args[i]);
+                    acc = std::hypot(acc, v);
+                }
+                out = CalcVal{pp ? 0.0 : acc, pp ? acc : 0.0, udim, any_deferred(),
+                              args[0].has_pct_operand, pp && args.size() > 1U};
+                return true;
+            }
+            if (fn == "progress" && args.size() == 3U) {
+                auto is_base_dim = [](const CalcDim& d) noexcept {
+                    return d.is_scalar() || d.is_pure_len() || d.is_pure_pct() ||
+                           d.is_pure_angle() || d.is_pure_time() || d.is_pure_res();
+                };
+                for (const CalcVal& cv : args) {
+                    if (!is_base_dim(cv.dim)) return false;
+                }
+                CalcDim udim{};
+                if (!unify_all_args(udim)) return false;
+                if (any_deferred() && !all_pure_pct()) {
+                    out = CalcVal{1.0, 0.0, CalcDim{}, true, true, true};
+                    return true;
+                }
+                const bool pp = all_pure_pct() && ctx_.percentage_basis_px < 0.0F;
+                const double val = pp ? args[0].pct : val_of(args[0]);
+                const double lo = pp ? args[1].pct : val_of(args[1]);
+                const double hi = pp ? args[2].pct : val_of(args[2]);
+                const double den = hi - lo;
+                const double num = val - lo;
+                double p = 0.0;
+                if (den == 0.0) {
+                    if (progress_no_clamp) {
+                        p = (num > 0.0) ? std::numeric_limits<double>::infinity()
+                                        : ((num < 0.0) ? -std::numeric_limits<double>::infinity() : 0.0);
+                    } else {
+                        p = 0.0;
+                    }
+                } else {
+                    p = num / den;
+                    if (!progress_no_clamp && !std::isnan(p)) {
+                        p = std::clamp(p, 0.0, 1.0);
+                    }
+                }
+                out = CalcVal{p, 0.0, CalcDim{}, any_deferred(), false, false};
                 return true;
             }
             if ((fn == "round" || fn == "mod" || fn == "rem") &&
                 (args.size() == 1U || args.size() == 2U)) {
-                const bool scalar = args[0].is_scalar;
-                if (args.size() == 2U &&
-                    (args[1].is_scalar != scalar || args[1].is_angle != args[0].is_angle ||
-                     args[1].is_time != args[0].is_time)) {
-                    return false;
-                }
-                if (args.size() == 1U &&
-                    (fn != "round" || !scalar || args[0].is_angle || args[0].is_time)) {
+                if (args.size() == 1U && (fn != "round" || !args[0].is_scalar())) {
                     return false;
                 }
                 if (fn != "round" && args.size() != 2U) return false;
-                const double a = val_of(args[0]);
-                const double b = (args.size() == 2U) ? val_of(args[1]) : 1.0;
+                CalcDim udim{};
+                if (!unify_all_args(udim)) return false;
+                if (any_deferred() && !all_pure_pct()) {
+                    out = CalcVal{1.0, 0.0, udim, true, true, true};
+                    return true;
+                }
+                const bool pp = all_pure_pct() && ctx_.percentage_basis_px < 0.0F;
+                const double a = pp ? args[0].pct : val_of(args[0]);
+                const double raw_b = (args.size() == 2U)
+                                         ? (pp ? args[1].pct : val_of(args[1]))
+                                         : 1.0;
                 double res = 0.0;
-                if (std::isnan(a) || std::isnan(b) || b == 0.0) {
+                if (std::isnan(a) || std::isnan(raw_b) || raw_b == 0.0) {
                     res = std::numeric_limits<double>::quiet_NaN();
                 } else if (fn == "mod") {
                     if (std::isinf(a)) {
                         res = std::numeric_limits<double>::quiet_NaN();
-                    } else if (std::isinf(b)) {
-                        if (a == 0.0) res = std::signbit(b) ? -0.0 : 0.0;
-                        else res = ((a < 0.0) == (b < 0.0)) ? a : b;
+                    } else if (std::isinf(raw_b)) {
+                        if (a == 0.0) res = std::signbit(raw_b) ? -0.0 : 0.0;
+                        else res = ((a < 0.0) == (raw_b < 0.0)) ? a : raw_b;
                     } else {
-                        res = a - b * std::floor(a / b);
-                        if (res == 0.0) res = std::signbit(b) ? -0.0 : 0.0;
+                        res = a - raw_b * std::floor(a / raw_b);
+                        if (res == 0.0) res = std::signbit(raw_b) ? -0.0 : 0.0;
                     }
                 } else if (fn == "rem") {
                     if (std::isinf(a)) {
                         res = std::numeric_limits<double>::quiet_NaN();
-                    } else if (std::isinf(b)) {
+                    } else if (std::isinf(raw_b)) {
                         res = a;
                     } else {
-                        res = a - b * std::trunc(a / b);
+                        res = a - raw_b * std::trunc(a / raw_b);
                         if (res == 0.0 && std::signbit(a)) res = -0.0;
                     }
                 } else {
+                    const double b = std::fabs(raw_b);
                     if (std::isinf(a) && std::isinf(b)) {
                         res = std::numeric_limits<double>::quiet_NaN();
                     } else if (std::isinf(b)) {
@@ -1364,64 +1794,68 @@ private:
                         }
                     }
                 }
-                out = CalcVal{res, 0.0, scalar, args[0].is_angle, any_deferred(), false, args[0].is_time};
+                out = CalcVal{pp ? 0.0 : res, pp ? res : 0.0, udim, any_deferred(),
+                              args[0].has_pct_operand, false};
                 return true;
             }
             return false;
         }
         if (t.kind == TokenKind::Ident) {
             const std::string kw = ascii_lower(t.text);
-            constexpr double kEulerConst = 2.71828182845904523536;
-            if (kw == "pi") { out = CalcVal{kPiConst, 0.0, true, false, false}; ++pos_; return true; }
-            if (kw == "e") { out = CalcVal{kEulerConst, 0.0, true, false, false}; ++pos_; return true; }
-            if (kw == "infinity") {
-                out = CalcVal{std::numeric_limits<double>::infinity(), 0.0, true, false, false};
-                ++pos_;
-                return true;
-            }
-            if (kw == "nan") {
-                out = CalcVal{std::numeric_limits<double>::quiet_NaN(), 0.0, true, false, false};
+            double cval = 0.0;
+            if (try_parse_math_ident_const(kw, cval)) {
+                out = CalcVal{cval, 0.0, CalcDim{}, false, false, false};
                 ++pos_;
                 return true;
             }
             if (kw == "size" && has_size_var_) {
-                out = CalcVal{size_var_px_, 0.0, false, false, false, false, false};
+                out = CalcVal{size_var_px_, 0.0, CalcDim{1, 0, 0, 0, 0, 0}, false, false, false};
                 ++pos_;
                 return true;
             }
             return false;
         }
         if (t.kind == TokenKind::Number) {
-            out = CalcVal{t.number_value, 0.0, true, false, false};
+            out = CalcVal{t.number_value, 0.0, CalcDim{}, false, false, false};
             ++pos_;
             return true;
         }
         if (t.kind == TokenKind::Percentage) {
-            out = CalcVal{0.0, t.number_value, false, false, false, true};
+            out = CalcVal{0.0, t.number_value, CalcDim{0, 1, 0, 0, 0, 0}, false, true, false};
             ++pos_;
             return true;
         }
         if (t.kind == TokenKind::Dimension) {
             const std::string u = ascii_lower(t.unit);
-            constexpr double kMsPerSec = 1000.0;
             if (u == "s" || u == "ms") {
                 const double sec = (u == "ms") ? (t.number_value / kMsPerSec) : t.number_value;
-                out = CalcVal{sec, 0.0, false, false, false, false, true};
+                out = CalcVal{sec, 0.0, CalcDim{0, 0, 0, 1, 0, 0}, false, false, false};
                 ++pos_;
                 return true;
             }
             double deg = 0.0;
             if (parse_angle_deg(t, deg) && (u == "deg" || u == "rad" || u == "grad" || u == "turn")) {
-                out = CalcVal{deg * (kPiConst / kHalfCircleDeg), 0.0, false, true, false, false};
+                out = CalcVal{deg * (kPiConst / kHalfCircleDeg), 0.0,
+                              CalcDim{0, 0, 1, 0, 0, 0}, false, false, false};
+                ++pos_;
+                return true;
+            }
+            double dppx = 0.0;
+            if (try_parse_resolution_dppx(u, t.number_value, dppx)) {
+                out = CalcVal{dppx, 0.0, CalcDim{0, 0, 0, 0, 1, 0}, false, false, false};
                 ++pos_;
                 return true;
             }
             double px = 0.0;
             bool is_fr = false;
-            if (!dimension_unit_to_px(u, t.number_value, ctx_, px, is_fr, metric_hint_) || is_fr) {
+            if (!dimension_unit_to_px(u, t.number_value, ctx_, px, is_fr, metric_hint_)) {
                 return false;
             }
-            out = CalcVal{px, 0.0, false, false, false, false};
+            if (is_fr) {
+                out = CalcVal{px, 0.0, CalcDim{0, 0, 0, 0, 0, 1}, false, false, false};
+            } else {
+                out = CalcVal{px, 0.0, CalcDim{1, 0, 0, 0, 0, 0}, false, false, false};
+            }
             ++pos_;
             return true;
         }
@@ -1435,6 +1869,7 @@ private:
     const CssFontMetricHint* metric_hint_;
     bool has_size_var_ = false;
     double size_var_px_ = 0.0;
+    bool pct_resolves_to_len_ = true;
 };
 
 bool evaluate_calc_tokens(const std::vector<Token>& tokens,
@@ -1444,29 +1879,50 @@ bool evaluate_calc_tokens(const std::vector<Token>& tokens,
                           GravityCssLength& out_len,
                           bool* out_is_deferred = nullptr,
                           const CssFontMetricHint* metric_hint = nullptr,
-                          bool* out_is_scalar = nullptr) {
+                          bool* out_is_scalar = nullptr,
+                          bool pct_resolves_to_len = true) {
     if (out_is_deferred != nullptr) *out_is_deferred = false;
     if (out_is_scalar != nullptr) *out_is_scalar = false;
-    CalcParser parser(tokens, start, end, ctx, metric_hint);
+    CalcParser parser(tokens, start, end, ctx, metric_hint, false, 0.0, pct_resolves_to_len);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_time) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_none ||
+        v.is_time() || v.is_angle() || v.is_res()) {
         return false;
     }
-    if (out_is_scalar != nullptr) *out_is_scalar = (v.is_scalar || v.is_angle);
-    if ((v.has_deferred || v.has_pct_operand) && ctx.percentage_basis_px <= 0.0F) {
-        if (out_is_deferred != nullptr) *out_is_deferred = true;
+    if (!v.is_scalar() && !v.dim.is_pure_len() && !v.dim.is_pure_pct() && !v.dim.is_pure_fr()) {
+        return false;
     }
-    if (v.pct != 0.0 && std::fabs(v.px) < kZeroEpsilon && ctx.percentage_basis_px <= 0.0F && !v.has_deferred) {
-        out_len = GravityCssLength{GRAVITY_LEN_PERCENT, static_cast<float>(v.pct), 0.0F};
+    if (out_is_scalar != nullptr) *out_is_scalar = v.is_scalar();
+    if (v.dim.is_pure_fr()) {
+        out_len = GravityCssLength{GRAVITY_LEN_FR, static_cast<float>(v.px), 0.0F};
         return true;
     }
-    if ((v.pct != 0.0 || v.has_pct_operand) && ctx.percentage_basis_px <= 0.0F) {
+    if (v.has_non_affine_pct && ctx.percentage_basis_px < 0.0F) {
         if (out_is_deferred != nullptr) *out_is_deferred = true;
         out_len = GravityCssLength{GRAVITY_LEN_CALC, static_cast<float>(v.px), static_cast<float>(v.pct)};
         return true;
     }
+    if ((v.has_deferred || v.has_pct_operand || v.dim.is_pure_pct()) && ctx.percentage_basis_px < 0.0F) {
+        if (out_is_deferred != nullptr) *out_is_deferred = true;
+    }
+    if ((v.dim.is_pure_pct() ||
+         (!v.has_non_affine_pct && !v.has_deferred && v.dim.is_pure_len() &&
+          std::fabs(v.pct) >= kZeroEpsilon)) &&
+        std::fabs(v.px) < kZeroEpsilon && ctx.percentage_basis_px < 0.0F) {
+        out_len = GravityCssLength{GRAVITY_LEN_PERCENT, static_cast<float>(v.pct), 0.0F};
+        return true;
+    }
+    if ((v.pct != 0.0 || v.has_pct_operand || v.dim.is_pure_pct()) && ctx.percentage_basis_px < 0.0F) {
+        if (out_is_deferred != nullptr) *out_is_deferred = true;
+        if (std::isinf(v.px) && std::isinf(v.pct) && std::signbit(v.px) != std::signbit(v.pct)) {
+            out_len = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
+            return true;
+        }
+        out_len = GravityCssLength{GRAVITY_LEN_CALC, static_cast<float>(v.px), static_cast<float>(v.pct)};
+        return true;
+    }
     const double total_px =
-        v.px + (v.pct / kPercentDivisor) * static_cast<double>(ctx.percentage_basis_px);
+        v.px + (v.pct / kPercentDivisor) * static_cast<double>(std::max(0.0F, ctx.percentage_basis_px));
     out_len = GravityCssLength{GRAVITY_LEN_PX, static_cast<float>(total_px), 0.0F};
     return true;
 }
@@ -1477,17 +1933,17 @@ bool evaluate_scalar_or_pct_calc(const std::vector<Token>& tokens,
                                  const GravityCssCalcContext& ctx,
                                  bool& out_is_pct,
                                  double& out_val) {
-    CalcParser parser(tokens, start, end, ctx, nullptr);
+    CalcParser parser(tokens, start, end, ctx, nullptr, false, 0.0, false);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_time || v.is_angle) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_none) {
         return false;
     }
-    if (v.is_scalar) {
+    if (v.is_scalar()) {
         out_is_pct = false;
         out_val = v.px;
         return std::isfinite(out_val);
     }
-    if ((v.pct != 0.0 || v.has_pct_operand) && std::fabs(v.px) < kZeroEpsilon) {
+    if (v.dim.is_pure_pct() && std::fabs(v.px) < kZeroEpsilon) {
         out_is_pct = true;
         out_val = v.pct;
         return std::isfinite(out_val);
@@ -1502,9 +1958,9 @@ bool evaluate_angle_calc_deg(const std::vector<Token>& tokens,
                              size_t end,
                              const GravityCssCalcContext& ctx,
                              double& out_deg) {
-    CalcParser parser(tokens, start, end, ctx, nullptr);
+    CalcParser parser(tokens, start, end, ctx, nullptr, false, 0.0, false);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_angle) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_angle()) {
         return false;
     }
     out_deg = v.px * (kHalfCircleDeg / kPiConst);
@@ -1516,12 +1972,26 @@ bool evaluate_time_calc_sec(const std::vector<Token>& tokens,
                             size_t end,
                             const GravityCssCalcContext& ctx,
                             double& out_sec) {
-    CalcParser parser(tokens, start, end, ctx, nullptr);
+    CalcParser parser(tokens, start, end, ctx, nullptr, false, 0.0, false);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_time) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_time()) {
         return false;
     }
     out_sec = v.px;
+    return true;
+}
+
+bool evaluate_resolution_calc_dppx(const std::vector<Token>& tokens,
+                                   size_t start,
+                                   size_t end,
+                                   const GravityCssCalcContext& ctx,
+                                   double& out_dppx) {
+    CalcParser parser(tokens, start, end, ctx, nullptr, false, 0.0, false);
+    CalcVal v;
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_res()) {
+        return false;
+    }
+    out_dppx = v.px;
     return true;
 }
 
@@ -1651,9 +2121,11 @@ bool validate_calc_size_impl(const std::vector<Token>& tokens,
         }
     }
     /* Inside calc-size(basis, expr), 'size' keyword is valid whenever direct basis != 'any' */
-    CalcParser parser(out_expr, 0U, out_expr.size(), ctx, nullptr, !direct_basis_is_any, 100.0);
+    CalcParser parser(out_expr, 0U, out_expr.size(), ctx, nullptr, !direct_basis_is_any, 100.0,
+                      allow_percentage);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_scalar || v.is_angle || v.is_time) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_none ||
+        (!v.dim.is_pure_len() && (!allow_percentage || !v.dim.is_pure_pct()))) {
         return false;
     }
     if (out_steps != nullptr) {
@@ -1708,19 +2180,1206 @@ bool evaluate_calc_size_expr(const std::vector<Token>& expr_tokens,
                              double& out_px,
                              bool* out_has_deferred_pct) {
     if (out_has_deferred_pct != nullptr) *out_has_deferred_pct = false;
-    CalcParser parser(expr_tokens, 0U, expr_tokens.size(), ctx, nullptr, has_size, size_px);
+    CalcParser parser(expr_tokens, 0U, expr_tokens.size(), ctx, nullptr, has_size, size_px, true);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_scalar || v.is_angle || v.is_time) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_none ||
+        (!v.dim.is_pure_len() && !v.dim.is_pure_pct())) {
         return false;
     }
     if (out_has_deferred_pct != nullptr &&
         (v.pct != 0.0 || v.has_pct_operand || v.has_deferred) &&
-        ctx.percentage_basis_px <= 0.0F) {
+        ctx.percentage_basis_px < 0.0F) {
         *out_has_deferred_pct = true;
     }
-    out_px = v.px + (v.pct / kPercentDivisor) * static_cast<double>(ctx.percentage_basis_px);
+    out_px = v.px + (v.pct / kPercentDivisor) * static_cast<double>(std::max(0.0F, ctx.percentage_basis_px));
     return true;
 }
+
+namespace {
+
+enum class AstKind : uint8_t {
+    Number,
+    Dimension,
+    NoneKw,
+    Negate,
+    Invert,
+    Sum,
+    Product,
+    Func,
+    SiblingFn,
+    SizeKw,
+};
+
+struct AstNode {
+    AstKind kind = AstKind::Number;
+    double val = 0.0;
+    std::string unit; /* "", "%", "px", "em", "deg", "s", "dppx", "fr", ... */
+    std::string name; /* function name */
+    std::string round_mode;
+    bool is_count = false;
+    bool is_explicit_zero_keep = false;
+    CalcDim dim{};
+    std::vector<std::shared_ptr<const AstNode>> args;
+};
+
+using AstPtr = std::shared_ptr<const AstNode>;
+
+bool is_canonical_spec_unit(std::string_view unit) noexcept {
+    return unit.empty() || unit == "px" || unit == "deg" || unit == "s" || unit == "dppx";
+}
+
+std::string fmt_ast_number(double v) {
+    if (std::isnan(v)) return "NaN";
+    if (std::isinf(v)) return (v > 0.0) ? "infinity" : "-infinity";
+    constexpr double kZeroSnapEps = 1e-12;
+    if (std::fabs(v) < kZeroSnapEps) return "0";
+    const double rv = std::round(v * kCanonRoundScale) / kCanonRoundScale;
+    if (std::fabs(rv) < kCanonIntEps) return "0";
+    if (std::fabs(rv - std::round(rv)) < kCanonIntEps && std::fabs(rv) < kCanonMaxExactInt) {
+        return std::to_string(static_cast<long long>(std::llround(rv)));
+    }
+    char buf[kCalcNumFmtBufSize];
+    const int n = std::snprintf(buf, sizeof(buf), "%.6g", rv);
+    return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string("0");
+}
+
+bool abs_unit_to_px(std::string_view u, double v, double& out_px) noexcept {
+    const double dpi = static_cast<double>(GRAVITY_CSS_DPI_BASE);
+    if (u == "px") { out_px = v; return true; }
+    if (u == "in") { out_px = v * dpi; return true; }
+    if (u == "pt") { out_px = v * dpi / static_cast<double>(GRAVITY_CSS_POINTS_PER_INCH); return true; }
+    if (u == "pc") { out_px = v * dpi / static_cast<double>(GRAVITY_CSS_PICAS_PER_INCH); return true; }
+    if (u == "cm") {
+        out_px = v * dpi * static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN) /
+                 static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM);
+        return true;
+    }
+    if (u == "mm") {
+        out_px = v * dpi * static_cast<double>(GRAVITY_CSS_MM_PER_INCH_DEN) /
+                 static_cast<double>(GRAVITY_CSS_MM_PER_INCH_NUM);
+        return true;
+    }
+    if (u == "q") {
+        out_px = v * dpi * static_cast<double>(GRAVITY_CSS_Q_PER_INCH_DEN) /
+                 static_cast<double>(GRAVITY_CSS_Q_PER_INCH_NUM);
+        return true;
+    }
+    return false;
+}
+
+bool is_relative_length_unit_name(std::string_view u) noexcept {
+    static constexpr std::array<std::string_view, 37> kRelUnits = {{
+        "em", "ex", "cap", "ch", "ic", "lh",
+        "rem", "rex", "rcap", "rch", "ric", "rlh",
+        "vw", "vh", "vi", "vb", "vmin", "vmax",
+        "svw", "svh", "svi", "svb", "svmin", "svmax",
+        "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
+        "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
+        "cqw"
+    }};
+    for (std::string_view r : kRelUnits) {
+        if (u == r) return true;
+    }
+    return u == "cqh" || u == "cqi" || u == "cqb" || u == "cqmin" || u == "cqmax";
+}
+
+bool combine_ast_dims(const CalcDim& a,
+                      const CalcDim& b,
+                      bool pct_resolves_to_len,
+                      CalcDim& out_dim,
+                      bool& out_mixed_pct_len) noexcept {
+    if (a == b) {
+        out_dim = a;
+        return true;
+    }
+    if (pct_resolves_to_len &&
+        ((a.is_pure_len() && b.is_pure_pct()) || (a.is_pure_pct() && b.is_pure_len()))) {
+        out_dim = CalcDim{1, 0, 0, 0, 0, 0};
+        out_mixed_pct_len = true;
+        return true;
+    }
+    return false;
+}
+
+AstPtr make_num_ast(double v) {
+    auto n = std::make_shared<AstNode>();
+    n->kind = AstKind::Number;
+    n->val = v;
+    n->dim = CalcDim{};
+    return n;
+}
+
+AstPtr make_dim_ast(double v, std::string unit, CalcDim d) {
+    auto n = std::make_shared<AstNode>();
+    n->kind = AstKind::Dimension;
+    n->val = v;
+    n->unit = std::move(unit);
+    n->dim = d;
+    return n;
+}
+
+std::string dim_canonical_unit(const CalcDim& d) {
+    if (d.is_scalar()) return "";
+    if (d.is_pure_len()) return "px";
+    if (d.is_pure_pct()) return "%";
+    if (d.is_pure_angle()) return "deg";
+    if (d.is_pure_time()) return "s";
+    if (d.is_pure_res()) return "dppx";
+    if (d.is_pure_fr()) return "fr";
+    return "px";
+}
+
+class CalcAstParser {
+public:
+    CalcAstParser(const std::vector<Token>& tokens,
+                  size_t start,
+                  size_t end,
+                  bool pct_to_len,
+                  const GravityCssCalcContext* resolve_ctx = nullptr,
+                  const CssFontMetricHint* metric_hint = nullptr,
+                  bool allow_size_kw = false)
+        : tokens_(tokens),
+          pos_(start),
+          end_(end),
+          pct_to_len_(pct_to_len),
+          resolve_ctx_(resolve_ctx),
+          metric_hint_(metric_hint),
+          allow_size_kw_(allow_size_kw) {}
+
+    bool parse_expr(AstPtr& out, int depth, bool allow_none = false) {
+        if (depth > kMaxCalcRecursion) return false;
+        skip_ws();
+        if (allow_none && pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident &&
+            ascii_lower(tokens_[pos_].text) == "none") {
+            const size_t next = skip_ws_from(pos_ + 1U);
+            if (next >= end_ || tokens_[next].kind == TokenKind::Comma ||
+                tokens_[next].kind == TokenKind::RightParen ||
+                tokens_[next].kind == TokenKind::Eof) {
+                pos_ = next;
+                auto n = std::make_shared<AstNode>();
+                n->kind = AstKind::NoneKw;
+                out = n;
+                return true;
+            }
+        }
+        if (!parse_term(out, depth)) return false;
+        std::vector<AstPtr> terms;
+        terms.push_back(out);
+        CalcDim running_dim = out->dim;
+        while (pos_ < end_) {
+            skip_ws();
+            if (pos_ >= end_) break;
+            if (tokens_[pos_].kind == TokenKind::Delim &&
+                (tokens_[pos_].delim == '+' || tokens_[pos_].delim == '-')) {
+                const char op = tokens_[pos_].delim;
+                ++pos_;
+                AstPtr rhs;
+                if (!parse_term(rhs, depth)) return false;
+                if (!combine_ast_dims(running_dim, rhs->dim, pct_to_len_, running_dim, saw_pct_operand_)) {
+                    return false;
+                }
+                if (op == '-') {
+                    auto neg = std::make_shared<AstNode>();
+                    neg->kind = AstKind::Negate;
+                    neg->dim = rhs->dim;
+                    neg->args.push_back(rhs);
+                    rhs = neg;
+                }
+                terms.push_back(rhs);
+            } else {
+                break;
+            }
+        }
+        if (terms.size() == 1U) {
+            out = terms[0];
+            return true;
+        }
+        auto sum = std::make_shared<AstNode>();
+        sum->kind = AstKind::Sum;
+        sum->dim = running_dim;
+        sum->args = std::move(terms);
+        out = sum;
+        return true;
+    }
+
+    bool at_end() {
+        skip_ws();
+        return pos_ >= end_ || tokens_[pos_].kind == TokenKind::Eof;
+    }
+
+    bool saw_pct_operand() const noexcept { return saw_pct_operand_; }
+
+private:
+    size_t skip_ws_from(size_t idx) const noexcept {
+        while (idx < end_ && tokens_[idx].kind == TokenKind::Whitespace) ++idx;
+        return idx;
+    }
+    void skip_ws() noexcept { pos_ = skip_ws_from(pos_); }
+
+    bool parse_term(AstPtr& out, int depth) {
+        if (!parse_factor(out, depth)) return false;
+        std::vector<AstPtr> factors;
+        factors.push_back(out);
+        CalcDim cur_dim = out->dim;
+        while (pos_ < end_) {
+            skip_ws();
+            if (pos_ >= end_) break;
+            if (tokens_[pos_].kind == TokenKind::Delim &&
+                (tokens_[pos_].delim == '*' || tokens_[pos_].delim == '/')) {
+                const char op = tokens_[pos_].delim;
+                ++pos_;
+                AstPtr rhs;
+                if (!parse_factor(rhs, depth)) return false;
+                if (op == '*') {
+                    cur_dim = cur_dim + rhs->dim;
+                    factors.push_back(rhs);
+                } else {
+                    if (pct_to_len_ && ((cur_dim.is_pure_len() && rhs->dim.is_pure_pct()) ||
+                                        (cur_dim.is_pure_pct() && rhs->dim.is_pure_len()))) {
+                        cur_dim = CalcDim{};
+                        saw_pct_operand_ = true;
+                    } else {
+                        cur_dim = cur_dim - rhs->dim;
+                    }
+                    auto inv = std::make_shared<AstNode>();
+                    inv->kind = AstKind::Invert;
+                    inv->dim = CalcDim{} - rhs->dim;
+                    inv->args.push_back(rhs);
+                    factors.push_back(inv);
+                }
+            } else {
+                break;
+            }
+        }
+        if (factors.size() == 1U) {
+            out = factors[0];
+            return true;
+        }
+        auto prod = std::make_shared<AstNode>();
+        prod->kind = AstKind::Product;
+        prod->dim = cur_dim;
+        prod->args = std::move(factors);
+        out = prod;
+        return true;
+    }
+
+    bool parse_factor(AstPtr& out, int depth) {
+        skip_ws();
+        if (pos_ >= end_) return false;
+        const Token& t = tokens_[pos_];
+
+        if (t.kind == TokenKind::Delim && (t.delim == '+' || t.delim == '-')) {
+            if (t.delim == '+' && pos_ + 1U < end_ && tokens_[pos_ + 1U].kind == TokenKind::Whitespace) {
+                return false;
+            }
+            const bool is_neg = (t.delim == '-');
+            ++pos_;
+            AstPtr inner;
+            if (!parse_factor(inner, depth + 1)) return false;
+            if (!is_neg) {
+                out = inner;
+                return true;
+            }
+            auto neg = std::make_shared<AstNode>();
+            neg->kind = AstKind::Negate;
+            neg->dim = inner->dim;
+            neg->args.push_back(inner);
+            out = neg;
+            return true;
+        }
+        if (t.kind == TokenKind::LeftParen) {
+            ++pos_;
+            if (!parse_expr(out, depth + 1)) return false;
+            skip_ws();
+            if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                if (tokens_[pos_].kind != TokenKind::RightParen) return false;
+                ++pos_;
+            }
+            return true;
+        }
+        if (t.kind == TokenKind::Function) {
+            const std::string fn = ascii_lower(t.text);
+            if (!is_css_math_function_name(fn)) return false;
+            ++pos_;
+            if (fn == "sibling-index" || fn == "sibling-count") {
+                skip_ws();
+                if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                    if (tokens_[pos_].kind != TokenKind::RightParen) return false;
+                    ++pos_;
+                }
+                if (resolve_ctx_ != nullptr) {
+                    const uint32_t raw = (fn == "sibling-index") ? resolve_ctx_->sibling_index
+                                                                 : resolve_ctx_->sibling_count;
+                    out = make_num_ast(static_cast<double>(raw > 0U ? raw : 1U));
+                    return true;
+                }
+                auto sn = std::make_shared<AstNode>();
+                sn->kind = AstKind::SiblingFn;
+                sn->name = fn;
+                sn->is_count = (fn == "sibling-count");
+                sn->dim = CalcDim{};
+                out = sn;
+                return true;
+            }
+            std::string round_mode;
+            if (fn == "round") {
+                skip_ws();
+                if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident) {
+                    const std::string m = ascii_lower(tokens_[pos_].text);
+                    if (m == "nearest" || m == "up" || m == "down" || m == "to-zero") {
+                        round_mode = m;
+                        ++pos_;
+                        skip_ws();
+                        if (pos_ >= end_ || tokens_[pos_].kind != TokenKind::Comma) return false;
+                        ++pos_;
+                    }
+                }
+            } else if (fn == "progress") {
+                skip_ws();
+                if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident &&
+                    ascii_lower(tokens_[pos_].text) == "no-clamp") {
+                    round_mode = "no-clamp";
+                    ++pos_;
+                    skip_ws();
+                }
+            }
+            const bool allow_none = (fn == "clamp");
+            std::vector<AstPtr> args;
+            while (pos_ < end_) {
+                skip_ws();
+                if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                    tokens_[pos_].kind == TokenKind::Eof || tokens_[pos_].kind == TokenKind::Comma) {
+                    return false;
+                }
+                AstPtr arg;
+                if (!parse_expr(arg, depth + 1, allow_none)) return false;
+                args.push_back(arg);
+                skip_ws();
+                if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Comma) {
+                    ++pos_;
+                    skip_ws();
+                    if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                        tokens_[pos_].kind == TokenKind::Eof) {
+                        return false;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                if (tokens_[pos_].kind != TokenKind::RightParen || args.empty()) return false;
+                ++pos_;
+            } else if (args.empty()) {
+                return false;
+            }
+            if (fn == "calc") {
+                if (args.size() != 1U || args[0]->kind == AstKind::NoneKw) return false;
+                out = args[0];
+                return true;
+            }
+            for (size_t i = 0U; i < args.size(); ++i) {
+                if (args[i]->kind == AstKind::NoneKw && !(fn == "clamp" && (i == 0U || i == 2U))) {
+                    return false;
+                }
+            }
+            auto unify_args = [&](CalcDim& out_d) -> bool {
+                bool has = false;
+                for (const AstPtr& a : args) {
+                    if (a->kind == AstKind::NoneKw) continue;
+                    if (!has) { out_d = a->dim; has = true; }
+                    else if (!combine_ast_dims(out_d, a->dim, pct_to_len_, out_d, saw_pct_operand_)) {
+                        return false;
+                    }
+                }
+                return has;
+            };
+            CalcDim res_dim{};
+            if (fn == "min" || fn == "max" || fn == "hypot") {
+                if (!unify_args(res_dim)) return false;
+            } else if (fn == "clamp") {
+                if (args.size() != 3U || args[1]->kind == AstKind::NoneKw || !unify_args(res_dim)) {
+                    return false;
+                }
+            } else if (fn == "abs") {
+                if (args.size() != 1U) return false;
+                res_dim = args[0]->dim;
+            } else if (fn == "sign") {
+                if (args.size() != 1U) return false;
+                res_dim = CalcDim{};
+            } else if (fn == "sin" || fn == "cos" || fn == "tan") {
+                if (args.size() != 1U || (!args[0]->dim.is_scalar() && !args[0]->dim.is_pure_angle())) {
+                    return false;
+                }
+                res_dim = CalcDim{};
+            } else if (fn == "asin" || fn == "acos" || fn == "atan") {
+                if (args.size() != 1U || !args[0]->dim.is_scalar()) return false;
+                res_dim.angle = 1;
+            } else if (fn == "atan2") {
+                CalcDim dummy{};
+                if (args.size() != 2U || !unify_args(dummy)) return false;
+                res_dim.angle = 1;
+            } else if (fn == "sqrt" || fn == "exp") {
+                if (args.size() != 1U || !args[0]->dim.is_scalar()) return false;
+                res_dim = CalcDim{};
+            } else if (fn == "pow") {
+                if (args.size() != 2U || !args[0]->dim.is_scalar() || !args[1]->dim.is_scalar()) {
+                    return false;
+                }
+                res_dim = CalcDim{};
+            } else if (fn == "log") {
+                if ((args.size() != 1U && args.size() != 2U) || !args[0]->dim.is_scalar() ||
+                    (args.size() == 2U && !args[1]->dim.is_scalar())) {
+                    return false;
+                }
+                res_dim = CalcDim{};
+            } else if (fn == "round" || fn == "mod" || fn == "rem") {
+                if ((args.size() != 1U && args.size() != 2U) ||
+                    (fn != "round" && args.size() != 2U) ||
+                    (args.size() == 1U && !args[0]->dim.is_scalar()) ||
+                    !unify_args(res_dim)) {
+                    return false;
+                }
+            } else if (fn == "progress") {
+                auto is_base_dim = [](const CalcDim& d) noexcept {
+                    return d.is_scalar() || d.is_pure_len() || d.is_pure_pct() ||
+                           d.is_pure_angle() || d.is_pure_time() || d.is_pure_res();
+                };
+                for (const AstPtr& a : args) {
+                    if (!is_base_dim(a->dim)) return false;
+                }
+                CalcDim dummy{};
+                if (args.size() != 3U || !unify_args(dummy)) return false;
+                res_dim = CalcDim{};
+            } else {
+                return false;
+            }
+            auto fn_node = std::make_shared<AstNode>();
+            fn_node->kind = AstKind::Func;
+            fn_node->name = fn;
+            fn_node->round_mode = round_mode;
+            fn_node->args = std::move(args);
+            fn_node->dim = res_dim;
+            out = fn_node;
+            return true;
+        }
+        if (t.kind == TokenKind::Ident) {
+            const std::string kw = ascii_lower(t.text);
+            double cv = 0.0;
+            if (try_parse_math_ident_const(kw, cv)) {
+                out = make_num_ast(cv);
+                ++pos_;
+                return true;
+            }
+            if (allow_size_kw_ && kw == "size") {
+                auto sz = std::make_shared<AstNode>();
+                sz->kind = AstKind::SizeKw;
+                sz->dim = CalcDim{1, 0, 0, 0, 0, 0};
+                out = sz;
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+        if (t.kind == TokenKind::Number) {
+            out = make_num_ast(t.number_value);
+            ++pos_;
+            return true;
+        }
+        if (t.kind == TokenKind::Percentage) {
+            saw_pct_operand_ = true;
+            out = make_dim_ast(t.number_value, "%", CalcDim{0, 1, 0, 0, 0, 0});
+            ++pos_;
+            return true;
+        }
+        if (t.kind == TokenKind::Dimension) {
+            const std::string u = ascii_lower(t.unit);
+            double v = 0.0;
+            if (abs_unit_to_px(u, t.number_value, v)) {
+                out = make_dim_ast(v, "px", CalcDim{1, 0, 0, 0, 0, 0});
+                ++pos_;
+                return true;
+            }
+            if (is_relative_length_unit_name(u)) {
+                if (resolve_ctx_ != nullptr) {
+                    double px = 0.0;
+                    bool is_fr = false;
+                    if (!dimension_unit_to_px(u, t.number_value, *resolve_ctx_, px, is_fr,
+                                              metric_hint_)) {
+                        return false;
+                    }
+                    out = make_dim_ast(px, is_fr ? "fr" : "px",
+                                       is_fr ? CalcDim{0, 0, 0, 0, 0, 1} : CalcDim{1, 0, 0, 0, 0, 0});
+                } else {
+                    out = make_dim_ast(t.number_value, u, CalcDim{1, 0, 0, 0, 0, 0});
+                }
+                ++pos_;
+                return true;
+            }
+            if (u == "s" || u == "ms") {
+                const double sec = (u == "ms") ? (t.number_value / kMsPerSec) : t.number_value;
+                out = make_dim_ast(sec, "s", CalcDim{0, 0, 0, 1, 0, 0});
+                ++pos_;
+                return true;
+            }
+            double deg = 0.0;
+            if (parse_angle_deg(t, deg) &&
+                (u == "deg" || u == "rad" || u == "grad" || u == "turn")) {
+                out = make_dim_ast(deg, "deg", CalcDim{0, 0, 1, 0, 0, 0});
+                ++pos_;
+                return true;
+            }
+            double dppx = 0.0;
+            if (try_parse_resolution_dppx(u, t.number_value, dppx)) {
+                out = make_dim_ast(dppx, "dppx", CalcDim{0, 0, 0, 0, 1, 0});
+                ++pos_;
+                return true;
+            }
+            if (u == "fr") {
+                out = make_dim_ast(t.number_value, "fr", CalcDim{0, 0, 0, 0, 0, 1});
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    const std::vector<Token>& tokens_;
+    size_t pos_;
+    size_t end_;
+    bool pct_to_len_ = true;
+    const GravityCssCalcContext* resolve_ctx_ = nullptr;
+    const CssFontMetricHint* metric_hint_ = nullptr;
+    bool allow_size_kw_ = false;
+    bool saw_pct_operand_ = false;
+};
+
+AstPtr make_typed_nonfinite_ast(double nonfinite_v, const CalcDim& d, std::string_view unit_override = {}) {
+    std::string u = unit_override.empty() ? dim_canonical_unit(d) : std::string(unit_override);
+    if (u.empty()) {
+        return make_num_ast(nonfinite_v);
+    }
+    auto p = std::make_shared<AstNode>();
+    p->kind = AstKind::Product;
+    p->dim = d;
+    p->args.push_back(make_num_ast(nonfinite_v));
+    p->args.push_back(make_dim_ast(1.0, std::move(u), d));
+    return p;
+}
+
+AstPtr simplify_calc_ast(const AstPtr& node) {
+    if (!node) return node;
+    switch (node->kind) {
+        case AstKind::Number:
+        case AstKind::NoneKw:
+        case AstKind::SiblingFn:
+        case AstKind::SizeKw:
+            return node;
+        case AstKind::Dimension: {
+            if (!std::isfinite(node->val)) {
+                return make_typed_nonfinite_ast(node->val, node->dim, node->unit);
+            }
+            if (node->unit == "%" && node->val == 0.0 && std::signbit(node->val)) {
+                return make_dim_ast(0.0, "%", node->dim);
+            }
+            return node;
+        }
+        case AstKind::Negate: {
+            AstPtr c = simplify_calc_ast(node->args[0]);
+            if (c->kind == AstKind::Number) return make_num_ast(-c->val);
+            if (c->kind == AstKind::Dimension) return make_dim_ast(-c->val, c->unit, c->dim);
+            if (c->kind == AstKind::Negate) return c->args[0];
+            if (c->kind == AstKind::Sum) {
+                std::vector<AstPtr> ns;
+                ns.reserve(c->args.size());
+                for (const AstPtr& item : c->args) {
+                    auto ng = std::make_shared<AstNode>();
+                    ng->kind = AstKind::Negate;
+                    ng->dim = item->dim;
+                    ng->args.push_back(item);
+                    ns.push_back(ng);
+                }
+                auto s = std::make_shared<AstNode>();
+                s->kind = AstKind::Sum;
+                s->dim = c->dim;
+                s->args = std::move(ns);
+                return simplify_calc_ast(s);
+            }
+            if (c->kind == AstKind::Product && !c->args.empty() && c->args[0]->kind == AstKind::Number) {
+                auto p = std::make_shared<AstNode>(*c);
+                p->args[0] = make_num_ast(-c->args[0]->val);
+                return simplify_calc_ast(p);
+            }
+            auto ng = std::make_shared<AstNode>();
+            ng->kind = AstKind::Negate;
+            ng->dim = c->dim;
+            ng->args.push_back(c);
+            return ng;
+        }
+        case AstKind::Invert: {
+            AstPtr c = simplify_calc_ast(node->args[0]);
+            if (c->kind == AstKind::Number) {
+                const double v = (c->val == 0.0) ? (1.0 / c->val) : (1.0 / c->val);
+                return make_num_ast(v);
+            }
+            auto inv = std::make_shared<AstNode>();
+            inv->kind = AstKind::Invert;
+            inv->dim = node->dim;
+            inv->args.push_back(c);
+            return inv;
+        }
+        case AstKind::Product: {
+            double num_acc = 1.0;
+            bool had_num = false;
+            std::vector<AstPtr> rem;
+            auto push_factor = [&](auto& self_f, const AstPtr& f) -> void {
+                if (f->kind == AstKind::Product) {
+                    for (const AstPtr& sub : f->args) self_f(self_f, sub);
+                } else if (f->kind == AstKind::Number) {
+                    num_acc *= f->val;
+                    had_num = true;
+                } else {
+                    rem.push_back(f);
+                }
+            };
+            for (const AstPtr& ch : node->args) {
+                push_factor(push_factor, simplify_calc_ast(ch));
+            }
+            /* Cancel literal dimension factors with inverted same-unit dimensions */
+            for (size_t i = 0U; i < rem.size(); ++i) {
+                if (rem[i] == nullptr) continue;
+                if (rem[i]->kind == AstKind::Dimension) {
+                    for (size_t j = 0U; j < rem.size(); ++j) {
+                        if (j == i || rem[j] == nullptr || rem[j]->kind != AstKind::Invert) continue;
+                        const AstPtr& inv_sub = rem[j]->args[0];
+                        if (inv_sub->kind == AstKind::Dimension && inv_sub->unit == rem[i]->unit) {
+                            const double num_v = rem[i]->val;
+                            const double den_v = inv_sub->val;
+                            num_acc *= (num_v == 0.0 && den_v == 0.0)
+                                           ? std::numeric_limits<double>::quiet_NaN()
+                                           : (num_v / den_v);
+                            had_num = true;
+                            rem[i].reset();
+                            rem[j].reset();
+                            break;
+                        }
+                    }
+                }
+            }
+            std::vector<AstPtr> kept;
+            for (const AstPtr& r : rem) {
+                if (r != nullptr) kept.push_back(r);
+            }
+            if (kept.empty()) {
+                return make_num_ast(num_acc);
+            }
+            if (!std::isfinite(num_acc)) {
+                if (kept.size() == 1U && kept[0]->kind == AstKind::Dimension) {
+                    return make_typed_nonfinite_ast(num_acc, kept[0]->dim, kept[0]->unit);
+                }
+                if (node->dim.is_scalar()) return make_num_ast(num_acc);
+                return make_typed_nonfinite_ast(num_acc, node->dim);
+            }
+            /* Distribute scalar factor over Sum only when every Sum term is constant numeric/dimension */
+            if (kept.size() == 1U && kept[0]->kind == AstKind::Sum && had_num) {
+                auto is_const_term = [](const AstPtr& st) noexcept -> bool {
+                    if (st->kind == AstKind::Number || st->kind == AstKind::Dimension) return true;
+                    if (st->kind == AstKind::Product && st->args.size() == 2U &&
+                        st->args[0]->kind == AstKind::Number && !std::isfinite(st->args[0]->val) &&
+                        st->args[1]->kind == AstKind::Dimension) {
+                        return true;
+                    }
+                    return false;
+                };
+                bool all_const_sum = true;
+                for (const AstPtr& st : kept[0]->args) {
+                    if (!is_const_term(st)) { all_const_sum = false; break; }
+                }
+                if (all_const_sum) {
+                    std::vector<AstPtr> ns;
+                    for (const AstPtr& st : kept[0]->args) {
+                        auto p = std::make_shared<AstNode>();
+                        p->kind = AstKind::Product;
+                        p->dim = st->dim;
+                        p->args = {make_num_ast(num_acc), st};
+                        ns.push_back(p);
+                    }
+                    auto s = std::make_shared<AstNode>();
+                    s->kind = AstKind::Sum;
+                    s->dim = node->dim;
+                    s->args = std::move(ns);
+                    return simplify_calc_ast(s);
+                }
+            }
+            /* Absorb scalar multiplier into a single Dimension factor */
+            if (kept.size() == 1U && kept[0]->kind == AstKind::Dimension) {
+                const double prod_v = kept[0]->val * num_acc;
+                if (!std::isfinite(prod_v)) {
+                    return make_typed_nonfinite_ast(prod_v, kept[0]->dim, kept[0]->unit);
+                }
+                return make_dim_ast(prod_v, kept[0]->unit, kept[0]->dim);
+            }
+            std::vector<AstPtr> out_factors;
+            if (kept.size() >= 1U) {
+                /* Put any folded dimension literal into first dim slot */
+                std::vector<AstPtr> dims;
+                std::vector<AstPtr> others;
+                for (const AstPtr& k : kept) {
+                    if (k->kind == AstKind::Dimension) dims.push_back(k);
+                    else others.push_back(k);
+                }
+                if (dims.size() == 1U && had_num && num_acc != 1.0) {
+                    dims[0] = make_dim_ast(dims[0]->val * num_acc, dims[0]->unit, dims[0]->dim);
+                    had_num = false;
+                } else if (had_num && (!dims.empty() || !others.empty())) {
+                    if (num_acc != 1.0 || dims.empty()) {
+                        out_factors.push_back(make_num_ast(num_acc));
+                    }
+                }
+                for (const AstPtr& d : dims) out_factors.push_back(d);
+                for (const AstPtr& o : others) out_factors.push_back(o);
+            }
+            if (out_factors.size() == 1U) return out_factors[0];
+            auto p = std::make_shared<AstNode>();
+            p->kind = AstKind::Product;
+            p->dim = node->dim;
+            p->args = std::move(out_factors);
+            return p;
+        }
+        case AstKind::Sum: {
+            std::vector<AstPtr> flat;
+            auto push_term = [&](auto& self_t, const AstPtr& t) -> void {
+                if (t->kind == AstKind::Sum) {
+                    for (const AstPtr& sub : t->args) self_t(self_t, sub);
+                } else {
+                    flat.push_back(t);
+                }
+            };
+            for (const AstPtr& ch : node->args) {
+                push_term(push_term, simplify_calc_ast(ch));
+            }
+            /* Collapse if any term is non-finite NaN or infinite constant */
+            for (const AstPtr& t : flat) {
+                if (t->kind == AstKind::Number && std::isnan(t->val)) {
+                    return make_typed_nonfinite_ast(t->val, node->dim);
+                }
+                if (t->kind == AstKind::Product && t->args.size() == 2U &&
+                    t->args[0]->kind == AstKind::Number && std::isnan(t->args[0]->val)) {
+                    return make_typed_nonfinite_ast(t->args[0]->val, node->dim);
+                }
+            }
+            double sum_num = 0.0;
+            bool has_num = false;
+            std::vector<std::pair<std::string, AstPtr>> by_unit;
+            std::vector<AstPtr> symbolic;
+            for (const AstPtr& t : flat) {
+                if (t->kind == AstKind::Number) {
+                    sum_num = has_num ? (sum_num + t->val) : t->val;
+                    has_num = true;
+                } else if (t->kind == AstKind::Dimension) {
+                    bool merged = false;
+                    for (auto& kv : by_unit) {
+                        if (kv.first == t->unit) {
+                            kv.second = make_dim_ast(kv.second->val + t->val, t->unit, t->dim);
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) by_unit.emplace_back(t->unit, t);
+                } else if (t->kind == AstKind::Product && t->args.size() == 2U &&
+                           t->args[0]->kind == AstKind::Number && !std::isfinite(t->args[0]->val) &&
+                           t->args[1]->kind == AstKind::Dimension) {
+                    const std::string& u = t->args[1]->unit;
+                    const double inf_v = t->args[0]->val;
+                    bool merged = false;
+                    for (auto& kv : by_unit) {
+                        if (kv.first == u) {
+                            kv.second = simplify_calc_ast(make_dim_ast(kv.second->val + inf_v, u, t->dim));
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) by_unit.emplace_back(u, t);
+                } else {
+                    symbolic.push_back(t);
+                }
+            }
+            bool saw_pos_inf = false;
+            bool saw_neg_inf = false;
+            for (const auto& kv : by_unit) {
+                if (kv.second->kind == AstKind::Product && !kv.second->args.empty() &&
+                    kv.second->args[0]->kind == AstKind::Number) {
+                    const double iv = kv.second->args[0]->val;
+                    if (std::isnan(iv)) return make_typed_nonfinite_ast(iv, node->dim);
+                    if (iv > 0.0) saw_pos_inf = true;
+                    else if (iv < 0.0) saw_neg_inf = true;
+                }
+            }
+            if (has_num && std::isinf(sum_num)) {
+                if (sum_num > 0.0) saw_pos_inf = true; else saw_neg_inf = true;
+            }
+            if (saw_pos_inf && saw_neg_inf) {
+                return make_typed_nonfinite_ast(std::numeric_limits<double>::quiet_NaN(), node->dim);
+            }
+            if ((saw_pos_inf || saw_neg_inf) && symbolic.empty()) {
+                return make_typed_nonfinite_ast(saw_pos_inf ? std::numeric_limits<double>::infinity()
+                                                            : -std::numeric_limits<double>::infinity(),
+                                                node->dim,
+                                                by_unit.size() == 1U ? by_unit[0].first : std::string{});
+            }
+
+            std::vector<AstPtr> ordered;
+            if (has_num) ordered.push_back(make_num_ast(sum_num));
+            for (const auto& kv : by_unit) {
+                if (kv.first == "%") ordered.push_back(kv.second);
+            }
+            std::vector<std::pair<std::string, AstPtr>> dims_only;
+            for (const auto& kv : by_unit) {
+                if (kv.first != "%") dims_only.push_back(kv);
+            }
+            std::sort(dims_only.begin(), dims_only.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& kv : dims_only) ordered.push_back(kv.second);
+            for (const AstPtr& s : symbolic) ordered.push_back(s);
+            if (ordered.size() == 1U) return ordered[0];
+            auto sum = std::make_shared<AstNode>();
+            sum->kind = AstKind::Sum;
+            sum->dim = node->dim;
+            sum->args = std::move(ordered);
+            return sum;
+        }
+        case AstKind::Func: {
+            std::vector<AstPtr> sargs;
+            sargs.reserve(node->args.size());
+            for (const AstPtr& a : node->args) sargs.push_back(simplify_calc_ast(a));
+
+            if ((node->name == "min" || node->name == "max") && sargs.size() == 1U) {
+                return sargs[0];
+            }
+            if (node->name == "clamp" && sargs.size() == 3U &&
+                sargs[0]->kind == AstKind::NoneKw && sargs[2]->kind == AstKind::NoneKw) {
+                return sargs[1];
+            }
+            /* Propagate NaN constants across min/max/clamp when compatible or single-kind */
+            for (const AstPtr& a : sargs) {
+                if (a->kind == AstKind::Number && std::isnan(a->val)) {
+                    bool all_const = true;
+                    for (const AstPtr& o : sargs) {
+                        if (o->kind != AstKind::Number && o->kind != AstKind::NoneKw &&
+                            !(o->kind == AstKind::Dimension && is_canonical_spec_unit(o->unit)) &&
+                            !(o->kind == AstKind::Product && o->args.size() == 2U &&
+                              o->args[0]->kind == AstKind::Number && !std::isfinite(o->args[0]->val) &&
+                              is_canonical_spec_unit(o->args[1]->unit))) {
+                            all_const = false;
+                            break;
+                        }
+                    }
+                    if (all_const) return make_typed_nonfinite_ast(a->val, node->dim);
+                }
+            }
+            bool all_spec_foldable = true;
+            for (const AstPtr& a : sargs) {
+                if (a->kind == AstKind::NoneKw) continue;
+                if (a->kind == AstKind::Number) continue;
+                if (a->kind == AstKind::Dimension &&
+                    (is_canonical_spec_unit(a->unit) || (node->name == "progress" && a->unit == "%"))) {
+                    continue;
+                }
+                if (a->kind == AstKind::Product && a->args.size() == 2U &&
+                    a->args[0]->kind == AstKind::Number && !std::isfinite(a->args[0]->val) &&
+                    a->args[1]->kind == AstKind::Dimension && is_canonical_spec_unit(a->args[1]->unit)) {
+                    continue;
+                }
+                all_spec_foldable = false;
+                break;
+            }
+            if (all_spec_foldable && !sargs.empty()) {
+                auto val_of = [&](const AstPtr& a) -> double {
+                    if (a->kind == AstKind::Number) return a->val;
+                    if (a->kind == AstKind::Dimension) return a->val;
+                    return a->args[0]->val;
+                };
+                auto rad_of = [&](const AstPtr& a) -> double {
+                    const double v = val_of(a);
+                    return a->dim.is_pure_angle() ? (v * (kPiConst / kHalfCircleDeg)) : v;
+                };
+                const std::string& fn = node->name;
+                double res = 0.0;
+                bool folded = true;
+                const std::string out_unit = dim_canonical_unit(node->dim);
+                if (fn == "min" || fn == "max") {
+                    res = val_of(sargs[0]);
+                    for (size_t i = 1U; i < sargs.size(); ++i) {
+                        const double b = val_of(sargs[i]);
+                        if (std::isnan(res) || std::isnan(b)) {
+                            res = std::numeric_limits<double>::quiet_NaN();
+                            break;
+                        }
+                        const bool lt_z = (res == 0.0 && b == 0.0) && (std::signbit(b) && !std::signbit(res));
+                        const bool gt_z = (res == 0.0 && b == 0.0) && (!std::signbit(b) && std::signbit(res));
+                        if ((fn == "min" && (b < res || lt_z)) || (fn == "max" && (b > res || gt_z))) {
+                            res = b;
+                        }
+                    }
+                } else if (fn == "clamp" && sargs.size() == 3U) {
+                    const double v = val_of(sargs[1]);
+                    const bool has_lo = sargs[0]->kind != AstKind::NoneKw;
+                    const bool has_hi = sargs[2]->kind != AstKind::NoneKw;
+                    const double lo = has_lo ? val_of(sargs[0]) : 0.0;
+                    const double hi = has_hi ? val_of(sargs[2]) : 0.0;
+                    if (std::isnan(v) || (has_lo && std::isnan(lo)) || (has_hi && std::isnan(hi))) {
+                        res = std::numeric_limits<double>::quiet_NaN();
+                    } else {
+                        auto css_less = [](double x, double y) noexcept -> bool {
+                            return (x < y) || (x == 0.0 && y == 0.0 && std::signbit(x) && !std::signbit(y));
+                        };
+                        res = v;
+                        if (has_hi && css_less(hi, res)) res = hi;
+                        if (has_lo && css_less(res, lo)) res = lo;
+                    }
+                } else if (fn == "abs" && sargs.size() == 1U) {
+                    res = std::fabs(val_of(sargs[0]));
+                } else if (fn == "sign" && sargs.size() == 1U) {
+                    const double v = val_of(sargs[0]);
+                    res = std::isnan(v) ? v : ((v > 0.0) ? 1.0 : ((v < 0.0) ? -1.0 : v));
+                } else if (fn == "sin" || fn == "cos" || fn == "tan") {
+                    const double r = rad_of(sargs[0]);
+                    res = (fn == "sin") ? std::sin(r) : (fn == "cos" ? std::cos(r) : std::tan(r));
+                } else if (fn == "asin" || fn == "acos" || fn == "atan") {
+                    const double x = val_of(sargs[0]);
+                    const double r = (fn == "asin") ? std::asin(x) : (fn == "acos" ? std::acos(x) : std::atan(x));
+                    res = r * (kHalfCircleDeg / kPiConst);
+                } else if (fn == "atan2" && sargs.size() == 2U) {
+                    res = std::atan2(val_of(sargs[0]), val_of(sargs[1])) * (kHalfCircleDeg / kPiConst);
+                } else if (fn == "sqrt") {
+                    res = std::sqrt(val_of(sargs[0]));
+                } else if (fn == "pow") {
+                    res = std::pow(val_of(sargs[0]), val_of(sargs[1]));
+                } else if (fn == "exp") {
+                    res = std::exp(val_of(sargs[0]));
+                } else if (fn == "log") {
+                    const double a = val_of(sargs[0]);
+                    if (sargs.size() == 1U) {
+                        res = std::log(a);
+                    } else {
+                        const double b = val_of(sargs[1]);
+                        if (std::isnan(a) || std::isnan(b) || a < 0.0 || b <= 0.0 || b == 1.0) {
+                            res = std::numeric_limits<double>::quiet_NaN();
+                        } else if (a == 1.0 && std::isfinite(b)) {
+                            res = 0.0;
+                        } else {
+                            res = std::log(a) / std::log(b);
+                        }
+                    }
+                } else if (fn == "hypot") {
+                    res = std::fabs(val_of(sargs[0]));
+                    for (size_t i = 1U; i < sargs.size(); ++i) res = std::hypot(res, val_of(sargs[i]));
+                } else if (fn == "progress" && sargs.size() == 3U) {
+                    const double val = val_of(sargs[0]), lo = val_of(sargs[1]), hi = val_of(sargs[2]);
+                    const double num = val - lo, den = hi - lo;
+                    const bool no_clamp = (node->round_mode == "no-clamp");
+                    if (den == 0.0) {
+                        if (no_clamp) {
+                            res = (num > 0.0) ? std::numeric_limits<double>::infinity()
+                                              : ((num < 0.0) ? -std::numeric_limits<double>::infinity() : 0.0);
+                        } else {
+                            res = 0.0;
+                        }
+                    } else {
+                        res = num / den;
+                        if (!no_clamp && !std::isnan(res)) {
+                            res = std::clamp(res, 0.0, 1.0);
+                        }
+                    }
+                } else if (fn == "round" || fn == "mod" || fn == "rem") {
+                    const double a = val_of(sargs[0]);
+                    const double rb = (sargs.size() == 2U) ? val_of(sargs[1]) : 1.0;
+                    if (std::isnan(a) || std::isnan(rb) || rb == 0.0) {
+                        res = std::numeric_limits<double>::quiet_NaN();
+                    } else if (fn == "mod") {
+                        if (std::isinf(a)) res = std::numeric_limits<double>::quiet_NaN();
+                        else if (std::isinf(rb)) {
+                            res = (a == 0.0) ? (std::signbit(rb) ? -0.0 : 0.0)
+                                             : (((a < 0.0) == (rb < 0.0)) ? a : rb);
+                        } else {
+                            res = a - rb * std::floor(a / rb);
+                            if (res == 0.0) res = std::signbit(rb) ? -0.0 : 0.0;
+                        }
+                    } else if (fn == "rem") {
+                        if (std::isinf(a)) res = std::numeric_limits<double>::quiet_NaN();
+                        else if (std::isinf(rb)) res = a;
+                        else {
+                            res = a - rb * std::trunc(a / rb);
+                            if (res == 0.0 && std::signbit(a)) res = -0.0;
+                        }
+                    } else {
+                        const double b = std::fabs(rb);
+                        const std::string& rm = node->round_mode.empty() ? std::string("nearest") : node->round_mode;
+                        if (std::isinf(a) && std::isinf(b)) res = std::numeric_limits<double>::quiet_NaN();
+                        else if (std::isinf(b)) {
+                            const bool a_neg_z = (a < 0.0 || std::signbit(a));
+                            if (rm == "up") res = (a > 0.0) ? std::numeric_limits<double>::infinity() : (a_neg_z ? -0.0 : 0.0);
+                            else if (rm == "down") res = (a < 0.0) ? -std::numeric_limits<double>::infinity() : (a_neg_z ? -0.0 : 0.0);
+                            else res = a_neg_z ? -0.0 : 0.0;
+                        } else if (std::isinf(a)) {
+                            res = a;
+                        } else {
+                            const double q = a / b;
+                            if (rm == "up") res = std::ceil(q) * b;
+                            else if (rm == "down") res = std::floor(q) * b;
+                            else if (rm == "to-zero") res = std::trunc(q) * b;
+                            else res = std::floor(q + 0.5) * b;
+                            if (res == 0.0 && (a < 0.0 || std::signbit(a))) res = -0.0;
+                        }
+                    }
+                } else {
+                    folded = false;
+                }
+                if (folded) {
+                    if (!std::isfinite(res)) {
+                        return make_typed_nonfinite_ast(res, node->dim, out_unit);
+                    }
+                    if (out_unit.empty()) return make_num_ast(res);
+                    return make_dim_ast(res, out_unit, node->dim);
+                }
+            }
+            auto fn_out = std::make_shared<AstNode>(*node);
+            fn_out->args = std::move(sargs);
+            return fn_out;
+        }
+    }
+    return node;
+}
+
+std::string serialize_ast_inner(const AstPtr& node, bool wrap_sum_parens) {
+    if (!node) return "0";
+    switch (node->kind) {
+        case AstKind::NoneKw: return "none";
+        case AstKind::SiblingFn: return node->name + "()";
+        case AstKind::SizeKw: return "size";
+        case AstKind::Number: return fmt_ast_number(node->val);
+        case AstKind::Dimension: {
+            if (!std::isfinite(node->val)) {
+                return fmt_ast_number(node->val) + " * 1" + node->unit;
+            }
+            return fmt_ast_number(node->val) + node->unit;
+        }
+        case AstKind::Negate: {
+            const AstPtr& c = node->args[0];
+            if (c->kind == AstKind::Sum || c->kind == AstKind::Product) {
+                return "-(" + serialize_ast_inner(c, false) + ")";
+            }
+            return "-" + serialize_ast_inner(c, true);
+        }
+        case AstKind::Invert: {
+            const AstPtr& c = node->args[0];
+            if (c->kind == AstKind::Sum || c->kind == AstKind::Product) {
+                return "(" + serialize_ast_inner(c, false) + ")";
+            }
+            return serialize_ast_inner(c, true);
+        }
+        case AstKind::Sum: {
+            std::string out;
+            for (size_t i = 0U; i < node->args.size(); ++i) {
+                const AstPtr& ch = node->args[i];
+                if (i == 0U) {
+                    if (ch->kind == AstKind::Product) {
+                        out.push_back('(');
+                        out.append(serialize_ast_inner(ch, false));
+                        out.push_back(')');
+                    } else {
+                        out.append(serialize_ast_inner(ch, false));
+                    }
+                    continue;
+                }
+                if (ch->kind == AstKind::Negate) {
+                    out.append(" - ");
+                    out.append(serialize_ast_inner(ch->args[0], true));
+                } else if (ch->kind == AstKind::Number && ch->val < 0.0) {
+                    out.append(" - ");
+                    out.append(fmt_ast_number(-ch->val));
+                } else if (ch->kind == AstKind::Dimension && std::isfinite(ch->val) && ch->val < 0.0) {
+                    out.append(" - ");
+                    out.append(fmt_ast_number(-ch->val));
+                    out.append(ch->unit);
+                } else if (ch->kind == AstKind::Product) {
+                    out.append(" + (");
+                    out.append(serialize_ast_inner(ch, false));
+                    out.push_back(')');
+                } else {
+                    out.append(" + ");
+                    out.append(serialize_ast_inner(ch, false));
+                }
+            }
+            return wrap_sum_parens ? ("(" + out + ")") : out;
+        }
+        case AstKind::Product: {
+            std::string out;
+            for (size_t i = 0U; i < node->args.size(); ++i) {
+                const AstPtr& ch = node->args[i];
+                if (i == 0U) {
+                    out.append(serialize_ast_inner(ch, ch->kind == AstKind::Sum));
+                } else if (ch->kind == AstKind::Invert) {
+                    out.append(" / ");
+                    out.append(serialize_ast_inner(ch, false));
+                } else {
+                    out.append(" * ");
+                    out.append(serialize_ast_inner(ch, ch->kind == AstKind::Sum));
+                }
+            }
+            return out;
+        }
+        case AstKind::Func: {
+            std::string out = node->name + "(";
+            bool need_comma = false;
+            if (node->name == "round" && !node->round_mode.empty() && node->round_mode != "nearest") {
+                out.append(node->round_mode);
+                need_comma = true;
+            }
+            bool add_noclamp_sp = (node->name == "progress" && node->round_mode == "no-clamp");
+            for (const AstPtr& a : node->args) {
+                if (need_comma) out.append(", ");
+                if (add_noclamp_sp) { out.append("no-clamp "); add_noclamp_sp = false; }
+                out.append(serialize_ast_inner(a, false));
+                need_comma = true;
+            }
+            out.push_back(')');
+            return out;
+        }
+    }
+    return "0";
+}
+
+bool ast_matches_domain(const CalcDim& d,
+                        CalcValueDomain domain,
+                        bool allow_pct,
+                        bool saw_pct_operand) noexcept {
+    if (!allow_pct && saw_pct_operand) return false;
+    switch (domain) {
+        case CalcValueDomain::Any: return true;
+        case CalcValueDomain::Number:
+        case CalcValueDomain::Integer:
+            return d.is_scalar();
+        case CalcValueDomain::Length:
+            return d.is_pure_len() && !saw_pct_operand;
+        case CalcValueDomain::LengthPercentage:
+            if (d.is_pure_len()) return allow_pct || !saw_pct_operand;
+            return allow_pct && d.is_pure_pct();
+        case CalcValueDomain::Percentage:
+            return d.is_pure_pct();
+        case CalcValueDomain::Angle:
+            return d.is_pure_angle();
+        case CalcValueDomain::Time:
+            return d.is_pure_time();
+        case CalcValueDomain::Resolution:
+            return d.is_pure_res();
+        case CalcValueDomain::Flex:
+            return d.is_pure_fr();
+    }
+    return false;
+}
+
+} /* namespace */
 
 bool evaluate_calc_specified_canonical(const std::vector<Token>& tokens,
                                        double& out_num,
@@ -1737,23 +3396,181 @@ bool evaluate_calc_specified_canonical(const std::vector<Token>& tokens,
         }
         if (t.kind == TokenKind::Dimension) {
             const std::string ul = ascii_lower(t.unit);
-            if (ul != "px" && ul != "cm" && ul != "mm" && ul != "in" && ul != "pt" &&
-                ul != "pc" && ul != "q" && ul != "deg" && ul != "rad" && ul != "grad" &&
-                ul != "turn") {
+            double dummy = 0.0;
+            if (!abs_unit_to_px(ul, 1.0, dummy) &&
+                ul != "deg" && ul != "rad" && ul != "grad" && ul != "turn") {
                 return false;
             }
         }
     }
     GravityCssCalcContext ctx{};
     ctx.percentage_basis_px = -1.0F;
-    CalcParser parser(tokens, 0U, tokens.size(), ctx, nullptr);
+    CalcParser parser(tokens, 0U, tokens.size(), ctx, nullptr, false, 0.0, false);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.has_deferred || v.has_pct_operand) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.has_deferred || v.has_pct_operand || v.is_none) {
         return false;
     }
-    out_is_scalar = v.is_scalar;
-    out_is_angle = v.is_angle;
-    out_num = v.is_angle ? (v.px * (kHalfCircleDeg / kPiConst)) : v.px;
+    out_is_scalar = v.is_scalar();
+    out_is_angle = v.is_angle();
+    out_num = v.is_angle() ? (v.px * (kHalfCircleDeg / kPiConst)) : v.px;
+    return out_is_scalar || out_is_angle;
+}
+
+bool canonicalize_css_math_value(const std::vector<Token>& tokens,
+                                 CalcValueDomain domain,
+                                 bool allow_pct,
+                                 bool allow_neg,
+                                 std::string& out_canonical,
+                                 bool* out_is_constant,
+                                 double* out_constant_val) {
+    (void)allow_neg;
+    if (out_is_constant != nullptr) *out_is_constant = false;
+    if (out_constant_val != nullptr) *out_constant_val = 0.0;
+    size_t s = 0U, e = tokens.size();
+    if (!trim_token_range(tokens, s, e) || tokens[s].kind != TokenKind::Function) return false;
+    const std::string outer_fn = ascii_lower(tokens[s].text);
+    if (!is_css_math_function_name(outer_fn)) return false;
+
+    const bool pct_to_len = (domain == CalcValueDomain::LengthPercentage && allow_pct);
+    CalcAstParser parser(tokens, s, e, pct_to_len);
+    AstPtr root;
+    if (!parser.parse_expr(root, 0) || !parser.at_end() || !root) return false;
+    if (!ast_matches_domain(root->dim, domain, allow_pct, parser.saw_pct_operand())) {
+        return false;
+    }
+    AstPtr simp = simplify_calc_ast(root);
+    if (!simp) return false;
+
+    if (out_is_constant != nullptr) {
+        *out_is_constant = (simp->kind == AstKind::Number ||
+                            (simp->kind == AstKind::Dimension && is_canonical_spec_unit(simp->unit)));
+    }
+    if (out_constant_val != nullptr &&
+        (simp->kind == AstKind::Number || simp->kind == AstKind::Dimension)) {
+        *out_constant_val = simp->val;
+    }
+
+    if ((simp->kind == AstKind::Func &&
+         (simp->name == "min" || simp->name == "max" || simp->name == "clamp" ||
+          outer_fn != "calc")) ||
+        simp->kind == AstKind::SiblingFn) {
+        out_canonical = serialize_ast_inner(simp, false);
+    } else {
+        out_canonical = "calc(" + serialize_ast_inner(simp, false) + ")";
+    }
+    return true;
+}
+
+bool canonicalize_calc_size_value(const std::vector<Token>& tokens,
+                                  bool allow_pct,
+                                  bool allow_content,
+                                  bool allow_auto,
+                                  std::string& out_canonical) {
+    size_t s = 0U, e = tokens.size();
+    if (!trim_token_range(tokens, s, e) || e - s < 4U) return false;
+    if (tokens[s].kind != TokenKind::Function || ascii_lower(tokens[s].text) != "calc-size" ||
+        tokens[e - 1U].kind != TokenKind::RightParen) {
+        return false;
+    }
+    const std::vector<Token> inner(tokens.begin() + static_cast<ptrdiff_t>(s + 1U),
+                                   tokens.begin() + static_cast<ptrdiff_t>(e - 1U));
+    const auto args = split_tokens_by_comma(inner);
+    if (args.size() != 2U) return false;
+    size_t bs = 0U, be = args[0].size();
+    size_t es = 0U, ee = args[1].size();
+    if (!trim_token_range(args[0], bs, be) || !trim_token_range(args[1], es, ee)) return false;
+
+    std::vector<Token> basis_toks(args[0].begin() + static_cast<ptrdiff_t>(bs),
+                                  args[0].begin() + static_cast<ptrdiff_t>(be));
+    std::vector<Token> expr_toks(args[1].begin() + static_cast<ptrdiff_t>(es),
+                                 args[1].begin() + static_cast<ptrdiff_t>(ee));
+    std::string basis_str;
+    bool basis_is_any = false;
+    if (basis_toks.size() == 1U && basis_toks[0].kind == TokenKind::Ident) {
+        const std::string kw = ascii_lower(basis_toks[0].text);
+        GravityCssLengthUnit dummy_u = GRAVITY_LEN_AUTO;
+        bool dummy_c = false;
+        if (kw == "any") {
+            basis_is_any = true;
+            basis_str = "any";
+        } else if (is_calc_size_basis_keyword(kw, allow_content, allow_auto, dummy_u, dummy_c)) {
+            basis_str = kw;
+        } else {
+            return false;
+        }
+    } else if (basis_toks[0].kind == TokenKind::Function &&
+               ascii_lower(basis_toks[0].text) == "calc-size") {
+        if (!canonicalize_calc_size_value(basis_toks, allow_pct, allow_content, allow_auto, basis_str)) {
+            return false;
+        }
+    } else {
+        if (basis_toks.size() == 1U && basis_toks[0].kind == TokenKind::Number) return false;
+        if (token_slice_is_calc(basis_toks)) {
+            if (!canonicalize_css_math_value(basis_toks,
+                                             allow_pct ? CalcValueDomain::LengthPercentage
+                                                       : CalcValueDomain::Length,
+                                             allow_pct, true, basis_str)) {
+                return false;
+            }
+        } else {
+            GravityCssCalcContext dummy_ctx{};
+            dummy_ctx.percentage_basis_px = -1.0F;
+            bool is_def = false;
+            GravityCssLength dummy_len{};
+            if (!parse_length_or_deferred_calc(basis_toks, dummy_ctx, false, dummy_len, is_def)) {
+                return false;
+            }
+            if (!allow_pct && dummy_len.unit == GRAVITY_LEN_PERCENT) return false;
+            basis_str = serialize_token_slice(basis_toks, 0U, basis_toks.size());
+        }
+    }
+
+    if (!allow_pct) {
+        for (const Token& t : expr_toks) {
+            if (t.kind == TokenKind::Percentage) return false;
+        }
+    }
+    CalcAstParser parser(expr_toks, 0U, expr_toks.size(), allow_pct, nullptr, nullptr, !basis_is_any);
+    AstPtr root;
+    if (!parser.parse_expr(root, 0) || !parser.at_end() || !root) return false;
+    if (!ast_matches_domain(root->dim,
+                            allow_pct ? CalcValueDomain::LengthPercentage : CalcValueDomain::Length,
+                            allow_pct, parser.saw_pct_operand())) {
+        return false;
+    }
+    AstPtr simp = simplify_calc_ast(root);
+    if (!simp) return false;
+    out_canonical = "calc-size(" + basis_str + ", " + serialize_ast_inner(simp, false) + ")";
+    return true;
+}
+
+bool format_deferred_calc_computed(const std::vector<Token>& tokens,
+                                   const GravityCssCalcContext& ctx,
+                                   const CssFontMetricHint* metric_hint,
+                                   std::string& out_computed) {
+    size_t s = 0U, e = tokens.size();
+    if (!trim_token_range(tokens, s, e) || tokens[s].kind != TokenKind::Function) return false;
+    CalcAstParser parser(tokens, s, e, true, &ctx, metric_hint, false);
+    AstPtr root;
+    if (!parser.parse_expr(root, 0) || !parser.at_end() || !root) return false;
+    AstPtr simp = simplify_calc_ast(root);
+    if (!simp) return false;
+    if (simp->kind == AstKind::Number || simp->kind == AstKind::Dimension) {
+        if (simp->kind == AstKind::Dimension && !std::isfinite(simp->val)) {
+            out_computed = (simp->val > 0.0 || std::isinf(simp->val))
+                               ? (simp->val > 0.0 ? "1e+07" : "-1e+07") + simp->unit
+                               : ("0" + simp->unit);
+            if (std::isnan(simp->val)) out_computed = "0" + simp->unit;
+        } else {
+            out_computed = serialize_ast_inner(simp, false);
+        }
+        return true;
+    }
+    if (simp->kind == AstKind::Func) {
+        out_computed = serialize_ast_inner(simp, false);
+    } else {
+        out_computed = "calc(" + serialize_ast_inner(simp, false) + ")";
+    }
     return true;
 }
 
@@ -1765,6 +3582,7 @@ bool is_css_math_function_name(std::string_view fn_lower) noexcept {
            fn_lower == "asin" || fn_lower == "acos" || fn_lower == "atan" ||
            fn_lower == "atan2" || fn_lower == "sqrt" || fn_lower == "pow" ||
            fn_lower == "hypot" || fn_lower == "log" || fn_lower == "exp" ||
+           fn_lower == "progress" ||
            fn_lower == "sibling-index" || fn_lower == "sibling-count";
 }
 
@@ -2078,7 +3896,7 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         stop_ctx.font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
     }
     /* Gradient % stops depend on the tile's painted gradient line length, never box width */
-    stop_ctx.percentage_basis_px = 0.0F;
+    stop_ctx.percentage_basis_px = -1.0F;
 
     for (size_t i = 0U; i < tokens.size(); ++i) {
         if (tokens[i].kind != TokenKind::Function) continue;
@@ -2379,9 +4197,26 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
         for (int i = 0; i < 16; ++i) out[i] = r[i];
     };
     static constexpr float kTransformPctDiv = 100.0F;
-    auto read_num = [](const std::vector<Token>& vt, float& v) -> bool {
-        for (const auto& tk : vt) {
-            if (tk.kind == TokenKind::Number) { v = static_cast<float>(tk.number_value); return true; }
+    auto read_num = [&](const std::vector<Token>& vt, float& v) -> bool {
+        size_t s = 0U, e = vt.size();
+        if (!trim_token_range(vt, s, e)) return false;
+        if (e - s == 1U && vt[s].kind == TokenKind::Number) {
+            v = static_cast<float>(vt[s].number_value);
+            return true;
+        }
+        double dv = 0.0;
+        if (parse_scalar_number_ex(
+                std::vector<Token>(vt.begin() + static_cast<ptrdiff_t>(s),
+                                   vt.begin() + static_cast<ptrdiff_t>(e)),
+                calc_ctx != nullptr ? *calc_ctx : GravityCssCalcContext{}, true, dv)) {
+            if (std::isnan(dv)) v = 0.0F;
+            else if (std::isinf(dv)) {
+                constexpr float kTransformInfClamp = 1.0e7F;
+                v = (dv > 0.0) ? kTransformInfClamp : -kTransformInfClamp;
+            } else {
+                v = static_cast<float>(dv);
+            }
+            return true;
         }
         return false;
     };
@@ -2480,6 +4315,7 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
                 ok = evaluate_angle_calc_deg(args[0], 0U, args[0].size(), tctx, deg);
             }
             if (!ok) return false;
+            if (!std::isfinite(deg)) deg = 0.0;
             const double rad = deg * (kPiConst / kHalfCircleDeg);
             const float c = static_cast<float>(std::cos(rad));
             const float s = static_cast<float>(std::sin(rad));
@@ -3079,7 +4915,12 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                                     }
                                 }
                             }
-                            if (seen_auto_repeat) track_count_since_rep += repeated.size();
+                            if (seen_auto_repeat) {
+                                track_count_since_rep += repeated.size();
+                                if (out_line_names != nullptr) {
+                                    out_line_names->explicit_after_repeat = track_count_since_rep;
+                                }
+                            }
                         }
                     }
                 }
@@ -3117,7 +4958,12 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
                 pushed_track = true;
             }
         }
-        if (pushed_track && seen_auto_repeat) ++track_count_since_rep;
+        if (pushed_track && seen_auto_repeat) {
+            ++track_count_since_rep;
+            if (out_line_names != nullptr) {
+                out_line_names->explicit_after_repeat = track_count_since_rep;
+            }
+        }
     }
 }
 

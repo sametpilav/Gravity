@@ -36,6 +36,7 @@ constexpr uint32_t kWorkerThreadCount = 1U;
 constexpr size_t kDefaultSamplePerSuite = 25U;
 constexpr size_t kMaxWorkersCap = 64U;
 constexpr size_t kQuickJsTestMemLimitBytes = 32U * 1024U * 1024U;
+constexpr size_t kQuickJsLongTestMemLimitBytes = 128U * 1024U * 1024U;
 /* WPT harness defaults: 10 s for normal tests, 60 s for `<meta name=timeout content=long>`. */
 constexpr uint32_t kWptEvalTimeoutMs = 10000U;
 constexpr uint32_t kWptLongEvalTimeoutMs = 60000U;
@@ -193,6 +194,31 @@ std::string trim_ascii_copy(std::string_view sv) {
     return std::string(sv.substr(b, e - b));
 }
 
+static std::string pct_decode_pipe_component(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    constexpr int kHexShift = 4;
+    auto hex_nibble = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0U; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2U < raw.size()) {
+            const int hi = hex_nibble(raw[i + 1U]);
+            const int lo = hex_nibble(raw[i + 2U]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << kHexShift) | lo));
+                i += 2U;
+                continue;
+            }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
 void parse_wpt_pipe_headers(std::string_view query, StoredVfsResp& holder) {
     const size_t ppos = query.find("pipe=");
     if (ppos == std::string_view::npos) return;
@@ -210,8 +236,8 @@ void parse_wpt_pipe_headers(std::string_view query, StoredVfsResp& holder) {
             const std::string_view inner = tok.substr(7U, tok.size() - 8U);
             const size_t comma = inner.find(',');
             if (comma != std::string_view::npos) {
-                holder.hdr_names.push_back(trim_ascii_copy(inner.substr(0U, comma)));
-                holder.hdr_vals.push_back(trim_ascii_copy(inner.substr(comma + 1U)));
+                holder.hdr_names.push_back(trim_ascii_copy(pct_decode_pipe_component(inner.substr(0U, comma))));
+                holder.hdr_vals.push_back(trim_ascii_copy(pct_decode_pipe_component(inner.substr(comma + 1U))));
             }
         }
     }
@@ -417,7 +443,7 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
                          rel_path.find("Range-mutations-") != std::string::npos;
 
     GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
-    qcfg.memory_limit_bytes = kQuickJsTestMemLimitBytes;
+    qcfg.memory_limit_bytes = is_long ? kQuickJsLongTestMemLimitBytes : kQuickJsTestMemLimitBytes;
     qcfg.eval_timeout_ms = is_long ? kWptLongEvalTimeoutMs : kWptEvalTimeoutMs;
     gravity::QuickJsRuntime qjs(&qcfg);
     if (!qjs.valid()) {
@@ -540,7 +566,7 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
         out.subtests_passed = extract_json_int_field(json, "passed", 0);
         out.subtests_failed = extract_json_int_field(json, "failed", 0);
         out.file_passed = (out.subtests_total > 0 && out.subtests_failed == 0 && out.js_error.empty());
-        if (out.js_error.empty() && out.subtests_failed > 0) {
+        if (out.subtests_failed > 0) {
             const size_t mpos = json.find("\"message\":\"");
             if (mpos != std::string_view::npos) {
                 const size_t ms = mpos + 11U;
@@ -551,7 +577,9 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
                     ++me;
                 }
                 if (me > ms) {
-                    out.js_error = "SUBTEST: " + std::string(json.substr(ms, me - ms));
+                    if (!out.js_error.empty()) out.js_error.append(" | ");
+                    out.js_error.append("SUBTEST: ");
+                    out.js_error.append(json.substr(ms, me - ms));
                 }
             }
             const size_t fl = json.find("\"failures\":[");

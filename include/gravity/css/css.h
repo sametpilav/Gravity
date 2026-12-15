@@ -583,6 +583,8 @@ typedef struct GravityCssCalcContext {
     uint8_t text_orientation_upright;
     uint32_t sibling_index;
     uint32_t sibling_count;
+    float container_width_px;
+    float container_height_px;
 } GravityCssCalcContext;
 
 typedef float (*GravityCssMeasureChFn)(float font_size_px,
@@ -780,6 +782,12 @@ typedef struct GravityComputedStyleExt {
     float font_style_oblique_deg;
     uint8_t text_size_adjust_mode; /* 0 = auto, 1 = none, 2 = percentage */
     float text_size_adjust_pct;
+    bool will_change_cb;
+    bool has_filter_effect;
+    uint8_t color_scheme_flags; /* bit 0: normal, bit 1: light, bit 2: dark */
+    bool word_break_break_all;
+    uint8_t flex_basis_fn_kind; /* 0 = none, 1 = fit-content(), 2 = stretch() */
+    GravityCssLength flex_basis_fn_arg;
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -827,6 +835,12 @@ GravityStatus gravity_css_canonicalize_selector(const char* selector_text,
                                                 char* out_buf,
                                                 size_t out_cap,
                                                 size_t* out_len);
+GravityStatus gravity_css_canonicalize_selector_ex(const char* selector_text,
+                                                   size_t len,
+                                                   bool allow_relative,
+                                                   char* out_buf,
+                                                   size_t out_cap,
+                                                   size_t* out_len);
 void gravity_css_selector_destroy(GravityCssSelectorList* selector);
 GravityCssSpecificity gravity_css_selector_specificity(const GravityCssSelectorList* selector);
 bool gravity_css_selector_matches(const GravityCssSelectorList* selector,
@@ -1034,6 +1048,42 @@ GravityStatus gravity_css_serialize_node_computed_style_with_insets(const Gravit
                                                                     char* out_buf,
                                                                     size_t out_cap,
                                                                     size_t* out_len);
+GravityStatus gravity_css_serialize_node_pre_anim_computed_style_with_insets(
+    const GravityStyleTree* tree,
+    GravityNodeId node,
+    const float* resolved_cols_px,
+    size_t resolved_col_count,
+    const float* resolved_rows_px,
+    size_t resolved_row_count,
+    float used_width_px,
+    float used_height_px,
+    bool has_used_width,
+    bool has_used_height,
+    float inset_basis_w_px,
+    float inset_basis_h_px,
+    bool has_inset_basis,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
+GravityStatus gravity_css_serialize_node_pre_anim_computed_style_with_box_metrics(
+    const GravityStyleTree* tree,
+    GravityNodeId node,
+    const float* resolved_cols_px,
+    size_t resolved_col_count,
+    const float* resolved_rows_px,
+    size_t resolved_row_count,
+    float used_width_px,
+    float used_height_px,
+    bool has_used_width,
+    bool has_used_height,
+    float inset_basis_w_px,
+    float inset_basis_h_px,
+    bool has_inset_basis,
+    const float* used_margin_trbl_px,
+    const float* used_padding_trbl_px,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
 GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree* tree,
                                                           GravityNodeId node,
                                                           const char* pseudo_utf8,
@@ -1054,6 +1104,11 @@ bool gravity_css_validate_inline_property(const char* prop_utf8,
                                           size_t out_cap,
                                           size_t* out_len);
 bool gravity_css_is_supported_property(const char* prop_utf8, size_t prop_len);
+bool gravity_css_canonical_property_name(const char* prop_utf8,
+                                         size_t prop_len,
+                                         char* out_buf,
+                                         size_t out_cap,
+                                         size_t* out_len);
 bool gravity_css_calc_size_basis(const GravityStyleTree* tree,
                                  GravityNodeId node,
                                  uint8_t slot,

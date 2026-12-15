@@ -35,6 +35,7 @@ struct BoxRecord {
     float static_pos_y = 0.0F;
     GravityRect inline_first_frag{};
     GravityRect inline_last_frag{};
+    std::vector<GravityRect> inline_line_frags;
     GravityRect oof_cb_rect{};
     GravityRect oof_align_rect{};
     bool has_inline_frags = false;
@@ -178,6 +179,10 @@ float clamp_dimension_box(const GravityLayoutTree* tree,
                           float basis_px,
                           const IntrinsicSizes* intr_opt = nullptr) noexcept;
 GravityEdgeSizes resolve_edges_px(const GravityCssEdges& edges, float basis_px) noexcept;
+GravityEdgeSizes resolve_box_edges_px(const GravityLayoutTree* tree,
+                                      GravityBoxId box,
+                                      bool is_margin,
+                                      float basis_px) noexcept;
 void update_border_box_from_content(BoxRecord& b) noexcept;
 void shift_box_subtree(GravityLayoutTree* tree, GravityBoxId box, float dx, float dy) noexcept;
 GravityBoxId create_synthetic_box(GravityLayoutTree* tree,
@@ -218,10 +223,19 @@ void compute_relative_inset_offset(const GravityLayoutTree* tree,
                                    float& out_dx,
                                    float& out_dy) noexcept;
 
+void select_container_baseline_children(const GravityLayoutTree* tree,
+                                        const BoxRecord& b,
+                                        bool vertical_cross_axis,
+                                        bool want_last,
+                                        std::vector<GravityBoxId>& out_children,
+                                        bool& out_child_last) noexcept;
+
 float compute_box_baseline_offset(const GravityLayoutTree* tree,
                                   GravityBoxId box,
                                   bool use_last_line,
-                                  bool* out_has_baseline = nullptr) noexcept;
+                                  bool* out_has_baseline = nullptr,
+                                  bool use_central_baseline = false,
+                                  bool margin_bottom_fallback = true) noexcept;
 
 void layout_box_node(GravityLayoutTree* tree,
                      const GravityStyleTree* styles,
@@ -362,6 +376,7 @@ struct GravityLayoutTree {
     std::vector<GravityCollapsedBorderSeg> collapsed_border_segs;
     std::unordered_map<GravityBoxId, gravity::layout_internal::SubgridAxisOverride> subgrid_overrides;
     std::unordered_map<GravityBoxId, gravity::layout_internal::MulticolProjection> multicol_projections;
+    std::unordered_map<GravityBoxId, GravityComputedStyleExt> synthetic_exts;
     GravityBoxId root_box = GRAVITY_BOX_INVALID;
     const GravityDocument* document = nullptr;
     const GravityStyleTree* styles = nullptr;

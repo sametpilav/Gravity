@@ -234,6 +234,11 @@ bool gravity_layout_box_multicol_page_range(const GravityLayoutTree* tree,
                                             float* out_start_b,
                                             float* out_end_b);
 
+size_t gravity_layout_node_client_rects(const GravityLayoutTree* tree,
+                                        GravityNodeId node,
+                                        GravityRect* out_rects,
+                                        size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

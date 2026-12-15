@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 
@@ -223,7 +224,8 @@ int test_table_colspan_fixed_and_auto_layout() {
     const GravityLayoutBoxView f1 = get_box("#f1");
     const GravityLayoutBoxView f2 = get_box("#f2");
     GRAVITY_TEST_CHECK(approx_eq(f1.content_box.width, 80.0F, 1.5F));
-    GRAVITY_TEST_CHECK(approx_eq(f1.border_box.width + f2.border_box.width, 300.0F, 1.5F));
+    /* UA table { border-spacing: 2px } leaves 300 - 3*2 = 294px for the 2 columns */
+    GRAVITY_TEST_CHECK(approx_eq(f1.border_box.width + f2.border_box.width, 294.0F, 1.5F));
 
     gravity_layout_destroy(layout);
     gravity_css_style_tree_destroy(styles);
@@ -432,6 +434,131 @@ int test_faz_b_slice1_grid_lanes_precision_and_alignment() {
     return 0;
 }
 
+int test_css_position_abs_pct_and_vertical_static() {
+    constexpr float kImgIntrPx = 1.0F;
+    constexpr std::string_view kAbsHtml =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='c' style='position:relative'>"
+        "  <div id='w' style='display:flex;position:absolute;height:100%'>"
+        "    <img id='t' style='display:block;min-height:100%'>"
+        "  </div>"
+        "  <div id='r' style='margin-left:30%'>Lorem ipsum dolor sit amet, consetetur sadipscing elitr, sed diam nonumy eirmod tempor invidunt ut labore et dolore magna aliquyam erat, sed diam voluptua.</div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc1 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kAbsHtml.data(), kAbsHtml.size(), nullptr, &doc1) == GRAVITY_OK);
+    GravityStyleTree* st1 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc1, nullptr, 0U, nullptr, nullptr, &st1) == GRAVITY_OK);
+    auto get_nid = [&](GravityDocument* d, std::string_view s) {
+        GravityCssSelectorList* sel = nullptr;
+        gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel);
+        const GravityNodeId nid = gravity_css_query_selector(sel, d, GRAVITY_NODE_INVALID);
+        gravity_css_selector_destroy(sel);
+        return nid;
+    };
+    const GravityNodeId img_nid = get_nid(doc1, "#t");
+    GRAVITY_TEST_CHECK(img_nid != GRAVITY_NODE_INVALID);
+    const GravityNodeIntrinsicSize intr_entry{
+        img_nid, kImgIntrPx, kImgIntrPx, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)};
+    GravityLayoutOptions opts1 = gravity_layout_default_options();
+    opts1.intrinsic_sizes = &intr_entry;
+    opts1.intrinsic_size_count = 1U;
+    GravityLayoutTree* lay1 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_layout_compute(doc1, st1, &opts1, nullptr, &lay1) == GRAVITY_OK);
+    auto get_b = [&](GravityLayoutTree* l, GravityDocument* d, std::string_view s) {
+        GravityLayoutBoxView v{};
+        gravity_layout_get_box(l, gravity_layout_box_for_node(l, get_nid(d, s)), &v);
+        return v;
+    };
+    const GravityLayoutBoxView c_v = get_b(lay1, doc1, "#c");
+    const GravityLayoutBoxView w_v = get_b(lay1, doc1, "#w");
+    const GravityLayoutBoxView t_v = get_b(lay1, doc1, "#t");
+    const GravityLayoutBoxView r_v = get_b(lay1, doc1, "#r");
+    GRAVITY_TEST_CHECK(r_v.border_box.height > 0.0F);
+    GRAVITY_TEST_CHECK(approx_eq(c_v.border_box.height, r_v.border_box.height));
+    if (!approx_eq(t_v.border_box.height, r_v.border_box.height) ||
+        !approx_eq(t_v.border_box.width, r_v.border_box.height) ||
+        !approx_eq(w_v.border_box.width, r_v.border_box.height)) {
+        std::printf("[diag abs-pct] c=(%.2f,%.2f) w=(%.2f,%.2f) t=(%.2f,%.2f) r=(%.2f,%.2f)\n",
+                    c_v.border_box.width, c_v.border_box.height,
+                    w_v.border_box.width, w_v.border_box.height,
+                    t_v.border_box.width, t_v.border_box.height,
+                    r_v.border_box.width, r_v.border_box.height);
+    }
+    GRAVITY_TEST_CHECK(approx_eq(t_v.border_box.height, r_v.border_box.height));
+    GRAVITY_TEST_CHECK(approx_eq(t_v.border_box.width, r_v.border_box.height));
+    GRAVITY_TEST_CHECK(approx_eq(w_v.border_box.width, r_v.border_box.height));
+
+    gravity_layout_destroy(lay1);
+    gravity_css_style_tree_destroy(st1);
+    gravity_document_destroy(doc1);
+
+    constexpr std::string_view kVertHtml =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='c_rl_ref' style='writing-mode:vertical-rl;transform:translateX(0);font:20px/1 Ahem;width:300px;height:300px'>"
+        "XX<br>XX <span id='rel_rl_ref' style='position:relative'>XX<span id='out_rl_ref' style='position:absolute;inline-size:100px'>YY"
+        "<div id='i_rl_ref' style='inline-size:5px;block-size:5px'></div></span></span></div>"
+        "<div id='c_rl_fix' style='writing-mode:vertical-rl;transform:translateX(0);font:20px/1 Ahem;width:300px;height:300px'>"
+        "XX<br>XX <span id='rel_rl_fix' style='position:relative'>XX<span id='out_rl_fix' style='position:absolute;inline-size:100px'>YY"
+        "<div id='i_rl_fix' style='inline-size:5px;block-size:5px;position:fixed'></div></span></span></div>"
+        "<div id='c_lr_ref' style='writing-mode:vertical-lr;transform:translateX(0);font:20px/1 Ahem;width:300px;height:300px'>"
+        "XX<br>XX <span id='rel_lr_ref' style='position:relative'>XX<span id='out_lr_ref' style='position:absolute;inline-size:100px'>YY"
+        "<div id='i_lr_ref' style='inline-size:5px;block-size:5px'></div></span></span></div>"
+        "<div id='c_lr_fix' style='writing-mode:vertical-lr;transform:translateX(0);font:20px/1 Ahem;width:300px;height:300px'>"
+        "XX<br>XX <span id='rel_lr_fix' style='position:relative'>XX<span id='out_lr_fix' style='position:absolute;inline-size:100px'>YY"
+        "<div id='i_lr_fix' style='inline-size:5px;block-size:5px;position:fixed'></div></span></span></div>"
+        "</body></html>";
+
+    GravityDocument* doc2 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kVertHtml.data(), kVertHtml.size(), nullptr, &doc2) == GRAVITY_OK);
+    GravityStyleTree* st2 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc2, nullptr, 0U, nullptr, nullptr, &st2) == GRAVITY_OK);
+    const GravityLayoutOptions opts2 = gravity_layout_default_options();
+    GravityLayoutTree* lay2 = nullptr;
+    GRAVITY_TEST_CHECK(gravity_layout_compute(doc2, st2, &opts2, nullptr, &lay2) == GRAVITY_OK);
+    const GravityLayoutBoxView c_rl_ref = get_b(lay2, doc2, "#c_rl_ref");
+    const GravityLayoutBoxView i_rl_ref = get_b(lay2, doc2, "#i_rl_ref");
+    const GravityLayoutBoxView c_rl_fix = get_b(lay2, doc2, "#c_rl_fix");
+    const GravityLayoutBoxView i_rl_fix = get_b(lay2, doc2, "#i_rl_fix");
+    const GravityLayoutBoxView c_lr_ref = get_b(lay2, doc2, "#c_lr_ref");
+    const GravityLayoutBoxView i_lr_ref = get_b(lay2, doc2, "#i_lr_ref");
+    const GravityLayoutBoxView c_lr_fix = get_b(lay2, doc2, "#c_lr_fix");
+    const GravityLayoutBoxView i_lr_fix = get_b(lay2, doc2, "#i_lr_fix");
+    const float rl_ref_x = i_rl_ref.border_box.x - c_rl_ref.border_box.x;
+    const float rl_fix_x = i_rl_fix.border_box.x - c_rl_fix.border_box.x;
+    const float lr_ref_x = i_lr_ref.border_box.x - c_lr_ref.border_box.x;
+    const float lr_fix_x = i_lr_fix.border_box.x - c_lr_fix.border_box.x;
+    if (!approx_eq(rl_ref_x, rl_fix_x) || !approx_eq(lr_ref_x, lr_fix_x)) {
+        const GravityLayoutBoxView out_rl_ref = get_b(lay2, doc2, "#out_rl_ref");
+        const GravityLayoutBoxView out_rl_fix = get_b(lay2, doc2, "#out_rl_fix");
+        const GravityLayoutBoxView rel_rl_ref = get_b(lay2, doc2, "#rel_rl_ref");
+        const GravityLayoutBoxView rel_rl_fix = get_b(lay2, doc2, "#rel_rl_fix");
+        const GravityLayoutBoxView out_lr_ref = get_b(lay2, doc2, "#out_lr_ref");
+        const GravityLayoutBoxView out_lr_fix = get_b(lay2, doc2, "#out_lr_fix");
+        std::printf("[diag vert-static] rl_ref=(%.2f,%.2f) rl_fix=(%.2f,%.2f) lr_ref=(%.2f,%.2f) lr_fix=(%.2f,%.2f)\n"
+                    "  rel_rl_ref=(%.2f,w=%.2f) out_rl_ref=(%.2f,w=%.2f) rel_rl_fix=(%.2f,w=%.2f) out_rl_fix=(%.2f,w=%.2f)\n"
+                    "  out_lr_ref=(%.2f,w=%.2f) out_lr_fix=(%.2f,w=%.2f)\n",
+                    rl_ref_x, i_rl_ref.border_box.y - c_rl_ref.border_box.y,
+                    rl_fix_x, i_rl_fix.border_box.y - c_rl_fix.border_box.y,
+                    lr_ref_x, i_lr_ref.border_box.y - c_lr_ref.border_box.y,
+                    lr_fix_x, i_lr_fix.border_box.y - c_lr_fix.border_box.y,
+                    rel_rl_ref.border_box.x, rel_rl_ref.border_box.width,
+                    out_rl_ref.border_box.x, out_rl_ref.border_box.width,
+                    rel_rl_fix.border_box.x, rel_rl_fix.border_box.width,
+                    out_rl_fix.border_box.x, out_rl_fix.border_box.width,
+                    out_lr_ref.border_box.x - c_lr_ref.border_box.x, out_lr_ref.border_box.width,
+                    out_lr_fix.border_box.x - c_lr_fix.border_box.x, out_lr_fix.border_box.width);
+    }
+    GRAVITY_TEST_CHECK(approx_eq(rl_ref_x, rl_fix_x));
+    GRAVITY_TEST_CHECK(approx_eq(lr_ref_x, lr_fix_x));
+
+    gravity_layout_destroy(lay2);
+    gravity_css_style_tree_destroy(st2);
+    gravity_document_destroy(doc2);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -440,5 +567,6 @@ int main() {
     GRAVITY_RUN_TEST(test_table_colspan_fixed_and_auto_layout);
     GRAVITY_RUN_TEST(test_grid_areas_dense_sticky_and_bidi_rtl);
     GRAVITY_RUN_TEST(test_faz_b_slice1_grid_lanes_precision_and_alignment);
+    GRAVITY_RUN_TEST(test_css_position_abs_pct_and_vertical_static);
     GRAVITY_TEST_SUMMARY();
 }

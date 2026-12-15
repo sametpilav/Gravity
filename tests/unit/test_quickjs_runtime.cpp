@@ -201,9 +201,10 @@ int test_faz_b_slice1_cssom_scope_style_and_computed_shorthands() {
         "<!doctype html><html><head><style id='s'>"
         "@scope (.card) to (.stop) { .title { color: green; } }"
         "#target { animation: ident('--pa' 'ss') 2s; border-radius: 10px 20px / 5px 15px; transition: overlay 1s; overlay: auto; }"
+        "#dlg { overlay: auto; }"
         "</style></head><body>"
         "<div class='card'><div class='title'>Hi</div></div>"
-        "<div id='target'></div>"
+        "<div id='target'></div><dialog id='dlg'></dialog>"
         "<script>"
         "const st = document.getElementById('s').sheet;"
         "const sc = st.cssRules[0];"
@@ -215,13 +216,14 @@ int test_faz_b_slice1_cssom_scope_style_and_computed_shorthands() {
         "inner.style.setProperty('padding', 'unset');"
         "const unsetOk = inner.style.getPropertyValue('padding') === 'unset' || inner.style.getPropertyValue('padding') === '';"
         "const tcs = getComputedStyle(document.getElementById('target'));"
-        "console.log([wasScope, condBase, padOk, unsetOk, tcs.animationName, tcs.transition, tcs.overlay].join('|'));"
+        "const dlg = document.getElementById('dlg'); dlg.showModal();"
+        "console.log([wasScope, condBase, padOk, unsetOk, tcs.animationName, tcs.transition, tcs.overlay, getComputedStyle(dlg).overlay].join('|'));"
         "</script></body></html>";
 
     GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/cssom.html") == GRAVITY_OK);
     GRAVITY_TEST_CHECK(qjs.last_error().empty());
     const std::string clog(qjs.console_log());
-    GRAVITY_TEST_CHECK(clog.find("true|true|true|true|--pass|overlay 1s|auto") != std::string::npos);
+    GRAVITY_TEST_CHECK(clog.find("true|true|true|true|--pass|overlay 1s|none|auto") != std::string::npos);
     return 0;
 }
 

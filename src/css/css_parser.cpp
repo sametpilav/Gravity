@@ -100,10 +100,14 @@ void parse_keyframes_block(const std::vector<Token>& tokens,
                            size_t start,
                            size_t end,
                            std::string_view anim_name,
+                           std::string_view active_layer,
+                           uint32_t source_order,
                            std::vector<KeyframeRule>& out_keyframes) {
     if (anim_name.empty()) return;
     KeyframeRule rule;
     rule.name = std::string(anim_name);
+    rule.layer_name = std::string(active_layer);
+    rule.source_order = source_order;
     size_t i = start;
     while (i < end && rule.stops.size() < GRAVITY_CSS_MAX_ANIM_KEYFRAMES) {
         while (i < end &&
@@ -156,12 +160,14 @@ struct SheetParseSink {
     std::vector<LayerOp>& layer_ops;
     std::vector<StyleRule>& rules;
     std::vector<KeyframeRule>& keyframes;
+    std::vector<CounterStyleRule>& counter_styles;
     std::vector<std::string>& imports;
     std::vector<ImportEntry>& import_metas;
     std::vector<PropertyRule>& property_rules;
     std::vector<FontFaceEntry>& font_faces;
     std::vector<PageRule>& page_rules;
     uint32_t anon_seq = 0U;
+    CssNamespaceTable namespaces;
 };
 
 struct ParseRuleState {
@@ -173,7 +179,8 @@ struct ParseRuleState {
 };
 
 bool is_supported_css_property(std::string_view prop) noexcept {
-    if (prop.starts_with("--")) return true;
+    const std::string_view canonical_view = resolve_css_property_alias(prop);
+    if (canonical_view.starts_with("--")) return true;
     static constexpr auto kProps = std::to_array<std::string_view>({
         "align-content", "align-items", "align-self", "all", "anchor-name", "animation",
         "animation-delay", "animation-duration", "animation-iteration-count",
@@ -189,55 +196,57 @@ bool is_supported_css_property(std::string_view prop) noexcept {
         "border-spacing", "border-style", "border-top", "border-top-color",
         "border-top-left-radius", "border-top-right-radius", "border-top-style",
         "border-top-width", "border-width", "bottom", "box-shadow", "box-sizing",
-        "caption-side", "clear", "color", "column-count", "column-fill", "column-gap", "column-rule",
+        "caption-side", "clear", "color", "color-scheme", "column-count", "column-fill", "column-gap", "column-rule",
         "column-rule-color", "column-rule-style", "column-rule-width", "column-width",
-        "columns", "container", "container-name", "container-type", "content",
-        "counter-increment", "counter-reset", "counter-set", "direction", "display", "empty-cells", "flex",
+        "columns", "contain", "container", "container-name", "container-type", "content",
+        "counter-increment", "counter-reset", "counter-set", "direction", "display", "empty-cells", "filter", "flex",
         "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-line-count", "flex-shrink",
         "flex-wrap", "float", "fit-tolerance", "font", "font-family", "font-size", "font-style",
         "font-weight", "gap", "grid", "grid-area", "grid-auto-columns",
         "grid-auto-flow", "grid-auto-rows", "grid-column", "grid-column-end", "grid-column-gap",
         "grid-column-start", "grid-row", "grid-row-end", "grid-row-gap", "grid-row-start",
         "grid-template", "grid-template-areas", "grid-template-columns",
-        "grid-template-rows", "height", "inline-size", "inset", "interpolate-size",
+        "grid-template-rows", "height", "image-resolution", "inline-size", "inset", "inset-block", "inset-block-end",
+        "inset-block-start", "inset-inline", "inset-inline-end", "inset-inline-start", "interpolate-size",
         "justify-content", "justify-items", "justify-self", "left", "letter-spacing",
         "line-height", "list-style", "list-style-position", "list-style-type",
         "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size"
     });
     static constexpr auto kProps2 = std::to_array<std::string_view>({
         "margin", "margin-bottom", "margin-left", "margin-right", "margin-top",
-        "max-height", "max-width", "min-height", "min-width", "opacity", "order",
+        "max-height", "max-width", "min-height", "min-width", "opacity", "order", "orphans",
         "outline", "outline-color", "outline-offset", "outline-style",
-        "outline-width", "overflow", "overflow-x", "overflow-y", "padding",
+        "outline-width", "overflow", "overflow-x", "overflow-y", "overlay", "padding",
         "padding-bottom", "padding-left", "padding-right", "padding-top",
         "place-content", "place-items", "place-self", "position", "position-anchor", "right"
     });
     static constexpr auto kProps3 = std::to_array<std::string_view>({
         "row-gap", "rotate", "scale", "scroll-snap-align", "scroll-snap-type",
-        "table-layout", "text-align", "text-decoration",
-        "text-decoration-color", "text-decoration-line", "text-orientation", "text-overflow",
+        "tab-size", "table-layout", "text-align", "text-decoration",
+        "text-decoration-color", "text-decoration-line", "text-indent", "text-orientation", "text-overflow",
         "text-size-adjust", "text-wrap",
         "text-wrap-mode", "top", "transform", "transition", "transition-behavior", "transition-delay",
         "transition-duration", "transition-property", "transition-timing-function", "translate",
-        "vertical-align", "visibility", "white-space", "word-spacing", "writing-mode",
-        "-webkit-box-align", "-webkit-box-direction", "-webkit-box-orient", "-webkit-box-pack"
+        "vertical-align", "visibility", "white-space", "widows", "will-change", "word-break", "word-spacing",
+        "writing-mode", "-webkit-box-align", "-webkit-box-direction", "-webkit-box-orient",
+        "-webkit-box-pack"
     });
     static constexpr auto kPropsAnim = std::to_array<std::string_view>({
         "animation-composition", "animation-direction", "animation-fill-mode", "animation-play-state"
     });
     for (std::string_view p : kProps) {
-        if (p == prop) return true;
+        if (p == canonical_view) return true;
     }
     for (std::string_view p : kProps2) {
-        if (p == prop) return true;
+        if (p == canonical_view) return true;
     }
     for (std::string_view p : kProps3) {
-        if (p == prop) return true;
+        if (p == canonical_view) return true;
     }
     for (std::string_view p : kPropsAnim) {
-        if (p == prop) return true;
+        if (p == canonical_view) return true;
     }
-    return prop == "width" || prop == "z-index" || prop == "unicode-bidi";
+    return canonical_view == "width" || canonical_view == "z-index" || canonical_view == "unicode-bidi";
 }
 
 bool contains_var_or_env(const std::vector<Token>& toks) noexcept {
@@ -268,98 +277,85 @@ bool is_css_wide_kw(const std::vector<Token>& toks, std::string* out_kw = nullpt
     }
     if (cnt != 1U) return false;
     if (kw == "inherit" || kw == "initial" || kw == "unset" ||
-        kw == "revert" || kw == "revert-layer") {
+        kw == "revert" || kw == "revert-layer" || kw == "revert-rule") {
         if (out_kw != nullptr) *out_kw = std::move(kw);
         return true;
     }
     return false;
 }
 
-bool token_slice_is_calc(const std::vector<Token>& toks) noexcept {
-    if (toks.empty() || toks[0].kind != TokenKind::Function) return false;
-    return is_css_math_function_name(ascii_lower(toks[0].text));
-}
+/* token_slice_is_calc moved to gravity::css_internal */
 
 bool validate_scalar_or_math(const std::vector<Token>& toks,
                              bool require_angle,
-                             std::string* out_canon) {
+                             std::string* out_canon,
+                             bool allow_pct = false) {
     if (!token_slice_is_calc(toks)) return false;
-    double cval = 0.0;
-    bool c_scalar = false;
-    bool c_angle = false;
-    if (evaluate_calc_specified_canonical(toks, cval, c_scalar, c_angle)) {
-        if (require_angle ? !c_angle : !c_scalar) return false;
-        if (out_canon != nullptr) {
-            std::string s = "calc(";
-            if (std::isnan(cval)) s.append("NaN");
-            else if (std::isinf(cval)) s.append(cval > 0.0 ? "infinity" : "-infinity");
-            else {
-                const double rv = std::round(cval * 100000.0) / 100000.0;
-                if (std::abs(rv - std::round(rv)) < 1e-6 && std::abs(rv) < 1e15) {
-                    const long long iv = std::llround(rv);
-                    s.append((iv == 0 && std::signbit(cval)) ? "-0" : std::to_string(iv));
-                } else {
-                    char buf[48];
-                    const int n = std::snprintf(buf, sizeof(buf), "%.6g", rv);
-                    if (n > 0) s.append(buf, static_cast<size_t>(n));
-                }
-            }
-            if (require_angle) s.append("deg");
-            s.push_back(')');
-            *out_canon = std::move(s);
-        }
-        return true;
-    }
-    GravityCssCalcContext ctx{};
-    ctx.viewport_width_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_WIDTH);
-    ctx.viewport_height_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT);
-    ctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-    ctx.font_px = ctx.root_font_px;
-    ctx.percentage_basis_px = 100.0F;
-    ctx.sibling_index = 1U;
-    ctx.sibling_count = 1U;
-    if (require_angle) {
-        double deg = 0.0;
-        if (!evaluate_angle_calc_deg(toks, 0U, toks.size(), ctx, deg)) return false;
-    } else {
-        double dv = 0.0;
-        if (!parse_scalar_number_ex(toks, ctx, true, dv)) return false;
-    }
-    if (out_canon != nullptr) *out_canon = serialize_token_slice(toks, 0U, toks.size());
+    std::string canon;
+    const CalcValueDomain dom = require_angle ? CalcValueDomain::Angle : CalcValueDomain::Number;
+    if (!canonicalize_css_math_value(toks, dom, allow_pct, true, canon)) return false;
+    if (out_canon != nullptr) *out_canon = std::move(canon);
     return true;
 }
 
-bool parse_nonneg_length_or_pct_tok(const std::vector<Token>& toks,
+bool canonicalize_length_or_pct_tok(const std::vector<Token>& toks,
                                     bool allow_pct,
                                     bool allow_neg,
-                                    bool allow_auto) {
+                                    bool allow_auto,
+                                    std::string* out_canon) {
     if (toks.empty()) return false;
     if (toks.size() == 1U) {
         const Token& t = toks[0];
         if (t.kind == TokenKind::Ident) {
             const std::string lw = ascii_lower(t.text);
-            if (allow_auto && lw == "auto") return true;
+            if (allow_auto && lw == "auto") {
+                if (out_canon != nullptr) *out_canon = "auto";
+                return true;
+            }
             return false;
         }
         if (t.kind == TokenKind::Number) {
-            return t.number_value == 0.0;
+            if (t.number_value != 0.0) return false;
+            if (out_canon != nullptr) *out_canon = "0px";
+            return true;
         }
         if (t.kind == TokenKind::Percentage) {
             if (!allow_pct) return false;
-            return allow_neg || t.number_value >= 0.0;
+            if (!allow_neg && t.number_value < 0.0) return false;
+            if (out_canon != nullptr) *out_canon = serialize_token_slice(toks, 0U, toks.size());
+            return true;
         }
         if (t.kind == TokenKind::Dimension) {
             if (!allow_neg && t.number_value < 0.0) return false;
             const std::string u = ascii_lower(t.unit);
-            return u == "px" || u == "em" || u == "rem" || u == "vw" || u == "vh" ||
-                   u == "vmin" || u == "vmax" || u == "vi" || u == "vb" || u == "ch" ||
-                   u == "ex" || u == "ic" || u == "cap" || u == "lh" || u == "rlh" ||
-                   u == "cm" || u == "mm" ||
-                   u == "in" || u == "pt" || u == "pc" || u == "q" ||
-                   u == "cqw" || u == "cqh" || u == "cqi" || u == "cqb" ||
-                   u == "dvw" || u == "dvh" || u == "svw" || u == "svh" || u == "lvw" || u == "lvh";
+            static constexpr std::array<std::string_view, 50> kLenUnits = {{
+                "px", "cm", "mm", "in", "pt", "pc", "q",
+                "em", "rem", "vw", "vh", "vmin", "vmax", "vi", "vb",
+                "ch", "ex", "ic", "cap", "lh", "rlh",
+                "rcap", "rch", "rex", "ric",
+                "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
+                "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
+                "svw", "svh", "svi", "svb", "svmin", "svmax",
+                "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
+                ""
+            }};
+            bool unit_ok = false;
+            for (std::string_view lu : kLenUnits) {
+                if (!lu.empty() && u == lu) { unit_ok = true; break; }
+            }
+            if (!unit_ok) return false;
+            if (out_canon != nullptr) *out_canon = serialize_token_slice(toks, 0U, toks.size());
+            return true;
         }
         return false;
+    }
+    if (token_slice_is_calc(toks)) {
+        std::string canon;
+        const CalcValueDomain dom =
+            allow_pct ? CalcValueDomain::LengthPercentage : CalcValueDomain::Length;
+        if (!canonicalize_css_math_value(toks, dom, allow_pct, allow_neg, canon)) return false;
+        if (out_canon != nullptr) *out_canon = std::move(canon);
+        return true;
     }
     GravityCssCalcContext ctx{};
     ctx.viewport_width_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_WIDTH);
@@ -370,10 +366,66 @@ bool parse_nonneg_length_or_pct_tok(const std::vector<Token>& toks,
     if (!parse_length_from_tokens(toks, ctx, allow_auto, dummy)) return false;
     if (!allow_pct && dummy.unit == GRAVITY_LEN_PERCENT) return false;
     if (!allow_neg && !token_slice_is_calc(toks) && dummy.value < 0.0F) return false;
+    if (out_canon != nullptr) *out_canon = serialize_token_slice(toks, 0U, toks.size());
     return true;
 }
 
-bool validate_grid_breadth_tokens(const std::vector<Token>& raw_toks, bool allow_flex) {
+bool parse_nonneg_length_or_pct_tok(const std::vector<Token>& toks,
+                                    bool allow_pct,
+                                    bool allow_neg,
+                                    bool allow_auto) {
+    return canonicalize_length_or_pct_tok(toks, allow_pct, allow_neg, allow_auto, nullptr);
+}
+
+std::string canonicalize_transform_str(const std::vector<Token>& toks) {
+    const auto fns = split_tokens_by_space(toks);
+    std::string out;
+    for (size_t fi = 0U; fi < fns.size(); ++fi) {
+        const auto& grp = fns[fi];
+        if (fi > 0U) out.push_back(' ');
+        if (grp.size() >= 3U && grp[0].kind == TokenKind::Function &&
+            grp.back().kind == TokenKind::RightParen) {
+            const std::string fn = ascii_lower(grp[0].text);
+            std::vector<Token> inner(grp.begin() + 1U, grp.end() - 1U);
+            const auto args = split_tokens_by_comma(inner);
+            out.append(fn);
+            out.push_back('(');
+            for (size_t ai = 0U; ai < args.size(); ++ai) {
+                if (ai > 0U) out.append(", ");
+                size_t as = 0U, ae = args[ai].size();
+                while (as < ae && args[ai][as].kind == TokenKind::Whitespace) ++as;
+                while (ae > as && args[ai][ae - 1U].kind == TokenKind::Whitespace) --ae;
+                std::vector<Token> arg_t(args[ai].begin() + static_cast<ptrdiff_t>(as),
+                                         args[ai].begin() + static_cast<ptrdiff_t>(ae));
+                std::string ac;
+                if (token_slice_is_calc(arg_t)) {
+                    const bool is_ang = (fn == "rotate" || fn == "rotatex" || fn == "rotatey" ||
+                                         fn == "rotatez" || fn == "skew" || fn == "skewx" ||
+                                         fn == "skewy" || (fn == "rotate3d" && ai == 3U));
+                    const bool is_num = (fn == "scale" || fn == "scalex" || fn == "scaley" ||
+                                         fn == "scalez" || fn == "scale3d" || fn == "matrix" ||
+                                         fn == "matrix3d" || (fn == "rotate3d" && ai < 3U));
+                    const CalcValueDomain dom =
+                        is_ang ? CalcValueDomain::Angle
+                               : (is_num ? CalcValueDomain::Number : CalcValueDomain::LengthPercentage);
+                    if (canonicalize_css_math_value(arg_t, dom, !is_ang && !is_num, true, ac)) {
+                        out.append(ac);
+                        continue;
+                    }
+                }
+                out.append(serialize_token_slice(arg_t, 0U, arg_t.size()));
+            }
+            out.push_back(')');
+        } else {
+            out.append(serialize_token_slice(grp, 0U, grp.size()));
+        }
+    }
+    return out;
+}
+
+bool validate_grid_breadth_tokens(const std::vector<Token>& raw_toks,
+                                  bool allow_flex,
+                                  std::string* out_canon = nullptr) {
     size_t s = 0U, e = raw_toks.size();
     while (s < e && raw_toks[s].kind == TokenKind::Whitespace) ++s;
     while (e > s && raw_toks[e - 1U].kind == TokenKind::Whitespace) --e;
@@ -384,16 +436,37 @@ bool validate_grid_breadth_tokens(const std::vector<Token>& raw_toks, bool allow
         const Token& t = toks[0];
         if (t.kind == TokenKind::Ident) {
             const std::string lw = ascii_lower(t.text);
-            return lw == "auto" || lw == "min-content" || lw == "max-content";
+            if (lw == "auto" || lw == "min-content" || lw == "max-content") {
+                if (out_canon != nullptr) *out_canon = lw;
+                return true;
+            }
+            return false;
         }
         if (t.kind == TokenKind::Dimension && allow_flex && ascii_lower(t.unit) == "fr") {
-            return t.number_value >= 0.0;
+            if (t.number_value < 0.0) return false;
+            if (out_canon != nullptr) *out_canon = serialize_token_slice(toks, 0U, toks.size());
+            return true;
         }
     }
-    return parse_nonneg_length_or_pct_tok(toks, true, false, false);
+    if (!parse_nonneg_length_or_pct_tok(toks, true, false, false)) return false;
+    if (out_canon != nullptr) {
+        if (toks[0].kind == TokenKind::Function &&
+            is_css_math_function_name(ascii_lower(toks[0].text))) {
+            std::string math_canon;
+            if (canonicalize_css_math_value(toks, CalcValueDomain::LengthPercentage, true, true,
+                                            math_canon)) {
+                *out_canon = std::move(math_canon);
+                return true;
+            }
+        }
+        *out_canon = serialize_token_slice(toks, 0U, toks.size());
+    }
+    return true;
 }
 
-bool validate_grid_track_item(const std::vector<Token>& grp, bool allow_flex_top) {
+bool validate_grid_track_item(const std::vector<Token>& grp,
+                              bool allow_flex_top,
+                              std::string* out_canon = nullptr) {
     if (grp.empty()) return false;
     if (grp[0].kind == TokenKind::Function && grp.back().kind == TokenKind::RightParen) {
         const std::string fn = ascii_lower(grp[0].text);
@@ -404,15 +477,32 @@ bool validate_grid_track_item(const std::vector<Token>& grp, bool allow_flex_top
             std::vector<Token> inner(grp.begin() + static_cast<ptrdiff_t>(s),
                                      grp.begin() + static_cast<ptrdiff_t>(e));
             if (fn == "fit-content") {
-                return parse_nonneg_length_or_pct_tok(inner, true, false, false);
+                if (!parse_nonneg_length_or_pct_tok(inner, true, false, false)) return false;
+                if (out_canon != nullptr) {
+                    std::string inner_c;
+                    if (!inner.empty() && inner[0].kind == TokenKind::Function &&
+                        is_css_math_function_name(ascii_lower(inner[0].text)) &&
+                        canonicalize_css_math_value(inner, CalcValueDomain::LengthPercentage, true,
+                                                    true, inner_c)) {
+                        *out_canon = "fit-content(" + inner_c + ")";
+                    } else {
+                        *out_canon = "fit-content(" + serialize_token_slice(inner, 0U, inner.size()) + ")";
+                    }
+                }
+                return true;
             }
             const auto comma_args = split_tokens_by_comma(inner);
             if (comma_args.size() != 2U) return false;
-            return validate_grid_breadth_tokens(comma_args[0], false) &&
-                   validate_grid_breadth_tokens(comma_args[1], true);
+            std::string c0, c1;
+            if (!validate_grid_breadth_tokens(comma_args[0], false, out_canon ? &c0 : nullptr) ||
+                !validate_grid_breadth_tokens(comma_args[1], true, out_canon ? &c1 : nullptr)) {
+                return false;
+            }
+            if (out_canon != nullptr) *out_canon = "minmax(" + c0 + ", " + c1 + ")";
+            return true;
         }
     }
-    return validate_grid_breadth_tokens(grp, allow_flex_top);
+    return validate_grid_breadth_tokens(grp, allow_flex_top, out_canon);
 }
 
 bool validate_grid_line_side(const std::vector<Token>& toks, std::string* out_canon) {
@@ -445,7 +535,7 @@ bool validate_grid_line_side(const std::vector<Token>& toks, std::string* out_ca
                 span_pos = item_ord++;
             } else if (lw == "auto" || lw == "inherit" || lw == "initial" ||
                        lw == "unset" || lw == "revert" || lw == "revert-layer" ||
-                       lw == "default") {
+                       lw == "revert-rule" || lw == "default") {
                 return false;
             } else {
                 if (!ident.empty()) return false;
@@ -458,7 +548,7 @@ bool validate_grid_line_side(const std::vector<Token>& toks, std::string* out_ca
             if (iv == 0) return false;
             saw_int = true;
             int_pos = item_ord++;
-        } else if (t.kind == TokenKind::Function && ascii_lower(t.text) == "calc") {
+        } else if (t.kind == TokenKind::Function && is_css_math_function_name(ascii_lower(t.text))) {
             if (saw_int) return false;
             size_t depth = 1U;
             size_t cp = i + 1U;
@@ -469,7 +559,11 @@ bool validate_grid_line_side(const std::vector<Token>& toks, std::string* out_ca
                 ++cp;
             }
             if (cp >= clean.size() || depth != 0U) return false;
-            calc_canon = serialize_token_slice(clean, i, cp + 1U);
+            const std::vector<Token> math_toks(clean.begin() + static_cast<ptrdiff_t>(i),
+                                               clean.begin() + static_cast<ptrdiff_t>(cp + 1U));
+            if (!canonicalize_css_math_value(math_toks, CalcValueDomain::Integer, false, true, calc_canon)) {
+                return false;
+            }
             saw_int = true;
             has_calc_int = true;
             int_pos = item_ord++;
@@ -545,9 +639,85 @@ bool validate_align_clause(const std::vector<Token>& grp, bool is_content, bool 
     return false;
 }
 
-bool validate_property_value_tokens(std::string_view prop,
+std::string format_canon_number(double dv) {
+    constexpr double kIntSnapEps = 1e-6;
+    constexpr double kIntSnapMax = 1e15;
+    if (std::abs(dv - std::round(dv)) < kIntSnapEps && std::abs(dv) < kIntSnapMax) {
+        return std::to_string(static_cast<long long>(std::llround(dv)));
+    }
+    char buf[48];
+    const int n = std::snprintf(buf, sizeof(buf), "%.6g", dv);
+    return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string("0");
+}
+
+bool validate_flex_number_group(const std::vector<Token>& grp, std::string* out_canon) {
+    if (grp.size() == 1U && grp[0].kind == TokenKind::Number && grp[0].number_value >= 0.0) {
+        if (out_canon != nullptr) *out_canon = format_canon_number(grp[0].number_value);
+        return true;
+    }
+    if (token_slice_is_calc(grp)) {
+        return validate_scalar_or_math(grp, false, out_canon);
+    }
+    return false;
+}
+
+bool validate_flex_basis_group(const std::vector<Token>& grp,
+                               bool allow_unitless_zero,
+                               std::string* out_canon) {
+    if (grp.size() == 1U && grp[0].kind == TokenKind::Ident) {
+        const std::string lw = ascii_lower(grp[0].text);
+        if (lw == "auto" || lw == "content" || lw == "min-content" ||
+            lw == "max-content" || lw == "fit-content" || lw == "stretch") {
+            if (out_canon != nullptr) *out_canon = lw;
+            return true;
+        }
+        return false;
+    }
+    if (grp.size() == 1U && grp[0].kind == TokenKind::Number) {
+        if (!allow_unitless_zero || grp[0].number_value != 0.0) return false;
+        if (out_canon != nullptr) *out_canon = "0px";
+        return true;
+    }
+    if (grp.size() >= 4U && grp[0].kind == TokenKind::Function &&
+        ascii_lower(grp[0].text) == "calc-size" && grp.back().kind == TokenKind::RightParen) {
+        std::string cs_canon;
+        if (!canonicalize_calc_size_value(grp, true, true, true, cs_canon)) return false;
+        if (out_canon != nullptr) *out_canon = std::move(cs_canon);
+        return true;
+    }
+    if (grp.size() >= 2U && grp[0].kind == TokenKind::Function &&
+        grp.back().kind == TokenKind::RightParen) {
+        const std::string fn = ascii_lower(grp[0].text);
+        if (fn == "fit-content" || fn == "stretch") {
+            size_t is = 1U;
+            size_t ie = grp.size() - 1U;
+            while (is < ie && grp[is].kind == TokenKind::Whitespace) ++is;
+            while (ie > is && grp[ie - 1U].kind == TokenKind::Whitespace) --ie;
+            if (is >= ie) return false;
+            std::vector<Token> inner(grp.begin() + static_cast<ptrdiff_t>(is),
+                                     grp.begin() + static_cast<ptrdiff_t>(ie));
+            if (!parse_nonneg_length_or_pct_tok(inner, true, false, false)) return false;
+            if (out_canon != nullptr) {
+                if (inner.size() == 1U && inner[0].kind == TokenKind::Number &&
+                    inner[0].number_value == 0.0) {
+                    *out_canon = fn + "(0px)";
+                } else {
+                    *out_canon = fn + "(" + serialize_token_slice(inner, 0U, inner.size()) + ")";
+                }
+            }
+            return true;
+        }
+    }
+    if (canonicalize_length_or_pct_tok(grp, true, false, false, out_canon)) {
+        return true;
+    }
+    return false;
+}
+
+bool validate_property_value_tokens(std::string_view raw_prop,
                                     const std::vector<Token>& raw_tokens,
                                     std::string* out_canonical) {
+    const std::string_view prop = resolve_css_property_alias(raw_prop);
     if (!is_supported_css_property(prop) || has_bad_css_tokens(raw_tokens)) return false;
     if (prop.starts_with("--")) {
         if (out_canonical != nullptr) *out_canonical = serialize_token_slice(raw_tokens, 0U, raw_tokens.size());
@@ -675,7 +845,7 @@ bool validate_property_value_tokens(std::string_view prop,
             GravityCssCalcContext cctx{};
             cctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
             cctx.font_px = cctx.root_font_px;
-            cctx.percentage_basis_px = 0.0F;
+            cctx.percentage_basis_px = -1.0F;
             cctx.sibling_index = 1U;
             cctx.sibling_count = 1U;
             GravityCssLength out_len{};
@@ -711,74 +881,139 @@ bool validate_property_value_tokens(std::string_view prop,
     }
     if (prop == "flex-wrap") {
         const auto parts = split_tokens_by_space(toks);
-        if (parts.size() == 1U) return check_single_kw({"nowrap", "wrap", "wrap-reverse", "balance"});
-        if (parts.size() == 2U && parts[0].size() == 1U && parts[1].size() == 1U &&
-            parts[0][0].kind == TokenKind::Ident && parts[1][0].kind == TokenKind::Ident) {
-            const std::string a = ascii_lower(parts[0][0].text);
-            const std::string b = ascii_lower(parts[1][0].text);
-            const bool valid = ((a == "wrap" || a == "wrap-reverse") && b == "balance") ||
-                               ((b == "wrap" || b == "wrap-reverse") && a == "balance");
-            if (valid && out_canonical != nullptr) *out_canonical = a + " " + b;
-            return valid;
+        if (parts.empty() || parts.size() > 2U) return false;
+        bool has_nowrap = false;
+        bool has_wrap = false;
+        bool has_wrap_rev = false;
+        bool has_balance = false;
+        for (const auto& part : parts) {
+            if (part.size() != 1U || part[0].kind != TokenKind::Ident) return false;
+            const std::string lw = ascii_lower(part[0].text);
+            if (lw == "nowrap" && !has_nowrap && !has_wrap && !has_wrap_rev && !has_balance) {
+                has_nowrap = true;
+            } else if (lw == "wrap" && !has_nowrap && !has_wrap && !has_wrap_rev) {
+                has_wrap = true;
+            } else if (lw == "wrap-reverse" && !has_nowrap && !has_wrap && !has_wrap_rev) {
+                has_wrap_rev = true;
+            } else if (lw == "balance" && !has_nowrap && !has_balance) {
+                has_balance = true;
+            } else {
+                return false;
+            }
         }
-        return false;
+        if (out_canonical != nullptr) {
+            if (has_nowrap) *out_canonical = "nowrap";
+            else if (has_wrap_rev && has_balance) *out_canonical = "wrap-reverse balance";
+            else if (has_balance) *out_canonical = "balance";
+            else if (has_wrap_rev) *out_canonical = "wrap-reverse";
+            else *out_canonical = "wrap";
+        }
+        return true;
     }
     if (prop == "flex-flow") {
         const auto parts = split_tokens_by_space(toks);
-        if (parts.empty() || parts.size() > 2U) return false;
-        bool has_dir = false, has_wrap = false;
-        std::string s;
+        if (parts.empty() || parts.size() > 3U) return false;
+        std::string dir;
+        bool has_nowrap = false;
+        bool has_wrap = false;
+        bool has_wrap_rev = false;
+        bool has_balance = false;
         for (size_t i = 0U; i < parts.size(); ++i) {
-            if (parts[i].size() != 1U || parts[i][0].kind != TokenKind::Ident) return false;
-            const std::string lw = ascii_lower(parts[i][0].text);
-            const bool is_dir = (lw == "row" || lw == "row-reverse" || lw == "column" || lw == "column-reverse");
-            const bool is_wrap = (lw == "nowrap" || lw == "wrap" || lw == "wrap-reverse");
-            if (is_dir && !has_dir) has_dir = true;
-            else if (is_wrap && !has_wrap) has_wrap = true;
-            else return false;
-            if (i > 0U) s.push_back(' ');
-            s.append(lw);
+            const auto& part = parts[i];
+            if (part.size() != 1U || part[0].kind != TokenKind::Ident) return false;
+            const std::string lw = ascii_lower(part[0].text);
+            if ((lw == "row" || lw == "row-reverse" || lw == "column" || lw == "column-reverse") &&
+                dir.empty()) {
+                if (i != 0U && i + 1U != parts.size()) return false;
+                dir = lw;
+            } else if (lw == "nowrap" && !has_nowrap && !has_wrap && !has_wrap_rev && !has_balance) {
+                has_nowrap = true;
+            } else if (lw == "wrap" && !has_nowrap && !has_wrap && !has_wrap_rev) {
+                has_wrap = true;
+            } else if (lw == "wrap-reverse" && !has_nowrap && !has_wrap && !has_wrap_rev) {
+                has_wrap_rev = true;
+            } else if (lw == "balance" && !has_nowrap && !has_balance) {
+                has_balance = true;
+            } else {
+                return false;
+            }
         }
-        if (out_canonical != nullptr) *out_canonical = std::move(s);
+        if (out_canonical != nullptr) {
+            std::string wrap_str;
+            if (has_wrap_rev && has_balance) wrap_str = "wrap-reverse balance";
+            else if (has_balance) wrap_str = "balance";
+            else if (has_wrap_rev) wrap_str = "wrap-reverse";
+            else if (has_wrap) wrap_str = "wrap";
+
+            const bool non_default_dir = (!dir.empty() && dir != "row");
+            if (wrap_str.empty()) {
+                *out_canonical = non_default_dir ? dir : std::string("row");
+            } else if (non_default_dir) {
+                *out_canonical = dir + " " + wrap_str;
+            } else {
+                *out_canonical = wrap_str;
+            }
+        }
+        return true;
+    }
+    if (prop == "flex") {
+        const auto parts = split_tokens_by_space(toks);
+        if (parts.empty() || parts.size() > 3U) return false;
+        if (parts.size() == 1U && parts[0].size() == 1U && parts[0][0].kind == TokenKind::Ident &&
+            ascii_lower(parts[0][0].text) == "none") {
+            if (out_canonical != nullptr) *out_canonical = "0 0 auto";
+            return true;
+        }
+        std::string g_str = "1";
+        std::string s_str = "1";
+        std::string b_str = "0%";
+        if (parts.size() == 1U) {
+            if (validate_flex_number_group(parts[0], &g_str)) {
+                b_str = "0%";
+            } else if (validate_flex_basis_group(parts[0], false, &b_str)) {
+                g_str = "1";
+                s_str = "1";
+            } else {
+                return false;
+            }
+        } else if (parts.size() == 2U) {
+            if (validate_flex_number_group(parts[0], &g_str)) {
+                if (validate_flex_number_group(parts[1], &s_str)) {
+                    b_str = "0%";
+                } else if (validate_flex_basis_group(parts[1], true, &b_str)) {
+                    s_str = "1";
+                } else {
+                    return false;
+                }
+            } else if (validate_flex_basis_group(parts[0], false, &b_str) &&
+                       validate_flex_number_group(parts[1], &g_str)) {
+                s_str = "1";
+            } else {
+                return false;
+            }
+        } else {
+            if (validate_flex_number_group(parts[0], &g_str) &&
+                validate_flex_number_group(parts[1], &s_str) &&
+                validate_flex_basis_group(parts[2], true, &b_str)) {
+                /* grow shrink basis */
+            } else if (validate_flex_basis_group(parts[0], false, &b_str) &&
+                       validate_flex_number_group(parts[1], &g_str) &&
+                       validate_flex_number_group(parts[2], &s_str)) {
+                /* basis grow shrink */
+            } else {
+                return false;
+            }
+        }
+        if (out_canonical != nullptr) {
+            *out_canonical = g_str + " " + s_str + " " + b_str;
+        }
         return true;
     }
     if (prop == "flex-grow" || prop == "flex-shrink") {
-        if (toks.size() == 1U && toks[0].kind == TokenKind::Number && toks[0].number_value >= 0.0) {
-            if (out_canonical != nullptr) {
-                const double dv = toks[0].number_value;
-                if (std::abs(dv - std::round(dv)) < 1e-6 && std::abs(dv) < 1e15) {
-                    *out_canonical = std::to_string(static_cast<long long>(std::llround(dv)));
-                } else {
-                    char buf[48];
-                    const int n = std::snprintf(buf, sizeof(buf), "%.6g", dv);
-                    if (n > 0) out_canonical->assign(buf, static_cast<size_t>(n));
-                }
-            }
-            return true;
-        }
-        if (token_slice_is_calc(toks)) { set_canon_default(); return true; }
-        return false;
+        return validate_flex_number_group(toks, out_canonical);
     }
     if (prop == "flex-basis") {
-        if (toks.size() == 1U && toks[0].kind == TokenKind::Ident) {
-            const std::string lw = ascii_lower(toks[0].text);
-            if (lw == "auto" || lw == "content" || lw == "min-content" ||
-                lw == "max-content" || lw == "fit-content") {
-                if (out_canonical != nullptr) *out_canonical = lw;
-                return true;
-            }
-        }
-        if (toks.size() >= 4U && toks[0].kind == TokenKind::Function &&
-            ascii_lower(toks[0].text) == "calc-size" && toks.back().kind == TokenKind::RightParen) {
-            if (!validate_calc_size_tokens(toks, true, true, true)) return false;
-            set_canon_default();
-            return true;
-        }
-        if (parse_nonneg_length_or_pct_tok(toks, true, false, false)) {
-            set_canon_default();
-            return true;
-        }
-        return false;
+        return validate_flex_basis_group(toks, true, out_canonical);
     }
     if (prop == "order") {
         if (toks.size() == 1U && toks[0].kind == TokenKind::Number && toks[0].number_is_int) {
@@ -800,7 +1035,13 @@ bool validate_property_value_tokens(std::string_view prop,
             set_canon_default();
             return true;
         }
-        return validate_scalar_or_math(toks, false, out_canonical);
+        if (validate_scalar_or_math(toks, false, out_canonical, false)) return true;
+        std::string tmp_canon;
+        if (!canonicalize_css_math_value(toks, CalcValueDomain::Percentage, true, true, tmp_canon)) {
+            return false;
+        }
+        if (out_canonical != nullptr) *out_canonical = std::move(tmp_canon);
+        return true;
     }
     if (prop == "scale") {
         if (check_single_kw({"none"})) return true;
@@ -812,8 +1053,11 @@ bool validate_property_value_tokens(std::string_view prop,
             std::string item_c;
             if (p.size() == 1U && (p[0].kind == TokenKind::Number || p[0].kind == TokenKind::Percentage)) {
                 item_c = serialize_token_slice(p, 0U, p.size());
-            } else if (!validate_scalar_or_math(p, false, &item_c)) {
-                return false;
+            } else if (!validate_scalar_or_math(p, false, &item_c, false)) {
+                if (!token_slice_is_calc(p) ||
+                    !canonicalize_css_math_value(p, CalcValueDomain::Percentage, true, true, item_c)) {
+                    return false;
+                }
             }
             if (i > 0U) canon.push_back(' ');
             canon.append(item_c);
@@ -880,7 +1124,7 @@ bool validate_property_value_tokens(std::string_view prop,
                 toks, static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX), xf2, xf3, nullptr)) {
             return false;
         }
-        set_canon_default();
+        if (out_canonical != nullptr) *out_canonical = canonicalize_transform_str(toks);
         return true;
     }
     if (prop == "aspect-ratio") {
@@ -949,10 +1193,16 @@ bool validate_property_value_tokens(std::string_view prop,
     if (prop == "grid-auto-columns" || prop == "grid-auto-rows") {
         const auto groups = split_tokens_by_space(toks);
         if (groups.empty()) return false;
+        std::string canon;
         for (const auto& g : groups) {
-            if (!validate_grid_track_item(g, true)) return false;
+            std::string gc;
+            if (!validate_grid_track_item(g, true, out_canonical ? &gc : nullptr)) return false;
+            if (out_canonical != nullptr) {
+                if (!canon.empty()) canon.push_back(' ');
+                canon.append(gc);
+            }
         }
-        set_canon_default();
+        if (out_canonical != nullptr) *out_canonical = std::move(canon);
         return true;
     }
     if (prop == "grid-template-columns" || prop == "grid-template-rows") {
@@ -967,6 +1217,22 @@ bool validate_property_value_tokens(std::string_view prop,
             start_i = 1U;
         }
         bool saw_track = false;
+        std::string canon_out = is_subgrid ? "subgrid" : "";
+        auto append_brackets_canon = [&](const std::vector<Token>& br) {
+            if (out_canonical == nullptr) return;
+            std::string names;
+            for (size_t k = 1U; k + 1U < br.size(); ++k) {
+                if (br[k].kind == TokenKind::Ident) {
+                    if (!names.empty()) names.push_back(' ');
+                    names.append(br[k].text);
+                }
+            }
+            if (!is_subgrid && names.empty()) return;
+            if (!canon_out.empty()) canon_out.push_back(' ');
+            canon_out.push_back('[');
+            canon_out.append(names);
+            canon_out.push_back(']');
+        };
         for (size_t i = start_i; i < groups.size(); ++i) {
             const auto& g = groups[i];
             if (g.empty()) return false;
@@ -976,6 +1242,7 @@ bool validate_property_value_tokens(std::string_view prop,
                         return false;
                     }
                 }
+                append_brackets_canon(g);
                 continue;
             }
             if (!is_subgrid && g[0].kind == TokenKind::Function &&
@@ -985,15 +1252,21 @@ bool validate_property_value_tokens(std::string_view prop,
                 while (comma + 1U < g.size() && g[comma].kind != TokenKind::Comma) ++comma;
                 if (comma + 1U >= g.size() || g[comma].kind != TokenKind::Comma) return false;
                 bool rep_ok = false;
+                std::string rep_head_c;
                 for (size_t k = 1U; k < comma; ++k) {
                     if (g[k].kind == TokenKind::Whitespace) continue;
                     if (rep_ok) return false;
                     if (g[k].kind == TokenKind::Number && g[k].number_is_int && g[k].number_value >= 1.0) {
+                        rep_head_c = serialize_token_slice(g, k, k + 1U);
                         rep_ok = true;
                     } else if (g[k].kind == TokenKind::Ident) {
                         const std::string rk = ascii_lower(g[k].text);
-                        if (rk == "auto-fill" || rk == "auto-fit") rep_ok = true;
-                        else return false;
+                        if (rk == "auto-fill" || rk == "auto-fit") {
+                            rep_head_c = rk;
+                            rep_ok = true;
+                        } else {
+                            return false;
+                        }
                     } else if (g[k].kind == TokenKind::Function) {
                         size_t rp = k + 1U;
                         size_t pd = 1U;
@@ -1005,7 +1278,9 @@ bool validate_property_value_tokens(std::string_view prop,
                         if (pd != 0U) return false;
                         std::vector<Token> fn_toks(g.begin() + static_cast<ptrdiff_t>(k),
                                                    g.begin() + static_cast<ptrdiff_t>(rp));
-                        if (!validate_scalar_or_math(fn_toks, false, nullptr)) return false;
+                        if (!validate_scalar_or_math(fn_toks, false, out_canonical ? &rep_head_c : nullptr)) {
+                            return false;
+                        }
                         GravityCssCalcContext cctx{};
                         cctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
                         cctx.font_px = cctx.root_font_px;
@@ -1026,20 +1301,46 @@ bool validate_property_value_tokens(std::string_view prop,
                                             g.begin() + static_cast<ptrdiff_t>(g.size() - 1U));
                 const auto rep_groups = split_tokens_by_space(rep_body);
                 bool saw_rep_track = false;
+                std::string rep_body_c;
                 for (const auto& rg : rep_groups) {
                     if (rg.empty()) return false;
                     if (rg[0].kind == TokenKind::LeftSquare && rg.back().kind == TokenKind::RightSquare) {
+                        std::string bnames;
                         for (size_t k = 1U; k + 1U < rg.size(); ++k) {
-                            if (rg[k].kind != TokenKind::Whitespace && rg[k].kind != TokenKind::Ident) {
+                            if (rg[k].kind == TokenKind::Ident) {
+                                if (!bnames.empty()) bnames.push_back(' ');
+                                bnames.append(rg[k].text);
+                            } else if (rg[k].kind != TokenKind::Whitespace) {
                                 return false;
                             }
                         }
+                        if (out_canonical != nullptr && !bnames.empty()) {
+                            if (!rep_body_c.empty()) rep_body_c.push_back(' ');
+                            rep_body_c.push_back('[');
+                            rep_body_c.append(bnames);
+                            rep_body_c.push_back(']');
+                        }
                         continue;
                     }
-                    if (!validate_grid_track_item(rg, true)) return false;
+                    std::string rtrack_c;
+                    if (!validate_grid_track_item(rg, true, out_canonical ? &rtrack_c : nullptr)) {
+                        return false;
+                    }
+                    if (out_canonical != nullptr) {
+                        if (!rep_body_c.empty()) rep_body_c.push_back(' ');
+                        rep_body_c.append(rtrack_c);
+                    }
                     saw_rep_track = true;
                 }
                 if (!saw_rep_track) return false;
+                if (out_canonical != nullptr) {
+                    if (!canon_out.empty()) canon_out.push_back(' ');
+                    canon_out.append("repeat(");
+                    canon_out.append(rep_head_c);
+                    canon_out.append(", ");
+                    canon_out.append(rep_body_c);
+                    canon_out.push_back(')');
+                }
                 saw_track = true;
                 continue;
             }
@@ -1098,32 +1399,23 @@ bool validate_property_value_tokens(std::string_view prop,
                     }
                 }
                 if (in_bracket || !saw_bracket) return false;
+                if (out_canonical != nullptr) {
+                    if (!canon_out.empty()) canon_out.push_back(' ');
+                    canon_out.append(serialize_token_slice(g, 0U, g.size()));
+                }
                 continue;
             }
-            if (!validate_grid_track_item(g, true)) return false;
+            std::string track_c;
+            if (!validate_grid_track_item(g, true, out_canonical ? &track_c : nullptr)) return false;
+            if (out_canonical != nullptr) {
+                if (!canon_out.empty()) canon_out.push_back(' ');
+                canon_out.append(track_c);
+            }
             saw_track = true;
         }
         if (!is_subgrid && !saw_track) return false;
         if (out_canonical != nullptr) {
-            std::vector<Token> cleaned;
-            cleaned.reserve(toks.size());
-            for (size_t ti = 0U; ti < toks.size(); ++ti) {
-                if (!is_subgrid && toks[ti].kind == TokenKind::LeftSquare) {
-                    size_t tk = ti + 1U;
-                    bool only_ws = true;
-                    while (tk < toks.size() && toks[tk].kind != TokenKind::RightSquare) {
-                        if (toks[tk].kind != TokenKind::Whitespace) { only_ws = false; break; }
-                        ++tk;
-                    }
-                    if (only_ws && tk < toks.size() && toks[tk].kind == TokenKind::RightSquare) {
-                        ti = tk;
-                        while (ti + 1U < toks.size() && toks[ti + 1U].kind == TokenKind::Whitespace) ++ti;
-                        continue;
-                    }
-                }
-                cleaned.push_back(toks[ti]);
-            }
-            *out_canonical = serialize_token_slice(cleaned, 0U, cleaned.size());
+            *out_canonical = std::move(canon_out);
         }
         return true;
     }
@@ -1199,67 +1491,76 @@ bool validate_property_value_tokens(std::string_view prop,
     }
     if (prop == "grid-template-areas") {
         if (check_single_kw({"none"})) return true;
+        struct AreaBox {
+            int32_t min_r = 0, max_r = 0, min_c = 0, max_c = 0, count = 0;
+        };
+        std::unordered_map<std::string, AreaBox> area_boxes;
         int32_t expected_cols = -1;
+        int32_t row_idx = 0;
+        std::string canon_rows;
         for (const Token& t : toks) {
             if (t.kind == TokenKind::Whitespace) continue;
             if (t.kind != TokenKind::String || t.text.empty()) return false;
             int32_t cols = 0;
+            std::string norm_row;
             size_t i = 0U;
+            auto is_area_ws = [](unsigned char ch) noexcept {
+                return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f';
+            };
+            auto is_area_name_ch = [](unsigned char ch) noexcept {
+                return (ch >= 0x80U) || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                       (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+            };
             while (i < t.text.size()) {
-                while (i < t.text.size() && (t.text[i] == ' ' || t.text[i] == '\t')) ++i;
-                const size_t s = i;
-                while (i < t.text.size() && t.text[i] != ' ' && t.text[i] != '\t') ++i;
-                if (i > s) {
-                    const std::string_view cell(t.text.data() + s, i - s);
-                    bool all_dots = true;
-                    for (const unsigned char ch : cell) {
-                        if (ch != '.') { all_dots = false; break; }
-                    }
-                    if (!all_dots) {
-                        for (const unsigned char ch : cell) {
-                            const bool ok_ch = (ch >= 0x80U) ||
-                                               (ch >= 'a' && ch <= 'z') ||
-                                               (ch >= 'A' && ch <= 'Z') ||
-                                               (ch == '_') || (ch == '-') ||
-                                               (ch >= '0' && ch <= '9');
-                            if (!ok_ch) return false;
-                        }
-                    }
+                while (i < t.text.size() && is_area_ws(static_cast<unsigned char>(t.text[i]))) ++i;
+                if (i >= t.text.size()) break;
+                if (t.text[i] == '.') {
+                    while (i < t.text.size() && t.text[i] == '.') ++i;
+                    if (!norm_row.empty()) norm_row.push_back(' ');
+                    norm_row.push_back('.');
                     ++cols;
+                } else if (is_area_name_ch(static_cast<unsigned char>(t.text[i]))) {
+                    const size_t s = i;
+                    while (i < t.text.size() && is_area_name_ch(static_cast<unsigned char>(t.text[i]))) ++i;
+                    const std::string cell = t.text.substr(s, i - s);
+                    auto it = area_boxes.find(cell);
+                    if (it == area_boxes.end()) {
+                        area_boxes.emplace(cell, AreaBox{row_idx, row_idx, cols, cols, 1});
+                    } else {
+                        it->second.min_r = std::min(it->second.min_r, row_idx);
+                        it->second.max_r = std::max(it->second.max_r, row_idx);
+                        it->second.min_c = std::min(it->second.min_c, cols);
+                        it->second.max_c = std::max(it->second.max_c, cols);
+                        ++it->second.count;
+                    }
+                    if (!norm_row.empty()) norm_row.push_back(' ');
+                    norm_row.append(cell);
+                    ++cols;
+                } else {
+                    return false;
                 }
             }
             if (cols <= 0) return false;
             if (expected_cols < 0) expected_cols = cols;
             else if (cols != expected_cols) return false;
-        }
-        if (expected_cols <= 0) return false;
-        if (out_canonical != nullptr) {
-            std::string s;
-            for (const Token& t : toks) {
-                if (t.kind != TokenKind::String) continue;
-                std::string norm_row;
-                size_t p = 0U;
-                while (p < t.text.size()) {
-                    while (p < t.text.size() && (t.text[p] == ' ' || t.text[p] == '\t')) ++p;
-                    const size_t st = p;
-                    while (p < t.text.size() && t.text[p] != ' ' && t.text[p] != '\t') ++p;
-                    if (p > st) {
-                        if (!norm_row.empty()) norm_row.push_back(' ');
-                        bool is_dots = true;
-                        for (size_t di = st; di < p; ++di) {
-                            if (t.text[di] != '.') { is_dots = false; break; }
-                        }
-                        if (is_dots) norm_row.push_back('.');
-                        else norm_row.append(t.text.data() + st, p - st);
-                    }
-                }
-                if (!s.empty()) s.push_back(' ');
-                s.push_back('"');
-                s.append(norm_row);
-                s.push_back('"');
+            if (out_canonical != nullptr) {
+                if (!canon_rows.empty()) canon_rows.push_back(' ');
+                canon_rows.push_back('"');
+                canon_rows.append(norm_row);
+                canon_rows.push_back('"');
             }
-            *out_canonical = std::move(s);
+            ++row_idx;
         }
+        if (expected_cols <= 0 || row_idx <= 0) return false;
+        /* CSS Grid §7.3: Every named area must form a solid single rectangle. */
+        for (const auto& [name, ab] : area_boxes) {
+            (void)name;
+            const int64_t expected_cells =
+                static_cast<int64_t>(ab.max_r - ab.min_r + 1) *
+                static_cast<int64_t>(ab.max_c - ab.min_c + 1);
+            if (static_cast<int64_t>(ab.count) != expected_cells) return false;
+        }
+        if (out_canonical != nullptr) *out_canonical = std::move(canon_rows);
         return true;
     }
     if (prop == "color" || prop == "background-color" || prop == "outline-color" ||
@@ -1314,17 +1615,29 @@ bool validate_property_value_tokens(std::string_view prop,
         ctx.viewport_height_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT);
         ctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
         ctx.font_px = ctx.root_font_px;
-        for (const auto& item : items) {
+        std::string canon_all;
+        for (size_t ii = 0U; ii < items.size(); ++ii) {
+            const auto& item = items[ii];
             std::vector<Token> trimmed;
             for (const Token& t : item) {
                 if (t.kind != TokenKind::Whitespace && t.kind != TokenKind::Eof) trimmed.push_back(t);
             }
             if (trimmed.empty()) return false;
-            double sec = 0.0;
-            if (!evaluate_time_calc_sec(item, 0U, item.size(), ctx, sec)) return false;
-            if (nonneg && !std::isnan(sec) && sec < 0.0) return false;
+            std::string item_c;
+            if (token_slice_is_calc(trimmed)) {
+                if (!canonicalize_css_math_value(trimmed, CalcValueDomain::Time, false, !nonneg, item_c)) {
+                    return false;
+                }
+            } else {
+                double sec = 0.0;
+                if (!evaluate_time_calc_sec(item, 0U, item.size(), ctx, sec)) return false;
+                if (nonneg && !std::isnan(sec) && sec < 0.0) return false;
+                item_c = serialize_token_slice(trimmed, 0U, trimmed.size());
+            }
+            if (ii > 0U) canon_all.append(", ");
+            canon_all.append(item_c);
         }
-        set_canon_default();
+        if (out_canonical != nullptr) *out_canonical = std::move(canon_all);
         return true;
     }
     if (prop == "overlay") {
@@ -1374,30 +1687,174 @@ bool validate_property_value_tokens(std::string_view prop,
             ascii_lower(toks[0].text) == "calc-size" && toks.back().kind == TokenKind::RightParen) {
             const bool is_max = (prop == "max-width" || prop == "max-height" ||
                                  prop == "max-inline-size" || prop == "max-block-size");
-            if (!validate_calc_size_tokens(toks, true, false, !is_max)) return false;
-            set_canon_default();
+            std::string cs_canon;
+            if (!canonicalize_calc_size_value(toks, true, false, !is_max, cs_canon)) return false;
+            if (out_canonical != nullptr) *out_canonical = std::move(cs_canon);
             return true;
         }
         if (toks.size() >= 2U && toks[0].kind == TokenKind::Function &&
             ascii_lower(toks[0].text) == "fit-content" && toks.back().kind == TokenKind::RightParen) {
             std::vector<Token> inner(toks.begin() + 1U, toks.end() - 1U);
-            if (!parse_nonneg_length_or_pct_tok(inner, true, false, false)) return false;
-            set_canon_default();
+            std::string in_c;
+            if (!canonicalize_length_or_pct_tok(inner, true, false, false, &in_c)) return false;
+            if (out_canonical != nullptr) *out_canonical = "fit-content(" + in_c + ")";
             return true;
         }
-        if (!parse_nonneg_length_or_pct_tok(toks, true, false, false)) return false;
-        set_canon_default();
-        return true;
+        return canonicalize_length_or_pct_tok(toks, true, false, false, out_canonical);
     }
     if (prop == "margin-top" || prop == "margin-right" || prop == "margin-bottom" || prop == "margin-left" ||
         prop == "top" || prop == "right" || prop == "bottom" || prop == "left") {
+        return canonicalize_length_or_pct_tok(toks, true, true, true, out_canonical);
+    }
+    if (prop == "inset-block-start" || prop == "inset-block-end" ||
+        prop == "inset-inline-start" || prop == "inset-inline-end") {
         if (!parse_nonneg_length_or_pct_tok(toks, true, true, true)) return false;
-        set_canon_default();
+        if (out_canonical != nullptr) {
+            if (toks.size() == 1U && toks[0].kind == TokenKind::Number && toks[0].number_value == 0.0) {
+                *out_canonical = "0px";
+            } else {
+                *out_canonical = serialize_token_slice(toks, 0U, toks.size());
+            }
+        }
+        return true;
+    }
+    if (prop == "inset-block" || prop == "inset-inline") {
+        const auto parts = split_tokens_by_space(toks);
+        if (parts.empty() || parts.size() > 2U) return false;
+        std::string c0;
+        std::string c1;
+        for (size_t pi = 0U; pi < parts.size(); ++pi) {
+            const auto& p = parts[pi];
+            if (!parse_nonneg_length_or_pct_tok(p, true, true, true)) return false;
+            std::string& dst = (pi == 0U) ? c0 : c1;
+            if (p.size() == 1U && p[0].kind == TokenKind::Number && p[0].number_value == 0.0) {
+                dst = "0px";
+            } else {
+                dst = serialize_token_slice(p, 0U, p.size());
+            }
+        }
+        if (out_canonical != nullptr) {
+            if (parts.size() == 1U || c0 == c1) {
+                *out_canonical = c0;
+            } else {
+                *out_canonical = c0 + " " + c1;
+            }
+        }
         return true;
     }
     if (prop == "padding-top" || prop == "padding-right" || prop == "padding-bottom" || prop == "padding-left") {
-        if (!parse_nonneg_length_or_pct_tok(toks, true, false, false)) return false;
-        set_canon_default();
+        return canonicalize_length_or_pct_tok(toks, true, false, false, out_canonical);
+    }
+    if (prop == "text-indent") {
+        const auto parts = split_tokens_by_space(toks);
+        if (parts.empty() || parts.size() > 3U) return false;
+        bool saw_len = false, saw_hanging = false, saw_each_line = false;
+        std::string len_c;
+        for (const auto& p : parts) {
+            if (p.size() == 1U && p[0].kind == TokenKind::Ident) {
+                const std::string lw = ascii_lower(p[0].text);
+                if (lw == "hanging" && !saw_hanging) { saw_hanging = true; continue; }
+                if (lw == "each-line" && !saw_each_line) { saw_each_line = true; continue; }
+            }
+            if (!saw_len && canonicalize_length_or_pct_tok(p, true, true, false, &len_c)) {
+                saw_len = true;
+                continue;
+            }
+            return false;
+        }
+        if (!saw_len) return false;
+        if (out_canonical != nullptr) {
+            *out_canonical = len_c + (saw_hanging ? " hanging" : "") + (saw_each_line ? " each-line" : "");
+        }
+        return true;
+    }
+    if (prop == "letter-spacing" || prop == "word-spacing") {
+        if (check_single_kw({"normal"})) return true;
+        return canonicalize_length_or_pct_tok(toks, true, true, false, out_canonical);
+    }
+    if (prop == "outline-offset") {
+        return canonicalize_length_or_pct_tok(toks, false, true, false, out_canonical);
+    }
+    if (prop == "tab-size") {
+        if (toks.size() == 1U && toks[0].kind == TokenKind::Number) {
+            if (toks[0].number_value < 0.0) return false;
+            if (out_canonical != nullptr) *out_canonical = format_canon_number(toks[0].number_value);
+            return true;
+        }
+        if (token_slice_is_calc(toks)) {
+            std::string num_c;
+            if (canonicalize_css_math_value(toks, CalcValueDomain::Number, false, true, num_c)) {
+                if (out_canonical != nullptr) *out_canonical = std::move(num_c);
+                return true;
+            }
+        }
+        return canonicalize_length_or_pct_tok(toks, false, false, false, out_canonical);
+    }
+    if (prop == "font-weight") {
+        if (check_single_kw({"normal", "bold", "bolder", "lighter"})) return true;
+        if (toks.size() == 1U && toks[0].kind == TokenKind::Number) {
+            if (toks[0].number_value < 1.0 || toks[0].number_value > 1000.0) return false;
+            if (out_canonical != nullptr) *out_canonical = format_canon_number(toks[0].number_value);
+            return true;
+        }
+        return validate_scalar_or_math(toks, false, out_canonical);
+    }
+    if (prop == "line-height") {
+        if (check_single_kw({"normal"})) return true;
+        if (toks.size() == 1U && toks[0].kind == TokenKind::Number) {
+            if (toks[0].number_value < 0.0) return false;
+            if (out_canonical != nullptr) *out_canonical = format_canon_number(toks[0].number_value);
+            return true;
+        }
+        if (token_slice_is_calc(toks)) {
+            if (validate_scalar_or_math(toks, false, out_canonical)) return true;
+        }
+        return canonicalize_length_or_pct_tok(toks, true, false, false, out_canonical);
+    }
+    if (prop == "orphans" || prop == "widows") {
+        if (toks.size() == 1U && toks[0].kind == TokenKind::Number) {
+            if (!toks[0].number_is_int || toks[0].number_value < 1.0) return false;
+            if (out_canonical != nullptr) *out_canonical = format_canon_number(toks[0].number_value);
+            return true;
+        }
+        return validate_scalar_or_math(toks, false, out_canonical);
+    }
+    if (prop == "image-resolution") {
+        const auto parts = split_tokens_by_space(toks);
+        if (parts.empty() || parts.size() > 3U) return false;
+        bool saw_fi = false, saw_res = false, saw_snap = false;
+        std::string res_c;
+        for (const auto& p : parts) {
+            if (p.size() == 1U && p[0].kind == TokenKind::Ident) {
+                const std::string lw = ascii_lower(p[0].text);
+                if (lw == "from-image" && !saw_fi) { saw_fi = true; continue; }
+                if (lw == "snap" && !saw_snap) { saw_snap = true; continue; }
+            }
+            if (!saw_res) {
+                if (p.size() == 1U && p[0].kind == TokenKind::Dimension) {
+                    const std::string u = ascii_lower(p[0].unit);
+                    if ((u == "dppx" || u == "x" || u == "dpi" || u == "dpcm") &&
+                        p[0].number_value > 0.0) {
+                        saw_res = true;
+                        res_c = serialize_token_slice(p, 0U, p.size());
+                        continue;
+                    }
+                } else if (token_slice_is_calc(p) &&
+                           canonicalize_css_math_value(p, CalcValueDomain::Resolution, false, false, res_c)) {
+                    saw_res = true;
+                    continue;
+                }
+            }
+            return false;
+        }
+        if (!saw_fi && !saw_res) return false;
+        if (out_canonical != nullptr) {
+            std::string out;
+            if (saw_fi) out = "from-image";
+            if (saw_res) { if (!out.empty()) out.push_back(' '); out.append(res_c); }
+            if (saw_snap) { if (!out.empty()) out.push_back(' '); out.append("snap"); }
+            *out_canonical = std::move(out);
+        }
         return true;
     }
     if (prop == "margin" || prop == "padding" || prop == "inset") {
@@ -1405,10 +1862,48 @@ bool validate_property_value_tokens(std::string_view prop,
         if (parts.empty() || parts.size() > 4U) return false;
         const bool allow_neg = (prop != "padding");
         const bool allow_auto = (prop != "padding");
-        for (const auto& p : parts) {
-            if (!parse_nonneg_length_or_pct_tok(p, true, allow_neg, allow_auto)) return false;
+        std::string out;
+        for (size_t i = 0U; i < parts.size(); ++i) {
+            std::string c;
+            if (!canonicalize_length_or_pct_tok(parts[i], true, allow_neg, allow_auto, &c)) {
+                return false;
+            }
+            if (i > 0U) out.push_back(' ');
+            out.append(c);
         }
-        set_canon_default();
+        if (out_canonical != nullptr) *out_canonical = std::move(out);
+        return true;
+    }
+    if (prop == "background-position") {
+        const auto layers = split_tokens_by_comma(toks);
+        if (layers.empty()) return false;
+        std::string all;
+        for (size_t li = 0U; li < layers.size(); ++li) {
+            const auto parts = split_tokens_by_space(layers[li]);
+            if (parts.empty() || parts.size() > 4U) return false;
+            std::string layer_s;
+            for (size_t pi = 0U; pi < parts.size(); ++pi) {
+                const auto& p = parts[pi];
+                std::string pc;
+                if (p.size() == 1U && p[0].kind == TokenKind::Ident) {
+                    const std::string lw = ascii_lower(p[0].text);
+                    if (lw == "left" || lw == "right" || lw == "center" || lw == "top" ||
+                        lw == "bottom" || lw == "x-start" || lw == "x-end" ||
+                        lw == "y-start" || lw == "y-end") {
+                        pc = lw;
+                    } else {
+                        return false;
+                    }
+                } else if (!canonicalize_length_or_pct_tok(p, true, true, false, &pc)) {
+                    return false;
+                }
+                if (pi > 0U) layer_s.push_back(' ');
+                layer_s.append(pc);
+            }
+            if (li > 0U) all.append(", ");
+            all.append(layer_s);
+        }
+        if (out_canonical != nullptr) *out_canonical = std::move(all);
         return true;
     }
     if (prop == "row-gap" || prop == "column-gap") {
@@ -1441,9 +1936,7 @@ bool validate_property_value_tokens(std::string_view prop,
     if (prop == "border-top-width" || prop == "border-right-width" ||
         prop == "border-bottom-width" || prop == "border-left-width" || prop == "outline-width") {
         if (check_single_kw({"thin", "medium", "thick"})) return true;
-        if (!parse_nonneg_length_or_pct_tok(toks, false, false, false)) return false;
-        set_canon_default();
-        return true;
+        return canonicalize_length_or_pct_tok(toks, false, false, false, out_canonical);
     }
     if (prop == "caption-side") {
         return check_single_kw({"top", "bottom", "block-start", "block-end",
@@ -1546,7 +2039,7 @@ bool validate_property_value_tokens(std::string_view prop,
             if (nm_p.size() != 1U || nm_p[0].kind != TokenKind::Ident) return false;
             const std::string lw = ascii_lower(nm_p[0].text);
             if (lw == "none" || lw == "inherit" || lw == "initial" || lw == "unset" ||
-                lw == "revert" || lw == "revert-layer") {
+                lw == "revert" || lw == "revert-layer" || lw == "revert-rule") {
                 return false;
             }
             ++pi;
@@ -1564,6 +2057,36 @@ bool validate_property_value_tokens(std::string_view prop,
         }
         set_canon_default();
         return true;
+    }
+    if (prop == "border" || prop == "border-top" || prop == "border-right" ||
+        prop == "border-bottom" || prop == "border-left") {
+        const auto parts = split_tokens_by_space(toks);
+        if (parts.empty() || parts.size() > 3U) return false;
+        std::string out_b;
+        for (size_t pi = 0U; pi < parts.size(); ++pi) {
+            const auto& p = parts[pi];
+            std::string pc;
+            if (p.size() == 1U && p[0].kind == TokenKind::Ident) {
+                const std::string lw = ascii_lower(p[0].text);
+                if (lw == "thin" || lw == "medium" || lw == "thick" ||
+                    lw == "none" || lw == "hidden" || lw == "dotted" || lw == "dashed" ||
+                    lw == "solid" || lw == "double" || lw == "groove" || lw == "ridge" ||
+                    lw == "inset" || lw == "outset") {
+                    pc = lw;
+                } else {
+                    pc = serialize_token_slice(p, 0U, p.size());
+                }
+            } else if (!canonicalize_length_or_pct_tok(p, false, false, false, &pc)) {
+                pc = serialize_token_slice(p, 0U, p.size());
+            }
+            if (pi > 0U) out_b.push_back(' ');
+            out_b.append(pc);
+        }
+        if (out_canonical != nullptr) *out_canonical = std::move(out_b);
+        return true;
+    }
+    if (prop == "word-break") {
+        return check_single_kw({"normal", "break-all", "keep-all", "break-word", "auto-phrase"});
     }
     if (prop == "all") {
         return false;
@@ -1652,8 +2175,8 @@ bool eval_supports_expr(const std::vector<Token>& tokens,
             std::vector<ComplexSelector> sels;
             out_ok = parse_selector_list_from_tokens(arg_toks,
                                                      GRAVITY_DEFAULT_CSS_MAX_SELECTOR_DEPTH,
-                                                     sels) &&
-                     sels.size() == 1U;
+                                                     sels, false, false) &&
+                     sels.size() == 1U && !sels[0].has_invalid_forgiving;
             cur = cp + 1U;
             return true;
         }
@@ -1779,6 +2302,55 @@ std::string join_layer_path(std::string_view parent, std::string_view sub) {
     full.push_back('.');
     full.append(sub);
     return full;
+}
+
+void parse_counter_style_block(const std::vector<Token>& tokens,
+                               size_t prelude_s,
+                               size_t prelude_e,
+                               size_t body_s,
+                               size_t body_e,
+                               std::string_view active_layer,
+                               uint32_t source_order,
+                               std::vector<CounterStyleRule>& out_styles) {
+    std::string name;
+    for (size_t k = prelude_s; k < prelude_e; ++k) {
+        if (tokens[k].kind == TokenKind::Ident) {
+            name = ascii_lower(tokens[k].text);
+            break;
+        }
+    }
+    if (name.empty() || name == "none") return;
+    std::vector<Token> sub(tokens.begin() + static_cast<ptrdiff_t>(body_s),
+                           tokens.begin() + static_cast<ptrdiff_t>(body_e));
+    sub.push_back(Token{TokenKind::Eof, {}, {}, 0.0, false, false, '\0'});
+    std::vector<Declaration> decls;
+    parse_declaration_tokens(sub, decls);
+    CounterStyleRule cr;
+    cr.name = std::move(name);
+    cr.system = "symbolic";
+    cr.layer_name = std::string(active_layer);
+    cr.source_order = source_order;
+    for (const Declaration& d : decls) {
+        if (d.name_lower == "system") {
+            std::vector<std::string> idents;
+            for (const Token& tk : d.value_tokens) {
+                if (tk.kind == TokenKind::Ident) idents.push_back(ascii_lower(tk.text));
+            }
+            if (!idents.empty()) {
+                cr.system = idents[0];
+                if (cr.system == "extends") {
+                    cr.extends_name = (idents.size() >= 2U) ? idents[1] : std::string("decimal");
+                }
+            }
+        } else if (d.name_lower == "symbols") {
+            for (const Token& tk : d.value_tokens) {
+                if (tk.kind == TokenKind::String || tk.kind == TokenKind::Ident) {
+                    cr.symbols.push_back(tk.text);
+                }
+            }
+        }
+    }
+    out_styles.push_back(std::move(cr));
 }
 
 void parse_font_face_block(const std::vector<Token>& tokens,
@@ -1996,10 +2568,53 @@ bool parse_container_prelude(const std::vector<Token>& tokens,
     return !out_clause.query_text.empty();
 }
 
+bool compound_contains_scope_or_nesting(const CompoundSelector& comp) noexcept {
+    for (const PseudoMatcher& pm : comp.pseudos) {
+        if (pm.kind == PseudoKind::Scope || pm.kind == PseudoKind::Nesting) return true;
+        for (const ComplexSelector& sub : pm.sub_selectors) {
+            for (const ComplexPart& sp : sub.parts) {
+                if (compound_contains_scope_or_nesting(sp.compound)) return true;
+            }
+        }
+        for (const ComplexSelector& of : pm.of_selectors) {
+            for (const ComplexPart& op : of.parts) {
+                if (compound_contains_scope_or_nesting(op.compound)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool complex_contains_scope_or_nesting(const ComplexSelector& sel) noexcept {
+    for (const ComplexPart& part : sel.parts) {
+        if (compound_contains_scope_or_nesting(part.compound)) return true;
+    }
+    return false;
+}
+
+void replace_ampersand_with_scope_tokens(std::vector<Token>& toks) {
+    std::vector<Token> scope_ref;
+    tokenize_css(":where(:scope)", scope_ref);
+    while (!scope_ref.empty() && scope_ref.back().kind == TokenKind::Eof) scope_ref.pop_back();
+    std::vector<Token> replaced;
+    replaced.reserve(toks.size());
+    for (const Token& st : toks) {
+        if (st.kind == TokenKind::Delim && st.delim == '&') {
+            replaced.insert(replaced.end(), scope_ref.begin(), scope_ref.end());
+        } else {
+            replaced.push_back(st);
+        }
+    }
+    toks = std::move(replaced);
+}
+
 bool parse_scope_prelude(const std::vector<Token>& tokens,
                          size_t start,
                          size_t end,
-                         ScopeRuleBound& out_bound) {
+                         ScopeRuleBound& out_bound,
+                         bool allow_start_rel = false,
+                         const std::vector<Token>* nested_parent_tokens = nullptr,
+                         const CssNamespaceTable* namespaces = nullptr) {
     out_bound = ScopeRuleBound{};
     size_t p = start;
     while (p < end && tokens[p].kind == TokenKind::Whitespace) ++p;
@@ -2008,7 +2623,9 @@ bool parse_scope_prelude(const std::vector<Token>& tokens,
         return true;
     }
 
-    auto read_paren_selectors = [&](bool allow_rel, std::vector<ComplexSelector>& out_sels) -> bool {
+    auto read_paren_selectors = [&](bool is_start,
+                                    bool allow_rel,
+                                    std::vector<ComplexSelector>& out_sels) -> bool {
         if (p >= end || tokens[p].kind != TokenKind::LeftParen) return false;
         size_t pd = 1U;
         size_t q = p + 1U;
@@ -2018,17 +2635,38 @@ bool parse_scope_prelude(const std::vector<Token>& tokens,
             ++q;
         }
         if (pd != 0U || q <= p + 1U) return false;
-        std::vector<Token> sub(tokens.begin() + static_cast<ptrdiff_t>(p + 1U),
-                               tokens.begin() + static_cast<ptrdiff_t>(q - 1U));
+        std::vector<Token> sub;
+        if (is_start && nested_parent_tokens != nullptr) {
+            sub = build_nested_selector_tokens(*nested_parent_tokens, tokens, p + 1U, q - 1U);
+        } else {
+            sub.assign(tokens.begin() + static_cast<ptrdiff_t>(p + 1U),
+                       tokens.begin() + static_cast<ptrdiff_t>(q - 1U));
+            if (!is_start || allow_rel) {
+                replace_ampersand_with_scope_tokens(sub);
+            }
+        }
         sub.push_back(Token{TokenKind::Eof, {}, {}, 0.0, false, false, '\0'});
         p = q;
-        return parse_selector_list_from_tokens(
-                   sub, GRAVITY_DEFAULT_CSS_MAX_SELECTOR_DEPTH, out_sels, allow_rel) &&
-               !out_sels.empty();
+        if (!parse_selector_list_from_tokens(
+                sub, GRAVITY_DEFAULT_CSS_MAX_SELECTOR_DEPTH, out_sels, allow_rel, true,
+                namespaces) ||
+            out_sels.empty()) {
+            return false;
+        }
+        for (ComplexSelector& sc : out_sels) {
+            if (sc.pseudo_element != PseudoElementKind::None) return false;
+            if (!is_start && !sc.has_leading_combinator &&
+                !complex_contains_scope_or_nesting(sc)) {
+                /* CSS Cascade 6 §2.5: non-relative <scope-end> without :scope/& is scoped under :scope */
+                sc.has_leading_combinator = true;
+                sc.leading_combinator = Combinator::Descendant;
+            }
+        }
+        return true;
     };
 
     if (tokens[p].kind == TokenKind::LeftParen) {
-        if (!read_paren_selectors(false, out_bound.start_selectors)) return false;
+        if (!read_paren_selectors(true, allow_start_rel, out_bound.start_selectors)) return false;
     } else {
         out_bound.implicit_parent = true;
     }
@@ -2037,12 +2675,13 @@ bool parse_scope_prelude(const std::vector<Token>& tokens,
         if (tokens[p].kind == TokenKind::Ident && ascii_lower(tokens[p].text) == "to") {
             ++p;
             while (p < end && tokens[p].kind == TokenKind::Whitespace) ++p;
-            if (!read_paren_selectors(true, out_bound.limit_selectors)) return false;
+            if (!read_paren_selectors(false, true, out_bound.limit_selectors)) return false;
         } else {
             return false;
         }
     }
-    return true;
+    while (p < end && tokens[p].kind == TokenKind::Whitespace) ++p;
+    return p >= end;
 }
 
 void parse_page_rule_block(const std::vector<Token>& tokens,
@@ -2256,13 +2895,18 @@ void parse_stylesheet_range(const std::vector<Token>& tokens,
                     }
                 } else if (kw == "scope") {
                     ScopeRuleBound sb;
-                    if (parse_scope_prelude(tokens, i + 1U, j, sb) &&
+                    const bool allow_start_rel =
+                        (!rule_state.active_scopes.empty() || nested_parent_tokens != nullptr);
+                    if (parse_scope_prelude(tokens, i + 1U, j, sb, allow_start_rel,
+                                            nested_parent_tokens, &sink.namespaces) &&
                         rule_state.active_scopes.size() <
                             static_cast<size_t>(GRAVITY_CSS_MAX_SCOPES_DEPTH)) {
                         ParseRuleState next_state = rule_state;
                         next_state.active_scopes.push_back(std::move(sb));
+                        /* Inside @scope, `&` and implicit declarations bind to :where(:scope),
+                         * not the outer nesting style rule (CSS Cascade 6 §2.5.2). */
                         parse_stylesheet_range(tokens, j + 1U, close_idx, origin, next_state, sink,
-                                               nest_depth, nested_parent_tokens, nested_parent_sels);
+                                               nest_depth, nullptr, nullptr);
                     }
                 } else if (kw == "starting-style") {
                     ParseRuleState next_state = rule_state;
@@ -2272,7 +2916,15 @@ void parse_stylesheet_range(const std::vector<Token>& tokens,
                 } else if (kw == "page") {
                     parse_page_rule_block(tokens, j + 1U, close_idx, sink.page_rules);
                 } else if (kw == "keyframes" || kw == "webkit-keyframes" || kw == "-webkit-keyframes") {
-                    parse_keyframes_block(tokens, j + 1U, close_idx, prelude, sink.keyframes);
+                    parse_keyframes_block(tokens, j + 1U, close_idx, prelude,
+                                          rule_state.active_layer,
+                                          static_cast<uint32_t>(sink.keyframes.size()),
+                                          sink.keyframes);
+                } else if (kw == "counter-style") {
+                    parse_counter_style_block(tokens, i + 1U, j, j + 1U, close_idx,
+                                              rule_state.active_layer,
+                                              static_cast<uint32_t>(sink.counter_styles.size()),
+                                              sink.counter_styles);
                 } else if (kw == "font-face") {
                     parse_font_face_block(tokens, j + 1U, close_idx, sink.font_faces);
                 } else if (kw == "property") {
@@ -2281,7 +2933,48 @@ void parse_stylesheet_range(const std::vector<Token>& tokens,
                 }
                 i = (close_idx < end) ? (close_idx + 1U) : end;
             } else {
-                if (kw == "layer") {
+                if (kw == "namespace" && sink.rules.empty()) {
+                    std::vector<std::pair<bool, std::string>> ns_items;
+                    for (size_t k = i + 1U; k < j; ++k) {
+                        if (tokens[k].kind == TokenKind::Whitespace) continue;
+                        if (tokens[k].kind == TokenKind::Ident) {
+                            ns_items.push_back({true, tokens[k].text});
+                        } else if (tokens[k].kind == TokenKind::String ||
+                                   tokens[k].kind == TokenKind::Url) {
+                            ns_items.push_back({false, tokens[k].text});
+                        } else if (tokens[k].kind == TokenKind::Function &&
+                                   ascii_lower(tokens[k].text) == "url") {
+                            std::string u;
+                            size_t pd = 1U;
+                            size_t cp = k + 1U;
+                            while (cp < j && pd > 0U) {
+                                if (tokens[cp].kind == TokenKind::Function ||
+                                    tokens[cp].kind == TokenKind::LeftParen) ++pd;
+                                else if (tokens[cp].kind == TokenKind::RightParen) --pd;
+                                else if (pd == 1U && tokens[cp].kind == TokenKind::String && u.empty()) {
+                                    u = tokens[cp].text;
+                                }
+                                ++cp;
+                            }
+                            if (pd == 0U) {
+                                ns_items.push_back({false, u});
+                                k = cp - 1U;
+                            } else {
+                                ns_items.clear();
+                                break;
+                            }
+                        } else {
+                            ns_items.clear();
+                            break;
+                        }
+                    }
+                    if (ns_items.size() == 1U && !ns_items[0].first) {
+                        sink.namespaces.has_default = true;
+                        sink.namespaces.default_uri = ns_items[0].second;
+                    } else if (ns_items.size() == 2U && ns_items[0].first && !ns_items[1].first) {
+                        sink.namespaces.prefixes[ns_items[0].second] = ns_items[1].second;
+                    }
+                } else if (kw == "layer") {
                     const auto names = parse_comma_layer_names(tokens, i + 1U, j);
                     for (const std::string& nm : names) {
                         const std::string full_layer = join_layer_path(rule_state.active_layer, nm);
@@ -2461,19 +3154,7 @@ void parse_stylesheet_range(const std::vector<Token>& tokens,
                                      tokens.begin() + static_cast<ptrdiff_t>(j));
         if (nested_parent_tokens == nullptr && !rule_state.active_scopes.empty()) {
             /* CSS Cascade 6 §2.5.2: a top-level `&` inside @scope stands for `:where(:scope)`. */
-            std::vector<Token> scope_ref;
-            tokenize_css(":where(:scope)", scope_ref);
-            while (!scope_ref.empty() && scope_ref.back().kind == TokenKind::Eof) scope_ref.pop_back();
-            std::vector<Token> replaced;
-            replaced.reserve(sel_tokens.size());
-            for (const Token& st : sel_tokens) {
-                if (st.kind == TokenKind::Delim && st.delim == '&') {
-                    replaced.insert(replaced.end(), scope_ref.begin(), scope_ref.end());
-                } else {
-                    replaced.push_back(st);
-                }
-            }
-            sel_tokens = std::move(replaced);
+            replace_ampersand_with_scope_tokens(sel_tokens);
         }
         std::vector<Token> raw_sel_no_eof = sel_tokens;
         sel_tokens.push_back(Token{TokenKind::Eof, {}, {}, 0.0, false, false, '\0'});
@@ -2481,7 +3162,8 @@ void parse_stylesheet_range(const std::vector<Token>& tokens,
         std::vector<ComplexSelector> sels;
         const bool allow_rel = (!rule_state.active_scopes.empty() && nested_parent_tokens == nullptr);
         if (parse_selector_list_from_tokens(
-                sel_tokens, GRAVITY_DEFAULT_CSS_MAX_SELECTOR_DEPTH, sels, allow_rel) &&
+                sel_tokens, GRAVITY_DEFAULT_CSS_MAX_SELECTOR_DEPTH, sels, allow_rel, true,
+                &sink.namespaces) &&
             !sels.empty() && nest_depth < GRAVITY_CSS_MAX_NESTING_DEPTH) {
             flush_if_nested();
             parse_style_block_tokens(tokens, j + 1U, close_idx, raw_sel_no_eof, sels, origin,
@@ -2896,9 +3578,14 @@ MediaKleene eval_media_feature(std::string_view feat_in,
         return MediaKleene::False;
     }
 
+    if (feat == "width") return vw > 0.0F ? MediaKleene::True : MediaKleene::False;
+    if (feat == "height") return vh > 0.0F ? MediaKleene::True : MediaKleene::False;
+    if (feat == "aspect-ratio" || feat == "device-aspect-ratio") {
+        return (vw > 0.0F && vh > 0.0F) ? MediaKleene::True : MediaKleene::False;
+    }
+    if (feat == "resolution") return MediaKleene::True;
+
     if (container != nullptr) {
-        if (feat == "width") return vw > 0.0F ? MediaKleene::True : MediaKleene::False;
-        if (feat == "height") return vh > 0.0F ? MediaKleene::True : MediaKleene::False;
         if (feat == "inline-size") return il > 0.0F ? MediaKleene::True : MediaKleene::False;
         if (feat == "block-size") return bl > 0.0F ? MediaKleene::True : MediaKleene::False;
         return MediaKleene::Unknown;
@@ -3037,6 +3724,36 @@ MediaKleene eval_media_condition(std::string_view expr_in,
 }
 
 } /* namespace */
+
+std::string_view resolve_css_property_alias(std::string_view prop_lower) noexcept {
+    struct LegacyAliasEntry {
+        std::string_view alias;
+        std::string_view target;
+    };
+    static constexpr auto kLegacyAliases = std::to_array<LegacyAliasEntry>({
+        {"-webkit-align-content", "align-content"},
+        {"-webkit-align-items", "align-items"},
+        {"-webkit-align-self", "align-self"},
+        {"-webkit-flex", "flex"},
+        {"-webkit-flex-basis", "flex-basis"},
+        {"-webkit-flex-direction", "flex-direction"},
+        {"-webkit-flex-flow", "flex-flow"},
+        {"-webkit-flex-grow", "flex-grow"},
+        {"-webkit-flex-shrink", "flex-shrink"},
+        {"-webkit-flex-wrap", "flex-wrap"},
+        {"-webkit-justify-content", "justify-content"},
+        {"-webkit-order", "order"},
+    });
+    for (const auto& entry : kLegacyAliases) {
+        if (entry.alias == prop_lower) return entry.target;
+    }
+    return prop_lower;
+}
+
+bool token_slice_is_calc(const std::vector<Token>& toks) noexcept {
+    if (toks.empty() || toks[0].kind != TokenKind::Function) return false;
+    return is_css_math_function_name(ascii_lower(toks[0].text));
+}
 
 void parse_declaration_tokens(const std::vector<Token>& tokens,
                               std::vector<Declaration>& out_decls) {
@@ -3187,8 +3904,8 @@ GravityStatus gravity_css_parse_stylesheet(const char* css,
         gravity::css_internal::tokenize_css(std::string_view(css, len), tokens);
         gravity::css_internal::SheetParseSink sink{
             sheet->layer_order, sheet->layer_ops, sheet->rules, sheet->keyframes,
-            sheet->imports, sheet->import_metas, sheet->property_rules, sheet->font_faces,
-            sheet->page_rules, 0U};
+            sheet->counter_styles, sheet->imports, sheet->import_metas, sheet->property_rules,
+            sheet->font_faces, sheet->page_rules, 0U};
         gravity::css_internal::ParseRuleState init_state{};
         gravity::css_internal::parse_stylesheet_range(tokens, 0U, tokens.size(), origin,
                                                       init_state, sink);
@@ -3284,7 +4001,9 @@ bool gravity_css_supports_property_value(const char* prop_utf8,
     if (!val_toks.empty() && val_toks.back().kind == gravity::css_internal::TokenKind::Eof) {
         val_toks.pop_back();
     }
-    return gravity::css_internal::validate_property_value_tokens(prop_str, val_toks, nullptr);
+    const std::string canon_prop =
+        std::string(gravity::css_internal::resolve_css_property_alias(prop_str));
+    return gravity::css_internal::validate_property_value_tokens(canon_prop, val_toks, nullptr);
 }
 
 bool gravity_css_supports_condition(const char* cond_utf8, size_t cond_len) {
@@ -3332,7 +4051,9 @@ bool gravity_css_validate_inline_property(const char* prop_utf8,
         val_toks.pop_back();
     }
     std::string canon;
-    if (!gravity::css_internal::validate_property_value_tokens(prop_str, val_toks, &canon)) {
+    const std::string canon_prop =
+        std::string(gravity::css_internal::resolve_css_property_alias(prop_str));
+    if (!gravity::css_internal::validate_property_value_tokens(canon_prop, val_toks, &canon)) {
         return false;
     }
     if (out_len != nullptr) *out_len = canon.size();
@@ -3350,6 +4071,28 @@ bool gravity_css_is_supported_property(const char* prop_utf8, size_t prop_len) {
     if (raw.starts_with("--")) return true;
     const std::string lower = gravity::css_internal::ascii_lower(raw);
     return gravity::css_internal::is_supported_css_property(lower);
+}
+
+bool gravity_css_canonical_property_name(const char* prop_utf8,
+                                         size_t prop_len,
+                                         char* out_buf,
+                                         size_t out_cap,
+                                         size_t* out_len) {
+    if (out_len != nullptr) *out_len = 0U;
+    if (prop_utf8 == nullptr || prop_len == 0U) return false;
+    const std::string_view raw(prop_utf8, prop_len);
+    const std::string canon =
+        raw.starts_with("--")
+            ? std::string(raw)
+            : std::string(gravity::css_internal::resolve_css_property_alias(
+                  gravity::css_internal::ascii_lower(raw)));
+    if (out_len != nullptr) *out_len = canon.size();
+    if (out_buf != nullptr && out_cap > 0U) {
+        const size_t n = std::min(canon.size(), out_cap - 1U);
+        std::memcpy(out_buf, canon.data(), n);
+        out_buf[n] = '\0';
+    }
+    return true;
 }
 
 } /* extern "C" */

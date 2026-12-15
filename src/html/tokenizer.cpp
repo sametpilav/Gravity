@@ -240,6 +240,7 @@ struct GravityHtmlTokenizer {
     std::vector<GravityHtmlTokenAttr> attr_views;
     std::string text_buf;
     std::string char_accum;
+    char pi_quote = '\0';
 
     bool has_doctype_name = false;
     std::string doctype_name;
@@ -2261,6 +2262,7 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 tok->pi_target.clear();
                 tok->pi_eof_line = 1U;
                 tok->pi_eof_col = 1U;
+                tok->pi_quote = '\0';
                 tok->text_buf.clear();
                 tok->temp_buf = "?";
                 tok->state = GRAVITY_TOK_PI_TARGET;
@@ -2349,7 +2351,7 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
 
         case GRAVITY_TOK_PI_DATA: {
             const uint32_t cp = consume_cp(tok);
-            if (cp == '>') {
+            if (cp == '>' && tok->pi_quote == '\0') {
                 tok->state = GRAVITY_TOK_DATA;
                 emit_current_token(tok);
             } else if (cp == '?') {
@@ -2363,6 +2365,12 @@ bool step_state_machine(GravityHtmlTokenizer* tok) {
                 emit_eof(tok);
                 return false;
             } else {
+                if (tok->pi_quote == '\0' && (cp == '\'' || cp == '"')) {
+                    tok->pi_quote = static_cast<char>(cp);
+                } else if (tok->pi_quote != '\0' &&
+                           cp == static_cast<uint32_t>(static_cast<unsigned char>(tok->pi_quote))) {
+                    tok->pi_quote = '\0';
+                }
                 append_cp_wtf8(tok->text_buf, cp);
             }
             break;

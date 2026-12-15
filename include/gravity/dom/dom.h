@@ -129,6 +129,7 @@ typedef struct GravityMutationRecord {
     size_t removed_count;
     GravityNodeId previous_sibling;
     GravityNodeId next_sibling;
+    GravityNamespace attribute_ns;
 } GravityMutationRecord;
 
 typedef struct GravityMutationObserver GravityMutationObserver;
