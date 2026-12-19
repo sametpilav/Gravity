@@ -17,10 +17,12 @@ namespace gravity::css_internal {
 namespace {
 
 constexpr const char* kUserAgentCss = R"CSS(
-html, body, div, p, section, article, header, footer, main, nav, aside,
+html, body, div, p, section, article, header, footer, main, nav, aside, center,
 h1, h2, h3, h4, h5, h6, ul, ol, li, dl, dt, dd, blockquote, pre, form, fieldset, figure, figcaption, hr {
     display: block;
 }
+center { text-align: center; }
+center > table { text-align: left; }
 button, marquee {
     display: inline-block;
 }
@@ -11566,6 +11568,79 @@ void resolve_single_node_styles(const GravityDocument* doc,
         if (!br_clear_kw.empty()) {
             push_pres_decl("clear",
                            {Token{TokenKind::Ident, br_clear_kw, {}, 0.0, false, false, '\0'}});
+        }
+        /* HTML §15.3.2 / §15.3.4 presentational hints: bgcolor and align */
+        const bool maps_bgcolor =
+            (tag == "body" || tag == "table" || tag == "thead" || tag == "tbody" ||
+             tag == "tfoot" || tag == "tr" || tag == "td" || tag == "th" || tag == "marquee");
+        const bool maps_align =
+            (tag == "table" || tag == "div" || tag == "p" || tag == "h1" || tag == "h2" ||
+             tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "td" ||
+             tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" ||
+             tag == "caption");
+        if (maps_bgcolor || maps_align) {
+            for (size_t ai = 0U; ai < nattrs; ++ai) {
+                GravityAttrView av{};
+                if (!gravity_dom_element_attr_at(doc, node, ai, &av) ||
+                    av.name_str.data == nullptr || av.value.data == nullptr) {
+                    continue;
+                }
+                if (maps_bgcolor &&
+                    gravity_str_eq_ascii_ci(av.name_str, GravityStrSpan{"bgcolor", 7U})) {
+                    std::string_view raw_bg(av.value.data, av.value.length);
+                    while (!raw_bg.empty() && (raw_bg.front() == ' ' || raw_bg.front() == '\t' ||
+                                               raw_bg.front() == '\r' || raw_bg.front() == '\n')) {
+                        raw_bg.remove_prefix(1U);
+                    }
+                    while (!raw_bg.empty() && (raw_bg.back() == ' ' || raw_bg.back() == '\t' ||
+                                               raw_bg.back() == '\r' || raw_bg.back() == '\n')) {
+                        raw_bg.remove_suffix(1U);
+                    }
+                    if (!raw_bg.empty()) {
+                        if (raw_bg.front() == '#') {
+                            const std::string hex_val(raw_bg.substr(1U));
+                            push_pres_decl(
+                                "background-color",
+                                {Token{TokenKind::Hash, hex_val, {}, 0.0, false, false, '\0'}});
+                        } else {
+                            auto is_hex_str = [](std::string_view sv) noexcept {
+                                if (sv.size() != 3U && sv.size() != 6U) return false;
+                                for (const char c : sv) {
+                                    const bool ok = (c >= '0' && c <= '9') ||
+                                                    (c >= 'a' && c <= 'f') ||
+                                                    (c >= 'A' && c <= 'F');
+                                    if (!ok) return false;
+                                }
+                                return true;
+                            };
+                            if (is_hex_str(raw_bg)) {
+                                push_pres_decl(
+                                    "background-color",
+                                    {Token{TokenKind::Hash, std::string(raw_bg), {}, 0.0, false, false, '\0'}});
+                            } else {
+                                push_pres_decl(
+                                    "background-color",
+                                    {Token{TokenKind::Ident, ascii_lower(raw_bg), {}, 0.0, false, false, '\0'}});
+                            }
+                        }
+                    }
+                } else if (maps_align &&
+                           gravity_str_eq_ascii_ci(av.name_str, GravityStrSpan{"align", 5U})) {
+                    const std::string al = ascii_lower(std::string_view(av.value.data, av.value.length));
+                    if (tag == "table") {
+                        if (al == "center" || al == "middle") {
+                            push_pres_decl("margin-left", {Token{TokenKind::Ident, "auto", {}, 0.0, false, false, '\0'}});
+                            push_pres_decl("margin-right", {Token{TokenKind::Ident, "auto", {}, 0.0, false, false, '\0'}});
+                        } else if (al == "left" || al == "right") {
+                            push_pres_decl("float", {Token{TokenKind::Ident, al, {}, 0.0, false, false, '\0'}});
+                        }
+                    } else if (al == "left" || al == "right" || al == "center" || al == "justify") {
+                        push_pres_decl("text-align", {Token{TokenKind::Ident, al, {}, 0.0, false, false, '\0'}});
+                    } else if (al == "middle") {
+                        push_pres_decl("text-align", {Token{TokenKind::Ident, "center", {}, 0.0, false, false, '\0'}});
+                    }
+                }
+            }
         }
         for (uint32_t pi = 0U; pi < pres_decls.size(); ++pi) {
             CascadeKey pk{};

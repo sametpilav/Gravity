@@ -151,6 +151,7 @@ struct GravityLoadedFont;
 GravityLoadedFont* font_engine_create();
 void font_engine_destroy(GravityLoadedFont* f);
 GravityStatus font_engine_load(GravityLoadedFont* f, const uint8_t* bytes, size_t len);
+GravityStatus font_engine_add(GravityLoadedFont* f, const uint8_t* bytes, size_t len);
 bool font_engine_has_font(const GravityLoadedFont* f) noexcept;
 bool font_engine_rasterize(GravityLoadedFont* f,
                            uint32_t cp,
@@ -158,6 +159,16 @@ bool font_engine_rasterize(GravityLoadedFont* f,
                            uint16_t weight,
                            GravityGlyphBitmap* out_bmp,
                            void** out_tok);
+bool font_engine_rasterize_shaped_run(GravityLoadedFont* f,
+                                      const char* utf8,
+                                      size_t utf8_len,
+                                      float fs,
+                                      uint16_t weight,
+                                      uint8_t direction,
+                                      const GravityShapedGlyph** out_glyphs,
+                                      size_t* out_count,
+                                      void** out_run_token);
+void font_engine_free_shaped_run(void* run_token);
 GravityTextMetrics font_engine_measure(const GravityLoadedFont* f,
                                        const char* utf8,
                                        size_t len,

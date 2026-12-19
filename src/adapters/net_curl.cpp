@@ -23,6 +23,7 @@ namespace {
 
 constexpr char kDefaultUserAgent[] = "GravityEngine/0.1";
 #if !defined(GRAVITY_NET_CURL_USE_LIBCURL) && defined(_WIN32)
+constexpr size_t kMaxCachedConnections = 8U;
 constexpr size_t kReadChunkBytes = 16384U;
 #endif
 
@@ -142,9 +143,25 @@ std::string_view trim_ows(std::string_view sv) noexcept {
 
 } /* namespace */
 
+#if !defined(GRAVITY_NET_CURL_USE_LIBCURL) && defined(_WIN32)
+struct CachedWinHttpConn {
+    bool is_https = false;
+    uint16_t port = 0U;
+    std::wstring host;
+    HINTERNET h_connect = nullptr;
+};
+#endif
+
 struct GravityNetCurlTransport {
     const GravityAllocator* allocator = nullptr;
     GravityNetCurlConfig config{};
+    mutable std::mutex pool_mutex;
+#if defined(GRAVITY_NET_CURL_USE_LIBCURL)
+    mutable CURL* pooled_curl = nullptr;
+#elif defined(_WIN32)
+    mutable HINTERNET pooled_session = nullptr;
+    mutable std::vector<CachedWinHttpConn> pooled_conns;
+#endif
 };
 
 namespace {
@@ -257,9 +274,20 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     const GravityStrSpan href_sp = gravity_url_href(req->url);
     const std::string href(href_sp.data != nullptr ? href_sp.data : "", href_sp.length);
 
-    CURL* curl = curl_easy_init();
+    CURL* curl = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(tr->pool_mutex);
+        if (tr->pooled_curl != nullptr) {
+            curl = tr->pooled_curl;
+            tr->pooled_curl = nullptr;
+            curl_easy_reset(curl);
+        }
+    }
     if (curl == nullptr) {
-        return GRAVITY_ERR_OOM;
+        curl = curl_easy_init();
+        if (curl == nullptr) {
+            return GRAVITY_ERR_OOM;
+        }
     }
 
     CurlWriteBuf wb{};
@@ -275,6 +303,7 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     /* Disable libcurl redirects so Gravity's Fetch/CSP/CORS/CookieJar loop handles hops */
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
                      static_cast<long>(tr->config.connect_timeout_ms));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,
@@ -327,7 +356,16 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     if (slist != nullptr) {
         curl_slist_free_all(slist);
     }
-    curl_easy_cleanup(curl);
+    {
+        std::lock_guard<std::mutex> lock(tr->pool_mutex);
+        if (tr->pooled_curl == nullptr) {
+            tr->pooled_curl = curl;
+            curl = nullptr;
+        }
+    }
+    if (curl != nullptr) {
+        curl_easy_cleanup(curl);
+    }
 
     if (wb.stream_err != GRAVITY_OK) {
         return wb.stream_err;
@@ -418,48 +456,60 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     const std::wstring w_ua = utf8_to_wide(
         tr->config.user_agent != nullptr ? tr->config.user_agent : kDefaultUserAgent);
 
-    HINTERNET h_session = WinHttpOpen(
-        w_ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    auto acquire_session = [&]() -> HINTERNET {
+        std::lock_guard<std::mutex> lock(tr->pool_mutex);
+        if (tr->pooled_session == nullptr) {
+            tr->pooled_session = WinHttpOpen(
+                w_ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+                WINHTTP_NO_PROXY_BYPASS, 0);
+            if (tr->pooled_session != nullptr) {
+                const int conn_ms = static_cast<int>(tr->config.connect_timeout_ms);
+                const int xfer_ms = static_cast<int>(tr->config.transfer_timeout_ms);
+                WinHttpSetTimeouts(tr->pooled_session, conn_ms, conn_ms, xfer_ms, xfer_ms);
+            }
+        }
+        return tr->pooled_session;
+    };
+
+    HINTERNET h_session = acquire_session();
     if (h_session == nullptr) {
         return GRAVITY_ERR_IO;
     }
 
-    const int conn_ms = static_cast<int>(tr->config.connect_timeout_ms);
-    const int xfer_ms = static_cast<int>(tr->config.transfer_timeout_ms);
-    WinHttpSetTimeouts(h_session, conn_ms, conn_ms, xfer_ms, xfer_ms);
+    auto acquire_conn = [&]() -> HINTERNET {
+        std::lock_guard<std::mutex> lock(tr->pool_mutex);
+        for (size_t i = 0U; i < tr->pooled_conns.size(); ++i) {
+            CachedWinHttpConn& c = tr->pooled_conns[i];
+            if (c.is_https == is_https && c.port == port && c.host == w_host &&
+                c.h_connect != nullptr) {
+                HINTERNET hc = c.h_connect;
+                tr->pooled_conns.erase(tr->pooled_conns.begin() + static_cast<ptrdiff_t>(i));
+                return hc;
+            }
+        }
+        return WinHttpConnect(h_session, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
+    };
+    auto release_conn = [&](HINTERNET hc, bool reusable) {
+        if (hc == nullptr) return;
+        if (reusable) {
+            std::lock_guard<std::mutex> lock(tr->pool_mutex);
+            if (tr->pooled_conns.size() >= kMaxCachedConnections) {
+                WinHttpCloseHandle(tr->pooled_conns.front().h_connect);
+                tr->pooled_conns.erase(tr->pooled_conns.begin());
+            }
+            tr->pooled_conns.push_back(CachedWinHttpConn{is_https, port, w_host, hc});
+            return;
+        }
+        WinHttpCloseHandle(hc);
+    };
 
-    HINTERNET h_connect = WinHttpConnect(h_session, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
+    HINTERNET h_connect = acquire_conn();
     if (h_connect == nullptr) {
-        WinHttpCloseHandle(h_session);
         return GRAVITY_ERR_IO;
     }
 
     const std::wstring w_method = utf8_to_wide(method_str(req->method));
     const DWORD flags = is_https ? WINHTTP_FLAG_SECURE : 0UL;
-    HINTERNET h_request = WinHttpOpenRequest(
-        h_connect, w_method.c_str(), w_target.c_str(), nullptr, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (h_request == nullptr) {
-        WinHttpCloseHandle(h_connect);
-        WinHttpCloseHandle(h_session);
-        return GRAVITY_ERR_IO;
-    }
-
-    DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
-#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
-    if (tr->config.enable_http2) {
-        DWORD h2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
-        (void)WinHttpSetOption(h_request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &h2_flag, sizeof(h2_flag));
-    }
-#endif
-
-    if (is_https && !tr->config.verify_tls_peer) {
-        DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
-        WinHttpSetOption(h_request, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
-    }
-
     std::wstring hdr_block;
     for (size_t i = 0U; i < req->header_count; ++i) {
         std::string line;
@@ -470,20 +520,65 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         hdr_block.append(utf8_to_wide(line));
     }
 
-    const BOOL sent = WinHttpSendRequest(
-        h_request,
-        hdr_block.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr_block.c_str(),
-        hdr_block.empty() ? 0UL : static_cast<DWORD>(hdr_block.size()),
-        req->body != nullptr && req->body_len > 0U ? const_cast<uint8_t*>(req->body)
-                                                   : WINHTTP_NO_REQUEST_DATA,
-        static_cast<DWORD>(req->body_len),
-        static_cast<DWORD>(req->body_len),
-        0);
+    HINTERNET h_request = nullptr;
+    BOOL req_ok = FALSE;
+    const bool allow_retry =
+        (req->method == GRAVITY_HTTP_GET || req->method == GRAVITY_HTTP_HEAD);
+    for (int attempt = 0; attempt < (allow_retry ? 2 : 1); ++attempt) {
+        h_request = WinHttpOpenRequest(
+            h_connect, w_method.c_str(), w_target.c_str(), nullptr, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (h_request == nullptr) {
+            release_conn(h_connect, false);
+            if (attempt == 0 && allow_retry) {
+                h_connect = WinHttpConnect(h_session, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
+                if (h_connect != nullptr) continue;
+            }
+            return GRAVITY_ERR_IO;
+        }
 
-    if (!sent || !WinHttpReceiveResponse(h_request, nullptr)) {
+        DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+        DWORD decomp_flags = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        (void)WinHttpSetOption(h_request, WINHTTP_OPTION_DECOMPRESSION, &decomp_flags, sizeof(decomp_flags));
+#endif
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+        if (tr->config.enable_http2) {
+            DWORD h2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            (void)WinHttpSetOption(h_request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &h2_flag, sizeof(h2_flag));
+        }
+#endif
+        if (is_https && !tr->config.verify_tls_peer) {
+            DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                              SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            WinHttpSetOption(h_request, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+        }
+
+        const BOOL sent = WinHttpSendRequest(
+            h_request,
+            hdr_block.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr_block.c_str(),
+            hdr_block.empty() ? 0UL : static_cast<DWORD>(hdr_block.size()),
+            req->body != nullptr && req->body_len > 0U ? const_cast<uint8_t*>(req->body)
+                                                       : WINHTTP_NO_REQUEST_DATA,
+            static_cast<DWORD>(req->body_len),
+            static_cast<DWORD>(req->body_len),
+            0);
+        if (sent && WinHttpReceiveResponse(h_request, nullptr)) {
+            req_ok = TRUE;
+            break;
+        }
         WinHttpCloseHandle(h_request);
-        WinHttpCloseHandle(h_connect);
-        WinHttpCloseHandle(h_session);
+        h_request = nullptr;
+        release_conn(h_connect, false);
+        h_connect = nullptr;
+        if (attempt == 0 && allow_retry) {
+            h_connect = WinHttpConnect(h_session, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
+            if (h_connect != nullptr) continue;
+        }
+    }
+    if (!req_ok || h_request == nullptr) {
+        release_conn(h_connect, false);
         return GRAVITY_ERR_IO;
     }
 
@@ -537,6 +632,16 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
                                  ? tr->config.max_response_bytes
                                  : static_cast<size_t>(GRAVITY_NET_CURL_DEFAULT_MAX_RESPONSE_BYTES);
     std::vector<uint8_t> body;
+    if (stream_cbs == nullptr) {
+        DWORD content_len = 0;
+        DWORD cl_sz = sizeof(content_len);
+        if (WinHttpQueryHeaders(h_request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &content_len, &cl_sz,
+                                WINHTTP_NO_HEADER_INDEX) &&
+            content_len > 0 && static_cast<size_t>(content_len) <= max_bytes) {
+            body.reserve(static_cast<size_t>(content_len));
+        }
+    }
     std::vector<uint8_t> chunk;
     bool overflow = false;
     bool io_err = false;
@@ -589,8 +694,7 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     }
 
     WinHttpCloseHandle(h_request);
-    WinHttpCloseHandle(h_connect);
-    WinHttpCloseHandle(h_session);
+    release_conn(h_connect, !overflow && !io_err && stream_err == GRAVITY_OK);
 
     if (stream_err != GRAVITY_OK) {
         return stream_err;
@@ -682,6 +786,26 @@ GravityStatus gravity_net_curl_transport_create(const GravityNetCurlConfig* conf
 void gravity_net_curl_transport_destroy(GravityNetCurlTransport* transport) {
     if (transport == nullptr) {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(transport->pool_mutex);
+#if defined(GRAVITY_NET_CURL_USE_LIBCURL)
+        if (transport->pooled_curl != nullptr) {
+            curl_easy_cleanup(transport->pooled_curl);
+            transport->pooled_curl = nullptr;
+        }
+#elif defined(_WIN32)
+        for (CachedWinHttpConn& c : transport->pooled_conns) {
+            if (c.h_connect != nullptr) {
+                WinHttpCloseHandle(c.h_connect);
+            }
+        }
+        transport->pooled_conns.clear();
+        if (transport->pooled_session != nullptr) {
+            WinHttpCloseHandle(transport->pooled_session);
+            transport->pooled_session = nullptr;
+        }
+#endif
     }
     const GravityAllocator* alloc = transport->allocator;
     transport->~GravityNetCurlTransport();

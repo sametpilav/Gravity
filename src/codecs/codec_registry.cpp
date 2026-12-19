@@ -613,6 +613,23 @@ GravityStatus gravity_codecs_load_font(GravityCodecs* codecs,
 #endif
 }
 
+GravityStatus gravity_codecs_add_font(GravityCodecs* codecs,
+                                      const uint8_t* font_bytes,
+                                      size_t font_len) {
+#ifdef GRAVITY_HAVE_CODEC_FONT
+    if (codecs == nullptr || font_bytes == nullptr || font_len == 0U || codecs->font == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lock(codecs->font_mutex);
+    return gravity::codecs_internal::font_engine_add(codecs->font, font_bytes, font_len);
+#else
+    (void)codecs;
+    (void)font_bytes;
+    (void)font_len;
+    return GRAVITY_ERR_UNSUPPORTED_ENCODING;
+#endif
+}
+
 bool gravity_codecs_has_font(const GravityCodecs* codecs) {
 #ifdef GRAVITY_HAVE_CODEC_FONT
     return codecs != nullptr && codecs->font != nullptr &&
@@ -637,6 +654,18 @@ GravityGlyphPort gravity_codecs_glyph_port(GravityCodecs* codecs) {
             c->font, cp, fs, weight, out_bmp, out_tok);
     };
     port.free_glyph = [](void*, void*) {};
+    port.rasterize_shaped_run = [](const char* utf8, size_t utf8_len, float fs, uint16_t weight,
+                                   uint8_t direction, const GravityShapedGlyph** out_glyphs,
+                                   size_t* out_count, void** out_run_token, void* ctx) -> bool {
+        auto* c = static_cast<GravityCodecs*>(ctx);
+        if (c == nullptr || c->font == nullptr) return false;
+        std::lock_guard<std::mutex> lock(c->font_mutex);
+        return gravity::codecs_internal::font_engine_rasterize_shaped_run(
+            c->font, utf8, utf8_len, fs, weight, direction, out_glyphs, out_count, out_run_token);
+    };
+    port.free_shaped_run = [](void* run_token, void*) {
+        gravity::codecs_internal::font_engine_free_shaped_run(run_token);
+    };
 #else
     (void)codecs;
 #endif

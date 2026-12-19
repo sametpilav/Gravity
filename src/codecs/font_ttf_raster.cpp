@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string_view>
@@ -93,6 +94,8 @@ struct ParsedTrueTypeFont {
     uint16_t num_glyphs = 0U;
     uint16_t num_h_metrics = 0U;
     int16_t index_to_loc_format = 0;
+    uint16_t weight_class = GRAVITY_CSS_FONT_WEIGHT_NORMAL;
+    bool is_bold = false;
     size_t cmap_subtable_off = 0U;
     uint16_t cmap_format = 0U;
     bool valid = false;
@@ -154,6 +157,18 @@ bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont&
 
     font.units_per_em = be16(font.head.ptr + 18U);
     if (font.units_per_em == 0U) font.units_per_em = static_cast<uint16_t>(GRAVITY_DEFAULT_FONT_UPEM);
+    const uint16_t mac_style = be16(font.head.ptr + 44U);
+    font.is_bold = ((mac_style & 0x0001U) != 0U);
+    font.weight_class = font.is_bold ? static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_BOLD)
+                                     : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    TableSlice os2_slice;
+    if (find_table(d, n, "OS/2", os2_slice) && os2_slice.len >= 6U) {
+        const uint16_t wc = be16(os2_slice.ptr + 4U);
+        if (wc >= 100U && wc <= 1000U) {
+            font.weight_class = wc;
+            if (wc >= 600U) font.is_bold = true;
+        }
+    }
     font.index_to_loc_format = be_s16(font.head.ptr + 50U);
 
     font.ascent = be_s16(font.hhea.ptr + 4U);
@@ -187,12 +202,20 @@ uint16_t lookup_glyph_index(const ParsedTrueTypeFont& f, uint32_t cp) noexcept {
 
     if (f.cmap_format == kCmapFormat12 && avail >= 16U) {
         const uint32_t ngroups = be32(sub + 12U);
-        for (uint32_t i = 0U; i < ngroups && 16U + static_cast<size_t>(i) * 12U + 12U <= avail; ++i) {
-            const uint8_t* g = sub + 16U + static_cast<size_t>(i) * 12U;
+        const uint32_t max_groups = static_cast<uint32_t>((avail - 16U) / 12U);
+        uint32_t lo = 0U;
+        uint32_t hi = std::min(ngroups, max_groups);
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2U;
+            const uint8_t* g = sub + 16U + static_cast<size_t>(mid) * 12U;
             const uint32_t start_cc = be32(g);
             const uint32_t end_cc = be32(g + 4U);
-            const uint32_t start_gid = be32(g + 8U);
-            if (cp >= start_cc && cp <= end_cc) {
+            if (cp < start_cc) {
+                hi = mid;
+            } else if (cp > end_cc) {
+                lo = mid + 1U;
+            } else {
+                const uint32_t start_gid = be32(g + 8U);
                 return static_cast<uint16_t>(start_gid + (cp - start_cc));
             }
         }
@@ -461,12 +484,39 @@ bool extract_glyph_contours(const ParsedTrueTypeFont& f,
     return true;
 }
 
-CachedGlyph rasterize_ttf_glyph(const ParsedTrueTypeFont& f, uint32_t cp, float font_size_px) {
+CachedGlyph apply_synthetic_bold(const CachedGlyph& src, float fs) {
+    if (src.alpha.empty() || src.width == 0U || src.height == 0U) return src;
+    const uint32_t extra = static_cast<uint32_t>(std::clamp<int>(
+        static_cast<int>(std::lround(fs * 0.04F)), 1, 2));
+    CachedGlyph dst{};
+    dst.bearing_x = src.bearing_x;
+    dst.bearing_y = src.bearing_y;
+    dst.width = src.width + extra;
+    dst.height = src.height;
+    dst.advance_px = src.advance_px + static_cast<float>(extra) * kHalf;
+    dst.alpha.assign(static_cast<size_t>(dst.width) * dst.height, 0U);
+    for (uint32_t y = 0U; y < src.height; ++y) {
+        const uint8_t* sr = src.alpha.data() + static_cast<size_t>(y) * src.width;
+        uint8_t* dr = dst.alpha.data() + static_cast<size_t>(y) * dst.width;
+        for (uint32_t x = 0U; x < src.width; ++x) {
+            uint8_t v = sr[x];
+            if (v == 0U) continue;
+            for (uint32_t s = 0U; s <= extra; ++s) {
+                if (v > dr[x + s]) dr[x + s] = v;
+            }
+        }
+    }
+    return dst;
+}
+
+CachedGlyph rasterize_ttf_glyph_by_id(const ParsedTrueTypeFont& f,
+                                      uint16_t gid,
+                                      float font_size_px,
+                                      bool synth_bold) {
     CachedGlyph out{};
     const float fs = font_size_px > 0.0F ? font_size_px
                                          : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
     const float scale = fs / static_cast<float>(f.units_per_em);
-    const uint16_t gid = lookup_glyph_index(f, cp);
     out.advance_px = glyph_advance_units(f, gid) * scale;
 
     std::vector<GlyphEdge> edges;
@@ -552,7 +602,7 @@ CachedGlyph rasterize_ttf_glyph(const ParsedTrueTypeFont& f, uint32_t cp, float 
             out.alpha[static_cast<size_t>(py) * bw + px] = a8;
         }
     }
-    return out;
+    return synth_bold ? apply_synthetic_bold(out, fs) : out;
 }
 
 uint32_t decode_utf8_step(const char* s, size_t len, size_t& i) noexcept {
@@ -579,10 +629,117 @@ uint32_t decode_utf8_step(const char* s, size_t len, size_t& i) noexcept {
 
 namespace gravity::codecs_internal {
 
-struct GravityLoadedFont {
+struct FontFaceEntry {
     ParsedTrueTypeFont font{};
     std::unordered_map<uint64_t, CachedGlyph> glyph_cache;
 };
+
+struct GravityLoadedFont {
+    std::vector<std::unique_ptr<FontFaceEntry>> faces;
+};
+
+namespace {
+
+constexpr uint16_t kBoldWeightThreshold = 600U;
+constexpr uint16_t kSynthBoldFaceMaxWeight = 550U;
+
+bool is_bidi_format_skip_cp(uint32_t cp) noexcept {
+    return (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_ZWSP) &&
+            cp <= static_cast<uint32_t>(GRAVITY_UNICODE_RLM)) ||
+           (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRE) &&
+            cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_RLO)) ||
+           cp == static_cast<uint32_t>(GRAVITY_UNICODE_WORD_JOINER) ||
+           (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRI) &&
+            cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_PDI)) ||
+           cp == static_cast<uint32_t>(GRAVITY_UNICODE_BOM);
+}
+
+bool is_rtl_script_cp(uint32_t cp) noexcept {
+    return (cp >= 0x0590U && cp <= 0x05FFU) || /* Hebrew */
+           (cp >= 0x0600U && cp <= 0x06FFU) || /* Arabic */
+           (cp >= 0x0750U && cp <= 0x077FU) || /* Arabic Supplement */
+           (cp >= 0x08A0U && cp <= 0x08FFU) || /* Arabic Extended-A */
+           (cp >= 0xFB50U && cp <= 0xFDFFU) || /* Arabic Presentation Forms-A */
+           (cp >= 0xFE70U && cp <= 0xFEFFU);   /* Arabic Presentation Forms-B */
+}
+
+uint32_t mirror_rtl_bracket(uint32_t cp) noexcept {
+    switch (cp) {
+        case '(': return ')';
+        case ')': return '(';
+        case '[': return ']';
+        case ']': return '[';
+        case '{': return '}';
+        case '}': return '{';
+        case '<': return '>';
+        case '>': return '<';
+        default: return cp;
+    }
+}
+
+uint64_t glyph_cache_key(uint16_t gid, float fs, bool synth_bold) noexcept {
+    const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F));
+    return (static_cast<uint64_t>(qpx) << 33U) |
+           (synth_bold ? (static_cast<uint64_t>(1U) << 32U) : 0ULL) |
+           static_cast<uint64_t>(gid);
+}
+
+size_t select_face_for_cp(const GravityLoadedFont* f,
+                          uint32_t cp,
+                          uint16_t requested_weight,
+                          uint16_t& out_gid,
+                          bool& out_synth_bold) noexcept {
+    out_gid = 0U;
+    out_synth_bold = false;
+    if (f == nullptr || f->faces.empty()) return 0U;
+    const uint16_t target_w = requested_weight > 0U
+                                  ? requested_weight
+                                  : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    const bool want_bold = (target_w >= kBoldWeightThreshold);
+
+    size_t best_idx = SIZE_MAX;
+    uint16_t best_gid = 0U;
+    int best_score = 0x7FFFFFFF;
+    for (size_t i = 0U; i < f->faces.size(); ++i) {
+        const ParsedTrueTypeFont& pf = f->faces[i]->font;
+        if (!pf.valid) continue;
+        const uint16_t gid = lookup_glyph_index(pf, cp);
+        if (gid == 0U) continue;
+        const int face_w = static_cast<int>(pf.weight_class);
+        const int dist = std::abs(face_w - static_cast<int>(target_w));
+        const bool face_bold = (pf.is_bold || pf.weight_class >= kBoldWeightThreshold);
+        const int penalty = (want_bold && !face_bold) ? 1000 : ((!want_bold && face_bold) ? 1000 : 0);
+        const int score = penalty + dist;
+        if (best_idx == SIZE_MAX || score < best_score) {
+            best_idx = i;
+            best_gid = gid;
+            best_score = score;
+        }
+    }
+    if (best_idx == SIZE_MAX) {
+        best_idx = 0U;
+        best_gid = 0U;
+    }
+    const ParsedTrueTypeFont& chosen = f->faces[best_idx]->font;
+    out_gid = best_gid;
+    out_synth_bold = (want_bold && chosen.weight_class < kSynthBoldFaceMaxWeight && !chosen.is_bold);
+    return best_idx;
+}
+
+const CachedGlyph& get_or_rasterize_gid(FontFaceEntry& entry,
+                                        uint16_t gid,
+                                        float fs,
+                                        bool synth_bold) {
+    const uint64_t key = glyph_cache_key(gid, fs, synth_bold);
+    auto it = entry.glyph_cache.find(key);
+    if (it == entry.glyph_cache.end()) {
+        it = entry.glyph_cache.emplace(key, rasterize_ttf_glyph_by_id(entry.font, gid, fs, synth_bold))
+                 .first;
+    }
+    return it->second;
+}
+
+} /* namespace */
 
 GravityLoadedFont* font_engine_create() {
     return new (std::nothrow) GravityLoadedFont();
@@ -594,31 +751,36 @@ void font_engine_destroy(GravityLoadedFont* f) {
 
 GravityStatus font_engine_load(GravityLoadedFont* f, const uint8_t* bytes, size_t len) {
     if (f == nullptr || bytes == nullptr || len == 0U) return GRAVITY_ERR_INVALID_ARG;
-    ParsedTrueTypeFont parsed;
-    if (!load_truetype(bytes, len, parsed)) return GRAVITY_ERR_SYNTAX;
-    f->font = std::move(parsed);
-    f->glyph_cache.clear();
+    auto entry = std::make_unique<FontFaceEntry>();
+    if (!load_truetype(bytes, len, entry->font)) return GRAVITY_ERR_SYNTAX;
+    f->faces.clear();
+    f->faces.push_back(std::move(entry));
+    return GRAVITY_OK;
+}
+
+GravityStatus font_engine_add(GravityLoadedFont* f, const uint8_t* bytes, size_t len) {
+    if (f == nullptr || bytes == nullptr || len == 0U) return GRAVITY_ERR_INVALID_ARG;
+    auto entry = std::make_unique<FontFaceEntry>();
+    if (!load_truetype(bytes, len, entry->font)) return GRAVITY_ERR_SYNTAX;
+    f->faces.push_back(std::move(entry));
     return GRAVITY_OK;
 }
 
 bool font_engine_has_font(const GravityLoadedFont* f) noexcept {
-    return f != nullptr && f->font.valid;
+    return f != nullptr && !f->faces.empty() && f->faces[0]->font.valid;
 }
 
 bool font_engine_rasterize(GravityLoadedFont* f,
                            uint32_t cp,
                            float fs,
-                           uint16_t /*weight*/,
+                           uint16_t weight,
                            GravityGlyphBitmap* out_bmp,
                            void** out_tok) {
-    if (f == nullptr || !f->font.valid || out_bmp == nullptr) return false;
-    const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F));
-    const uint64_t key = (static_cast<uint64_t>(qpx) << 32U) | cp;
-    auto it = f->glyph_cache.find(key);
-    if (it == f->glyph_cache.end()) {
-        it = f->glyph_cache.emplace(key, rasterize_ttf_glyph(f->font, cp, fs)).first;
-    }
-    const CachedGlyph& cg = it->second;
+    if (!font_engine_has_font(f) || out_bmp == nullptr) return false;
+    uint16_t gid = 0U;
+    bool synth_bold = false;
+    const size_t fi = select_face_for_cp(f, cp, weight, gid, synth_bold);
+    const CachedGlyph& cg = get_or_rasterize_gid(*f->faces[fi], gid, fs, synth_bold);
     out_bmp->bearing_x = cg.bearing_x;
     out_bmp->bearing_y = cg.bearing_y;
     out_bmp->width = cg.width;
@@ -634,18 +796,19 @@ GravityTextMetrics font_engine_measure(const GravityLoadedFont* f,
                                        size_t len,
                                        float font_size_px,
                                        uint16_t font_weight) {
-    if (f == nullptr || !f->font.valid || utf8 == nullptr || len == 0U) {
+    if (!font_engine_has_font(f) || utf8 == nullptr || len == 0U) {
         return gravity_layout_default_measure_text(utf8, len, font_size_px, font_weight);
     }
     float shaped_w = 0.0F;
     font_engine_shape_run(f, utf8, len, font_size_px, font_weight, GRAVITY_DIRECTION_LTR, &shaped_w);
     const float fs = font_size_px > 0.0F ? font_size_px
                                          : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-    const float scale = fs / static_cast<float>(f->font.units_per_em);
+    const ParsedTrueTypeFont& primary = f->faces[0]->font;
+    const float scale = fs / static_cast<float>(primary.units_per_em);
     GravityTextMetrics tm{};
     tm.width_px = shaped_w;
-    tm.ascent_px = static_cast<float>(f->font.ascent) * scale;
-    tm.descent_px = std::fabs(static_cast<float>(f->font.descent) * scale);
+    tm.ascent_px = static_cast<float>(primary.ascent) * scale;
+    tm.descent_px = std::fabs(static_cast<float>(primary.descent) * scale);
     return tm;
 }
 
@@ -733,26 +896,47 @@ uint32_t arabic_pres_b_form(uint32_t cp, int form_idx) noexcept {
 
 } /* namespace */
 
-void font_engine_shape_run(const GravityLoadedFont* f,
-                           const char* utf8,
-                           size_t len,
-                           float font_size_px,
-                           uint16_t /*font_weight*/,
-                           GravityCssDirection /*dir*/,
-                           float* out_width_px) {
-    if (out_width_px == nullptr) return;
-    *out_width_px = 0.0F;
-    if (f == nullptr || !f->font.valid || utf8 == nullptr || len == 0U) return;
+struct ShapedGlyphSlot {
+    size_t face_idx = 0U;
+    uint16_t gid = 0U;
+    uint32_t cp = 0U;
+    float advance_px = 0.0F;
+    bool is_mark = false;
+    bool synth_bold = false;
+};
+
+struct ShapedRunToken {
+    std::vector<GravityShapedGlyph> glyphs;
+    std::vector<uint8_t> alpha_buf;
+    std::vector<size_t> alpha_offsets;
+};
+
+void shape_utf8_run_internal(const GravityLoadedFont* f,
+                             const char* utf8,
+                             size_t len,
+                             float font_size_px,
+                             uint16_t font_weight,
+                             GravityCssDirection dir,
+                             std::vector<ShapedGlyphSlot>& out_slots) {
+    out_slots.clear();
+    if (!font_engine_has_font(f) || utf8 == nullptr || len == 0U) return;
 
     const float fs = font_size_px > 0.0F ? font_size_px
                                          : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-    const float scale = fs / static_cast<float>(f->font.units_per_em);
+    const uint16_t target_w = font_weight > 0U
+                                  ? font_weight
+                                  : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
 
     std::vector<uint32_t> cps;
     size_t i = 0U;
+    bool has_rtl_script = false;
     while (i < len) {
-        cps.push_back(decode_utf8_step(utf8, len, i));
+        const uint32_t cp = decode_utf8_step(utf8, len, i);
+        if (is_bidi_format_skip_cp(cp)) continue;
+        if (is_rtl_script_cp(cp)) has_rtl_script = true;
+        cps.push_back(cp);
     }
+    if (cps.empty()) return;
 
     /* Indic (Devanagari) short-i (U+093F) visual reordering before Halant (U+094D) consonant cluster */
     for (size_t k = 1U; k < cps.size(); ++k) {
@@ -767,15 +951,18 @@ void font_engine_shape_run(const GravityLoadedFont* f,
         }
     }
 
-    /* Arabic contextual joining + Lam-Alef mandatory ligatures */
-    std::vector<uint16_t> gids;
-    std::vector<bool> is_mark;
-    gids.reserve(cps.size());
-    is_mark.reserve(cps.size());
+    const bool run_is_rtl = (dir == GRAVITY_DIRECTION_RTL) || has_rtl_script;
 
+    /* Build shaped glyph slots with per-codepoint face fallback + Arabic joining + Lam-Alef + GSUB */
+    std::vector<ShapedGlyphSlot> slots;
+    slots.reserve(cps.size());
     for (size_t k = 0U; k < cps.size(); ++k) {
         uint32_t cp = cps[k];
         if (cp == 0x200CU || cp == 0x200DU) continue;
+        if (run_is_rtl && has_rtl_script) {
+            cp = mirror_rtl_bracket(cp);
+        }
+
         /* Mandatory Lam + Alef ligature check */
         if (cp == 0x0644U && k + 1U < cps.size()) {
             const uint32_t nxt = cps[k + 1U];
@@ -793,17 +980,21 @@ void font_engine_shape_run(const GravityLoadedFont* f,
                     break;
                 }
                 const uint32_t chosen_lig = join_prev ? (lig_cp + 1U) : lig_cp;
-                const uint16_t lgid = lookup_glyph_index(f->font, chosen_lig);
+                uint16_t lgid = 0U;
+                bool lsynth = false;
+                const size_t lfi = select_face_for_cp(f, chosen_lig, target_w, lgid, lsynth);
                 if (lgid != 0U) {
-                    gids.push_back(lgid);
-                    is_mark.push_back(false);
+                    slots.push_back(ShapedGlyphSlot{lfi, lgid, chosen_lig, 0.0F, false, lsynth});
                     ++k;
                     continue;
                 }
             }
         }
 
-        uint16_t gid = lookup_glyph_index(f->font, cp);
+        uint16_t gid = 0U;
+        bool synth_bold = false;
+        const size_t fi = select_face_for_cp(f, cp, target_w, gid, synth_bold);
+        const ParsedTrueTypeFont& pf = f->faces[fi]->font;
         const ArabicJoinType self_jt = arabic_join_type(cp);
         if (self_jt == ArabicJoinType::DUAL || self_jt == ArabicJoinType::RIGHT_ONLY) {
             bool join_prev = false;
@@ -825,31 +1016,160 @@ void font_engine_shape_run(const GravityLoadedFont* f,
             const int form_idx = (join_prev && join_next) ? 3 : (join_prev ? 1 : (join_next ? 2 : 0));
             const char* feat_tag =
                 (form_idx == 3) ? "medi" : (form_idx == 1 ? "fina" : (form_idx == 2 ? "init" : "isol"));
-            const uint16_t gsub_g = lookup_gsub_feature_single(f->font.shaping, gid, feat_tag);
+            const uint16_t gsub_g = lookup_gsub_feature_single(pf.shaping, gid, feat_tag);
             if (gsub_g != gid && gsub_g != 0U) {
                 gid = gsub_g;
             } else {
                 const uint32_t pres_cp = arabic_pres_b_form(cp, form_idx);
                 if (pres_cp != 0U) {
-                    const uint16_t pg = lookup_glyph_index(f->font, pres_cp);
+                    const uint16_t pg = lookup_glyph_index(pf, pres_cp);
                     if (pg != 0U) gid = pg;
                 }
             }
         }
-        gids.push_back(gid);
-        is_mark.push_back(is_combining_mark_cp(cp));
+        slots.push_back(ShapedGlyphSlot{fi, gid, cp, 0.0F, is_combining_mark_cp(cp), synth_bold});
     }
-    apply_gsub_ligatures(f->font.shaping, gids);
 
+    /* Apply GSUB ligatures on contiguous spans sharing the same font face */
+    size_t span_start = 0U;
+    while (span_start < slots.size()) {
+        const size_t fi = slots[span_start].face_idx;
+        size_t span_end = span_start + 1U;
+        while (span_end < slots.size() && slots[span_end].face_idx == fi) ++span_end;
+        if (span_end - span_start > 1U) {
+            std::vector<uint16_t> span_gids;
+            span_gids.reserve(span_end - span_start);
+            for (size_t s = span_start; s < span_end; ++s) span_gids.push_back(slots[s].gid);
+            apply_gsub_ligatures(f->faces[fi]->font.shaping, span_gids);
+            if (span_gids.size() < span_end - span_start) {
+                for (size_t s = 0U; s < span_gids.size(); ++s) {
+                    slots[span_start + s].gid = span_gids[s];
+                }
+                slots.erase(slots.begin() + static_cast<ptrdiff_t>(span_start + span_gids.size()),
+                            slots.begin() + static_cast<ptrdiff_t>(span_end));
+                span_end = span_start + span_gids.size();
+            }
+        }
+        span_start = span_end;
+    }
+
+    /* Compute exact advances + kerning in logical shaping order */
+    for (size_t k = 0U; k < slots.size(); ++k) {
+        const ParsedTrueTypeFont& pf = f->faces[slots[k].face_idx]->font;
+        const float scale = fs / static_cast<float>(pf.units_per_em);
+        const bool suppress_mark = (k > 0U && slots[k].is_mark);
+        float adv = suppress_mark ? 0.0F : (glyph_advance_units(pf, slots[k].gid) * scale);
+        if (!suppress_mark && slots[k].synth_bold) {
+            const float extra = static_cast<float>(std::clamp<int>(
+                static_cast<int>(std::lround(fs * 0.04F)), 1, 2));
+            adv += extra * kHalf;
+        }
+        if (k > 0U && slots[k - 1U].face_idx == slots[k].face_idx) {
+            const float kern = static_cast<float>(
+                lookup_kern_delta(pf.shaping, slots[k - 1U].gid, slots[k].gid)) * scale;
+            slots[k - 1U].advance_px = std::max(0.0F, slots[k - 1U].advance_px + kern);
+        }
+        slots[k].advance_px = std::max(0.0F, adv);
+    }
+
+    /* Reverse RTL glyph clusters visually while keeping combining marks attached after their base */
+    if (run_is_rtl && has_rtl_script && slots.size() > 1U) {
+        struct Cluster {
+            size_t start;
+            size_t count;
+        };
+        std::vector<Cluster> clusters;
+        size_t p = 0U;
+        while (p < slots.size()) {
+            const size_t st = p++;
+            while (p < slots.size() && slots[p].is_mark) ++p;
+            clusters.push_back(Cluster{st, p - st});
+        }
+        out_slots.reserve(slots.size());
+        for (size_t ci = clusters.size(); ci > 0U; --ci) {
+            const Cluster& cl = clusters[ci - 1U];
+            for (size_t m = 0U; m < cl.count; ++m) {
+                out_slots.push_back(slots[cl.start + m]);
+            }
+        }
+    } else {
+        out_slots = std::move(slots);
+    }
+}
+
+bool font_engine_rasterize_shaped_run(GravityLoadedFont* f,
+                                      const char* utf8,
+                                      size_t utf8_len,
+                                      float fs,
+                                      uint16_t weight,
+                                      uint8_t direction,
+                                      const GravityShapedGlyph** out_glyphs,
+                                      size_t* out_count,
+                                      void** out_run_token) {
+    if (!font_engine_has_font(f) || utf8 == nullptr || utf8_len == 0U ||
+        out_glyphs == nullptr || out_count == nullptr || out_run_token == nullptr) {
+        return false;
+    }
+    *out_glyphs = nullptr;
+    *out_count = 0U;
+    *out_run_token = nullptr;
+
+    std::vector<ShapedGlyphSlot> slots;
+    shape_utf8_run_internal(f, utf8, utf8_len, fs, weight,
+                            static_cast<GravityCssDirection>(direction), slots);
+    if (slots.empty()) return true;
+
+    auto tok = std::make_unique<ShapedRunToken>();
+    tok->glyphs.reserve(slots.size());
+    tok->alpha_offsets.reserve(slots.size());
+    for (const ShapedGlyphSlot& sl : slots) {
+        const CachedGlyph& cg = get_or_rasterize_gid(*f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold);
+        tok->alpha_offsets.push_back(tok->alpha_buf.size());
+        if (!cg.alpha.empty()) {
+            tok->alpha_buf.insert(tok->alpha_buf.end(), cg.alpha.begin(), cg.alpha.end());
+        }
+        GravityShapedGlyph sg{};
+        sg.bearing_x = cg.bearing_x;
+        sg.bearing_y = cg.bearing_y;
+        sg.width = cg.width;
+        sg.height = cg.height;
+        sg.advance_px = sl.advance_px;
+        sg.alpha_coverage = nullptr;
+        sg.codepoint = sl.cp;
+        sg.is_mark = sl.is_mark;
+        tok->glyphs.push_back(sg);
+    }
+    for (size_t i = 0U; i < tok->glyphs.size(); ++i) {
+        if (tok->glyphs[i].width > 0U && tok->glyphs[i].height > 0U) {
+            tok->glyphs[i].alpha_coverage = tok->alpha_buf.data() + tok->alpha_offsets[i];
+        }
+    }
+    *out_glyphs = tok->glyphs.data();
+    *out_count = tok->glyphs.size();
+    *out_run_token = tok.release();
+    return true;
+}
+
+void font_engine_free_shaped_run(void* run_token) {
+    delete static_cast<ShapedRunToken*>(run_token);
+}
+
+void font_engine_shape_run(const GravityLoadedFont* f,
+                           const char* utf8,
+                           size_t len,
+                           float font_size_px,
+                           uint16_t font_weight,
+                           GravityCssDirection dir,
+                           float* out_width_px) {
+    if (out_width_px == nullptr) return;
+    *out_width_px = 0.0F;
+    if (!font_engine_has_font(f) || utf8 == nullptr || len == 0U) return;
+
+    std::vector<ShapedGlyphSlot> slots;
+    shape_utf8_run_internal(f, utf8, len, font_size_px, font_weight, dir, slots);
     float total_w = 0.0F;
-    for (size_t k = 0U; k < gids.size(); ++k) {
-        const bool suppress_mark_adv = (k > 0U && k < is_mark.size() && is_mark[k]);
-        if (!suppress_mark_adv) {
-            total_w += glyph_advance_units(f->font, gids[k]) * scale;
-        }
-        if (k > 0U) {
-            total_w += static_cast<float>(lookup_kern_delta(f->font.shaping, gids[k - 1U], gids[k])) * scale;
-        }
+    for (const ShapedGlyphSlot& sl : slots) {
+        total_w += sl.advance_px;
     }
     *out_width_px = std::max(0.0F, total_w);
 }

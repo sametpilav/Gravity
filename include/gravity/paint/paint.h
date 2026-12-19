@@ -85,6 +85,7 @@ typedef struct GravityPaintCommand {
     float bg_size_h_px;
     bool vertical_text;
     bool vertical_upright;
+    uint8_t direction; /* GravityCssDirection: 0 = LTR, 1 = RTL */
 } GravityPaintCommand;
 
 typedef struct GravityImageFrame {
@@ -165,6 +166,17 @@ typedef struct GravityGlyphBitmap {
     const uint8_t* alpha_coverage;
 } GravityGlyphBitmap;
 
+typedef struct GravityShapedGlyph {
+    int32_t bearing_x;
+    int32_t bearing_y;
+    uint32_t width;
+    uint32_t height;
+    float advance_px;
+    const uint8_t* alpha_coverage;
+    uint32_t codepoint;
+    bool is_mark;
+} GravityShapedGlyph;
+
 typedef struct GravityGlyphPort {
     bool (*rasterize_codepoint)(uint32_t codepoint,
                                 float font_size_px,
@@ -173,6 +185,16 @@ typedef struct GravityGlyphPort {
                                 void** out_glyph_token,
                                 void* user_ctx);
     void (*free_glyph)(void* glyph_token, void* user_ctx);
+    bool (*rasterize_shaped_run)(const char* utf8,
+                                 size_t utf8_len,
+                                 float font_size_px,
+                                 uint16_t font_weight,
+                                 uint8_t direction,
+                                 const GravityShapedGlyph** out_glyphs,
+                                 size_t* out_count,
+                                 void** out_run_token,
+                                 void* user_ctx);
+    void (*free_shaped_run)(void* run_token, void* user_ctx);
     void* user_ctx;
 } GravityGlyphPort;
 

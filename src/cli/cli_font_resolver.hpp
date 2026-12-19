@@ -50,22 +50,29 @@ inline std::vector<std::string_view> system_font_candidates() noexcept {
 #if defined(_WIN32)
     return {
         "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
-        "C:\\Windows\\Fonts\\calibri.ttf",
-        "C:\\Windows\\Fonts\\consola.ttf"
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\YuGothR.ttc",
+        "C:\\Windows\\Fonts\\malgun.ttf",
+        "C:\\Windows\\Fonts\\NotoSansArabic-Regular.ttf"
     };
 #elif defined(__APPLE__)
     return {
         "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/Library/Fonts/Arial.ttf"
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Helvetica.ttc"
     };
 #else
     return {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans.ttf"
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
     };
 #endif
 }
@@ -90,7 +97,7 @@ inline bool load_cli_fonts(gravity::BuiltinCodecs& codecs,
         if (!read_file_bounded(p, max_font_bytes, bytes, out_error)) {
             return false;
         }
-        if (codecs.load_font(bytes) != GRAVITY_OK) {
+        if (codecs.add_font(bytes) != GRAVITY_OK) {
             out_error = "Failed to parse font file: " + p;
             return false;
         }
@@ -104,10 +111,9 @@ inline bool load_cli_fonts(gravity::BuiltinCodecs& codecs,
             if (!std::filesystem::exists(cand, ec) || ec) continue;
             std::string cand_err;
             if (!read_file_bounded(std::string(cand), max_font_bytes, bytes, cand_err)) continue;
-            if (codecs.load_font(bytes) == GRAVITY_OK) {
+            if (codecs.add_font(bytes) == GRAVITY_OK) {
                 summary.loaded_paths.emplace_back(cand);
                 ++summary.loaded_count;
-                break;
             }
         }
     }

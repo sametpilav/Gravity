@@ -578,6 +578,7 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 ts.text_shadow = resolved_ts;
                 ts.vertical_text = is_vert_txt;
                 ts.vertical_upright = is_vert_up;
+                ts.direction = static_cast<uint8_t>(v.style.direction);
                 ts.dom_node = v.dom_node;
                 out_cmds.push_back(ts);
             }
@@ -603,6 +604,7 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 cmd.text = frag_text;
                 cmd.vertical_text = is_vert_txt;
                 cmd.vertical_upright = is_vert_up;
+                cmd.direction = static_cast<uint8_t>(v.style.direction);
                 cmd.dom_node = v.dom_node;
                 out_cmds.push_back(cmd);
             }

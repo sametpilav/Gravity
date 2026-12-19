@@ -10380,7 +10380,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  globalThis.PageTransitionEvent = PageTransitionEvent;\n"
         "  globalThis.TextEncoder = class TextEncoder { encode(s){ return te(String(s)); } };\n"
         "  globalThis.TextDecoder = class TextDecoder { constructor(l){ this.encoding=l||'utf-8'; } decode(u){ return td.call(this, u); } };\n"
-        "  globalThis.navigator = { userAgent: 'Gravity/0.1', language: 'en-US' };\n"
+        "  globalThis.navigator = { userAgent: 'Gravity/0.1', language: 'en-US', languages: Object.freeze(['en-US', 'en']) };\n"
         "  globalThis.history = { length: 1, pushState(){}, replaceState(){} };\n"
         "  class HTMLCollection { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
         "  class NodeList { constructor(){ throw new TypeError('Illegal constructor'); } }\n"

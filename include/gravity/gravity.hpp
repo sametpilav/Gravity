@@ -788,6 +788,9 @@ public:
     [[nodiscard]] GravityStatus load_font(std::span<const uint8_t> bytes) noexcept {
         return gravity_codecs_load_font(raw_, bytes.data(), bytes.size());
     }
+    [[nodiscard]] GravityStatus add_font(std::span<const uint8_t> bytes) noexcept {
+        return gravity_codecs_add_font(raw_, bytes.data(), bytes.size());
+    }
     [[nodiscard]] bool has_font() const noexcept { return gravity_codecs_has_font(raw_); }
 
 private:

@@ -956,6 +956,12 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     const GravityBoxKind bkind = kind_for_display(eff_st.display);
     if (bkind == GRAVITY_BOX_NONE) return;
 
+    const GravityAtom local_atom = gravity_dom_node_local_name(doc, dom_node);
+    if (local_atom == GRAVITY_ATOM_INPUT) {
+        if (eff_st.overflow_x == GRAVITY_OVERFLOW_VISIBLE) eff_st.overflow_x = GRAVITY_OVERFLOW_HIDDEN;
+        if (eff_st.overflow_y == GRAVITY_OVERFLOW_VISIBLE) eff_st.overflow_y = GRAVITY_OVERFLOW_HIDDEN;
+    }
+
     const GravityBoxId box = create_box(tree, bkind, dom_node);
     tree->boxes[box].style = eff_st;
     tree->boxes[box].has_intrinsic_hint = has_intr_size;
@@ -991,6 +997,60 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
                 build_boxes_from_dom(tree, doc, styles, flat_kids[fi], box, depth + 1U);
             }
             gravity_dom_flat_children_free(tree->allocator, flat_kids);
+        }
+    }
+
+    if (local_atom == GRAVITY_ATOM_INPUT) {
+        std::string_view tp_sv;
+        std::string tl;
+        if (get_dom_attr_ci(doc, dom_node, "type", tp_sv)) {
+            tl = ascii_lower_str(tp_sv);
+        }
+        const bool non_text_input =
+            (tl == "checkbox" || tl == "radio" || tl == "hidden" || tl == "file" ||
+             tl == "image" || tl == "range" || tl == "color");
+        if (!non_text_input) {
+            std::string_view val_sv;
+            bool is_placeholder = false;
+            std::string display_text;
+            if (get_dom_attr_ci(doc, dom_node, "value", val_sv) && !val_sv.empty()) {
+                display_text.assign(val_sv.data(), val_sv.size());
+            } else if (tl == "submit") {
+                display_text = "Submit";
+            } else if (tl == "reset") {
+                display_text = "Reset";
+            } else if (tl != "button" &&
+                       get_dom_attr_ci(doc, dom_node, "placeholder", val_sv) &&
+                       !val_sv.empty()) {
+                display_text.assign(val_sv.data(), val_sv.size());
+                is_placeholder = true;
+            }
+            if (!display_text.empty() && tl == "password" && !is_placeholder) {
+                std::string masked;
+                size_t pos = 0U;
+                while (pos < display_text.size()) {
+                    const uint8_t b0 = static_cast<uint8_t>(display_text[pos]);
+                    const size_t step = (b0 < 0x80U) ? 1U : ((b0 & 0xE0U) == 0xC0U) ? 2U
+                                      : ((b0 & 0xF0U) == 0xE0U) ? 3U : 4U;
+                    pos = std::min(display_text.size(), pos + step);
+                    masked.append("\xE2\x80\xA2");
+                }
+                display_text = std::move(masked);
+            }
+            if (!display_text.empty()) {
+                GravityComputedStyle t_style = eff_st;
+                t_style.display = GRAVITY_DISPLAY_INLINE;
+                t_style.white_space = GRAVITY_WHITE_SPACE_NOWRAP;
+                if (is_placeholder) {
+                    t_style.color.a = static_cast<uint8_t>(t_style.color.a / 2U);
+                }
+                if (tl == "button" || tl == "submit" || tl == "reset") {
+                    tree->boxes[box].style.text_align = GRAVITY_TEXT_ALIGN_CENTER;
+                }
+                const GravityBoxId tbox = create_synthetic_box(tree, GRAVITY_BOX_TEXT, t_style);
+                tree->boxes[tbox].text = std::move(display_text);
+                append_box_child(tree, box, tbox);
+            }
         }
     }
 

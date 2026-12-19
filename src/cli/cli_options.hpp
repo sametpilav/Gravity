@@ -21,7 +21,7 @@ inline constexpr uint32_t kDefaultConnectTimeoutMs = 10000U;
 inline constexpr uint32_t kDefaultTransferTimeoutMs = 30000U;
 inline constexpr size_t kBytesPerMiB = 1024U * 1024U;
 inline constexpr size_t kDefaultMaxResponseMiB = 16U;
-inline constexpr size_t kDefaultMaxFontMiB = 16U;
+inline constexpr size_t kDefaultMaxFontMiB = 32U;
 inline constexpr size_t kDefaultMaxHtmlMiB = 16U;
 inline constexpr uint32_t kMaxViewportDim = 16384U;
 

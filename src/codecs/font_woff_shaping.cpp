@@ -1147,6 +1147,63 @@ bool find_sfnt_tbl(const uint8_t* sfnt, size_t len, const char tag[4],
 
 } /* namespace */
 
+namespace {
+constexpr uint32_t kTtcSig = 0x74746366U; /* 'ttcf' */
+
+GravityStatus unpack_ttc_face0(const uint8_t* data, size_t len, std::vector<uint8_t>& out_sfnt) {
+    if (len < 16U) return GRAVITY_ERR_SYNTAX;
+    const uint32_t num_fonts = r_be32(data + 8U);
+    if (num_fonts == 0U) return GRAVITY_ERR_SYNTAX;
+    const uint32_t face_off = r_be32(data + 12U);
+    if (static_cast<size_t>(face_off) + 12U > len) return GRAVITY_ERR_SYNTAX;
+    const uint32_t sfnt_ver = r_be32(data + face_off);
+    if (sfnt_ver != kSfntTtfSig && sfnt_ver != kSfntTrueSig && sfnt_ver != kSfntOtfSig) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    const uint16_t num_tables =
+        static_cast<uint16_t>((static_cast<uint16_t>(data[face_off + 4U]) << 8U) |
+                              data[face_off + 5U]);
+    const size_t dir_size = 12U + static_cast<size_t>(num_tables) * 16U;
+    if (static_cast<size_t>(face_off) + dir_size > len) return GRAVITY_ERR_SYNTAX;
+
+    size_t total_size = dir_size;
+    for (uint16_t i = 0U; i < num_tables; ++i) {
+        const uint8_t* rec = data + face_off + 12U + static_cast<size_t>(i) * 16U;
+        const uint32_t t_off = r_be32(rec + 8U);
+        const uint32_t t_len = r_be32(rec + 12U);
+        if (static_cast<size_t>(t_off) + static_cast<size_t>(t_len) > len) {
+            return GRAVITY_ERR_SYNTAX;
+        }
+        const size_t pad = (4U - (static_cast<size_t>(t_len) & 3U)) & 3U;
+        if (total_size > (static_cast<size_t>(64U) * 1024U * 1024U) ||
+            static_cast<size_t>(t_len) + pad > (static_cast<size_t>(64U) * 1024U * 1024U) - total_size) {
+            return GRAVITY_ERR_BUDGET_EXCEEDED;
+        }
+        total_size += static_cast<size_t>(t_len) + pad;
+    }
+    out_sfnt.assign(total_size, 0U);
+    std::memcpy(out_sfnt.data(), data + face_off, dir_size);
+    size_t cur_off = dir_size;
+    for (uint16_t i = 0U; i < num_tables; ++i) {
+        const uint8_t* src_rec = data + face_off + 12U + static_cast<size_t>(i) * 16U;
+        uint8_t* dst_rec = out_sfnt.data() + 12U + static_cast<size_t>(i) * 16U;
+        const uint32_t t_off = r_be32(src_rec + 8U);
+        const uint32_t t_len = r_be32(src_rec + 12U);
+        if (t_len > 0U) {
+            std::memcpy(out_sfnt.data() + cur_off, data + t_off, t_len);
+        }
+        const uint32_t w_off = static_cast<uint32_t>(cur_off);
+        dst_rec[8] = static_cast<uint8_t>((w_off >> 24U) & 0xFFU);
+        dst_rec[9] = static_cast<uint8_t>((w_off >> 16U) & 0xFFU);
+        dst_rec[10] = static_cast<uint8_t>((w_off >> 8U) & 0xFFU);
+        dst_rec[11] = static_cast<uint8_t>(w_off & 0xFFU);
+        const size_t pad = (4U - (static_cast<size_t>(t_len) & 3U)) & 3U;
+        cur_off += static_cast<size_t>(t_len) + pad;
+    }
+    return GRAVITY_OK;
+}
+} /* namespace */
+
 GravityStatus unpack_font_to_sfnt(const uint8_t* font_bytes,
                                   size_t font_len,
                                   std::vector<uint8_t>& out_sfnt) {
@@ -1157,6 +1214,7 @@ GravityStatus unpack_font_to_sfnt(const uint8_t* font_bytes,
         out_sfnt.assign(font_bytes, font_bytes + font_len);
         return GRAVITY_OK;
     }
+    if (sig == kTtcSig) return unpack_ttc_face0(font_bytes, font_len, out_sfnt);
     if (sig == kWoff1Sig) return unpack_woff1(font_bytes, font_len, out_sfnt);
     if (sig == kWoff2Sig) return unpack_woff2(font_bytes, font_len, out_sfnt);
     return GRAVITY_ERR_UNSUPPORTED_ENCODING;

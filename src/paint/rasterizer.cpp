@@ -1219,6 +1219,47 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
         has_glyph_port ? (cmd.rect.y + (cmd.rect.height - fs) * kHalf + glyph_h)
                        : (top_y + glyph_h);
 
+    if (!cmd.vertical_text && opts != nullptr && opts->glyph_port.rasterize_shaped_run != nullptr) {
+        const GravityShapedGlyph* shaped = nullptr;
+        size_t shaped_count = 0U;
+        void* run_tok = nullptr;
+        if (opts->glyph_port.rasterize_shaped_run(
+                cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
+                &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx)) {
+            float last_base_x = cursor_x;
+            for (size_t gi = 0U; gi < shaped_count; ++gi) {
+                const GravityShapedGlyph& sg = shaped[gi];
+                const float draw_x = (sg.is_mark && gi > 0U) ? last_base_x : cursor_x;
+                if (sg.alpha_coverage != nullptr && sg.width > 0U && sg.height > 0U) {
+                    PreparedGlyphQuad q{};
+                    q.gx = std::round(draw_x) + static_cast<float>(sg.bearing_x);
+                    q.gy = std::round(baseline_y) - static_cast<float>(sg.bearing_y);
+                    q.w = sg.width;
+                    q.h = sg.height;
+                    const size_t byte_cnt =
+                        static_cast<size_t>(sg.width) * static_cast<size_t>(sg.height);
+                    q.alpha_offset = alpha_pool.size();
+                    alpha_pool.insert(alpha_pool.end(), sg.alpha_coverage,
+                                      sg.alpha_coverage + byte_cnt);
+                    run.quads.push_back(q);
+                    run.bounds = union_rect(
+                        run.bounds,
+                        GravityRect{q.gx, q.gy, static_cast<float>(q.w), static_cast<float>(q.h)});
+                }
+                if (!sg.is_mark) {
+                    last_base_x = cursor_x;
+                }
+                const float adv = (sg.is_mark && gi > 0U) ? 0.0F
+                                  : (sg.advance_px > 0.0F ? sg.advance_px : char_adv);
+                cursor_x += adv;
+            }
+            if (opts->glyph_port.free_shaped_run != nullptr) {
+                opts->glyph_port.free_shaped_run(run_tok, opts->glyph_port.user_ctx);
+            }
+            return run;
+        }
+    }
+
     size_t i = 0U;
     while (i < cmd.text.length) {
         const uint32_t cp = next_utf8_cp(cmd.text.data, cmd.text.length, i);

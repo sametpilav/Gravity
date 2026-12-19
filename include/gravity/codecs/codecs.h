@@ -65,6 +65,9 @@ GravityStatus gravity_codecs_load_ttf(GravityCodecs* codecs,
 GravityStatus gravity_codecs_load_font(GravityCodecs* codecs,
                                        const uint8_t* font_bytes,
                                        size_t font_len);
+GravityStatus gravity_codecs_add_font(GravityCodecs* codecs,
+                                      const uint8_t* font_bytes,
+                                      size_t font_len);
 bool gravity_codecs_has_font(const GravityCodecs* codecs);
 
 GravityGlyphPort gravity_codecs_glyph_port(GravityCodecs* codecs);

@@ -1341,6 +1341,233 @@ int test_framebuffer_write_png_roundtrip_and_multiblock() {
     return 0;
 }
 
+int test_faz34_input_legacy_hints_centering_charset_and_cache() {
+    auto find_el_by_id = [](const GravityDocument* doc, std::string_view target_id) -> GravityNodeId {
+        std::vector<GravityNodeId> stk;
+        stk.push_back(gravity_document_root(doc));
+        while (!stk.empty()) {
+            const GravityNodeId nid = stk.back();
+            stk.pop_back();
+            if (nid == GRAVITY_NODE_INVALID) continue;
+            if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT) {
+                GravityStrSpan isp{};
+                if (gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_ID, &isp) &&
+                    isp.data != nullptr && std::string_view(isp.data, isp.length) == target_id) {
+                    return nid;
+                }
+            }
+            for (GravityNodeId c = gravity_dom_node_first_child(doc, nid);
+                 c != GRAVITY_NODE_INVALID;
+                 c = gravity_dom_node_next_sibling(doc, c)) {
+                stk.push_back(c);
+            }
+        }
+        return GRAVITY_NODE_INVALID;
+    };
+
+    /* 1. <input> value, placeholder, password masking */
+    {
+        const std::string_view html =
+            "<!doctype html><html><body>"
+            "<input type=\"text\" value=\"https://example.com\">"
+            "<input type=\"text\" placeholder=\"Search\">"
+            "<input type=\"password\" value=\"abc\">"
+            "</body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 800U;
+        cfg.viewport_height = 200U;
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        GRAVITY_TEST_CHECK(gravity_page_load_html(
+                               page, reinterpret_cast<const uint8_t*>(html.data()),
+                               html.size(), nullptr, 0U) == GRAVITY_OK);
+        const GravityDisplayList* dl = gravity_page_display_list(page);
+        GRAVITY_TEST_CHECK(dl != nullptr);
+        bool saw_url = false, saw_ph = false, saw_pw = false;
+        const size_t n = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < n; ++i) {
+            GravityPaintCommand cmd{};
+            if (!gravity_display_list_get_command(dl, i, &cmd)) continue;
+            if (cmd.kind != GRAVITY_PAINT_DRAW_TEXT || cmd.text.data == nullptr) continue;
+            const std::string_view tv(cmd.text.data, cmd.text.length);
+            if (tv == "https://example.com") saw_url = true;
+            if (tv == "Search" && cmd.color.a < 255U) saw_ph = true;
+            if (tv == "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2") saw_pw = true;
+        }
+        GRAVITY_TEST_CHECK(saw_url && saw_ph && saw_pw);
+        gravity_page_destroy(page);
+    }
+
+    /* 2. Legacy bgcolor + <center> + table width="85%" */
+    {
+        const std::string_view html =
+            "<html><body style=\"margin:0\"><center>"
+            "<table id=\"hnmain\" width=\"85%\" bgcolor=\"#f6f6ef\" cellspacing=\"0\" cellpadding=\"0\">"
+            "<tr><td bgcolor=\"ff6600\">HN</td></tr>"
+            "</table></center></body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 1000U;
+        cfg.viewport_height = 200U;
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        GRAVITY_TEST_CHECK(gravity_page_load_html(
+                               page, reinterpret_cast<const uint8_t*>(html.data()),
+                               html.size(), nullptr, 0U) == GRAVITY_OK);
+        const GravityLayoutTree* lt = gravity_page_layout(page);
+        GRAVITY_TEST_CHECK(lt != nullptr);
+        const GravityDocument* doc = gravity_page_document(page);
+        const GravityNodeId tbl_node = find_el_by_id(doc, "hnmain");
+        GRAVITY_TEST_CHECK(tbl_node != GRAVITY_NODE_INVALID);
+        const GravityBoxId tbl_bid = gravity_layout_box_for_node(lt, tbl_node);
+        GravityLayoutBoxView tbl_v{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt, tbl_bid, &tbl_v));
+        GRAVITY_TEST_CHECK(std::fabs(tbl_v.border_box.width - 850.0F) <= 2.0F);
+        GRAVITY_TEST_CHECK(std::fabs(tbl_v.border_box.x - 75.0F) <= 2.0F);
+
+        const GravityDisplayList* dl = gravity_page_display_list(page);
+        bool saw_beige = false, saw_orange = false;
+        const size_t n = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < n; ++i) {
+            GravityPaintCommand cmd{};
+            if (!gravity_display_list_get_command(dl, i, &cmd)) continue;
+            if (cmd.kind != GRAVITY_PAINT_FILL_RECT) continue;
+            if (cmd.color.r == 0xF6U && cmd.color.g == 0xF6U && cmd.color.b == 0xEFU) saw_beige = true;
+            if (cmd.color.r == 0xFFU && cmd.color.g == 0x66U && cmd.color.b == 0x00U) saw_orange = true;
+        }
+        GRAVITY_TEST_CHECK(saw_beige && saw_orange);
+        gravity_page_destroy(page);
+    }
+
+    /* 3. CSS width:auto + max-width + margin:auto horizontal centering (example.com pattern) */
+    {
+        const std::string_view html =
+            "<!doctype html><html><head><style>"
+            "html,body{margin:0} body{max-width:400px;margin:auto}"
+            "</style></head><body id=\"b\"><p>Hello</p></body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 1280U;
+        cfg.viewport_height = 200U;
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        GRAVITY_TEST_CHECK(gravity_page_load_html(
+                               page, reinterpret_cast<const uint8_t*>(html.data()),
+                               html.size(), nullptr, 0U) == GRAVITY_OK);
+        const GravityLayoutTree* lt = gravity_page_layout(page);
+        const GravityDocument* doc = gravity_page_document(page);
+        const GravityNodeId body_n = find_el_by_id(doc, "b");
+        GRAVITY_TEST_CHECK(body_n != GRAVITY_NODE_INVALID);
+        const GravityBoxId body_bid = gravity_layout_box_for_node(lt, body_n);
+        GravityLayoutBoxView bv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt, body_bid, &bv));
+        GRAVITY_TEST_CHECK(std::fabs(bv.border_box.width - 400.0F) <= 1.0F);
+        GRAVITY_TEST_CHECK(std::fabs(bv.border_box.x - 440.0F) <= 1.0F);
+        gravity_page_destroy(page);
+    }
+
+    /* 4. HTTP Content-Type charset=utf-8 propagation + duplicate background-image URL caching */
+    {
+        struct MockState {
+            size_t svg_fetches = 0U;
+            std::string main_html;
+            std::string svg_data;
+        } ms;
+        ms.main_html =
+            "<html><head><style>.a{width:10px;height:10px;background:url(icon.svg)}</style></head>"
+            "<body><p id=\"t\">(\xC3\x97" "300)</p>"
+            "<div class=\"a\"></div><div class=\"a\"></div><div class=\"a\"></div>"
+            "<div class=\"a\"></div><div class=\"a\"></div></body></html>";
+        ms.svg_data = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">"
+                      "<rect width=\"10\" height=\"10\" fill=\"#ff6600\"/></svg>";
+
+        static GravityHttpHeaderView kHtmlHdrs[1] = {
+            {{"Content-Type", 12U}, {"text/html; charset=utf-8", 24U}}
+        };
+        static GravityHttpHeaderView kSvgHdrs[1] = {
+            {{"Content-Type", 12U}, {"image/svg+xml", 13U}}
+        };
+        GravityTransportPort tp{};
+        tp.user_ctx = &ms;
+        tp.execute = [](const GravityTransportRequest* req,
+                        GravityTransportResponse* out_resp,
+                        void* ctx) -> GravityStatus {
+            auto* s = static_cast<MockState*>(ctx);
+            const GravityStrSpan h = gravity_url_href(req->url);
+            const std::string_view hsv(h.data != nullptr ? h.data : "", h.length);
+            std::memset(out_resp, 0, sizeof(*out_resp));
+            out_resp->status_code = 200U;
+            if (hsv.ends_with("/icon.svg")) {
+                ++s->svg_fetches;
+                out_resp->headers = kSvgHdrs;
+                out_resp->header_count = 1U;
+                out_resp->body = reinterpret_cast<uint8_t*>(s->svg_data.data());
+                out_resp->body_len = s->svg_data.size();
+            } else {
+                out_resp->headers = kHtmlHdrs;
+                out_resp->header_count = 1U;
+                out_resp->body = reinterpret_cast<uint8_t*>(s->main_html.data());
+                out_resp->body_len = s->main_html.size();
+            }
+            return GRAVITY_OK;
+        };
+
+        GravityCodecs* codecs = gravity_codecs_create(nullptr);
+        GRAVITY_TEST_CHECK(codecs != nullptr);
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 640U;
+        cfg.viewport_height = 200U;
+        cfg.transport = tp;
+        cfg.image_port = gravity_codecs_image_port(codecs);
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        const char* url = "https://example.test/page.html";
+        GRAVITY_TEST_CHECK(gravity_page_navigate(page, url, std::strlen(url)) == GRAVITY_OK);
+
+        const GravityDocument* doc = gravity_page_document(page);
+        const GravityNodeId p_node = find_el_by_id(doc, "t");
+        GRAVITY_TEST_CHECK(p_node != GRAVITY_NODE_INVALID);
+        const GravityNodeId t_node = gravity_dom_node_first_child(doc, p_node);
+        const GravityStrSpan tsp = gravity_dom_node_text(doc, t_node);
+        GRAVITY_TEST_CHECK(tsp.data != nullptr);
+        GRAVITY_TEST_CHECK(std::string_view(tsp.data, tsp.length) == "(\xC3\x97" "300)");
+        /* Five identical CSS background-image elements must trigger only one fetch */
+        GRAVITY_TEST_CHECK(ms.svg_fetches == 1U);
+
+        gravity_page_destroy(page);
+        gravity_codecs_destroy(codecs);
+    }
+
+    /* 5. Shaped run API + synthetic bold + multi-face add_font */
+    {
+        const std::vector<uint8_t> ttf = build_minimal_ttf_for_A();
+        GravityCodecs* codecs = gravity_codecs_create(nullptr);
+        GRAVITY_TEST_CHECK(codecs != nullptr);
+        GRAVITY_TEST_CHECK(gravity_codecs_add_font(codecs, ttf.data(), ttf.size()) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_codecs_has_font(codecs));
+        GravityGlyphPort gp = gravity_codecs_glyph_port(codecs);
+        GRAVITY_TEST_CHECK(gp.rasterize_shaped_run != nullptr && gp.free_shaped_run != nullptr);
+
+        const GravityShapedGlyph* reg_g = nullptr;
+        size_t reg_n = 0U;
+        void* reg_tok = nullptr;
+        GRAVITY_TEST_CHECK(gp.rasterize_shaped_run(
+            "A", 1U, 24.0F, 400U, 0U, &reg_g, &reg_n, &reg_tok, gp.user_ctx));
+        GRAVITY_TEST_CHECK(reg_n == 1U && reg_g != nullptr && reg_g[0].width > 0U);
+        const uint32_t reg_w = reg_g[0].width;
+        gp.free_shaped_run(reg_tok, gp.user_ctx);
+
+        const GravityShapedGlyph* bold_g = nullptr;
+        size_t bold_n = 0U;
+        void* bold_tok = nullptr;
+        GRAVITY_TEST_CHECK(gp.rasterize_shaped_run(
+            "A", 1U, 24.0F, 700U, 0U, &bold_g, &bold_n, &bold_tok, gp.user_ctx));
+        GRAVITY_TEST_CHECK(bold_n == 1U && bold_g != nullptr && bold_g[0].width > reg_w);
+        gp.free_shaped_run(bold_tok, gp.user_ctx);
+
+        gravity_codecs_destroy(codecs);
+    }
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1353,5 +1580,6 @@ int main() {
     GRAVITY_RUN_TEST(test_abspos_flex_data_uri_image_percentage_min_height);
     GRAVITY_RUN_TEST(test_ico_decoder_and_registry);
     GRAVITY_RUN_TEST(test_framebuffer_write_png_roundtrip_and_multiblock);
+    GRAVITY_RUN_TEST(test_faz34_input_legacy_hints_centering_charset_and_cache);
     GRAVITY_TEST_SUMMARY();
 }
