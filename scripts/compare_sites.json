@@ -1,0 +1,70 @@
+{
+  "sites": [
+    {
+      "name": "example",
+      "url": "https://example.com",
+      "offline": false,
+      "category": "minimal-i18n"
+    },
+    {
+      "name": "cern",
+      "url": "http://info.cern.ch",
+      "offline": false,
+      "category": "legacy-html"
+    },
+    {
+      "name": "sqlite",
+      "url": "https://www.sqlite.org/",
+      "offline": false,
+      "category": "docs-tables"
+    },
+    {
+      "name": "rust",
+      "url": "https://www.rust-lang.org/",
+      "offline": false,
+      "category": "modern-grid-select"
+    },
+    {
+      "name": "curl",
+      "url": "https://curl.se/",
+      "offline": false,
+      "category": "docs-technical"
+    },
+    {
+      "name": "lua",
+      "url": "https://www.lua.org/",
+      "offline": false,
+      "category": "minimal-typography"
+    },
+    {
+      "name": "w3c",
+      "url": "https://www.w3.org/",
+      "offline": false,
+      "category": "modern-accessible"
+    },
+    {
+      "name": "python",
+      "url": "https://www.python.org/",
+      "offline": false,
+      "category": "portal-js-carousel"
+    },
+    {
+      "name": "mdn",
+      "url": "https://developer.mozilla.org/en-US/",
+      "offline": false,
+      "category": "modern-multi-css"
+    },
+    {
+      "name": "wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Web_browser",
+      "offline": false,
+      "category": "dense-article-mask"
+    },
+    {
+      "name": "showcase",
+      "url": "tests/fixtures/realworld_showcase.html",
+      "offline": true,
+      "category": "offline-fixture"
+    }
+  ]
+}
