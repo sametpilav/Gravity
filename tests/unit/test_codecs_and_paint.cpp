@@ -1280,6 +1280,67 @@ int test_ico_decoder_and_registry() {
     return 0;
 }
 
+int test_framebuffer_write_png_roundtrip_and_multiblock() {
+    /* 180 x 120 RGBA = 86,520 raw scanline bytes -> forces multiple stored DEFLATE blocks (> 65535B) */
+    constexpr uint32_t kWidth = 180U;
+    constexpr uint32_t kHeight = 120U;
+    constexpr uint8_t kFullAlpha = 255U;
+    constexpr uint8_t kPngSig[GRAVITY_PNG_SIGNATURE_BYTES] = {
+        0x89U, 'P', 'N', 'G', '\r', '\n', 0x1AU, '\n'};
+
+    /* Invalid arguments must fail cleanly */
+    GravityOwnedBuffer bad{};
+    GRAVITY_TEST_CHECK(gravity_framebuffer_write_png(nullptr, nullptr, &bad) == GRAVITY_ERR_INVALID_ARG);
+
+    GravityFramebuffer* fb = nullptr;
+    GRAVITY_TEST_CHECK(gravity_framebuffer_create(kWidth, kHeight, nullptr, &fb) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fb != nullptr);
+    GRAVITY_TEST_CHECK(gravity_framebuffer_write_png(fb, nullptr, nullptr) == GRAVITY_ERR_INVALID_ARG);
+
+    /* Render deterministic gradient + alpha pattern via display list */
+    const std::string html =
+        "<!doctype html><html><body style='margin:0;background:#112233;'>"
+        "<div style='width:180px;height:60px;background:linear-gradient(90deg,#ff0000,#00ff00);'></div>"
+        "<div style='width:90px;height:60px;background:#3366ff;border-radius:10px;'></div>"
+        "</body></html>";
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kWidth;
+    cfg.viewport_height = kHeight;
+    GravityPage* page = gravity_page_create(&cfg);
+    GRAVITY_TEST_CHECK(page != nullptr);
+    GRAVITY_TEST_CHECK(gravity_page_load_html(page, reinterpret_cast<const uint8_t*>(html.data()),
+                                              html.size(), nullptr, 0U) == GRAVITY_OK);
+
+    const GravityFramebuffer* pfb = gravity_page_framebuffer(page);
+    GRAVITY_TEST_CHECK(pfb != nullptr);
+    size_t orig_len = 0U;
+    const uint8_t* orig_px = gravity_framebuffer_pixels(pfb, &orig_len);
+    GRAVITY_TEST_CHECK(orig_px != nullptr && orig_len == static_cast<size_t>(kWidth) * kHeight * 4U);
+
+    GravityOwnedBuffer png{};
+    GRAVITY_TEST_CHECK(gravity_framebuffer_write_png(pfb, nullptr, &png) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(png.data != nullptr && png.length > static_cast<size_t>(GRAVITY_PNG_DEFLATE_MAX_STORED_BLOCK));
+    GRAVITY_TEST_CHECK(std::memcmp(png.data, kPngSig, sizeof(kPngSig)) == 0);
+
+    /* Decode back through Gravity's own PNG decoder and verify bit-exact RGBA round-trip */
+    uint32_t dec_w = 0U;
+    uint32_t dec_h = 0U;
+    uint8_t* dec_rgba = nullptr;
+    size_t dec_len = 0U;
+    GRAVITY_TEST_CHECK(gravity_codecs_decode_image(
+                           png.data, png.length, nullptr, &dec_w, &dec_h, &dec_rgba, &dec_len) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(dec_w == kWidth && dec_h == kHeight && dec_len == orig_len);
+    GRAVITY_TEST_CHECK(std::memcmp(dec_rgba, orig_px, orig_len) == 0);
+    /* Verify top-left gradient pixel is predominantly red and opaque */
+    GRAVITY_TEST_CHECK(dec_rgba[0] >= 250U && dec_rgba[1] <= 5U && dec_rgba[2] == 0U && dec_rgba[3] == kFullAlpha);
+
+    gravity_codecs_free_image(nullptr, dec_rgba, dec_len);
+    gravity_owned_buffer_free(&png);
+    gravity_page_destroy(page);
+    gravity_framebuffer_destroy(fb);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1291,5 +1352,6 @@ int main() {
     GRAVITY_RUN_TEST(test_phase25_arabic_contextual_indic_and_mark_shaping);
     GRAVITY_RUN_TEST(test_abspos_flex_data_uri_image_percentage_min_height);
     GRAVITY_RUN_TEST(test_ico_decoder_and_registry);
+    GRAVITY_RUN_TEST(test_framebuffer_write_png_roundtrip_and_multiblock);
     GRAVITY_TEST_SUMMARY();
 }

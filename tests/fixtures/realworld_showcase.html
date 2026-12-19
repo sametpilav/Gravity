@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <title>Gravity Web Engine — Real-World Showcase</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: sans-serif;
+      color: #e6edf7;
+      background: linear-gradient(135deg, #0b1220 0%, #162447 55%, #1f4068 100%);
+    }
+    .page {
+      width: 1200px;
+      margin: 0 auto;
+      padding: 28px 24px 36px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 18px 24px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 24px;
+      color: #ffffff;
+    }
+    .badge {
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #00d2ff 0%, #3a7bd5 100%);
+      color: #061325;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 20px;
+      margin-bottom: 22px;
+    }
+    .card {
+      padding: 20px;
+      border-radius: 14px;
+      background: rgba(16, 26, 46, 0.88);
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 18px;
+      color: #7dd3fc;
+    }
+    .swatch-row {
+      display: flex;
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .swatch {
+      flex: 1;
+      height: 88px;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+    }
+    .sw-linear { background: linear-gradient(45deg, #ff6b6b 0%, #feca57 100%); }
+    .sw-radial { background: radial-gradient(circle, #48dbfb 0%, #0abde3 45%, #1e3799 100%); }
+    .sw-conic  { background: conic-gradient(#2ecc71, #3498db, #9b59b6, #e74c3c, #2ecc71); }
+    .sw-xf {
+      background: linear-gradient(135deg, #a29bfe, #6c5ce7);
+      transform: translateX(6px) scale(0.96);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 14px;
+    }
+    th, td {
+      padding: 9px 12px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+      text-align: left;
+    }
+    th {
+      color: #93c5fd;
+      background: rgba(59, 130, 246, 0.14);
+    }
+    .status-ok { color: #4ade80; font-weight: 700; }
+    .controls {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      margin-top: 12px;
+    }
+    input[type="text"] {
+      flex: 1;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    button {
+      padding: 8px 18px;
+      border-radius: 8px;
+      border: 0;
+      background: #38bdf8;
+      color: #082f49;
+      font-weight: 700;
+    }
+    .js-banner {
+      margin-top: 14px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: rgba(248, 113, 113, 0.18);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      font-size: 14px;
+    }
+    .js-banner.active {
+      background: rgba(74, 222, 128, 0.18);
+      border-color: rgba(74, 222, 128, 0.55);
+      color: #bbf7d0;
+    }
+    footer {
+      text-align: center;
+      color: #94a3b8;
+      font-size: 13px;
+      margin-top: 18px;
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header>
+      <div class="brand">
+        <svg width="36" height="36" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg">
+          <circle cx="18" cy="18" r="16" fill="#0ea5e9"/>
+          <circle cx="18" cy="18" r="8" fill="#0b1220"/>
+          <circle cx="24" cy="12" r="4" fill="#fde047"/>
+        </svg>
+        <h1>Gravity Web Engine</h1>
+      </div>
+      <div class="badge" id="engine-badge">C++23 / C11 ABI</div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>CSS Boyama, Gradient ve Türkçe UTF-8 Tipografi</h2>
+        <p>Gerçek dünya uçtan uca render testi: ğüşıöç ĞÜŞİÖÇ karakterleri, Flexbox, Grid, gölge ve yuvarlatılmış köşeler.</p>
+        <div class="swatch-row">
+          <div class="swatch sw-linear"></div>
+          <div class="swatch sw-radial"></div>
+          <div class="swatch sw-conic"></div>
+          <div class="swatch sw-xf"></div>
+        </div>
+        <div id="js-status" class="js-banner">JavaScript çalıştırılmadı (--enable-js kapalı)</div>
+      </section>
+
+      <aside class="card">
+        <h2>Uyumluluk Özeti</h2>
+        <table>
+          <thead>
+            <tr><th>Süit</th><th>Oran</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Strict Reftest</td><td class="status-ok">1330 / 1330</td></tr>
+            <tr><td>WPT DOM</td><td class="status-ok">599 / 600</td></tr>
+            <tr><td>WPT CSS</td><td class="status-ok">2111 / 2132</td></tr>
+            <tr><td>testdriver.js</td><td class="status-ok">158 / 158*</td></tr>
+          </tbody>
+        </table>
+      </aside>
+    </div>
+
+    <section class="card">
+      <h2>Form Kontrolleri ve Etkileşim Yüzeyi</h2>
+      <div class="controls">
+        <input type="text" value="https://example.com">
+        <button type="button">Yükle</button>
+      </div>
+    </section>
+
+    <footer>Gravity Standalone Web Engine — Bağımsız C++23 / C11 ABI Referans Render Çıktısı</footer>
+  </div>
+
+  <script>
+    const banner = document.getElementById("js-status");
+    const badge = document.getElementById("engine-badge");
+    if (banner) {
+      banner.classList.add("active");
+      banner.textContent = "QuickJS aktif: DOM başarıyla güncellendi (Türkçe UTF-8: ğüşıöç)";
+    }
+    if (badge) {
+      badge.textContent = "JS + CSS + SVG OK";
+    }
+    console.log("gravity_showcase_ready=true");
+  </script>
+</body>
+</html>

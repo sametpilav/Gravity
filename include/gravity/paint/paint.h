@@ -272,6 +272,9 @@ bool gravity_paint_cpu_has_neon(void);
 GravityStatus gravity_framebuffer_write_ppm(const GravityFramebuffer* fb,
                                             const GravityAllocator* allocator,
                                             GravityOwnedBuffer* out_ppm);
+GravityStatus gravity_framebuffer_write_png(const GravityFramebuffer* fb,
+                                            const GravityAllocator* allocator,
+                                            GravityOwnedBuffer* out_png);
 
 #ifdef __cplusplus
 }

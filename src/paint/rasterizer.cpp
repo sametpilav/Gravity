@@ -2726,4 +2726,203 @@ GravityStatus gravity_framebuffer_write_ppm(const GravityFramebuffer* fb,
     return GRAVITY_OK;
 }
 
+namespace {
+
+constexpr uint32_t png_crc32_byte(uint32_t crc, uint8_t b) noexcept {
+    uint32_t c = crc ^ static_cast<uint32_t>(b);
+    for (int i = 0; i < 8; ++i) {
+        c = ((c & 1U) != 0U) ? ((c >> 1U) ^ static_cast<uint32_t>(GRAVITY_PNG_CRC32_POLY))
+                             : (c >> 1U);
+    }
+    return c;
+}
+
+constexpr auto kPngCrc32Table = []() {
+    std::array<uint32_t, 256U> tbl{};
+    for (uint32_t n = 0U; n < 256U; ++n) {
+        tbl[n] = png_crc32_byte(0U, static_cast<uint8_t>(n));
+    }
+    return tbl;
+}();
+
+uint32_t png_crc32_update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    uint32_t c = crc;
+    for (size_t i = 0U; i < len; ++i) {
+        c = kPngCrc32Table[(c ^ data[i]) & 0xFFU] ^ (c >> 8U);
+    }
+    return c;
+}
+
+void write_be32(uint8_t* dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+    dst[2] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    dst[3] = static_cast<uint8_t>(v & 0xFFU);
+}
+
+void write_le16(uint8_t* dst, uint16_t v) noexcept {
+    dst[0] = static_cast<uint8_t>(v & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+}
+
+uint8_t* write_png_chunk_header(uint8_t* dst, const char type[4], uint32_t data_len) noexcept {
+    write_be32(dst, data_len);
+    std::memcpy(dst + GRAVITY_PNG_CHUNK_LEN_BYTES, type, GRAVITY_PNG_CHUNK_TYPE_BYTES);
+    return dst + GRAVITY_PNG_CHUNK_LEN_BYTES + GRAVITY_PNG_CHUNK_TYPE_BYTES;
+}
+
+uint8_t* write_png_chunk_crc(uint8_t* chunk_type_ptr, uint32_t data_len) noexcept {
+    const size_t crc_span = static_cast<size_t>(GRAVITY_PNG_CHUNK_TYPE_BYTES) + data_len;
+    const uint32_t crc =
+        png_crc32_update(static_cast<uint32_t>(GRAVITY_PNG_CRC32_INIT), chunk_type_ptr, crc_span) ^
+        static_cast<uint32_t>(GRAVITY_PNG_CRC32_INIT);
+    uint8_t* crc_ptr = chunk_type_ptr + crc_span;
+    write_be32(crc_ptr, crc);
+    return crc_ptr + GRAVITY_PNG_CHUNK_CRC_BYTES;
+}
+
+} /* namespace */
+
+GravityStatus gravity_framebuffer_write_png(const GravityFramebuffer* fb,
+                                            const GravityAllocator* allocator,
+                                            GravityOwnedBuffer* out_png) {
+    if (fb == nullptr || out_png == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    *out_png = GravityOwnedBuffer{};
+    if (fb->width == 0U || fb->height == 0U || fb->rgba.empty()) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+
+    constexpr size_t kChunkOverhead = static_cast<size_t>(GRAVITY_PNG_CHUNK_LEN_BYTES) +
+                                      static_cast<size_t>(GRAVITY_PNG_CHUNK_TYPE_BYTES) +
+                                      static_cast<size_t>(GRAVITY_PNG_CHUNK_CRC_BYTES);
+    constexpr size_t kMaxBlock = static_cast<size_t>(GRAVITY_PNG_DEFLATE_MAX_STORED_BLOCK);
+
+    size_t row_rgba_bytes = 0U;
+    size_t row_raw_bytes = 0U;
+    size_t raw_bytes = 0U;
+    if (!gravity_checked_mul_size(static_cast<size_t>(fb->width), kRgbaBytesPerPixel,
+                                  &row_rgba_bytes) ||
+        !gravity_checked_add_size(row_rgba_bytes, 1U, &row_raw_bytes) ||
+        !gravity_checked_mul_size(row_raw_bytes, static_cast<size_t>(fb->height), &raw_bytes)) {
+        return GRAVITY_ERR_OVERFLOW;
+    }
+
+    const size_t block_count = (raw_bytes + kMaxBlock - 1U) / kMaxBlock;
+    size_t block_hdr_bytes = 0U;
+    size_t idat_data_bytes = 0U;
+    size_t tmp_bytes = 0U;
+    size_t total_bytes = 0U;
+    if (!gravity_checked_mul_size(block_count,
+                                  static_cast<size_t>(GRAVITY_PNG_DEFLATE_BLOCK_HDR_BYTES),
+                                  &block_hdr_bytes) ||
+        !gravity_checked_add_size(static_cast<size_t>(GRAVITY_PNG_ZLIB_HEADER_BYTES),
+                                  block_hdr_bytes, &tmp_bytes) ||
+        !gravity_checked_add_size(tmp_bytes, raw_bytes, &tmp_bytes) ||
+        !gravity_checked_add_size(tmp_bytes, static_cast<size_t>(GRAVITY_PNG_ADLER32_BYTES),
+                                  &idat_data_bytes) ||
+        idat_data_bytes > static_cast<size_t>(UINT32_MAX)) {
+        return GRAVITY_ERR_OVERFLOW;
+    }
+
+    const size_t fixed_overhead = static_cast<size_t>(GRAVITY_PNG_SIGNATURE_BYTES) +
+                                  (kChunkOverhead + static_cast<size_t>(GRAVITY_PNG_IHDR_DATA_BYTES)) +
+                                  kChunkOverhead + /* IDAT framing */
+                                  kChunkOverhead;  /* IEND framing */
+    if (!gravity_checked_add_size(fixed_overhead, idat_data_bytes, &total_bytes)) {
+        return GRAVITY_ERR_OVERFLOW;
+    }
+
+    const GravityAllocator* alloc =
+        allocator != nullptr ? allocator : gravity_default_allocator();
+    uint8_t* buf =
+        static_cast<uint8_t*>(gravity_alloc_aligned(alloc, total_bytes, alignof(uint8_t)));
+    if (buf == nullptr) return GRAVITY_ERR_OOM;
+
+    static constexpr uint8_t kPngSig[GRAVITY_PNG_SIGNATURE_BYTES] = {
+        0x89U, 'P', 'N', 'G', '\r', '\n', 0x1AU, '\n'};
+    uint8_t* cursor = buf;
+    std::memcpy(cursor, kPngSig, sizeof(kPngSig));
+    cursor += sizeof(kPngSig);
+
+    /* IHDR chunk */
+    uint8_t* ihdr_type = cursor + GRAVITY_PNG_CHUNK_LEN_BYTES;
+    uint8_t* ihdr_data =
+        write_png_chunk_header(cursor, "IHDR", static_cast<uint32_t>(GRAVITY_PNG_IHDR_DATA_BYTES));
+    write_be32(ihdr_data + 0U, fb->width);
+    write_be32(ihdr_data + 4U, fb->height);
+    ihdr_data[8] = static_cast<uint8_t>(GRAVITY_PNG_BIT_DEPTH_8);
+    ihdr_data[9] = static_cast<uint8_t>(GRAVITY_PNG_COLOR_TYPE_RGBA);
+    ihdr_data[10] = static_cast<uint8_t>(GRAVITY_PNG_COMPRESSION_DEFLATE);
+    ihdr_data[11] = static_cast<uint8_t>(GRAVITY_PNG_FILTER_ADAPTIVE);
+    ihdr_data[12] = static_cast<uint8_t>(GRAVITY_PNG_INTERLACE_NONE);
+    cursor = write_png_chunk_crc(ihdr_type, static_cast<uint32_t>(GRAVITY_PNG_IHDR_DATA_BYTES));
+
+    /* IDAT chunk: zlib header + stored DEFLATE blocks streaming scanlines + Adler-32 */
+    uint8_t* idat_type = cursor + GRAVITY_PNG_CHUNK_LEN_BYTES;
+    uint8_t* z = write_png_chunk_header(cursor, "IDAT", static_cast<uint32_t>(idat_data_bytes));
+    *z++ = static_cast<uint8_t>(GRAVITY_PNG_ZLIB_CMF_DEFLATE_32K);
+    *z++ = static_cast<uint8_t>(GRAVITY_PNG_ZLIB_FLG_FASTEST);
+
+    constexpr uint32_t kAdlerMod = static_cast<uint32_t>(GRAVITY_PNG_ADLER32_MOD);
+    uint32_t s1 = 1U;
+    uint32_t s2 = 0U;
+    size_t row_idx = 0U;
+    size_t col_off = 0U; /* 0 == filter byte, 1..row_rgba_bytes == RGBA payload */
+    size_t remaining = raw_bytes;
+    while (remaining > 0U) {
+        const size_t blen = (remaining < kMaxBlock) ? remaining : kMaxBlock;
+        const bool is_final = (blen == remaining);
+        *z++ = is_final ? 1U : 0U;
+        const uint16_t len16 = static_cast<uint16_t>(blen);
+        write_le16(z, len16);
+        z += 2U;
+        write_le16(z, static_cast<uint16_t>(~len16));
+        z += 2U;
+
+        size_t block_left = blen;
+        while (block_left > 0U) {
+            if (col_off == 0U) {
+                const uint8_t fb_none = static_cast<uint8_t>(GRAVITY_PNG_FILTER_TYPE_NONE);
+                *z++ = fb_none;
+                s1 = (s1 + fb_none) % kAdlerMod;
+                s2 = (s2 + s1) % kAdlerMod;
+                col_off = 1U;
+                --block_left;
+                if (block_left == 0U) break;
+            }
+            const size_t row_left = row_raw_bytes - col_off;
+            const size_t chunk = (block_left < row_left) ? block_left : row_left;
+            const uint8_t* src = fb->rgba.data() + (row_idx * row_rgba_bytes) + (col_off - 1U);
+            std::memcpy(z, src, chunk);
+            for (size_t i = 0U; i < chunk; ++i) {
+                s1 += src[i];
+                if (s1 >= kAdlerMod) s1 -= kAdlerMod;
+                s2 += s1;
+                if (s2 >= kAdlerMod) s2 -= kAdlerMod;
+            }
+            z += chunk;
+            col_off += chunk;
+            block_left -= chunk;
+            if (col_off == row_raw_bytes) {
+                col_off = 0U;
+                ++row_idx;
+            }
+        }
+        remaining -= blen;
+    }
+    write_be32(z, (s2 << 16U) | s1);
+    cursor = write_png_chunk_crc(idat_type, static_cast<uint32_t>(idat_data_bytes));
+
+    /* IEND chunk */
+    uint8_t* iend_type = cursor + GRAVITY_PNG_CHUNK_LEN_BYTES;
+    (void)write_png_chunk_header(cursor, "IEND", 0U);
+    cursor = write_png_chunk_crc(iend_type, 0U);
+
+    out_png->data = buf;
+    out_png->length = total_bytes;
+    out_png->capacity = total_bytes;
+    out_png->allocator = alloc;
+    return GRAVITY_OK;
+}
+
 } /* extern "C" */
