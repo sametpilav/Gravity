@@ -474,6 +474,85 @@ int test_quickjs_web_animations_object_keyframes_and_font_weight_clamp() {
     return 0;
 }
 
+int test_interaction_states_focus_visible_modality_and_top_layer() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<div id='outer'><div id='inner' tabindex='0'></div></div>"
+        "<div id='p1'></div><div id='p2'></div>"
+        "<input id='em' type='email' value='bad'>"
+        "<dialog id='dlg'></dialog>"
+        "<select id='sel'><option>A</option></select>"
+        "<div id='fs'></div>"
+        "<script>"
+        "const inner = document.getElementById('inner');"
+        "const outer = document.getElementById('outer');"
+        "const em = document.getElementById('em');"
+        "const dlg = document.getElementById('dlg');"
+        "const sel = document.getElementById('sel');"
+        "const fs = document.getElementById('fs');"
+        "const p1 = document.getElementById('p1');"
+        "const p2 = document.getElementById('p2');"
+        /* 1. Interaction state live matches */
+        "globalThis._gravitySetInteractionState(inner, 0, true);"
+        "globalThis._gravitySetInteractionState(inner, 1, true);"
+        "const ha = inner.matches(':hover:active') && outer.matches(':hover');"
+        "globalThis._gravitySetInteractionState(null, 4, false);"
+        /* 2. focus-visible modality: pointer mode -> div.focus() not focus-visible; input.focus() is */
+        "globalThis._gravitySetInteractionState(null, 5, false);"
+        "inner.focus();"
+        "const fv_div_ptr = inner.matches(':focus-visible');"
+        "em.focus();"
+        "const fv_inp_ptr = em.matches(':focus-visible');"
+        "globalThis._gravitySetInteractionState(null, 5, true);"
+        "inner.focus();"
+        "const fv_div_kb = inner.matches(':focus-visible');"
+        /* 3. Listener deduplication & non-passive check */
+        "let cnt = 0; const fn = () => { cnt++; };"
+        "inner.addEventListener('wheel', fn, { passive: false });"
+        "inner.addEventListener('wheel', fn, { passive: false });"
+        "inner.dispatchEvent(new Event('wheel'));"
+        "const non_pass = globalThis._gravityHasNonPassiveListener(inner, 'wheel');"
+        /* 4. email validity.typeMismatch */
+        "const email_tm = em.validity.typeMismatch && !em.validity.valid;"
+        /* 5. dialog.requestClose & select.showPicker */
+        "dlg.showModal();"
+        "const dlg_m1 = dlg.matches(':modal') && dlg.matches(':open');"
+        "dlg.requestClose();"
+        "const dlg_m2 = !dlg.matches(':modal') && !dlg.matches(':open');"
+        "sel.showPicker();"
+        "const sel_open = sel.matches(':open');"
+        /* 6. setPointerCapture survives moveBefore, cleared on insertBefore */
+        "p1.appendChild(fs);"
+        "fs.setPointerCapture(7);"
+        "const pc1 = fs.hasPointerCapture(7);"
+        "p2.moveBefore(fs, null);"
+        "const pc2 = fs.hasPointerCapture(7);"
+        "p1.insertBefore(fs, null);"
+        "const pc3 = fs.hasPointerCapture(7);"
+        /* 7. requestFullscreen / exitFullscreen */
+        "fs.requestFullscreen();"
+        "const fs1 = (document.fullscreenElement === fs) && fs.matches(':fullscreen') && fs.matches(':modal');"
+        "document.exitFullscreen();"
+        "const fs2 = (document.fullscreenElement === null) && !fs.matches(':fullscreen');"
+        "console.log([ha, !fv_div_ptr, fv_inp_ptr, fv_div_kb, cnt === 1, non_pass, email_tm, dlg_m1, dlg_m2, sel_open, pc1, pc2, !pc3, fs1, fs2].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/td_states.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(
+        qjs.console_log().find("true|true|true|true|true|true|true|true|true|true|true|true|true|true|true") !=
+        std::string::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -487,5 +566,6 @@ int main() {
     GRAVITY_RUN_TEST(test_keyframes_style_text_version_cache_invalidation);
     GRAVITY_RUN_TEST(test_quickjs_at_rule_descriptor_filtering);
     GRAVITY_RUN_TEST(test_quickjs_web_animations_object_keyframes_and_font_weight_clamp);
+    GRAVITY_RUN_TEST(test_interaction_states_focus_visible_modality_and_top_layer);
     GRAVITY_TEST_SUMMARY();
 }

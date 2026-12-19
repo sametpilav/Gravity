@@ -1897,6 +1897,7 @@ void on_dom_event_to_js(GravityDomEvent* ev, void* user_ctx) {
     JSValue prev_cur_ev = JS_GetPropertyStr(ctx, realm_obj, "_gravityCurEv");
     JS_SetPropertyStr(ctx, realm_obj, "_gravityCurEv",
                       target_in_shadow ? JS_UNDEFINED : JS_DupValue(ctx, ev_obj));
+    if (!has_live_ev) JS_SetPropertyStr(ctx, ev_obj, "_dispatching", JS_TRUE);
     if (entry->passive) JS_SetPropertyStr(ctx, ev_obj, "_inPassive", JS_TRUE);
 
     JSValueConst argv[1] = {ev_obj};
@@ -1944,6 +1945,7 @@ void on_dom_event_to_js(GravityDomEvent* ev, void* user_ctx) {
     }
     if (JS_IsException(ret)) report_uncaught_js_exception(vm, fn_dup);
     if (entry->passive) JS_SetPropertyStr(ctx, ev_obj, "_inPassive", JS_FALSE);
+    if (!has_live_ev) JS_SetPropertyStr(ctx, ev_obj, "_dispatching", JS_FALSE);
     JS_SetPropertyStr(ctx, realm_obj, "_gravityCurEv", prev_cur_ev);
     JS_FreeValue(ctx, realm_obj);
     JS_FreeValue(ctx, g_ev_hold);
@@ -4888,7 +4890,20 @@ JSValue js_elem_matches(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     if (gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel) != GRAVITY_OK || sel == nullptr) {
         return throw_dom_exception(ctx, "SyntaxError", "Invalid selector");
     }
-    const bool hit = gravity_css_selector_matches_scoped(sel, doc, node, node);
+    constexpr size_t kMaxMatchStates = 128U;
+    GravityNodeInteractionState states[kMaxMatchStates]{};
+    size_t state_count = 0U;
+    if (vm != nullptr && doc == get_host_doc(vm) && vm->host.get_interaction_states != nullptr) {
+        GravityNodeId nids[kMaxMatchStates]{};
+        uint32_t bits[kMaxMatchStates]{};
+        state_count = vm->host.get_interaction_states(nids, bits, kMaxMatchStates, vm->host.host_ctx);
+        for (size_t i = 0U; i < state_count; ++i) {
+            states[i].node = nids[i];
+            states[i].state_bits = bits[i];
+        }
+    }
+    const bool hit = gravity_css_selector_matches_with_states(
+        sel, doc, node, node, state_count > 0U ? states : nullptr, state_count);
     gravity_css_selector_destroy(sel);
     return JS_NewBool(ctx, hit);
 }
@@ -4908,10 +4923,23 @@ JSValue js_elem_closest(JSContext* ctx, JSValueConst this_val, int argc, JSValue
     if (gravity_css_parse_selector(s.data(), s.size(), nullptr, &sel) != GRAVITY_OK || sel == nullptr) {
         return throw_dom_exception(ctx, "SyntaxError", "Invalid selector");
     }
+    constexpr size_t kMaxMatchStates = 128U;
+    GravityNodeInteractionState states[kMaxMatchStates]{};
+    size_t state_count = 0U;
+    if (vm != nullptr && doc == get_host_doc(vm) && vm->host.get_interaction_states != nullptr) {
+        GravityNodeId nids[kMaxMatchStates]{};
+        uint32_t bits[kMaxMatchStates]{};
+        state_count = vm->host.get_interaction_states(nids, bits, kMaxMatchStates, vm->host.host_ctx);
+        for (size_t i = 0U; i < state_count; ++i) {
+            states[i].node = nids[i];
+            states[i].state_bits = bits[i];
+        }
+    }
     GravityNodeId hit = GRAVITY_NODE_INVALID;
     for (GravityNodeId cur = start_node; cur != GRAVITY_NODE_INVALID; cur = gravity_dom_node_parent(doc, cur)) {
         if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) break;
-        if (gravity_css_selector_matches_scoped(sel, doc, cur, start_node)) {
+        if (gravity_css_selector_matches_with_states(
+                sel, doc, cur, start_node, state_count > 0U ? states : nullptr, state_count)) {
             hit = cur;
             break;
         }
@@ -5353,6 +5381,14 @@ GravityStatus register_js_listener(QuickJsVmState* vm,
     }
     GravityDocument* doc = get_host_doc(vm);
     if (doc == nullptr) return GRAVITY_ERR_INVALID_STATE;
+    for (const auto& existing : vm->listeners) {
+        if (!existing.removed && existing.target == target && existing.type == type &&
+            existing.use_capture == use_capture &&
+            JS_VALUE_GET_PTR(existing.fn) == JS_VALUE_GET_PTR(fn) &&
+            JS_VALUE_GET_TAG(existing.fn) == JS_VALUE_GET_TAG(fn)) {
+            return GRAVITY_OK;
+        }
+    }
 
     vm->listeners.push_back(
         JsListenerEntry{target, type, use_capture, once, passive, false, JS_DupValue(vm->ctx, fn), vm});
@@ -9388,11 +9424,56 @@ void setup_dom_globals(QuickJsVmState* vm) {
         const GravityNodeId hit = v->host.hit_test(x_px, y_px, v->host.host_ctx);
         return (hit != GRAVITY_NODE_INVALID) ? make_element_js(c, hit) : JS_NULL;
     };
+    auto native_set_interaction_state = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 3) return JS_UNDEFINED;
+        QuickJsVmState* v = vm_from_ctx(c);
+        if (v == nullptr || v->host.set_interaction_state == nullptr) return JS_UNDEFINED;
+        uint32_t kind = 0U;
+        if (JS_ToUint32(c, &kind, av[1]) != 0) return JS_UNDEFINED;
+        const bool active = JS_ToBool(c, av[2]) != 0;
+        GravityNodeId nid = GRAVITY_NODE_INVALID;
+        if (!JS_IsNull(av[0]) && !JS_IsUndefined(av[0])) {
+            GravityDocument* idoc = nullptr;
+            nid = resolve_doc_node(v, av[0], &idoc);
+        }
+        v->host.set_interaction_state(nid, kind, active, v->host.host_ctx);
+        return JS_UNDEFINED;
+    };
+    auto native_has_non_passive_listener = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_FALSE;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = (v != nullptr) ? get_host_doc(v) : nullptr;
+        if (v == nullptr || doc == nullptr) return JS_FALSE;
+        size_t tlen = 0U;
+        const char* tstr = JS_ToCStringLen(c, &tlen, av[1]);
+        if (tstr == nullptr) return JS_FALSE;
+        const std::string_view tsv(tstr, tlen);
+        GravityNodeId start = GRAVITY_NODE_INVALID;
+        if (!JS_IsNull(av[0]) && !JS_IsUndefined(av[0])) {
+            GravityDocument* idoc = nullptr;
+            start = resolve_doc_node(v, av[0], &idoc);
+        }
+        const GravityNodeId doc_root = gravity_document_root(doc);
+        bool found = false;
+        for (const auto& le : v->listeners) {
+            if (le.removed || le.passive || le.type != tsv) continue;
+            if (le.target == doc_root) { found = true; break; }
+            for (GravityNodeId cur = start; cur != GRAVITY_NODE_INVALID;
+                 cur = gravity_dom_node_parent(doc, cur)) {
+                if (le.target == cur) { found = true; break; }
+            }
+            if (found) break;
+        }
+        JS_FreeCString(c, tstr);
+        return found ? JS_TRUE : JS_FALSE;
+    };
 
     JS_SetPropertyStr(ctx, global, "_gravityShadowIsManual", JS_NewCFunction(ctx, native_shadow_is_manual, "_gravityShadowIsManual", 1));
     JS_SetPropertyStr(ctx, global, "_gravitySlotAssign", JS_NewCFunction(ctx, native_slot_assign, "_gravitySlotAssign", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNodeRect", JS_NewCFunction(ctx, native_node_rect, "_gravityNodeRect", 1));
     JS_SetPropertyStr(ctx, global, "_gravityHitTest", JS_NewCFunction(ctx, native_hit_test, "_gravityHitTest", 2));
+    JS_SetPropertyStr(ctx, global, "_gravitySetInteractionState", JS_NewCFunction(ctx, native_set_interaction_state, "_gravitySetInteractionState", 3));
+    JS_SetPropertyStr(ctx, global, "_gravityHasNonPassiveListener", JS_NewCFunction(ctx, native_has_non_passive_listener, "_gravityHasNonPassiveListener", 2));
     JS_SetPropertyStr(ctx, global, "_gravityCopyDocRealm", JS_NewCFunction(ctx, native_copy_doc_realm, "_gravityCopyDocRealm", 2));
     JS_SetPropertyStr(ctx, global, "_gravityGetFormOwner", JS_NewCFunction(ctx, native_get_form_owner, "_gravityGetFormOwner", 1));
     JS_SetPropertyStr(ctx, global, "_gravitySetTopLayer", JS_NewCFunction(ctx, native_set_top_layer, "_gravitySetTopLayer", 2));
@@ -10166,6 +10247,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  Event.NONE=0; Event.CAPTURING_PHASE=1; Event.AT_TARGET=2; Event.BUBBLING_PHASE=3;\n"
         "  Object.assign(Event.prototype, { NONE:0, CAPTURING_PHASE:1, AT_TARGET:2, BUBBLING_PHASE:3 });\n"
         "  Object.defineProperty(Event.prototype, Symbol.toStringTag, { value: 'Event', configurable: true });\n"
+        "  Object.defineProperty(Event.prototype, 'pseudoTarget', { get(){ return null; }, configurable: true });\n"
         "  class CustomEvent extends Event { constructor(t, o){ if(arguments.length<1) throw new TypeError('CustomEvent requires type'); super(t, o); this.detail=(o&&o.detail!==undefined)?o.detail:null; } initCustomEvent(t,b=false,c=false,d=null){ if(this._dispatching) return; if(arguments.length<1) throw new TypeError('initCustomEvent requires type'); this.initEvent(t,b,c); this.detail=d; } }\n"
         "  class UIEvent extends Event { constructor(t, o){ super(t, o); const v=(o&&o.view!==undefined)?o.view:null; if(v!==null&&v!==globalThis&&!(typeof v==='object'&&v.window===v)) throw new TypeError('UIEvent view must be Window'); this.view=v; this.detail=(o&&o.detail)||0; this.which=(o&&o.which)||0; } initUIEvent(t,b=false,c=false,v=null,d=0){ if(this._dispatching) return; this.initEvent(t,b,c); this.view=v||null; this.detail=d|0; } }\n"
         "  class MouseEvent extends UIEvent {\n"
@@ -14058,7 +14140,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    if (!(('on'+en) in globalThis)) defEH(globalThis, en, false);\n"
         "    if (globalThis.HTMLElement) defEH(globalThis.HTMLElement.prototype, en, false);\n"
         "    if (globalThis.SVGElement) defEH(globalThis.SVGElement.prototype, en, false);\n"
-        "    if (en.startsWith('webkit')) defEH(globalThis.Document.prototype, en, false);\n"
+        "    if (globalThis.Document && !(('on'+en) in globalThis.Document.prototype)) defEH(globalThis.Document.prototype, en, false);\n"
         "  }\n"
         "  for (const nh of ['HTMLImageElement','HTMLObjectElement','HTMLOutputElement','HTMLFieldSetElement','HTMLFormElement','HTMLSelectElement','HTMLTextAreaElement','HTMLButtonElement']) {\n"
         "    if (globalThis[nh] && !('name' in globalThis[nh].prototype)) {\n"
@@ -14173,7 +14255,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    Object.defineProperty(globalThis.HTMLDialogElement.prototype, 'open', { get(){ return this.hasAttributeNS(null, 'open'); }, set(v){ if(v) this.setAttributeNS(null, 'open', ''); else this.removeAttributeNS(null, 'open'); }, configurable: true });\n"
         "    globalThis.HTMLDialogElement.prototype.show = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); this.setAttribute('open', ''); _focusDialog(this); };\n"
         "    globalThis.HTMLDialogElement.prototype.showModal = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, true); this.setAttribute('open', ''); _focusDialog(this); };\n"
-        "    globalThis.HTMLDialogElement.prototype.close = function(){ if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); this.removeAttribute('open'); };\n"
+        "    globalThis.HTMLDialogElement.prototype.close = function(rv){ if(rv!==undefined) this.returnValue=String(rv); if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); this.removeAttribute('open'); };\n"
+        "    globalThis.HTMLDialogElement.prototype.requestClose = function(rv){ const ce=new globalThis.Event('cancel',{bubbles:false,cancelable:true}); if(this.dispatchEvent(ce)) this.close(rv); };\n"
+        "    if (ep.remove) { const _origRm = ep.remove; ep.remove = function(){ if(this.localName==='dialog'&&globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); if(globalThis._gravityExitFsIfTarget) globalThis._gravityExitFsIfTarget(this); return _origRm.apply(this, arguments); }; }\n"
+        "    if (ep.removeChild) { const _origRC = ep.removeChild; ep.removeChild = function(ch){ if(ch&&ch.localName==='dialog'&&globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(ch, false); if(ch&&globalThis._gravityExitFsIfTarget) globalThis._gravityExitFsIfTarget(ch); return _origRC.apply(this, arguments); }; }\n"
         "  }\n"
         "  if (globalThis.HTMLScriptElement) Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'text', { get(){ return this.textContent; }, set(v){ this.textContent = v==null?'':String(v); }, configurable: true });\n"
         "  if (globalThis.HTMLOptionElement) {\n"
@@ -14193,12 +14278,49 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'selectedIndex', { get(){ const opts=selectOpts(this); for(let i=0;i<opts.length;i++) if(opts[i].selected) return i; return -1; }, set(idx){ const opts=selectOpts(this); const i=idx|0; for(let k=0;k<opts.length;k++){ if(globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(opts[k], k===i); } if(i>=0&&i<opts.length) optSel.set(this, opts[i]); else optSel.set(this, null); }, configurable: true });\n"
         "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'selectedOptions', { get(){ const opts=selectOpts(this).filter(o=>o.selected); return Object.assign(opts, { item(i){ return this[i]||null; } }); }, configurable: true });\n"
         "      Object.defineProperty(globalThis.HTMLSelectElement.prototype, 'size', { get(){ const v = parseInt(this.getAttribute('size'), 10); return (v >= 0) ? v : 0; }, set(v){ const n = v|0; this.setAttribute('size', String(n > 0 ? n : 0)); }, configurable: true });\n"
+        "      globalThis.HTMLSelectElement.prototype.showPicker = function(){ if(globalThis._gravitySetPopoverOpen) globalThis._gravitySetPopoverOpen(this, true); };\n"
+        "    }\n"
+        "  }\n"
+        "  {\n"
+        "    const _uDirty = new WeakSet(); const _uInteracted = new WeakSet();\n"
+        "    const _setUI = (el, flag) => { if(!el||el.nodeType!==1) return; if(flag) _uInteracted.add(el); else { _uInteracted.delete(el); _uDirty.delete(el); } if(globalThis._gravitySetInteractionState) globalThis._gravitySetInteractionState(el, 6, !!flag); };\n"
+        "    globalThis._gravityMarkUserDirty = el => { if(!el||el.nodeType!==1) return; _uDirty.add(el); };\n"
+        "    globalThis._gravitySetUserInteracted = _setUI;\n"
+        "    globalThis._gravityFlushUserDirty = el => { if(!el||el.nodeType!==1) return; if(_uDirty.has(el)) { _uDirty.delete(el); _setUI(el, true); } };\n"
+        "    globalThis._gravityIsUserInteracted = el => _uInteracted.has(el);\n"
+        "    let _fsElem = null;\n"
+        "    if (globalThis.Document && !('fullscreenElement' in globalThis.Document.prototype)) {\n"
+        "      Object.defineProperty(globalThis.Document.prototype, 'fullscreenElement', { get(){ return _fsElem; }, configurable: true });\n"
+        "    }\n"
+        "    if (globalThis.Document && !globalThis.Document.prototype.exitFullscreen) {\n"
+        "      globalThis.Document.prototype.exitFullscreen = function(){ const prev=_fsElem; _fsElem=null; if(prev&&globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(prev, false); globalThis.setTimeout(()=>{ this.dispatchEvent(new globalThis.Event('fullscreenchange', {bubbles:true})); }, 0); return Promise.resolve(); };\n"
+        "    }\n"
+        "    globalThis._gravityExitFsIfTarget = el => { if(_fsElem&&(_fsElem===el||(el&&el.contains&&el.contains(_fsElem)))){ const prev=_fsElem; _fsElem=null; if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(prev, false); const doc=prev.ownerDocument||globalThis.document; globalThis.setTimeout(()=>{ if(doc) doc.dispatchEvent(new globalThis.Event('fullscreenchange', {bubbles:true})); }, 0); } };\n"
+        "    if (ep && !ep.requestFullscreen) {\n"
+        "      ep.requestFullscreen = function(){ const prev=_fsElem; if(prev&&prev!==this&&globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(prev, false); _fsElem=this; if(globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, true); const doc=this.ownerDocument||globalThis.document; globalThis.setTimeout(()=>{ if(doc) doc.dispatchEvent(new globalThis.Event('fullscreenchange', {bubbles:true})); }, 0); return Promise.resolve(); };\n"
+        "    }\n"
+        "    if (ep && !ep.pseudo) {\n"
+        "      const _pseudoCache = new WeakMap();\n"
+        "      ep.pseudo = function(type){ const t=String(type||''); if(t!=='::before'&&t!=='::after') return null; let m=_pseudoCache.get(this); if(!m){ m=Object.create(null); _pseudoCache.set(this, m); } if(!m[t]) m[t]={ type:t, element:this }; return m[t]; };\n"
+        "    }\n"
+        "    if (ep && !ep.setPointerCapture) {\n"
+        "      const _pcMap = new WeakMap();\n"
+        "      ep.setPointerCapture = function(id){ let s=_pcMap.get(this); if(!s){ s=new Set(); _pcMap.set(this, s); } s.add(Number(id)); };\n"
+        "      ep.releasePointerCapture = function(id){ const s=_pcMap.get(this); if(s) s.delete(Number(id)); };\n"
+        "      ep.hasPointerCapture = function(id){ const s=_pcMap.get(this); return !!(s&&s.has(Number(id))); };\n"
+        "      if (ep.insertBefore) { const _origIB = ep.insertBefore; ep.insertBefore = function(n, ref){ if(n&&n.nodeType===1) _pcMap.delete(n); return _origIB.apply(this, arguments); }; }\n"
+        "    }\n"
+        "    if (ep && ep.blur) {\n"
+        "      const _origBlur = ep.blur;\n"
+        "      ep.blur = function(){ if(globalThis._gravityFlushUserDirty) globalThis._gravityFlushUserDirty(this); return _origBlur.apply(this, arguments); };\n"
         "    }\n"
         "  }\n"
         "  if (globalThis.HTMLFormElement) {\n"
         "    Object.defineProperty(globalThis.HTMLFormElement.prototype, 'elements', { get(){ const root=this.getRootNode?this.getRootNode():(this.ownerDocument||globalThis.document); const cands=(root&&root.querySelectorAll)?Array.from(root.querySelectorAll('button,fieldset,input,object,output,select,textarea')):[]; const out=cands.filter(e=>e.form===this); return Object.assign(out, { item(i){ return out[i]||null; }, namedItem(n){ for(const e of out){ if(e.id===n||e.getAttribute('name')===n) return e; } return null; } }); }, configurable: true });\n"
         "    globalThis.HTMLFormElement.prototype.checkValidity = function(){ for(const el of this.elements) if(el.checkValidity && !el.checkValidity()) return false; return true; };\n"
         "    globalThis.HTMLFormElement.prototype.reportValidity = globalThis.HTMLFormElement.prototype.checkValidity;\n"
+        "    if (!globalThis.HTMLFormElement.prototype.reset) { globalThis.HTMLFormElement.prototype.reset = function(){ for(const el of this.elements){ if(globalThis._gravitySetUserInteracted) globalThis._gravitySetUserInteracted(el, false); if(el.localName==='input'&&(el.type==='checkbox'||el.type==='radio')) el.checked=el.hasAttribute('checked'); else if('value' in el && el.type!=='submit' && el.type!=='reset') el.value=el.getAttribute('value')||''; } this.dispatchEvent(new globalThis.Event('reset', {bubbles:true})); }; }\n"
+        "    if (!globalThis.HTMLFormElement.prototype.requestSubmit) { globalThis.HTMLFormElement.prototype.requestSubmit = function(){ for(const el of this.elements){ if(globalThis._gravitySetUserInteracted) globalThis._gravitySetUserInteracted(el, true); } const ev=new globalThis.Event('submit',{bubbles:true,cancelable:true}); if(this.checkValidity()) this.dispatchEvent(ev); }; }\n"
         "    globalThis.HTMLFormElement.prototype[Symbol.iterator] = function*(){ yield* this.elements; };\n"
         "  }\n"
         "  for (const cn of ['HTMLSelectElement','HTMLTextAreaElement']) {\n"
@@ -14268,7 +14390,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    Object.defineProperty(ip, 'name', { get(){ return this.getAttributeNS(null, 'name')||''; }, set(v){ this.setAttributeNS(null, 'name', String(v)); }, configurable: true });\n"
         "    Object.defineProperty(ip, 'required', { get(){ return this.hasAttributeNS(null, 'required'); }, set(v){ if(v) this.setAttributeNS(null, 'required', ''); else this.removeAttributeNS(null, 'required'); }, configurable: true });\n"
         "    const _radioGroup = rad => { const nm = rad.getAttributeNS(null, 'name'); if (!nm) return [rad]; const root = rad.getRootNode ? rad.getRootNode() : (rad.ownerDocument || document); if (!root || !root.querySelectorAll) return [rad]; return Array.from(root.querySelectorAll('input')).filter(e => e.type === 'radio' && e.getAttributeNS(null, 'name') === nm && e.form === rad.form); };\n"
-        "    Object.defineProperty(ip, 'validity', { get(){ const el=this; return { get valueMissing(){ const tp=el.type; if(tp==='radio'){ const grp=_radioGroup(el); const anyReq=grp.some(r=>r.required); const anyChk=grp.some(r=>r.checked); return anyReq && !anyChk; } if(tp==='checkbox') return el.required && !el.checked; return el.required && !el.value; }, get badInput(){ const tp=el.type; if(tp==='number'&&el.value!==''){ return !Number.isFinite(Number(el.value)); } return false; }, get rangeUnderflow(){ const tp=el.type; if((tp==='number'||tp==='range')&&el.value!==''){ const v=Number(el.value), mn=Number(el.getAttributeNS(null,'min')); if(el.hasAttributeNS(null,'min')&&Number.isFinite(v)&&Number.isFinite(mn)&&v<mn) return true; } return false; }, get rangeOverflow(){ const tp=el.type; if((tp==='number'||tp==='range')&&el.value!==''){ const v=Number(el.value), mx=Number(el.getAttributeNS(null,'max')); if(el.hasAttributeNS(null,'max')&&Number.isFinite(v)&&Number.isFinite(mx)&&v>mx) return true; } return false; }, get valid(){ return !this.valueMissing && !this.badInput && !this.rangeUnderflow && !this.rangeOverflow; } }; }, configurable: true });\n"
+        "    Object.defineProperty(ip, 'validity', { get(){ const el=this; return { get valueMissing(){ const tp=el.type; if(tp==='radio'){ const grp=_radioGroup(el); const anyReq=grp.some(r=>r.required); const anyChk=grp.some(r=>r.checked); return anyReq && !anyChk; } if(tp==='checkbox') return el.required && !el.checked; return el.required && !el.value; }, get typeMismatch(){ return el.type==='email' && el.value!=='' && !String(el.value).includes('@'); }, get badInput(){ const tp=el.type; if(tp==='number'&&el.value!==''){ return !Number.isFinite(Number(el.value)); } return false; }, get rangeUnderflow(){ const tp=el.type; if((tp==='number'||tp==='range')&&el.value!==''){ const v=Number(el.value), mn=Number(el.getAttributeNS(null,'min')); if(el.hasAttributeNS(null,'min')&&Number.isFinite(v)&&Number.isFinite(mn)&&v<mn) return true; } return false; }, get rangeOverflow(){ const tp=el.type; if((tp==='number'||tp==='range')&&el.value!==''){ const v=Number(el.value), mx=Number(el.getAttributeNS(null,'max')); if(el.hasAttributeNS(null,'max')&&Number.isFinite(v)&&Number.isFinite(mx)&&v>mx) return true; } return false; }, get valid(){ return !this.valueMissing && !this.typeMismatch && !this.badInput && !this.rangeUnderflow && !this.rangeOverflow; } }; }, configurable: true });\n"
         "    ip.checkValidity = function(){ return this.validity.valid; };\n"
         "    ip.reportValidity = ip.checkValidity;\n"
         "    for (const cn of ['HTMLInputElement','HTMLTextAreaElement']) {\n"
@@ -14394,7 +14516,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    };\n"
         "    ep.dispatchEvent = function(ev){ return _runActivationDispatch(this, ev, _origDisp); };\n"
         "    if (globalThis.Node) globalThis.Node.prototype.dispatchEvent = ep.dispatchEvent;\n"
-        "    ep.click = function(){ if(this._clickBusy) return; if((this.localName==='input'||this.localName==='button')&&this.disabled) return; this._clickBusy=true; try{ const ev=new globalThis.MouseEvent('click', { bubbles:true, cancelable:true, composed:true, view:globalThis }); return this.dispatchEvent(ev); } finally { this._clickBusy=false; } };\n"
+        "    ep.click = function(){ if(this._clickBusy) return; if((this.localName==='input'||this.localName==='button'||this.localName==='select'||this.localName==='textarea')&&this.disabled) return; this._clickBusy=true; try{ if(this.localName==='input'&&this.form){ if(this.type==='submit'&&globalThis._gravitySetUserInteracted){ for(const fctl of this.form.elements||[]) globalThis._gravitySetUserInteracted(fctl, true); } else if(this.type==='reset'&&this.form.reset){ this.form.reset(); } } const ev=new globalThis.MouseEvent('click', { bubbles:true, cancelable:true, composed:true, view:globalThis }); return this.dispatchEvent(ev); } finally { this._clickBusy=false; } };\n"
         "  }\n"
         "  const _slDesc = Object.getOwnPropertyDescriptor(ep, 'scrollLeft');\n"
         "  const _stDesc = Object.getOwnPropertyDescriptor(ep, 'scrollTop');\n"
@@ -15006,6 +15128,7 @@ GravityStatus port_dispatch_event(void* raw_vm,
         }
         if (JS_IsObject(ev_obj)) {
             (void)JS_DefinePropertyValueStr(ctx, ev_obj, "isTrusted", JS_TRUE, JS_PROP_ENUMERABLE);
+            JS_SetPropertyStr(ctx, ev_obj, "_dispatching", JS_TRUE);
             JS_SetPropertyStr(ctx, ev_obj, "target", JS_DupValue(ctx, targ));
             JS_SetPropertyStr(ctx, ev_obj, "srcElement", JS_DupValue(ctx, targ));
             JS_SetPropertyStr(ctx, ev_obj, "currentTarget", JS_DupValue(ctx, glob));
@@ -15031,6 +15154,9 @@ GravityStatus port_dispatch_event(void* raw_vm,
                 }
             }
             JS_FreeValue(ctx, wfn);
+            JS_SetPropertyStr(ctx, ev_obj, "_dispatching", JS_FALSE);
+            JS_SetPropertyStr(ctx, ev_obj, "currentTarget", JS_NULL);
+            JS_SetPropertyStr(ctx, ev_obj, "eventPhase", JS_NewInt32(ctx, 0));
             JS_SetPropertyStr(ctx, glob, "_gravityCurEv", prev_cur_ev);
         }
         JS_FreeValue(ctx, ev_obj);

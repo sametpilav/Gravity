@@ -186,6 +186,9 @@ struct GravityPage {
     GravityNodeId hovered_node = GRAVITY_NODE_INVALID;
     GravityNodeId active_node = GRAVITY_NODE_INVALID;
     GravityNodeId focused_node = GRAVITY_NODE_INVALID;
+    bool focus_visible = false;
+    bool last_input_keyboard = true;
+    std::vector<GravityNodeId> user_interacted_nodes;
     float scroll_x_px = 0.0F;
     float scroll_y_px = 0.0F;
     std::vector<GravityScrollOffsetEntry> container_scrolls;
@@ -641,6 +644,9 @@ void clear_pipeline_artifacts(GravityPage* page, bool keep_document_and_url) {
         page->hovered_node = GRAVITY_NODE_INVALID;
         page->active_node = GRAVITY_NODE_INVALID;
         page->focused_node = GRAVITY_NODE_INVALID;
+        page->focus_visible = false;
+        page->last_input_keyboard = true;
+        page->user_interacted_nodes.clear();
         page->scroll_x_px = 0.0F;
         page->scroll_y_px = 0.0F;
         page->container_scrolls.clear();
@@ -661,6 +667,51 @@ uint64_t current_clock_ms(const GravityPage* page) noexcept {
     return page->virtual_clock_ms;
 }
 
+bool is_node_text_input_like(const GravityDocument* doc, GravityNodeId node) {
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(doc, node) != GRAVITY_NODE_ELEMENT) {
+        return false;
+    }
+    const GravityStrSpan tag_sp = gravity_dom_node_tag_name(doc, node);
+    if (tag_sp.data == nullptr) return false;
+    const std::string_view tag(tag_sp.data, tag_sp.length);
+    auto eq_ci = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0U; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+    if (eq_ci(tag, "textarea")) return true;
+    GravityAtomTable* atoms = gravity_document_atoms(const_cast<GravityDocument*>(doc));
+    if (eq_ci(tag, "input")) {
+        const GravityAtom type_atom = gravity_atom_lookup(atoms, "type", 4U);
+        GravityStrSpan tp_sp{};
+        if (type_atom == GRAVITY_ATOM_NONE ||
+            !gravity_dom_element_get_attr(doc, node, type_atom, &tp_sp) ||
+            tp_sp.data == nullptr || tp_sp.length == 0U) {
+            return true;
+        }
+        const std::string_view tp(tp_sp.data, tp_sp.length);
+        return eq_ci(tp, "text") || eq_ci(tp, "search") || eq_ci(tp, "url") ||
+               eq_ci(tp, "tel") || eq_ci(tp, "email") || eq_ci(tp, "password") ||
+               eq_ci(tp, "number");
+    }
+    const GravityAtom ce_atom = gravity_atom_lookup(atoms, "contenteditable", 15U);
+    GravityStrSpan ce_sp{};
+    if (ce_atom != GRAVITY_ATOM_NONE &&
+        gravity_dom_element_get_attr(doc, node, ce_atom, &ce_sp) &&
+        ce_sp.data != nullptr) {
+        const std::string_view ce(ce_sp.data, ce_sp.length);
+        return ce.empty() || eq_ci(ce, "true") || eq_ci(ce, "plaintext-only");
+    }
+    return false;
+}
+
 std::vector<GravityNodeInteractionState> collect_interaction_states(const GravityPage* page) {
     std::vector<GravityNodeInteractionState> states;
     const GravityDocument* doc = gravity_page_document(page);
@@ -674,17 +725,34 @@ std::vector<GravityNodeInteractionState> collect_interaction_states(const Gravit
         states.push_back(GravityNodeInteractionState{n, bits});
     };
 
-    for (GravityNodeId n = page->hovered_node; n != GRAVITY_NODE_INVALID;
-         n = gravity_dom_node_parent(doc, n)) {
-        add_bits(n, GRAVITY_STATE_HOVER);
-    }
-    for (GravityNodeId n = page->active_node; n != GRAVITY_NODE_INVALID;
-         n = gravity_dom_node_parent(doc, n)) {
-        add_bits(n, GRAVITY_STATE_ACTIVE);
-    }
+    auto walk_interaction_chain = [&](GravityNodeId start, uint32_t bit) {
+        for (GravityNodeId n = start; n != GRAVITY_NODE_INVALID;) {
+            const GravityNodeKind nk = gravity_dom_node_kind(doc, n);
+            if (nk == GRAVITY_NODE_SHADOW_ROOT) {
+                n = gravity_dom_shadow_host(doc, n);
+                continue;
+            }
+            add_bits(n, bit);
+            if (nk == GRAVITY_NODE_ELEMENT &&
+                (gravity_dom_is_top_layer(doc, n) || gravity_dom_is_popover_open(doc, n))) {
+                break;
+            }
+            n = gravity_dom_node_parent(doc, n);
+        }
+    };
+    walk_interaction_chain(page->hovered_node, GRAVITY_STATE_HOVER);
+    walk_interaction_chain(page->active_node, GRAVITY_STATE_ACTIVE);
     if (page->focused_node != GRAVITY_NODE_INVALID) {
-        add_bits(page->focused_node,
-                 static_cast<uint32_t>(GRAVITY_STATE_FOCUS | GRAVITY_STATE_FOCUS_VISIBLE));
+        uint32_t fbits = static_cast<uint32_t>(GRAVITY_STATE_FOCUS);
+        if (page->focus_visible || is_node_text_input_like(doc, page->focused_node)) {
+            fbits |= static_cast<uint32_t>(GRAVITY_STATE_FOCUS_VISIBLE);
+        }
+        add_bits(page->focused_node, fbits);
+    }
+    for (GravityNodeId uin : page->user_interacted_nodes) {
+        if (uin != GRAVITY_NODE_INVALID) {
+            add_bits(uin, GRAVITY_STATE_USER_INTERACTED);
+        }
     }
 
     const size_t total = gravity_document_node_count(doc);
@@ -3824,6 +3892,14 @@ void ensure_page_script_coordinator(GravityPage* page) {
         const GravityNodeId prev = hs->page->focused_node;
         if (prev == node) return;
         hs->page->focused_node = node;
+        GravityDocument* doc =
+            (hs->page->active_parsing_doc != nullptr) ? hs->page->active_parsing_doc
+                                                      : hs->page->document;
+        bool next_fv = false;
+        if (node != GRAVITY_NODE_INVALID) {
+            next_fv = hs->page->last_input_keyboard || is_node_text_input_like(doc, node);
+        }
+        hs->page->focus_visible = next_fv;
         if (node != GRAVITY_NODE_INVALID && hs->page->parent_page != nullptr) {
             for (GravityPage* pp = hs->page->parent_page; pp != nullptr; pp = pp->parent_page) {
                 const GravityNodeId p_prev = pp->focused_node;
@@ -3846,18 +3922,117 @@ void ensure_page_script_coordinator(GravityPage* page) {
         if (node != GRAVITY_NODE_INVALID) {
             (void)scroll_node_unshifted_into_view(hs->page, node, false);
         }
-        GravityDocument* doc =
-            (hs->page->active_parsing_doc != nullptr) ? hs->page->active_parsing_doc
-                                                      : hs->page->document;
         if (doc != nullptr) {
             gravity_dom_set_focused_node(doc, node);
-            gravity_dom_set_focus_visible(doc, node != GRAVITY_NODE_INVALID);
+            gravity_dom_set_focus_visible(doc, next_fv);
             gravity_dom_mark_dirty(doc, gravity_document_root(doc), GRAVITY_DIRTY_STYLE);
         }
     };
     host.get_focus_node = [](void* ctx) -> GravityNodeId {
         const auto* hs = static_cast<const PageScriptHostState*>(ctx);
         return (hs != nullptr && hs->page != nullptr) ? hs->page->focused_node : GRAVITY_NODE_INVALID;
+    };
+    host.set_interaction_state = [](GravityNodeId node, uint32_t kind, bool active, void* ctx) {
+        auto* hs = static_cast<PageScriptHostState*>(ctx);
+        if (hs == nullptr || hs->page == nullptr) return;
+        GravityPage* pg = hs->page;
+        GravityDocument* doc =
+            (pg->active_parsing_doc != nullptr) ? pg->active_parsing_doc : pg->document;
+        bool dirty = false;
+        switch (kind) {
+            case GRAVITY_INTERACTION_HOVER: {
+                const GravityNodeId next = active ? node : GRAVITY_NODE_INVALID;
+                if (pg->hovered_node != next) {
+                    pg->hovered_node = next;
+                    dirty = true;
+                }
+                break;
+            }
+            case GRAVITY_INTERACTION_ACTIVE: {
+                const GravityNodeId next = active ? node : GRAVITY_NODE_INVALID;
+                if (pg->active_node != next) {
+                    pg->active_node = next;
+                    dirty = true;
+                }
+                break;
+            }
+            case GRAVITY_INTERACTION_FOCUS: {
+                const GravityNodeId next = active ? node : GRAVITY_NODE_INVALID;
+                if (pg->focused_node != next) {
+                    pg->focused_node = next;
+                    if (doc != nullptr) gravity_dom_set_focused_node(doc, next);
+                    if (next == GRAVITY_NODE_INVALID) {
+                        pg->focus_visible = false;
+                        if (doc != nullptr) gravity_dom_set_focus_visible(doc, false);
+                    }
+                    dirty = true;
+                }
+                break;
+            }
+            case GRAVITY_INTERACTION_FOCUS_VISIBLE: {
+                if (pg->focus_visible != active) {
+                    pg->focus_visible = active;
+                    if (doc != nullptr) gravity_dom_set_focus_visible(doc, active);
+                    dirty = true;
+                }
+                break;
+            }
+            case GRAVITY_INTERACTION_KEYBOARD_MODALITY: {
+                pg->last_input_keyboard = active;
+                break;
+            }
+            case GRAVITY_INTERACTION_USER_INTERACTED: {
+                if (node == GRAVITY_NODE_INVALID) break;
+                auto it = std::find(pg->user_interacted_nodes.begin(),
+                                    pg->user_interacted_nodes.end(), node);
+                if (active) {
+                    if (it == pg->user_interacted_nodes.end()) {
+                        pg->user_interacted_nodes.push_back(node);
+                        dirty = true;
+                    }
+                } else if (it != pg->user_interacted_nodes.end()) {
+                    pg->user_interacted_nodes.erase(it);
+                    dirty = true;
+                }
+                break;
+            }
+            case GRAVITY_INTERACTION_CLEAR_ALL: {
+                pg->hovered_node = GRAVITY_NODE_INVALID;
+                pg->active_node = GRAVITY_NODE_INVALID;
+                pg->focused_node = GRAVITY_NODE_INVALID;
+                pg->focus_visible = false;
+                pg->last_input_keyboard = true;
+                pg->user_interacted_nodes.clear();
+                if (doc != nullptr) {
+                    gravity_dom_set_focused_node(doc, GRAVITY_NODE_INVALID);
+                    gravity_dom_set_focus_visible(doc, false);
+                }
+                dirty = true;
+                break;
+            }
+            default:
+                break;
+        }
+        if (dirty && doc != nullptr) {
+            gravity_dom_mark_dirty(doc, gravity_document_root(doc), GRAVITY_DIRTY_STYLE);
+        }
+    };
+    host.get_interaction_states = [](GravityNodeId* out_nodes,
+                                     uint32_t* out_bits,
+                                     size_t max_count,
+                                     void* ctx) -> size_t {
+        const auto* hs = static_cast<const PageScriptHostState*>(ctx);
+        if (hs == nullptr || hs->page == nullptr || out_nodes == nullptr ||
+            out_bits == nullptr || max_count == 0U) {
+            return 0U;
+        }
+        const std::vector<GravityNodeInteractionState> states = collect_interaction_states(hs->page);
+        const size_t n = std::min(states.size(), max_count);
+        for (size_t i = 0U; i < n; ++i) {
+            out_nodes[i] = states[i].node;
+            out_bits[i] = states[i].state_bits;
+        }
+        return n;
     };
     host.get_canvas_2d = [](GravityNodeId canvas_elem, void** out_ctx_handle, void* ctx)
         -> const GravityCanvas2DPort* {
@@ -4687,6 +4862,7 @@ GravityStatus gravity_page_load_html(GravityPage* page,
         }
         if (af_target != GRAVITY_NODE_INVALID) {
             page->focused_node = af_target;
+            page->focus_visible = true;
             gravity_dom_set_focused_node(page->document, af_target);
             gravity_dom_set_focus_visible(page->document, true);
         }
@@ -5544,6 +5720,10 @@ GravityStatus gravity_page_dispatch_pointer_event(GravityPage* page,
         if (focus_target != page->focused_node) {
             const GravityNodeId prev = page->focused_node;
             page->focused_node = focus_target;
+            page->focus_visible = false;
+            page->last_input_keyboard = false;
+            gravity_dom_set_focused_node(page->document, focus_target);
+            gravity_dom_set_focus_visible(page->document, false);
             state_changed = true;
             if (prev != GRAVITY_NODE_INVALID) {
                 GravityDomEvent be{}; be.type = "blur"; be.type_len = 4U;

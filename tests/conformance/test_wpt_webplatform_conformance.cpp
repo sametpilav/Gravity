@@ -490,6 +490,9 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
         holder->ct = "application/javascript";
         out_resp->status_code = GRAVITY_REF_HTTP_OK;
     } else if (url_path == "/resources/testharnessreport.js" ||
+               url_path == "/resources/testdriver.js" ||
+               url_path == "/resources/testdriver-actions.js" ||
+               url_path == "/resources/testdriver-vendor.js" ||
                url_path == "/common/subset-tests-by-key.js") {
         holder->body = "/* shim */";
         holder->ct = "application/javascript";

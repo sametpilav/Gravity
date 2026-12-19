@@ -811,6 +811,8 @@ bool parse_compound(const std::vector<Token>& tokens,
                 else if (name == "optional") pm.kind = PseudoKind::Optional;
                 else if (name == "valid") pm.kind = PseudoKind::Valid;
                 else if (name == "invalid") pm.kind = PseudoKind::Invalid;
+                else if (name == "user-valid") pm.kind = PseudoKind::UserValid;
+                else if (name == "user-invalid") pm.kind = PseudoKind::UserInvalid;
                 else if (name == "in-range") pm.kind = PseudoKind::InRange;
                 else if (name == "out-of-range") pm.kind = PseudoKind::OutOfRange;
                 else if (name == "indeterminate") pm.kind = PseudoKind::Indeterminate;
@@ -819,6 +821,7 @@ bool parse_compound(const std::vector<Token>& tokens,
                 else if (name == "target") pm.kind = PseudoKind::Target;
                 else if (name == "open") pm.kind = PseudoKind::Open;
                 else if (name == "modal") pm.kind = PseudoKind::Modal;
+                else if (name == "fullscreen") pm.kind = PseudoKind::Fullscreen;
                 else if (name == "popover-open") pm.kind = PseudoKind::PopoverOpen;
                 else if (name == "scope") pm.kind = PseudoKind::Scope;
                 else if (name == "host") pm.kind = PseudoKind::Host;
@@ -2278,7 +2281,20 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 break;
             }
             case PseudoKind::Valid:
-            case PseudoKind::Invalid: {
+            case PseudoKind::Invalid:
+            case PseudoKind::UserValid:
+            case PseudoKind::UserInvalid: {
+                const bool is_user_pseudo =
+                    (pm.kind == PseudoKind::UserValid || pm.kind == PseudoKind::UserInvalid);
+                if (is_user_pseudo) {
+                    if (gravity_dom_node_kind(doc, element) != GRAVITY_NODE_ELEMENT) return false;
+                    const std::string et = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                    if (et != "input" && et != "select" && et != "textarea") return false;
+                    if ((lookup_interaction_bits(element, states, state_count) &
+                         GRAVITY_STATE_USER_INTERACTED) == 0U) {
+                        return false;
+                    }
+                }
                 auto is_control_invalid = [&](GravityNodeId n, auto& self_ref) -> int {
                     if (n == GRAVITY_NODE_INVALID || gravity_dom_node_kind(doc, n) != GRAVITY_NODE_ELEMENT) return -1;
                     const std::string t = ascii_lower(from_span(gravity_dom_node_tag_name(doc, n)));
@@ -2414,8 +2430,10 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 };
                 const int inv_res = is_control_invalid(element, is_control_invalid);
                 if (inv_res < 0) return false;
-                if (pm.kind == PseudoKind::Invalid && inv_res == 0) return false;
-                if (pm.kind == PseudoKind::Valid && inv_res != 0) return false;
+                if ((pm.kind == PseudoKind::Invalid || pm.kind == PseudoKind::UserInvalid) &&
+                    inv_res == 0) return false;
+                if ((pm.kind == PseudoKind::Valid || pm.kind == PseudoKind::UserValid) &&
+                    inv_res != 0) return false;
                 break;
             }
             case PseudoKind::InRange:
@@ -2623,6 +2641,10 @@ bool match_compound_ctx(const CompoundSelector& comp,
             }
             case PseudoKind::Open: {
                 const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
+                if (tag == "select") {
+                    if (!gravity_dom_is_popover_open(doc, element)) return false;
+                    break;
+                }
                 std::string_view open_val;
                 if ((tag != "details" && tag != "dialog") ||
                     !get_elem_attr_ci(doc, element, "open", open_val)) {
@@ -2631,8 +2653,18 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 break;
             }
             case PseudoKind::Modal: {
+                if (!gravity_dom_is_top_layer(doc, element) ||
+                    gravity_dom_is_popover_open(doc, element)) {
+                    return false;
+                }
+                break;
+            }
+            case PseudoKind::Fullscreen: {
                 const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, element)));
-                if (tag != "dialog" || !gravity_dom_is_top_layer(doc, element)) return false;
+                if (tag == "dialog" || !gravity_dom_is_top_layer(doc, element) ||
+                    gravity_dom_is_popover_open(doc, element)) {
+                    return false;
+                }
                 break;
             }
             case PseudoKind::PopoverOpen:
@@ -3453,9 +3485,12 @@ void serialize_compound(const gravity::css_internal::CompoundSelector& comp,
             case PseudoKind::Optional: dst.append(":optional"); break;
             case PseudoKind::Valid: dst.append(":valid"); break;
             case PseudoKind::Invalid: dst.append(":invalid"); break;
+            case PseudoKind::UserValid: dst.append(":user-valid"); break;
+            case PseudoKind::UserInvalid: dst.append(":user-invalid"); break;
             case PseudoKind::Target: dst.append(":target"); break;
             case PseudoKind::Open: dst.append(":open"); break;
             case PseudoKind::Modal: dst.append(":modal"); break;
+            case PseudoKind::Fullscreen: dst.append(":fullscreen"); break;
             case PseudoKind::PopoverOpen: dst.append(":popover-open"); break;
             case PseudoKind::Scope: dst.append(":scope"); break;
             case PseudoKind::Nesting: dst.push_back('&'); break;
@@ -3648,10 +3683,12 @@ GravityCssSpecificity gravity_css_selector_specificity(const GravityCssSelectorL
     return selector != nullptr ? selector->max_specificity : GravityCssSpecificity{};
 }
 
-bool gravity_css_selector_matches_scoped(const GravityCssSelectorList* selector,
-                                         const GravityDocument* doc,
-                                         GravityNodeId element,
-                                         GravityNodeId scope_root) {
+bool gravity_css_selector_matches_with_states(const GravityCssSelectorList* selector,
+                                              const GravityDocument* doc,
+                                              GravityNodeId element,
+                                              GravityNodeId scope_root,
+                                              const GravityNodeInteractionState* states,
+                                              size_t state_count) {
     if (selector == nullptr || doc == nullptr || element == GRAVITY_NODE_INVALID) {
         return false;
     }
@@ -3665,12 +3702,20 @@ bool gravity_css_selector_matches_scoped(const GravityCssSelectorList* selector,
     const uint64_t bloom = gravity::css_internal::compute_ancestor_bloom(doc, element);
     for (const auto& s : selector->selectors) {
         if (gravity::css_internal::selector_matches_element_with_state(
-                s, doc, element, bloom, gravity::css_internal::PseudoElementKind::None, nullptr,
-                0U, {}, effective_scope, shadow_root)) {
+                s, doc, element, bloom, gravity::css_internal::PseudoElementKind::None, states,
+                state_count, {}, effective_scope, shadow_root)) {
             return true;
         }
     }
     return false;
+}
+
+bool gravity_css_selector_matches_scoped(const GravityCssSelectorList* selector,
+                                         const GravityDocument* doc,
+                                         GravityNodeId element,
+                                         GravityNodeId scope_root) {
+    return gravity_css_selector_matches_with_states(
+        selector, doc, element, scope_root, nullptr, 0U);
 }
 
 bool gravity_css_selector_matches(const GravityCssSelectorList* selector,

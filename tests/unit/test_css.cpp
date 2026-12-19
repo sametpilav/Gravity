@@ -2139,6 +2139,111 @@ int test_random_computed_fixed_pct_and_ua_early() {
     return 0;
 }
 
+int test_user_valid_invalid_modal_fullscreen_and_interaction_states() {
+    constexpr uint32_t kVpW = 640U;
+    constexpr uint32_t kVpH = 480U;
+    constexpr size_t kSerBufCap = 32768U;
+
+    const std::string html =
+        "<!doctype html><html><head><meta charset='utf-8'><style>"
+        "#wc_def { color: black; }"
+        "#wc_set { will-change: text-decoration; scroll-snap-type: y mandatory; }"
+        "</style></head><body>"
+        "<form id='fm'><fieldset id='fs'>"
+        "<input id='em_bad' type='email' value='nope'>"
+        "<input id='em_ok' type='email' value='a@b.com'>"
+        "</fieldset></form>"
+        "<dialog id='dlg'></dialog>"
+        "<div id='pop' popover='auto'></div>"
+        "<div id='fse'></div>"
+        "<select id='sel'><option>1</option></select>"
+        "<div id='wc_def'></div><div id='wc_set'></div>"
+        "</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kVpW;
+    cfg.viewport_height = kVpH;
+    GravityPage* page = gravity_page_create(&cfg);
+    GRAVITY_TEST_CHECK(page != nullptr);
+    GRAVITY_TEST_CHECK(gravity_page_load_html(page, reinterpret_cast<const uint8_t*>(html.data()),
+                                              html.size(), nullptr, 0U) == GRAVITY_OK);
+
+    GravityDocument* doc = gravity_page_document_mut(page);
+    const GravityNodeId fm = gravity::CssSelector::parse("#fm").query_first(doc);
+    const GravityNodeId fs = gravity::CssSelector::parse("#fs").query_first(doc);
+    const GravityNodeId em_bad = gravity::CssSelector::parse("#em_bad").query_first(doc);
+    const GravityNodeId em_ok = gravity::CssSelector::parse("#em_ok").query_first(doc);
+    const GravityNodeId dlg = gravity::CssSelector::parse("#dlg").query_first(doc);
+    const GravityNodeId pop = gravity::CssSelector::parse("#pop").query_first(doc);
+    const GravityNodeId fse = gravity::CssSelector::parse("#fse").query_first(doc);
+    const GravityNodeId sel = gravity::CssSelector::parse("#sel").query_first(doc);
+    const GravityNodeId wc_def = gravity::CssSelector::parse("#wc_def").query_first(doc);
+    const GravityNodeId wc_set = gravity::CssSelector::parse("#wc_set").query_first(doc);
+
+    auto matches_with = [&](const char* sel_txt, GravityNodeId node,
+                            const GravityNodeInteractionState* states, size_t count) -> bool {
+        GravityCssSelectorList* sl = nullptr;
+        if (gravity_css_parse_selector(sel_txt, std::strlen(sel_txt), nullptr, &sl) != GRAVITY_OK ||
+            sl == nullptr) {
+            return false;
+        }
+        const bool hit = gravity_css_selector_matches_with_states(sl, doc, node, node, states, count);
+        gravity_css_selector_destroy(sl);
+        return hit;
+    };
+
+    /* Without GRAVITY_STATE_USER_INTERACTED, :user-valid/:user-invalid must not match */
+    GRAVITY_TEST_CHECK(!matches_with(":user-invalid", em_bad, nullptr, 0U));
+    GRAVITY_TEST_CHECK(!matches_with(":user-valid", em_ok, nullptr, 0U));
+
+    const GravityNodeInteractionState st_bad{em_bad, GRAVITY_STATE_USER_INTERACTED};
+    const GravityNodeInteractionState st_ok{em_ok, GRAVITY_STATE_USER_INTERACTED};
+    const GravityNodeInteractionState st_fm{fm, GRAVITY_STATE_USER_INTERACTED};
+    const GravityNodeInteractionState st_fs{fs, GRAVITY_STATE_USER_INTERACTED};
+    GRAVITY_TEST_CHECK(matches_with(":user-invalid", em_bad, &st_bad, 1U));
+    GRAVITY_TEST_CHECK(!matches_with(":user-valid", em_bad, &st_bad, 1U));
+    GRAVITY_TEST_CHECK(matches_with(":user-valid", em_ok, &st_ok, 1U));
+    GRAVITY_TEST_CHECK(!matches_with(":user-invalid", em_ok, &st_ok, 1U));
+    /* form and fieldset must never match :user-valid/:user-invalid */
+    GRAVITY_TEST_CHECK(!matches_with(":user-valid", fm, &st_fm, 1U));
+    GRAVITY_TEST_CHECK(!matches_with(":user-invalid", fm, &st_fm, 1U));
+    GRAVITY_TEST_CHECK(!matches_with(":user-valid", fs, &st_fs, 1U));
+    GRAVITY_TEST_CHECK(!matches_with(":user-invalid", fs, &st_fs, 1U));
+
+    /* Live :hover / :active / :focus-visible state matching */
+    const GravityNodeInteractionState st_hov{fse, GRAVITY_STATE_HOVER | GRAVITY_STATE_ACTIVE};
+    GRAVITY_TEST_CHECK(matches_with(":hover:active", fse, &st_hov, 1U));
+    GRAVITY_TEST_CHECK(!matches_with(":focus-visible", fse, &st_hov, 1U));
+
+    /* :modal, :fullscreen, and select:open */
+    gravity_dom_set_top_layer(doc, dlg, true);
+    gravity_dom_set_top_layer(doc, fse, true);
+    gravity_dom_set_top_layer(doc, pop, true);
+    gravity_dom_set_popover_open(doc, pop, true);
+    gravity_dom_set_popover_open(doc, sel, true);
+    GRAVITY_TEST_CHECK(matches_with(":modal", dlg, nullptr, 0U));
+    GRAVITY_TEST_CHECK(!matches_with(":fullscreen", dlg, nullptr, 0U));
+    GRAVITY_TEST_CHECK(matches_with(":modal", fse, nullptr, 0U));
+    GRAVITY_TEST_CHECK(matches_with(":fullscreen", fse, nullptr, 0U));
+    GRAVITY_TEST_CHECK(!matches_with(":modal", pop, nullptr, 0U));
+    GRAVITY_TEST_CHECK(!matches_with(":fullscreen", pop, nullptr, 0U));
+    GRAVITY_TEST_CHECK(matches_with(":open", sel, nullptr, 0U));
+
+    /* will-change default 'auto' and declared property serialization */
+    std::string buf(kSerBufCap, '\0');
+    size_t slen = 0U;
+    const GravityStyleTree* st = gravity_page_styles(page);
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(st, wc_def, buf.data(), buf.size(), &slen) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(buf.data(), slen).find("will-change: auto;") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(std::string_view(buf.data(), slen).find("scroll-snap-type: none;") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(st, wc_set, buf.data(), buf.size(), &slen) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(buf.data(), slen).find("will-change: text-decoration;") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(std::string_view(buf.data(), slen).find("scroll-snap-type: y mandatory;") != std::string_view::npos);
+
+    gravity_page_destroy(page);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2170,5 +2275,6 @@ int main() {
     GRAVITY_RUN_TEST(test_calc_mix_and_random_validation_and_if_scoping);
     GRAVITY_RUN_TEST(test_custom_function_random_scoping_rules);
     GRAVITY_RUN_TEST(test_random_computed_fixed_pct_and_ua_early);
+    GRAVITY_RUN_TEST(test_user_valid_invalid_modal_fullscreen_and_interaction_states);
     GRAVITY_TEST_SUMMARY();
 }

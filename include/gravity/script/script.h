@@ -56,6 +56,16 @@ GravityStatus gravity_html_speculative_scan_bytes(const uint8_t* raw_bytes,
                                                   bool scripting_enabled,
                                                   const GravityPreloadSink* sink);
 
+typedef enum GravityInteractionStateKind {
+    GRAVITY_INTERACTION_HOVER = 0,
+    GRAVITY_INTERACTION_ACTIVE = 1,
+    GRAVITY_INTERACTION_FOCUS = 2,
+    GRAVITY_INTERACTION_FOCUS_VISIBLE = 3,
+    GRAVITY_INTERACTION_CLEAR_ALL = 4,
+    GRAVITY_INTERACTION_KEYBOARD_MODALITY = 5,
+    GRAVITY_INTERACTION_USER_INTERACTED = 6
+} GravityInteractionStateKind;
+
 typedef struct GravityScriptHostCallbacks {
     GravityStatus (*document_open)(void* host_ctx);
     GravityStatus (*document_write)(const char* html_utf8, size_t len, void* host_ctx);
@@ -239,6 +249,14 @@ typedef struct GravityScriptHostCallbacks {
                                              const char* prop_utf8,
                                              size_t prop_len,
                                              void* host_ctx);
+    void (*set_interaction_state)(GravityNodeId node,
+                                  uint32_t kind,
+                                  bool active,
+                                  void* host_ctx);
+    size_t (*get_interaction_states)(GravityNodeId* out_nodes,
+                                       uint32_t* out_bits,
+                                       size_t max_count,
+                                       void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 

@@ -267,7 +267,8 @@ typedef enum GravityNodeInteractionBits {
     GRAVITY_STATE_READ_ONLY = 1 << 9,
     GRAVITY_STATE_REQUIRED = 1 << 10,
     GRAVITY_STATE_OPTIONAL = 1 << 11,
-    GRAVITY_STATE_INDETERMINATE = 1 << 12
+    GRAVITY_STATE_INDETERMINATE = 1 << 12,
+    GRAVITY_STATE_USER_INTERACTED = 1 << 13
 } GravityNodeInteractionBits;
 
 typedef struct GravityNodeInteractionState {
@@ -876,6 +877,12 @@ bool gravity_css_selector_matches_scoped(const GravityCssSelectorList* selector,
                                          const GravityDocument* doc,
                                          GravityNodeId element,
                                          GravityNodeId scope_root);
+bool gravity_css_selector_matches_with_states(const GravityCssSelectorList* selector,
+                                              const GravityDocument* doc,
+                                              GravityNodeId element,
+                                              GravityNodeId scope_root,
+                                              const GravityNodeInteractionState* states,
+                                              size_t state_count);
 GravityNodeId gravity_css_query_selector(const GravityCssSelectorList* selector,
                                          const GravityDocument* doc,
                                          GravityNodeId root);

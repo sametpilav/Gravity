@@ -7056,16 +7056,24 @@ void apply_resolved_properties(PropMap& prop_map,
         else if (mode == 2) ext.will_change_cb = initial_ext.will_change_cb;
         else {
             bool cb = false;
+            std::string wc_ser;
             for (const Token& tk : w->tokens) {
                 if (tk.kind != TokenKind::Ident) continue;
                 const std::string kw = ascii_lower(tk.text);
+                if (kw == "auto") {
+                    wc_ser = "auto";
+                    cb = false;
+                    break;
+                }
+                if (!wc_ser.empty()) wc_ser.append(", ");
+                wc_ser.append(kw);
                 if (kw == "transform" || kw == "filter" || kw == "backdrop-filter" ||
                     kw == "perspective" || kw == "contain" || kw == "scale" ||
                     kw == "rotate" || kw == "translate") {
                     cb = true;
-                    break;
                 }
             }
+            if (!wc_ser.empty()) extra_vals.extra_ser_props["will-change"] = std::move(wc_ser);
             ext.will_change_cb = cb;
         }
     }
@@ -15824,6 +15832,34 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
         append_color(ser, "outline-color", style->color);
         append_kv(ser, "outline-offset", "0px");
         append_kv(ser, "accent-color", "auto");
+    }
+    {
+        std::string wc = "auto";
+        if (xtra != nullptr) {
+            if (auto wit = xtra->extra_ser_props.find("will-change");
+                wit != xtra->extra_ser_props.end() && !wit->second.empty()) {
+                wc = wit->second;
+            }
+        }
+        append_kv(ser, "will-change", wc);
+    }
+    {
+        std::string sst = "none";
+        if (ext != nullptr && ext->scroll_snap_axis != GRAVITY_SCROLL_SNAP_AXIS_NONE) {
+            if (ext->scroll_snap_axis == (GRAVITY_SCROLL_SNAP_AXIS_X | GRAVITY_SCROLL_SNAP_AXIS_Y)) {
+                sst = "both";
+            } else if (ext->scroll_snap_axis == GRAVITY_SCROLL_SNAP_AXIS_X) {
+                sst = "x";
+            } else if (ext->scroll_snap_axis == GRAVITY_SCROLL_SNAP_AXIS_Y) {
+                sst = "y";
+            }
+            if (ext->scroll_snap_strictness == GRAVITY_SCROLL_SNAP_STRICT_MANDATORY) {
+                sst.append(" mandatory");
+            } else if (ext->scroll_snap_strictness == GRAVITY_SCROLL_SNAP_STRICT_PROXIMITY) {
+                sst.append(" proximity");
+            }
+        }
+        append_kv(ser, "scroll-snap-type", sst);
     }
 
     /* CSS Grid placement & tracks */
