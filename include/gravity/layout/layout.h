@@ -90,7 +90,8 @@ typedef enum GravityNodeImageRole {
     GRAVITY_NODE_IMAGE_CONTENT = 0,
     GRAVITY_NODE_IMAGE_BEFORE = 1,
     GRAVITY_NODE_IMAGE_AFTER = 2,
-    GRAVITY_NODE_IMAGE_BACKGROUND = 3
+    GRAVITY_NODE_IMAGE_BACKGROUND = 3,
+    GRAVITY_NODE_IMAGE_MASK = 4
 } GravityNodeImageRole;
 
 typedef struct GravityNodeIntrinsicSize {

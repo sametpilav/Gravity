@@ -116,11 +116,12 @@ GravityStatus gravity_script_flush_async_queue(GravityScriptCoordinator* coord) 
     if (coord == nullptr) return GRAVITY_ERR_INVALID_ARG;
     std::vector<QueuedScript> batch = std::move(coord->async_queue);
     coord->async_queue.clear();
+    GravityStatus first_err = GRAVITY_OK;
     for (const QueuedScript& q : batch) {
         const GravityStatus st = execute_script_entry(coord, q);
-        if (st != GRAVITY_OK) return st;
+        if (st != GRAVITY_OK && first_err == GRAVITY_OK) first_err = st;
     }
-    return GRAVITY_OK;
+    return first_err;
 }
 
 GravityStatus gravity_script_flush_deferred_and_dom_ready(GravityScriptCoordinator* coord,
@@ -128,17 +129,19 @@ GravityStatus gravity_script_flush_deferred_and_dom_ready(GravityScriptCoordinat
     if (coord == nullptr) return GRAVITY_ERR_INVALID_ARG;
     std::vector<QueuedScript> batch = std::move(coord->deferred_queue);
     coord->deferred_queue.clear();
+    GravityStatus first_err = GRAVITY_OK;
     for (const QueuedScript& q : batch) {
         const GravityStatus st = execute_script_entry(coord, q);
-        if (st != GRAVITY_OK) return st;
+        if (st != GRAVITY_OK && first_err == GRAVITY_OK) first_err = st;
     }
 
     if (coord->runtime.dispatch_event != nullptr && coord->vm != nullptr && doc != nullptr) {
         const GravityNodeId target = gravity_document_root(doc);
-        return coord->runtime.dispatch_event(coord->vm, "DOMContentLoaded", target,
-                                             coord->runtime.port_ctx);
+        const GravityStatus ev_st = coord->runtime.dispatch_event(
+            coord->vm, "DOMContentLoaded", target, coord->runtime.port_ctx);
+        if (ev_st != GRAVITY_OK) return ev_st;
     }
-    return GRAVITY_OK;
+    return first_err;
 }
 
 GravityStatus gravity_script_dispatch_dom_event(GravityScriptCoordinator* coord,

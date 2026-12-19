@@ -1568,6 +1568,222 @@ int test_faz34_input_legacy_hints_centering_charset_and_cache() {
     return 0;
 }
 
+int test_faz35_select_mask_details_importmap_and_subresource() {
+    auto find_el_by_id = [](const GravityDocument* doc, std::string_view target_id) -> GravityNodeId {
+        std::vector<GravityNodeId> stk{gravity_document_root(doc)};
+        while (!stk.empty()) {
+            const GravityNodeId nid = stk.back();
+            stk.pop_back();
+            if (nid == GRAVITY_NODE_INVALID) continue;
+            if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT) {
+                GravityStrSpan isp{};
+                if (gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_ID, &isp) &&
+                    isp.data != nullptr && std::string_view(isp.data, isp.length) == target_id) {
+                    return nid;
+                }
+            }
+            for (GravityNodeId c = gravity_dom_node_first_child(doc, nid);
+                 c != GRAVITY_NODE_INVALID;
+                 c = gravity_dom_node_next_sibling(doc, c)) {
+                stk.push_back(c);
+            }
+        }
+        return GRAVITY_NODE_INVALID;
+    };
+
+    /* 1. Single <select> renders only the selected option + chevron */
+    {
+        const std::string_view html =
+            "<!doctype html><html><body>"
+            "<select><option>Alpha</option><option selected>Beta</option><option>Gamma</option></select>"
+            "</body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 400U;
+        cfg.viewport_height = 120U;
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        GRAVITY_TEST_CHECK(gravity_page_load_html(
+                               page, reinterpret_cast<const uint8_t*>(html.data()),
+                               html.size(), nullptr, 0U) == GRAVITY_OK);
+        const GravityDisplayList* dl = gravity_page_display_list(page);
+        bool saw_beta = false, saw_alpha = false, saw_gamma = false;
+        const size_t n = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < n; ++i) {
+            GravityPaintCommand cmd{};
+            if (!gravity_display_list_get_command(dl, i, &cmd)) continue;
+            if (cmd.kind != GRAVITY_PAINT_DRAW_TEXT || cmd.text.data == nullptr) continue;
+            const std::string_view tv(cmd.text.data, cmd.text.length);
+            if (tv.find("Beta") != std::string_view::npos) saw_beta = true;
+            if (tv.find("Alpha") != std::string_view::npos) saw_alpha = true;
+            if (tv.find("Gamma") != std::string_view::npos) saw_gamma = true;
+        }
+        GRAVITY_TEST_CHECK(saw_beta && !saw_alpha && !saw_gamma);
+        gravity_page_destroy(page);
+    }
+
+    /* 2. UA CSS hides closed <details> body and closed <dialog> */
+    {
+        const std::string_view html =
+            "<!doctype html><html><body>"
+            "<details><summary>Toggle</summary><p id=\"d_hid\">Hidden</p></details>"
+            "<details open><summary>Open</summary><p id=\"d_vis\">Visible</p></details>"
+            "<dialog id=\"dlg_c\">ClosedDlg</dialog>"
+            "<dialog id=\"dlg_o\" open>OpenDlg</dialog>"
+            "</body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 400U;
+        cfg.viewport_height = 200U;
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        GRAVITY_TEST_CHECK(gravity_page_load_html(
+                               page, reinterpret_cast<const uint8_t*>(html.data()),
+                               html.size(), nullptr, 0U) == GRAVITY_OK);
+        const GravityLayoutTree* lt = gravity_page_layout(page);
+        const GravityDocument* doc = gravity_page_document(page);
+        GRAVITY_TEST_CHECK(gravity_layout_box_for_node(lt, find_el_by_id(doc, "d_hid")) == GRAVITY_BOX_INVALID);
+        GRAVITY_TEST_CHECK(gravity_layout_box_for_node(lt, find_el_by_id(doc, "d_vis")) != GRAVITY_BOX_INVALID);
+        GRAVITY_TEST_CHECK(gravity_layout_box_for_node(lt, find_el_by_id(doc, "dlg_c")) == GRAVITY_BOX_INVALID);
+        GRAVITY_TEST_CHECK(gravity_layout_box_for_node(lt, find_el_by_id(doc, "dlg_o")) != GRAVITY_BOX_INVALID);
+        gravity_page_destroy(page);
+    }
+
+    /* 3. mask-image: url(data:image/svg+xml,...) cuts out alpha mask instead of solid square */
+    {
+        const std::string_view html =
+            "<!doctype html><html><body style=\"margin:0;background:#ffffff\">"
+            "<div style=\"width:40px;height:40px;background:#000000;"
+            "-webkit-mask-image:url('data:image/svg+xml;utf8,"
+            "<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2240%22 height=%2240%22>"
+            "<rect x=%2220%22 y=%220%22 width=%2220%22 height=%2240%22 fill=%22%23000%22/></svg>');"
+            "\"></div></body></html>";
+        GravityCodecs* codecs = gravity_codecs_create(nullptr);
+        GRAVITY_TEST_CHECK(codecs != nullptr);
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 60U;
+        cfg.viewport_height = 60U;
+        cfg.image_port = gravity_codecs_image_port(codecs);
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        GRAVITY_TEST_CHECK(gravity_page_load_html(
+                               page, reinterpret_cast<const uint8_t*>(html.data()),
+                               html.size(), nullptr, 0U) == GRAVITY_OK);
+        const GravityFramebuffer* fb = gravity_page_framebuffer(page);
+        size_t len = 0U;
+        const uint8_t* px = gravity_framebuffer_pixels(fb, &len);
+        GRAVITY_TEST_CHECK(px != nullptr && len == 60U * 60U * 4U);
+        /* Left half (x=5,y=20) masked out -> stays white; right half (x=30,y=20) -> black */
+        const size_t left_i = (20U * 60U + 5U) * 4U;
+        const size_t right_i = (20U * 60U + 30U) * 4U;
+        GRAVITY_TEST_CHECK(px[left_i] > 240U && px[left_i + 1U] > 240U && px[left_i + 2U] > 240U);
+        GRAVITY_TEST_CHECK(px[right_i] < 15U && px[right_i + 1U] < 15U && px[right_i + 2U] < 15U);
+        gravity_page_destroy(page);
+        gravity_codecs_destroy(codecs);
+    }
+
+    /* 4. > 8 external cross-origin stylesheets load in parallel + cross-origin internal_subresource img */
+    {
+        static GravityHttpHeaderView kHtmlHdrs[1] = {
+            {{"Content-Type", 12U}, {"text/html; charset=utf-8", 24U}}
+        };
+        static GravityHttpHeaderView kCssHdrs[1] = {
+            {{"Content-Type", 12U}, {"text/css", 8U}}
+        };
+        static GravityHttpHeaderView kSvgHdrs[1] = {
+            {{"Content-Type", 12U}, {"image/svg+xml", 13U}}
+        };
+        struct MultiOriginState {
+            std::string html;
+            std::string css_hit;
+            std::string css_empty;
+            std::string svg;
+        } ms;
+        ms.html = "<!doctype html><html><head>";
+        for (int i = 0; i < 12; ++i) {
+            ms.html += "<link rel=\"stylesheet\" href=\"https://cdn.other.test/s" +
+                       std::to_string(i) + ".css\">";
+        }
+        ms.html += "</head><body style=\"margin:0\"><div id=\"target\"></div>"
+                   "<img id=\"ximg\" src=\"https://img.other.test/pic.svg\" width=\"10\" height=\"10\">"
+                   "</body></html>";
+        ms.css_hit = "#target{width:123px;height:17px;}";
+        ms.css_empty = ".unused{color:red;}";
+        ms.svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">"
+                 "<rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg>";
+
+        GravityTransportPort tp{};
+        tp.user_ctx = &ms;
+        tp.execute = [](const GravityTransportRequest* req,
+                        GravityTransportResponse* out_resp,
+                        void* ctx) -> GravityStatus {
+            auto* s = static_cast<MultiOriginState*>(ctx);
+            const GravityStrSpan h = gravity_url_href(req->url);
+            const std::string_view hsv(h.data != nullptr ? h.data : "", h.length);
+            std::memset(out_resp, 0, sizeof(*out_resp));
+            out_resp->status_code = 200U;
+            if (hsv.ends_with("/s11.css")) {
+                out_resp->headers = kCssHdrs;
+                out_resp->header_count = 1U;
+                out_resp->body = reinterpret_cast<uint8_t*>(s->css_hit.data());
+                out_resp->body_len = s->css_hit.size();
+            } else if (hsv.ends_with(".css")) {
+                out_resp->headers = kCssHdrs;
+                out_resp->header_count = 1U;
+                out_resp->body = reinterpret_cast<uint8_t*>(s->css_empty.data());
+                out_resp->body_len = s->css_empty.size();
+            } else if (hsv.ends_with(".svg")) {
+                out_resp->headers = kSvgHdrs;
+                out_resp->header_count = 1U;
+                out_resp->body = reinterpret_cast<uint8_t*>(s->svg.data());
+                out_resp->body_len = s->svg.size();
+            } else {
+                out_resp->headers = kHtmlHdrs;
+                out_resp->header_count = 1U;
+                out_resp->body = reinterpret_cast<uint8_t*>(s->html.data());
+                out_resp->body_len = s->html.size();
+            }
+            return GRAVITY_OK;
+        };
+
+        GravityCodecs* codecs = gravity_codecs_create(nullptr);
+        GRAVITY_TEST_CHECK(codecs != nullptr);
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 300U;
+        cfg.viewport_height = 100U;
+        cfg.transport = tp;
+        cfg.image_port = gravity_codecs_image_port(codecs);
+        GravityPage* page = gravity_page_create(&cfg);
+        GRAVITY_TEST_CHECK(page != nullptr);
+        const char* url = "https://site.test/index.html";
+        GRAVITY_TEST_CHECK(gravity_page_navigate(page, url, std::strlen(url)) == GRAVITY_OK);
+
+        const GravityLayoutTree* lt = gravity_page_layout(page);
+        const GravityDocument* doc = gravity_page_document(page);
+        GravityLayoutBoxView tv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            lt, gravity_layout_box_for_node(lt, find_el_by_id(doc, "target")), &tv));
+        /* Stylesheet #12 (index 11) from cross-origin CDN must have loaded and applied */
+        GRAVITY_TEST_CHECK(std::fabs(tv.border_box.width - 123.0F) <= 1.0F);
+        GRAVITY_TEST_CHECK(std::fabs(tv.border_box.height - 17.0F) <= 1.0F);
+
+        /* Cross-origin <img> must decode and paint green */
+        const GravityDisplayList* dl = gravity_page_display_list(page);
+        bool saw_img = false;
+        const size_t n = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < n; ++i) {
+            GravityPaintCommand cmd{};
+            if (gravity_display_list_get_command(dl, i, &cmd) &&
+                cmd.kind == GRAVITY_PAINT_DRAW_IMAGE && cmd.image_width == 10U) {
+                saw_img = true;
+            }
+        }
+        GRAVITY_TEST_CHECK(saw_img);
+
+        gravity_page_destroy(page);
+        gravity_codecs_destroy(codecs);
+    }
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1581,5 +1797,6 @@ int main() {
     GRAVITY_RUN_TEST(test_ico_decoder_and_registry);
     GRAVITY_RUN_TEST(test_framebuffer_write_png_roundtrip_and_multiblock);
     GRAVITY_RUN_TEST(test_faz34_input_legacy_hints_centering_charset_and_cache);
+    GRAVITY_RUN_TEST(test_faz35_select_mask_details_importmap_and_subresource);
     GRAVITY_TEST_SUMMARY();
 }

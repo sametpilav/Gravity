@@ -73,6 +73,9 @@ typedef struct GravityPaintCommand {
     uint8_t text_decoration_line;
     bool has_mask;
     GravityCssGradient mask_gradient;
+    const uint8_t* mask_rgba;
+    uint32_t mask_width;
+    uint32_t mask_height;
     GravityCssBgRepeat bg_repeat;
     GravityCssBgSizeKind bg_size_kind;
     float bg_pos_x_pct;

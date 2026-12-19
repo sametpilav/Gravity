@@ -715,6 +715,7 @@ typedef struct GravityComputedStyleExt {
     GravityCssFilter filter;
     bool has_mask_gradient;
     GravityCssGradient mask_gradient;
+    char mask_image_url[GRAVITY_CSS_URL_MAX];
     GravityCssTransform3D transform_3d;
     GravityCssTextShadow text_shadow;
     uint8_t align_items_flags;

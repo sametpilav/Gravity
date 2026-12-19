@@ -1762,7 +1762,36 @@ void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand&
         }
     }
 
-    if (fx_cmd.has_mask && fx_cmd.mask_gradient.has_gradient && fx_cmd.mask_gradient.stop_count >= 2U) {
+    if (fx_cmd.has_mask && fx_cmd.mask_rgba != nullptr &&
+        fx_cmd.mask_width > 0U && fx_cmd.mask_height > 0U &&
+        fx_cmd.rect.width > 0.0F && fx_cmd.rect.height > 0.0F) {
+        const float inv_w = static_cast<float>(fx_cmd.mask_width) / fx_cmd.rect.width;
+        const float inv_h = static_cast<float>(fx_cmd.mask_height) / fx_cmd.rect.height;
+        constexpr uint32_t kChanMax = static_cast<uint32_t>(GRAVITY_CSS_CHANNEL_MAX);
+        for (uint32_t y = 0U; y < surf.height; ++y) {
+            const float fcy = static_cast<float>(surf.origin_y + static_cast<int32_t>(y)) + kHalf;
+            const float ry = fcy - fx_cmd.rect.y;
+            uint8_t* row = surf.rgba + static_cast<size_t>(y) * surf.stride_px * kRgbaBytesPerPixel;
+            for (uint32_t x = 0U; x < surf.width; ++x) {
+                uint8_t* p = row + static_cast<size_t>(x) * kRgbaBytesPerPixel;
+                if (p[3] == 0U) continue;
+                const float fcx = static_cast<float>(surf.origin_x + static_cast<int32_t>(x)) + kHalf;
+                const float rx = fcx - fx_cmd.rect.x;
+                if (rx < 0.0F || ry < 0.0F || rx >= fx_cmd.rect.width || ry >= fx_cmd.rect.height) {
+                    p[3] = 0U;
+                    continue;
+                }
+                const uint32_t mx = std::min<uint32_t>(
+                    fx_cmd.mask_width - 1U, static_cast<uint32_t>(rx * inv_w));
+                const uint32_t my = std::min<uint32_t>(
+                    fx_cmd.mask_height - 1U, static_cast<uint32_t>(ry * inv_h));
+                const uint8_t ma =
+                    fx_cmd.mask_rgba[(static_cast<size_t>(my) * fx_cmd.mask_width + mx) *
+                                         kRgbaBytesPerPixel + 3U];
+                p[3] = static_cast<uint8_t>((static_cast<uint32_t>(p[3]) * ma + kChanMax / 2U) / kChanMax);
+            }
+        }
+    } else if (fx_cmd.has_mask && fx_cmd.mask_gradient.has_gradient && fx_cmd.mask_gradient.stop_count >= 2U) {
         const GravityCssGradient resolved_mask = resolve_gradient_stops_for_tile(
             fx_cmd.mask_gradient, GRAVITY_GRADIENT_LINEAR, kHalf * kPercentDivisor,
             kHalf * kPercentDivisor, fx_cmd.rect);

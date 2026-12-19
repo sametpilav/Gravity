@@ -56,7 +56,8 @@ inline std::vector<std::string_view> system_font_candidates() noexcept {
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\YuGothR.ttc",
         "C:\\Windows\\Fonts\\malgun.ttf",
-        "C:\\Windows\\Fonts\\NotoSansArabic-Regular.ttf"
+        "C:\\Windows\\Fonts\\NotoSansArabic-Regular.ttf",
+        "C:\\Windows\\Fonts\\seguiemj.ttf"
     };
 #elif defined(__APPLE__)
     return {

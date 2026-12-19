@@ -233,6 +233,7 @@ struct GravityHttpRequest {
     const GravityHstsStore* hsts = nullptr;
     const GravityClockPort* clock = nullptr;
     bool block_mixed_content = false;
+    bool internal_subresource = false;
     bool has_request_origin = false;
     std::string origin_scheme;
     std::string origin_host;
@@ -482,7 +483,8 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
             resp->headers = cached_hit->headers;
             resp->body = cached_hit->body;
 
-            if (req->mode == GRAVITY_FETCH_MODE_NO_CORS && is_cross_origin) {
+            if (req->mode == GRAVITY_FETCH_MODE_NO_CORS && is_cross_origin &&
+            !req->internal_subresource) {
                 resp->response_type = GRAVITY_RESPONSE_OPAQUE;
                 resp->status_code = 0U;
                 resp->headers.clear();
@@ -832,7 +834,8 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
         resp->url = cur_url;
         resp->redirected = was_redirected;
 
-        if (req->mode == GRAVITY_FETCH_MODE_NO_CORS && is_cross_origin) {
+        if (req->mode == GRAVITY_FETCH_MODE_NO_CORS && is_cross_origin &&
+            !req->internal_subresource) {
             resp->response_type = GRAVITY_RESPONSE_OPAQUE;
             resp->status_code = 0U;
             resp->headers.clear();
@@ -1076,6 +1079,11 @@ void gravity_net_request_set_mode(GravityHttpRequest* req,
     if (req == nullptr) return;
     req->mode = mode;
     req->credentials = credentials;
+}
+
+void gravity_net_request_set_internal_subresource(GravityHttpRequest* req,
+                                                  bool internal_subresource) {
+    if (req != nullptr) req->internal_subresource = internal_subresource;
 }
 
 void gravity_net_request_set_redirect_mode(GravityHttpRequest* req, GravityRedirectMode mode) {

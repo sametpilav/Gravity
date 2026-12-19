@@ -244,6 +244,8 @@ GravityStatus gravity_net_request_set_header(GravityHttpRequest* req,
 void gravity_net_request_set_mode(GravityHttpRequest* req,
                                   GravityFetchMode mode,
                                   GravityCredentialsMode credentials);
+void gravity_net_request_set_internal_subresource(GravityHttpRequest* req,
+                                                  bool internal_subresource);
 void gravity_net_request_set_origin(GravityHttpRequest* req, const GravityUrl* request_origin_url);
 void gravity_net_request_set_session(GravityHttpRequest* req,
                                      GravityCookieJar* cookies,

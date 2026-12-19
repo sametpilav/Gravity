@@ -1248,10 +1248,31 @@ void record_js_exception(QuickJsVmState* vm) {
     if (vm == nullptr || vm->ctx == nullptr || vm->adapter == nullptr) return;
     JSValue exc = JS_GetException(vm->ctx);
     const char* msg = JS_ToCString(vm->ctx, exc);
-    if (msg != nullptr) {
-        vm->adapter->last_error = msg;
-        JS_FreeCString(vm->ctx, msg);
+    std::string out = (msg != nullptr) ? std::string(msg) : std::string("JSException");
+    if (msg != nullptr) JS_FreeCString(vm->ctx, msg);
+
+    if (JS_IsObject(exc)) {
+        JSValue st_v = JS_GetPropertyStr(vm->ctx, exc, "stack");
+        if (JS_IsString(st_v)) {
+            const char* st = JS_ToCString(vm->ctx, st_v);
+            if (st != nullptr && st[0] != '\0') {
+                std::string_view sv(st);
+                while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n')) {
+                    sv.remove_prefix(1U);
+                }
+                const size_t eol = sv.find('\n');
+                const std::string_view first_line = (eol != std::string_view::npos) ? sv.substr(0U, eol) : sv;
+                if (!first_line.empty()) {
+                    out.append(" [");
+                    out.append(first_line.substr(0U, std::min<size_t>(first_line.size(), 160U)));
+                    out.push_back(']');
+                }
+            }
+            if (st != nullptr) JS_FreeCString(vm->ctx, st);
+        }
+        JS_FreeValue(vm->ctx, st_v);
     }
+    vm->adapter->last_error = std::move(out);
     JS_FreeValue(vm->ctx, exc);
 }
 
@@ -8532,7 +8553,8 @@ JSModuleDef* module_loader_fn(JSContext* ctx, const char* module_name, void* opa
     if (st != GRAVITY_OK || src_buf.data == nullptr) {
         gravity_owned_buffer_free(&src_buf);
         gravity_owned_buffer_free(&url_buf);
-        JS_ThrowReferenceError(ctx, "Failed to load module: %s", module_name);
+        JS_ThrowReferenceError(ctx, "Failed to load module (status=%d): %s",
+                               static_cast<int>(st), module_name);
         return nullptr;
     }
     const std::string code(reinterpret_cast<const char*>(src_buf.data), src_buf.length);
@@ -10382,6 +10404,19 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  globalThis.TextDecoder = class TextDecoder { constructor(l){ this.encoding=l||'utf-8'; } decode(u){ return td.call(this, u); } };\n"
         "  globalThis.navigator = { userAgent: 'Gravity/0.1', language: 'en-US', languages: Object.freeze(['en-US', 'en']) };\n"
         "  globalThis.history = { length: 1, pushState(){}, replaceState(){} };\n"
+        "  if (typeof globalThis.matchMedia !== 'function') {\n"
+        "    globalThis.matchMedia = function matchMedia(q) {\n"
+        "      const s = String(q || '');\n"
+        "      let m = false;\n"
+        "      const w = Number(globalThis.innerWidth) || 0;\n"
+        "      const mx = /max-width\\s*:\\s*([0-9.]+)px/i.exec(s);\n"
+        "      const mn = /min-width\\s*:\\s*([0-9.]+)px/i.exec(s);\n"
+        "      if (mx && mn) m = (w >= Number(mn[1]) && w <= Number(mx[1]));\n"
+        "      else if (mx) m = (w <= Number(mx[1]));\n"
+        "      else if (mn) m = (w >= Number(mn[1]));\n"
+        "      return { matches: m, media: s, onchange: null, addListener(){}, removeListener(){}, addEventListener(){}, removeEventListener(){}, dispatchEvent(){ return false; } };\n"
+        "    };\n"
+        "  }\n"
         "  class HTMLCollection { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
         "  class NodeList { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
         "  globalThis._gravityReportError = function(err, msg, originObj){\n"

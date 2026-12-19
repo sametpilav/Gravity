@@ -69,7 +69,7 @@ bool is_filter_active(const GravityCssFilter& f) noexcept {
 bool has_layer_fx(const GravityComputedStyleExt* ext) noexcept {
     if (ext == nullptr) return false;
     return ext->mix_blend_mode != GRAVITY_BLEND_NORMAL || ext->has_mask_gradient ||
-           is_filter_active(ext->filter);
+           ext->mask_image_url[0] != '\0' || is_filter_active(ext->filter);
 }
 
 bool is_stacking_context(const GravityLayoutTree* layout,
@@ -90,7 +90,8 @@ bool is_stacking_context(const GravityLayoutTree* layout,
     if (ext != nullptr) {
         if (ext->transform_3d.has_3d || ext->mix_blend_mode != GRAVITY_BLEND_NORMAL ||
             ext->isolate || ext->clip_path.kind != GRAVITY_CLIP_PATH_NONE ||
-            ext->has_mask_gradient || is_filter_active(ext->filter) ||
+            ext->has_mask_gradient || ext->mask_image_url[0] != '\0' ||
+            is_filter_active(ext->filter) ||
             is_filter_active(ext->backdrop_filter)) {
             return true;
         }
@@ -1302,6 +1303,13 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
             fx.filter = ctx_ext->filter;
             fx.has_mask = ctx_ext->has_mask_gradient;
             fx.mask_gradient = ctx_ext->mask_gradient;
+            if (const StoredNodeImage* mimg = find_node_image(
+                    list, v.dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_MASK))) {
+                fx.has_mask = true;
+                fx.mask_rgba = mimg->rgba.data();
+                fx.mask_width = mimg->width;
+                fx.mask_height = mimg->height;
+            }
             fx.dom_node = v.dom_node;
             out_cmds.push_back(fx);
         }

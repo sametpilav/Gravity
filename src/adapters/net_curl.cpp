@@ -544,7 +544,7 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         (void)WinHttpSetOption(h_request, WINHTTP_OPTION_DECOMPRESSION, &decomp_flags, sizeof(decomp_flags));
 #endif
 #ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
-        if (tr->config.enable_http2) {
+        if (tr->config.enable_http2 && attempt == 0) {
             DWORD h2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
             (void)WinHttpSetOption(h_request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &h2_flag, sizeof(h2_flag));
         }

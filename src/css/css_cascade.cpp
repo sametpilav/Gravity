@@ -29,6 +29,12 @@ button, marquee {
 [hidden], head, style, script, meta, link, title, template, noscript {
     display: none;
 }
+details { display: block; }
+summary { display: list-item; }
+details:not([open]) > :not(summary) { display: none; }
+dialog:not([open]) { display: none; }
+dialog[open] { display: block; }
+[popover]:not(:popover-open) { display: none; }
 table { display: table; box-sizing: border-box; border-spacing: 2px; border-color: gray; }
 slot { display: contents; }
 colgroup { display: table-column-group; }
@@ -3372,7 +3378,8 @@ void collect_expanded_declaration(PropMap& map,
         }
         return;
     }
-    if (name_lower == "mask") {
+    if (name_lower == "mask" || name_lower == "-webkit-mask" ||
+        name_lower == "-webkit-mask-image") {
         push_candidate(map, "mask-image", key, resolved_tokens);
         return;
     }
@@ -7376,15 +7383,48 @@ void apply_resolved_properties(PropMap& prop_map,
         if (mode == 1) {
             ext.has_mask_gradient = parent_ext.has_mask_gradient;
             ext.mask_gradient = parent_ext.mask_gradient;
+            std::memcpy(ext.mask_image_url, parent_ext.mask_image_url, sizeof(ext.mask_image_url));
         } else if (mode == 2) {
             ext.has_mask_gradient = false;
             ext.mask_gradient = GravityCssGradient{};
+            ext.mask_image_url[0] = '\0';
         } else {
-            GravityCssGradientKind mk{};
-            bool mrep = false;
-            float mcx = 50.0F, mcy = 50.0F;
-            ext.has_mask_gradient = parse_gradient_ex_from_tokens(
-                w->tokens, style.color, ext.mask_gradient, mk, mrep, mcx, mcy, &elem_ctx);
+            ext.mask_image_url[0] = '\0';
+            ext.has_mask_gradient = false;
+            std::string mask_url;
+            for (size_t ti = 0U; ti < w->tokens.size(); ++ti) {
+                const Token& tk = w->tokens[ti];
+                if (tk.kind == TokenKind::Url && !tk.text.empty()) {
+                    mask_url = tk.text;
+                    break;
+                }
+                if (tk.kind == TokenKind::Function && ascii_lower(tk.text) == "url") {
+                    for (size_t tj = ti + 1U; tj < w->tokens.size(); ++tj) {
+                        if (w->tokens[tj].kind == TokenKind::RightParen) break;
+                        if (w->tokens[tj].kind == TokenKind::String && !w->tokens[tj].text.empty()) {
+                            mask_url = w->tokens[tj].text;
+                            break;
+                        }
+                        if (w->tokens[tj].kind != TokenKind::Whitespace &&
+                            !w->tokens[tj].text.empty()) {
+                            mask_url.append(w->tokens[tj].text);
+                        }
+                    }
+                    if (!mask_url.empty()) break;
+                }
+            }
+            if (!mask_url.empty()) {
+                const size_t n = std::min(mask_url.size(),
+                                          static_cast<size_t>(GRAVITY_CSS_URL_MAX - 1));
+                std::memcpy(ext.mask_image_url, mask_url.data(), n);
+                ext.mask_image_url[n] = '\0';
+            } else {
+                GravityCssGradientKind mk{};
+                bool mrep = false;
+                float mcx = 50.0F, mcy = 50.0F;
+                ext.has_mask_gradient = parse_gradient_ex_from_tokens(
+                    w->tokens, style.color, ext.mask_gradient, mk, mrep, mcx, mcy, &elem_ctx);
+            }
         }
     }
     if (auto it = prop_map.find("transform"); it != prop_map.end()) {

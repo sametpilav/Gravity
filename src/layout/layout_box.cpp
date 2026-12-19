@@ -957,6 +957,9 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     if (bkind == GRAVITY_BOX_NONE) return;
 
     const GravityAtom local_atom = gravity_dom_node_local_name(doc, dom_node);
+    std::string_view multi_attr_sv;
+    const bool is_single_select =
+        (local_atom == GRAVITY_ATOM_SELECT && !get_dom_attr_ci(doc, dom_node, "multiple", multi_attr_sv));
     if (local_atom == GRAVITY_ATOM_INPUT) {
         if (eff_st.overflow_x == GRAVITY_OVERFLOW_VISIBLE) eff_st.overflow_x = GRAVITY_OVERFLOW_HIDDEN;
         if (eff_st.overflow_y == GRAVITY_OVERFLOW_VISIBLE) eff_st.overflow_y = GRAVITY_OVERFLOW_HIDDEN;
@@ -987,7 +990,7 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     const bool is_iframe_replaced =
         skip_tsp.data != nullptr &&
         ascii_lower_str(std::string_view{skip_tsp.data, skip_tsp.length}) == "iframe";
-    if (gravity_dom_node_local_name(doc, dom_node) != GRAVITY_ATOM_SVG && !is_iframe_replaced) {
+    if (local_atom != GRAVITY_ATOM_SVG && !is_iframe_replaced && !is_single_select) {
         GravityNodeId* flat_kids = nullptr;
         size_t flat_cnt = 0U;
         if (gravity_dom_flat_children(doc, dom_node, tree->allocator, &flat_kids, &flat_cnt) ==
@@ -997,6 +1000,64 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
                 build_boxes_from_dom(tree, doc, styles, flat_kids[fi], box, depth + 1U);
             }
             gravity_dom_flat_children_free(tree->allocator, flat_kids);
+        }
+    }
+
+    if (is_single_select) {
+        std::string first_label;
+        std::string selected_label;
+        bool has_selected = false;
+        std::vector<GravityNodeId> opt_stk;
+        for (GravityNodeId c = gravity_dom_node_first_child(doc, dom_node);
+             c != GRAVITY_NODE_INVALID;
+             c = gravity_dom_node_next_sibling(doc, c)) {
+            opt_stk.push_back(c);
+        }
+        std::reverse(opt_stk.begin(), opt_stk.end());
+        while (!opt_stk.empty()) {
+            const GravityNodeId on = opt_stk.back();
+            opt_stk.pop_back();
+            if (gravity_dom_node_kind(doc, on) != GRAVITY_NODE_ELEMENT) continue;
+            const GravityAtom oa = gravity_dom_node_local_name(doc, on);
+            if (oa == GRAVITY_ATOM_OPTGROUP) {
+                std::vector<GravityNodeId> sub;
+                for (GravityNodeId c = gravity_dom_node_first_child(doc, on);
+                     c != GRAVITY_NODE_INVALID;
+                     c = gravity_dom_node_next_sibling(doc, c)) {
+                    sub.push_back(c);
+                }
+                for (size_t si = sub.size(); si > 0U; --si) opt_stk.push_back(sub[si - 1U]);
+                continue;
+            }
+            if (oa != GRAVITY_ATOM_OPTION) continue;
+            std::string lbl;
+            for (GravityNodeId t = gravity_dom_node_first_child(doc, on);
+                 t != GRAVITY_NODE_INVALID;
+                 t = gravity_dom_node_next_sibling(doc, t)) {
+                if (gravity_dom_node_kind(doc, t) == GRAVITY_NODE_TEXT) {
+                    const GravityStrSpan ts = gravity_dom_node_text(doc, t);
+                    if (ts.data != nullptr && ts.length > 0U) lbl.append(ts.data, ts.length);
+                }
+            }
+            lbl = collapse_text_whitespace(lbl, GRAVITY_WHITE_SPACE_NORMAL);
+            while (!lbl.empty() && is_ascii_space(lbl.front())) lbl.erase(lbl.begin());
+            while (!lbl.empty() && is_ascii_space(lbl.back())) lbl.pop_back();
+            if (first_label.empty() && !lbl.empty()) first_label = lbl;
+            std::string_view sel_attr;
+            if (get_dom_attr_ci(doc, on, "selected", sel_attr)) {
+                selected_label = lbl;
+                has_selected = true;
+            }
+        }
+        std::string shown = has_selected ? std::move(selected_label) : std::move(first_label);
+        if (!shown.empty()) {
+            shown.append(" \xE2\x96\xBE");
+            GravityComputedStyle t_style = eff_st;
+            t_style.display = GRAVITY_DISPLAY_INLINE;
+            t_style.white_space = GRAVITY_WHITE_SPACE_NOWRAP;
+            const GravityBoxId tbox = create_synthetic_box(tree, GRAVITY_BOX_TEXT, t_style);
+            tree->boxes[tbox].text = std::move(shown);
+            append_box_child(tree, box, tbox);
         }
     }
 
