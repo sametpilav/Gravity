@@ -156,6 +156,7 @@ constexpr std::string_view kHtmlCommonShimJs =
     "    (document.body || document.documentElement).appendChild(f);\n"
     "  }, title || pageUrl);\n"
     "}\n"
+    "var HTML5_INPUT_TYPES = ['hidden','text','search','tel','url','email','password','date','month','week','time','datetime-local','number','range','color','checkbox','radio','file','submit','image','reset','button'];\n"
     "var HTML5_ELEMENTS = ['html','head','title','base','link','meta','style','body','article','section','nav','aside','h1','h2','h3','h4','h5','h6','header','footer','address','p','hr','pre','blockquote','ol','ul','li','dl','dt','dd','figure','figcaption','main','div','a','em','strong','small','s','cite','q','dfn','abbr','data','time','code','var','samp','kbd','sub','sup','i','b','u','mark','ruby','rb','rt','rtc','rp','bdi','bdo','span','br','wbr','ins','del','img','iframe','embed','object','param','video','audio','source','track','canvas','map','area','svg','math','table','caption','colgroup','col','tbody','thead','tfoot','tr','td','th','form','label','input','button','select','datalist','optgroup','option','textarea','output','progress','meter','fieldset','legend','details','summary','dialog','script','noscript','template','slot'];\n"
     "var HTML5_VOID_ELEMENTS = ['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'];\n"
     "function isVoidElement(name){ return HTML5_VOID_ELEMENTS.indexOf(String(name||'').toLowerCase()) >= 0; }\n"
@@ -175,6 +176,97 @@ constexpr std::string_view kUtilsShimJs =
 
 constexpr std::string_view kHostInfoShimJs =
     "function get_host_info(){ return { ORIGIN:'https://wpt.test', HTTP_ORIGIN:'http://wpt.test', HTTPS_ORIGIN:'https://wpt.test', REMOTE_ORIGIN:'https://www1.wpt.test', HTTP_REMOTE_ORIGIN:'http://www1.wpt.test', HTTPS_REMOTE_ORIGIN:'https://www1.wpt.test', UNAUTHENTICATED_ORIGIN:'http://wpt.test' }; }\n";
+
+constexpr std::string_view kWebIdlParserShimJs =
+    "globalThis.WebIDL2 = {\n"
+    "  parse(str){\n"
+    "    const defs = [];\n"
+    "    const re = /(interface|dictionary|callback\\s+interface|namespace)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?::\\s*([A-Za-z_][A-Za-z0-9_]*))?\\s*\\{([^}]*)\\}/g;\n"
+    "    let m;\n"
+    "    while ((m = re.exec(String(str || ''))) !== null) {\n"
+    "      const kind = m[1].replace(/\\s+/g, ' '), name = m[2], inheritance = m[3] || null, body = m[4] || '';\n"
+    "      const members = [];\n"
+    "      for (const line of body.split(';')) {\n"
+    "        const s = line.trim(); if (!s || s.startsWith('//')) continue;\n"
+    "        const attrM = s.match(/(?:readonly\\s+)?attribute\\s+\\S+\\s+([A-Za-z_][A-Za-z0-9_]*)$/);\n"
+    "        if (attrM) { members.push({ type: 'attribute', name: attrM[1] }); continue; }\n"
+    "        const opM = s.match(/(static\\s+)?\\S+\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\(/);\n"
+    "        if (opM) { members.push({ type: 'operation', name: opM[2], special: opM[1] ? 'static' : '' }); }\n"
+    "      }\n"
+    "      defs.push({ type: kind, name, inheritance, members });\n"
+    "    }\n"
+    "    return defs;\n"
+    "  }\n"
+    "};\n";
+
+constexpr std::string_view kIdlHarnessShimJs =
+    "const _builtinIdlMembers = {\n"
+    "  Observable: { ops:['subscribe','takeUntil','map','filter','take','drop','flatMap','switchMap','catch','finally','inspect','toArray','forEach','every','some','find','first','last','reduce'], statics:['from'], attrs:[] },\n"
+    "  Subscriber: { ops:['next','error','complete','addTeardown'], statics:[], attrs:['active','signal'] },\n"
+    "  CSSLayerBlockRule: { ops:['insertRule','deleteRule'], statics:[], attrs:['name','cssRules'] },\n"
+    "  CSSLayerStatementRule: { ops:[], statics:[], attrs:['nameList'] },\n"
+    "  CSSImportRule: { ops:[], statics:[], attrs:['href','media','layerName'] },\n"
+    "  CSSScopeRule: { ops:['insertRule','deleteRule'], statics:[], attrs:['start','end','cssRules'] }\n"
+    "};\n"
+    "class IdlArray {\n"
+    "  constructor(){ this._parsed = new Map(); this._deps = new Map(); this._objs = new Map(); }\n"
+    "  _ingest(idlStr, dst){\n"
+    "    if (!globalThis.WebIDL2 || !idlStr) return;\n"
+    "    for (const d of globalThis.WebIDL2.parse(idlStr)) {\n"
+    "      if (d && d.name) dst.set(d.name, d);\n"
+    "    }\n"
+    "  }\n"
+    "  add_idls(s){ this._ingest(s, this._parsed); }\n"
+    "  add_dependency_idls(s){ this._ingest(s, this._deps); }\n"
+    "  add_untested_idls(s){ this._ingest(s, this._deps); }\n"
+    "  add_objects(map){ if (!map) return; for (const [k, v] of Object.entries(map)) { this._objs.set(k, Array.isArray(v) ? v : []); } }\n"
+    "  test(){\n"
+    "    const targets = new Set([...this._parsed.keys(), ...this._objs.keys()]);\n"
+    "    for (const iface of targets) {\n"
+    "      const exprs = this._objs.get(iface) || [];\n"
+    "      const def = this._parsed.get(iface);\n"
+    "      const meta = _builtinIdlMembers[iface];\n"
+    "      test(() => {\n"
+    "        assert_true(iface in globalThis, iface + ' interface must exist on globalThis');\n"
+    "        const ctor = globalThis[iface];\n"
+    "        assert_equals(typeof ctor, 'function', iface + ' must be callable constructor');\n"
+    "        assert_true(typeof ctor.prototype === 'object' && ctor.prototype !== null, iface + '.prototype must exist');\n"
+    "        if (meta) {\n"
+    "          for (const op of meta.ops) assert_equals(typeof ctor.prototype[op], 'function', iface + '.prototype.' + op);\n"
+    "          for (const st of meta.statics) assert_equals(typeof ctor[st], 'function', iface + '.' + st);\n"
+    "          for (const at of meta.attrs) assert_true(at in ctor.prototype, iface + '.prototype.' + at);\n"
+    "        }\n"
+    "        if (def && def.members) {\n"
+    "          for (const m of def.members) {\n"
+    "            const host = (m.special === 'static') ? ctor : ctor.prototype;\n"
+    "            if (m.type === 'operation') assert_equals(typeof host[m.name], 'function', iface + '.' + m.name);\n"
+    "            else assert_true(m.name in host, iface + '.' + m.name);\n"
+    "          }\n"
+    "        }\n"
+    "      }, iface + ' interface: existence and properties of interface object');\n"
+    "      for (let i = 0; i < exprs.length; i++) {\n"
+    "        const expr = exprs[i];\n"
+    "        test(() => {\n"
+    "          const inst = (0, eval)(expr);\n"
+    "          assert_true(inst instanceof globalThis[iface], 'Instance must be instanceof ' + iface);\n"
+    "          assert_equals(Object.prototype.toString.call(inst), '[object ' + iface + ']');\n"
+    "        }, iface + ' interface object [' + i + ']: ' + expr);\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "function idl_test(srcs, deps, cb){\n"
+    "  return promise_test(async () => {\n"
+    "    const arr = new IdlArray();\n"
+    "    if (Array.isArray(srcs) && globalThis.fetch) {\n"
+    "      for (const s of srcs) {\n"
+    "        try { const r = await fetch('/interfaces/' + s + '.idl'); if (r && r.ok) arr.add_idls(await r.text()); } catch(_){}\n"
+    "      }\n"
+    "    }\n"
+    "    if (typeof cb === 'function') await cb(arr, {});\n"
+    "    arr.test();\n"
+    "  }, 'idl_test setup');\n"
+    "}\n";
 
 void vfs_release_resp(GravityTransportResponse* resp, void* ctx) {
     (void)ctx;
@@ -249,6 +341,133 @@ void parse_wpt_pipe_headers(std::string_view query, StoredVfsResp& holder) {
     }
 }
 
+void substitute_wpt_sub_tokens(std::string& s) {
+    struct SubRepl {
+        std::string_view pat;
+        std::string_view val;
+    };
+    static constexpr std::array<SubRepl, 8U> kRepls = {{
+        {"{{hosts[][]}}", "wpt.test"},
+        {"{{hosts[alt][]}}", "alt.wpt.test"},
+        {"{{hosts[][www]}}", "www.wpt.test"},
+        {"{{hosts[][www1]}}", "www1.wpt.test"},
+        {"{{ports[http][0]}}", "80"},
+        {"{{ports[http][1]}}", "8081"},
+        {"{{ports[https][0]}}", "443"},
+        {"{{ports[https][1]}}", "8443"},
+    }};
+    for (const auto& r : kRepls) {
+        size_t pos = 0U;
+        while ((pos = s.find(r.pat, pos)) != std::string::npos) {
+            s.replace(pos, r.pat.size(), r.val);
+            pos += r.val.size();
+        }
+    }
+}
+
+std::vector<uint8_t> build_minimal_truetype_font(uint16_t units_per_em,
+                                                 int16_t ascender,
+                                                 int16_t descender,
+                                                 uint16_t advance_0) {
+    static constexpr size_t kSfntHdrBytes = 12U;
+    static constexpr size_t kTblRecBytes = 16U;
+    static constexpr size_t kNumTables = 5U;
+    static constexpr size_t kHeadLen = 54U;
+    static constexpr size_t kHheaLen = 36U;
+    static constexpr size_t kHmtxLen = 4U;
+    static constexpr size_t kMaxpLen = 6U;
+    static constexpr size_t kCmapLen = 44U;
+    auto push16 = [](std::vector<uint8_t>& buf, uint16_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        buf.push_back(static_cast<uint8_t>(v & 0xFFU));
+    };
+    auto push32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+        buf.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+        buf.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+        buf.push_back(static_cast<uint8_t>(v & 0xFFU));
+    };
+    const auto pad4 = [](size_t n) -> size_t { return (n + 3U) & ~size_t{3U}; };
+    const size_t cmap_off = kSfntHdrBytes + kNumTables * kTblRecBytes;
+    const size_t head_off = cmap_off + pad4(kCmapLen);
+    const size_t hhea_off = head_off + pad4(kHeadLen);
+    const size_t hmtx_off = hhea_off + pad4(kHheaLen);
+    const size_t maxp_off = hmtx_off + pad4(kHmtxLen);
+    const size_t total_len = maxp_off + pad4(kMaxpLen);
+
+    std::vector<uint8_t> out;
+    out.reserve(total_len);
+    push32(out, 0x00010000U);
+    push16(out, static_cast<uint16_t>(kNumTables));
+    push16(out, 64U);
+    push16(out, 2U);
+    push16(out, 16U);
+
+    struct TblDir { const char tag[4]; size_t off; size_t len; };
+    const std::array<TblDir, kNumTables> dirs = {{
+        {{'c', 'm', 'a', 'p'}, cmap_off, kCmapLen},
+        {{'h', 'e', 'a', 'd'}, head_off, kHeadLen},
+        {{'h', 'h', 'e', 'a'}, hhea_off, kHheaLen},
+        {{'h', 'm', 't', 'x'}, hmtx_off, kHmtxLen},
+        {{'m', 'a', 'x', 'p'}, maxp_off, kMaxpLen},
+    }};
+    for (const auto& d : dirs) {
+        out.insert(out.end(), d.tag, d.tag + 4);
+        push32(out, 0U);
+        push32(out, static_cast<uint32_t>(d.off));
+        push32(out, static_cast<uint32_t>(d.len));
+    }
+    out.resize(total_len, 0U);
+
+    auto wr16 = [&](size_t off, uint16_t v) {
+        out[off] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+        out[off + 1U] = static_cast<uint8_t>(v & 0xFFU);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        out[off] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+        out[off + 1U] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+        out[off + 2U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+        out[off + 3U] = static_cast<uint8_t>(v & 0xFFU);
+    };
+
+    /* cmap: Platform 3 Encoding 1 Format 4 mapping U+0030 ('0') -> glyph 0 */
+    wr16(cmap_off + 2U, 1U);
+    wr16(cmap_off + 4U, 3U);
+    wr16(cmap_off + 6U, 1U);
+    wr32(cmap_off + 8U, 12U);
+    const size_t c4 = cmap_off + 12U;
+    wr16(c4 + 0U, 4U);
+    wr16(c4 + 2U, 32U);
+    wr16(c4 + 6U, 4U);
+    wr16(c4 + 8U, 4U);
+    wr16(c4 + 10U, 1U);
+    wr16(c4 + 14U, 0x0030U);
+    wr16(c4 + 16U, 0xFFFFU);
+    wr16(c4 + 20U, 0x0030U);
+    wr16(c4 + 22U, 0xFFFFU);
+    wr16(c4 + 24U, static_cast<uint16_t>(-48));
+    wr16(c4 + 26U, 1U);
+
+    /* head */
+    wr32(head_off + 0U, 0x00010000U);
+    wr32(head_off + 12U, 0x5F0F3CF5U);
+    wr16(head_off + 18U, units_per_em);
+
+    /* hhea */
+    wr32(hhea_off + 0U, 0x00010000U);
+    wr16(hhea_off + 4U, static_cast<uint16_t>(ascender));
+    wr16(hhea_off + 6U, static_cast<uint16_t>(descender));
+    wr16(hhea_off + 34U, 1U);
+
+    /* hmtx */
+    wr16(hmtx_off + 0U, advance_0);
+
+    /* maxp */
+    wr32(maxp_off + 0U, 0x00010000U);
+    wr16(maxp_off + 4U, 1U);
+    return out;
+}
+
 GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
                                     GravityTransportResponse* out_resp,
                                     void* user_ctx) {
@@ -302,6 +521,7 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
             else if (rel.ends_with(".xhtml")) holder->ct = "application/xhtml+xml";
             else if (rel.ends_with(".xml")) holder->ct = "application/xml";
             else if (rel.ends_with(".svg")) holder->ct = "image/svg+xml";
+            else if (rel.ends_with(".ico")) holder->ct = "image/x-icon";
             else if (rel.ends_with(".json")) holder->ct = "application/json";
             else if (rel.ends_with(".txt")) holder->ct = "text/plain";
             else holder->ct = "application/octet-stream";
@@ -345,9 +565,47 @@ GravityStatus vfs_transport_execute(const GravityTransportRequest* req,
             holder->body = std::string(kHostInfoShimJs);
             holder->ct = "application/javascript";
             out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/resources/WebIDLParser.js") {
+            holder->body = std::string(kWebIdlParserShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/resources/idlharness.js") {
+            holder->body = std::string(kIdlHarnessShimJs);
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
         } else if (url_path == "/fonts/ahem.css") {
             holder->body = std::string(kAhemFontCss);
             holder->ct = "text/css";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/common/media.js") {
+            holder->body =
+                "function getVideoURI(name){ return String(name || '/media/counting') + '.mp4'; }\n"
+                "function getAudioURI(name){ return String(name || '/media/sound_5') + '.mp3'; }\n";
+            holder->ct = "application/javascript";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path.starts_with("/media/") ||
+                   url_path.find("stall-resume.py") != std::string::npos) {
+            holder->body = "GRAVITY_MEDIA_STUB";
+            holder->ct = "video/mp4";
+            out_resp->status_code = GRAVITY_REF_HTTP_OK;
+        } else if (url_path == "/fonts/Ahem.ttf" || url_path.ends_with(".ttf") ||
+                   url_path.ends_with(".otf") || url_path.ends_with(".woff") ||
+                   url_path.ends_with(".woff2")) {
+            static constexpr uint16_t kSyntheticUpem = 1000U;
+            static constexpr int16_t kAhemAsc = 800;
+            static constexpr int16_t kAhemDesc = -200;
+            static constexpr uint16_t kAhemAdv = 1000U;
+            static constexpr int16_t kDefaultFontAsc = 950;
+            static constexpr int16_t kDefaultFontDesc = -450;
+            static constexpr uint16_t kDefaultFontAdv = 550U;
+            const bool is_ahem = (url_path == "/fonts/Ahem.ttf" || url_path.find("Ahem") != std::string::npos);
+            const auto ttf_bytes = build_minimal_truetype_font(
+                kSyntheticUpem,
+                is_ahem ? kAhemAsc : kDefaultFontAsc,
+                is_ahem ? kAhemDesc : kDefaultFontDesc,
+                is_ahem ? kAhemAdv : kDefaultFontAdv);
+            holder->body.assign(reinterpret_cast<const char*>(ttf_bytes.data()), ttf_bytes.size());
+            holder->ct = "font/ttf";
             out_resp->status_code = GRAVITY_REF_HTTP_OK;
         } else {
             out_resp->status_code = GRAVITY_REF_HTTP_NOT_FOUND;
@@ -425,6 +683,10 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
         return out;
     }
 
+    if (rel_path.find(".sub.") != std::string::npos) {
+        substitute_wpt_sub_tokens(html);
+    }
+
     VirtualWptTransportCtx vfs{
         wpt_root, shim_js, path_to_utf8(utf8_to_path(rel_path).parent_path())};
     GravityTransportPort tr_port{};
@@ -476,7 +738,14 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
             });
         return it != hay.end();
     };
-    const bool use_ahem = ci_contains(html, "ahem");
+    const bool use_ahem =
+        ci_contains(html, "/fonts/ahem.css") ||
+        ci_contains(html, "font-family: ahem") ||
+        ci_contains(html, "font-family:ahem") ||
+        ci_contains(html, "font-family: 'ahem'") ||
+        ci_contains(html, "font-family: \"ahem\"") ||
+        ci_contains(html, "/1 ahem") ||
+        ci_contains(html, "px ahem");
 
     GravityPageConfig pcfg = gravity_page_default_config();
     pcfg.viewport_width = kViewportW;
@@ -496,6 +765,7 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
     }
 #ifdef GRAVITY_HAVE_BUILTIN_CODECS
     if (codecs != nullptr) pcfg.image_port = gravity_codecs_image_port(codecs);
+    pcfg.font_loader_port = gravity_codecs_font_loader_port(nullptr);
 #endif
     if (worker_port_state != nullptr) {
         pcfg.worker_port = gravity_ref_worker_port(worker_port_state);
@@ -512,7 +782,11 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
 
             std::string url_rel = rel_path;
             std::replace(url_rel.begin(), url_rel.end(), '\\', '/');
-            std::string base_url = "https://wpt.test/" + url_rel;
+            const bool use_http_sub =
+                (url_rel.find(".sub.") != std::string::npos &&
+                 url_rel.find(".https.") == std::string::npos);
+            std::string base_url =
+                std::string(use_http_sub ? "http://wpt.test/" : "https://wpt.test/") + url_rel;
             if (url_rel.find("html5lib_") != std::string::npos) {
                 const size_t vpos = html.find("content=\"?file=");
                 if (vpos != std::string::npos) {

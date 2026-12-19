@@ -6,6 +6,7 @@
   const state = {
     tests: [],
     pendingAsync: 0,
+    pendingTimersOrRaf: 0,
     promiseChain: Promise.resolve(),
     doneCalled: false,
     explicitDone: false,
@@ -347,8 +348,12 @@
     if (!state.armed || state.settledEmitted) return;
     if (!state.loadFired) return;
     if (state.explicitDone || state.pendingAsync > 0) return;
+    if (state.tests.length === 0 && state.pendingTimersOrRaf > 0) return;
     g.queueMicrotask(() => {
-      if (!state.settledEmitted && state.loadFired && !state.explicitDone && state.pendingAsync === 0) emitDone();
+      if (!state.settledEmitted && state.loadFired && !state.explicitDone &&
+          state.pendingAsync === 0 && !(state.tests.length === 0 && state.pendingTimersOrRaf > 0)) {
+        emitDone();
+      }
     });
   }
   function maybeEmitSummary() {
@@ -419,6 +424,35 @@
     maybeEmitSummary();
     tryEmitDone();
   };
+  if (typeof g.requestAnimationFrame === "function") {
+    const _rawRaf = g.requestAnimationFrame;
+    g.requestAnimationFrame = function(cb) {
+      if (typeof cb !== "function") return _rawRaf(cb);
+      state.pendingTimersOrRaf++;
+      return _rawRaf(ts => {
+        try { return cb(ts); } finally {
+          state.pendingTimersOrRaf = Math.max(0, state.pendingTimersOrRaf - 1);
+          tryEmitDone();
+        }
+      });
+    };
+  }
+  if (typeof g.setTimeout === "function") {
+    const _rawSt = g.setTimeout;
+    g.setTimeout = function(fn, ms, ...args) {
+      const delay = Number(ms) || 0;
+      if (typeof fn === "function" && !state.safetyArming && delay <= 50) {
+        state.pendingTimersOrRaf++;
+        return _rawSt(() => {
+          try { return fn.apply(undefined, args); } finally {
+            state.pendingTimersOrRaf = Math.max(0, state.pendingTimersOrRaf - 1);
+            tryEmitDone();
+          }
+        }, delay);
+      }
+      return _rawSt(fn, ms, ...args);
+    };
+  }
   g.step_timeout = (fn, ms) => g.setTimeout(fn, ms || 0);
   g.on_event = (obj, ev, fn) => obj && obj.addEventListener && obj.addEventListener(ev, fn);
   g.add_start_callback = fn => { if (typeof fn === "function") state.startCbs.push(fn); };
@@ -468,7 +502,9 @@
   }
   g._gravityWptArm = () => {
     state.armed = true;
+    state.safetyArming = true;
     if (!state.safetyTimer) state.safetyTimer = g.setTimeout(() => { emitDone(); }, 800);
+    state.safetyArming = false;
     tryEmitDone();
   };
   g.GravityWptFinalize = () => {

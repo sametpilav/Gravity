@@ -559,6 +559,44 @@ int test_css_position_abs_pct_and_vertical_static() {
     return 0;
 }
 
+int test_flexbox_fieldset_multicol_table_baseline() {
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div style='display:flex;position:relative;line-height:0;align-items:first baseline'>"
+        "<div id='et_div' style='font-size:20px'><span style='display:inline-block;width:1em;height:1em'></span></div>"
+        "<table id='et_tbl' style='border-spacing:0'>"
+        "<tr id='et_tr'><td id='et_c1' style='padding:5px;min-width:5px;min-height:5px;border:solid 10px'></td>"
+        "<td id='et_c2' style='padding:5px;min-width:5px;min-height:5px;border:solid 5px'></td>"
+        "<td id='et_c3' style='padding:5px;min-width:5px;min-height:5px;border:solid 20px'></td></tr>"
+        "<tr><td style='padding:5px;min-width:5px;min-height:5px;border:solid 10px'></td>"
+        "<td style='padding:5px;min-width:5px;min-height:5px;border:solid 5px'></td>"
+        "<td style='padding:5px;min-width:5px;min-height:5px;border:solid 20px'></td></tr>"
+        "</table></div></body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityStyleTree* st = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, nullptr, nullptr, &st) == GRAVITY_OK);
+    const GravityLayoutOptions opts = gravity_layout_default_options();
+    GravityLayoutTree* lay = nullptr;
+    GRAVITY_TEST_CHECK(gravity_layout_compute(doc, st, &opts, nullptr, &lay) == GRAVITY_OK);
+    auto by_id = [&](std::string_view sel_s) -> GravityLayoutBoxView {
+        GravityCssSelectorList* sel = nullptr;
+        gravity_css_parse_selector(sel_s.data(), sel_s.size(), nullptr, &sel);
+        const GravityNodeId nid = gravity_css_query_selector(sel, doc, GRAVITY_NODE_INVALID);
+        gravity_css_selector_destroy(sel);
+        GravityLayoutBoxView v{};
+        gravity_layout_get_box(lay, gravity_layout_box_for_node(lay, nid), &v);
+        return v;
+    };
+    const GravityLayoutBoxView div_v = by_id("#et_div");
+    GRAVITY_TEST_CHECK(approx_eq(div_v.border_box.y, 20.0F));
+    gravity_layout_destroy(lay);
+    gravity_css_style_tree_destroy(st);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -568,5 +606,6 @@ int main() {
     GRAVITY_RUN_TEST(test_grid_areas_dense_sticky_and_bidi_rtl);
     GRAVITY_RUN_TEST(test_faz_b_slice1_grid_lanes_precision_and_alignment);
     GRAVITY_RUN_TEST(test_css_position_abs_pct_and_vertical_static);
+    GRAVITY_RUN_TEST(test_flexbox_fieldset_multicol_table_baseline);
     GRAVITY_TEST_SUMMARY();
 }

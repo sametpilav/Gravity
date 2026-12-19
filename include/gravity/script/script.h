@@ -200,6 +200,45 @@ typedef struct GravityScriptHostCallbacks {
                                float* out_xywh_quads,
                                size_t max_rects,
                                void* host_ctx);
+    void (*notify_iframe_detach)(GravityNodeId iframe_node, void* host_ctx);
+    bool (*get_bounding_rect_f64)(GravityNodeId node, double out_xywh[4], void* host_ctx);
+    GravityNodeId (*hit_test)(double x_px, double y_px, void* host_ctx);
+    bool (*get_doc_bounding_rect_f64)(const GravityDocument* doc,
+                                      GravityNodeId node,
+                                      double out_xywh[4],
+                                      void* host_ctx);
+    bool (*get_doc_scroll_client_metrics)(const GravityDocument* doc,
+                                          GravityNodeId node,
+                                          float out_ltwh_cwch_swsh[8],
+                                          void* host_ctx);
+    GravityStatus (*begin_async_fetch_opts)(const char* url_utf8,
+                                            size_t url_len,
+                                            const char* method_utf8,
+                                            size_t method_len,
+                                            const char* req_headers_utf8,
+                                            size_t req_headers_len,
+                                            const uint8_t* body,
+                                            size_t body_len,
+                                            uint8_t credentials_mode,
+                                            uint32_t callback_id,
+                                            void* host_ctx);
+    bool (*register_font_bytes)(const char* family_utf8,
+                                size_t family_len,
+                                const uint8_t* bytes,
+                                size_t byte_len,
+                                const char* style_utf8,
+                                size_t style_len,
+                                int32_t weight,
+                                const char* integrity_utf8,
+                                size_t integrity_len,
+                                float* out_ch_ratio,
+                                float* out_lh_ratio,
+                                void* host_ctx);
+    const char* (*get_computed_size_keyword)(GravityDocument* doc,
+                                             GravityNodeId node,
+                                             const char* prop_utf8,
+                                             size_t prop_len,
+                                             void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 

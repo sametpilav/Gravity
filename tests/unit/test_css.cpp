@@ -809,7 +809,7 @@ int test_batch8_9_scope_areas_fit_tolerance_and_serialization() {
     constexpr float kUsedW = 84.0F;
     constexpr float kUsedH = 42.0F;
     constexpr size_t kCanonBufCap = 256U;
-    constexpr size_t kSerBufCap = 4096U;
+    constexpr size_t kSerBufCap = 8192U;
     constexpr uint8_t kFitModeInfinite = 1U;
     constexpr uint8_t kFitModeLength = 2U;
 
@@ -978,7 +978,7 @@ int test_batch10_11_values5_math_transforms_and_heading() {
     GRAVITY_TEST_CHECK(tst->margin.left.unit == GRAVITY_LEN_PERCENT && approx(tst->margin.left.value, 10.0F));
     GRAVITY_TEST_CHECK(text->interpolate_size == GRAVITY_INTERPOLATE_SIZE_ALLOW_KEYWORDS);
     GRAVITY_TEST_CHECK(text->has_transition_delay && approx(text->transition_delay_s, kExpectedTimeDelayS));
-    GRAVITY_TEST_CHECK(text->has_scale && approx(text->scale_x, kScaleVal) && std::isnan(text->scale_y));
+    GRAVITY_TEST_CHECK(text->has_scale && approx(text->scale_x, kScaleVal) && approx(text->scale_y, 0.0F));
     GRAVITY_TEST_CHECK(text->has_rotate && approx(text->rotate_angle_deg, kRotDeg));
 
     GravityCssLength basis{};
@@ -995,7 +995,7 @@ int test_batch10_11_values5_math_transforms_and_heading() {
     const std::string_view sv(ser_buf.data(), ser_len);
     GRAVITY_TEST_CHECK(sv.find("interpolate-size: allow-keywords;") != std::string_view::npos);
     GRAVITY_TEST_CHECK(sv.find("transition-delay: 12s;") != std::string_view::npos);
-    GRAVITY_TEST_CHECK(sv.find("scale: 2 calc(NaN);") != std::string_view::npos);
+    GRAVITY_TEST_CHECK(sv.find("scale: 2 0;") != std::string_view::npos);
     GRAVITY_TEST_CHECK(sv.find("rotate: 45deg;") != std::string_view::npos);
     GRAVITY_TEST_CHECK(sv.find("--prop: true_val;") != std::string_view::npos);
 
@@ -1209,6 +1209,936 @@ int test_cascade_starting_style_and_host_mutation() {
     return 0;
 }
 
+int test_border_spacing_calc_and_serialization() {
+    constexpr size_t kSerCap = 8192U;
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "#t_calc { border-spacing: calc(10px + 2px) calc(8px + 4px); }"
+        "#t_pair { font-size: 20px; border-spacing: calc(10px + 0.5em) calc(10px - 0.5em); }"
+        "</style></head><body>"
+        "<table id='t_calc'></table><table id='t_pair'></table>"
+        "</body></html>";
+    GravityPageConfig cfg = gravity_page_default_config();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://test.invalid/") == GRAVITY_OK);
+
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* st = gravity_page_styles(page.handle());
+    const GravityNodeId nc = gravity::CssSelector::parse("#t_calc").query_first(doc);
+    const GravityNodeId np = gravity::CssSelector::parse("#t_pair").query_first(doc);
+    GRAVITY_TEST_CHECK(nc != GRAVITY_NODE_INVALID && np != GRAVITY_NODE_INVALID);
+
+    std::string buf(kSerCap, '\0');
+    size_t slen = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(st, nc, buf.data(), buf.size(), &slen) == GRAVITY_OK);
+    const std::string_view s_calc(buf.data(), slen);
+    GRAVITY_TEST_CHECK(s_calc.find("border-spacing: 12px;") != std::string_view::npos);
+
+    slen = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(st, np, buf.data(), buf.size(), &slen) == GRAVITY_OK);
+    const std::string_view s_pair(buf.data(), slen);
+    GRAVITY_TEST_CHECK(s_pair.find("border-spacing: 20px 0px;") != std::string_view::npos);
+    return 0;
+}
+
+int test_random_item_random_ua_ident_and_if_media() {
+    constexpr uint32_t kViewportW = 800U;
+    constexpr uint32_t kViewportH = 600U;
+    constexpr size_t kSerCap = 8192U;
+
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "@property --a { syntax: '<integer>'; inherits: false; initial-value: 0; }"
+        "@property --b { syntax: '<integer>'; inherits: false; initial-value: 0; }"
+        "#ri_lazy { color: green; color: random-item(fixed 0.999, var(--missing), rgb(1, 2, 3)); }"
+        "#ri_nest { color: random-item(fixed 0, random-item(fixed 0.999, red, rgb(4, 5, 6)), blue); }"
+        "#ri_empty { color: green; color: random-item(fixed 0.5, red, , blue); }"
+        "#rnd_ua { --a: random(property-index-scoped, 1, 1000000, 1); --b: random(ua---a-1, 1, 1000000, 1); }"
+        "#if_bool { --x: 3; --y: green; --z: 11px;"
+        "  --res: if(style((--x: 3) and (not (--y: red) or (--z: 10px))): bad; else: ok); }"
+        "#if_med { --mr: if(media(height <= 999999px): yes; else: no); }"
+        "#g_area { grid-area: a42; }"
+        "</style></head><body>"
+        "<div id='ri_lazy'></div><div id='ri_nest'></div><div id='ri_empty'></div>"
+        "<div id='rnd_ua'></div><div id='if_bool'></div><div id='if_med'></div>"
+        "<div id='g_area'></div>"
+        "</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    auto page = gravity::Page::create(&cfg);
+    (void)kViewportW;
+    (void)kViewportH;
+    GRAVITY_TEST_CHECK(page.valid());
+    GRAVITY_TEST_CHECK(page.load_html(html, "https://test.invalid/") == GRAVITY_OK);
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* st = gravity_page_styles(page.handle());
+    std::string buf(kSerCap, '\0');
+    auto ser_of = [&](const char* sel) -> std::string {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        size_t slen = 0U;
+        if (n == GRAVITY_NODE_INVALID ||
+            gravity_css_serialize_node_computed_style(st, n, buf.data(), buf.size(), &slen) != GRAVITY_OK) {
+            return {};
+        }
+        return std::string(buf.data(), slen);
+    };
+    auto prop_of = [](const std::string& ser, std::string_view prop) -> std::string {
+        const std::string key = std::string(prop) + ": ";
+        const size_t p = ser.find(key);
+        if (p == std::string::npos) return {};
+        const size_t s = p + key.size();
+        const size_t e = ser.find(';', s);
+        return ser.substr(s, (e == std::string::npos) ? std::string::npos : (e - s));
+    };
+
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#ri_lazy"), "color") == "rgb(1, 2, 3)");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#ri_nest"), "color") == "rgb(4, 5, 6)");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#ri_empty"), "color") == "rgb(0, 0, 0)");
+
+    const std::string rua = ser_of("#rnd_ua");
+    const std::string va = prop_of(rua, "--a");
+    const std::string vb = prop_of(rua, "--b");
+    GRAVITY_TEST_CHECK(!va.empty() && va != "0" && va == vb);
+
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#if_bool"), "--res") == "ok");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#if_med"), "--mr") == "yes");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#g_area"), "grid-row-start") == "a42");
+    return 0;
+}
+
+int test_if_bang_supports_origin_line_names_and_typed_attr_random() {
+    constexpr size_t kSerCap = 8192U;
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "@property --c { syntax: '<number> | <length>'; inherits: false; initial-value: 0; }"
+        "@property --d { syntax: '<length>'; inherits: false; initial-value: 0px; }"
+        "#rnd_typed { --c: attr(data-value type(<number> | <length>));"
+        "  --d: random(ua-early---c-1, 1px, 1000000px, 1px); }"
+        "#if_bang_v { --x: 3; --v: fallback; --v: if(style(--x: 3): ok; else: bad!); }"
+        "#if_bang_c { --x: 3; --cu: fallback; --cu: if(!style(--x: 3): a; else: b); }"
+        "@supports (not (transform-origin: 10em 10em 10em)) { #sup_to { color: rgb(9, 8, 7); } }"
+        "#sup_to { color: rgb(1, 2, 3); }"
+        "#bad_ln { grid-template-columns: 10px 20px; grid-template-columns: [initial] auto; }"
+        "</style></head><body>"
+        "<div id='rnd_typed' data-value='random(property-index-scoped, 1px, 1000000px, 1px)'></div>"
+        "<div id='if_bang_v'></div><div id='if_bang_c'></div>"
+        "<div id='sup_to'></div><div id='bad_ln'></div>"
+        "</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+    GRAVITY_TEST_CHECK(page.load_html(html, "https://test.invalid/") == GRAVITY_OK);
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* st = gravity_page_styles(page.handle());
+
+    auto ser_of = [&](const char* sel) -> std::string {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        if (nid == GRAVITY_NODE_INVALID) return {};
+        std::string buf(kSerCap, '\0');
+        size_t len = 0U;
+        if (gravity_css_serialize_node_computed_style(st, nid, buf.data(), buf.size(), &len) != GRAVITY_OK) {
+            return {};
+        }
+        buf.resize(len);
+        return buf;
+    };
+    auto prop_of = [](const std::string& ser, std::string_view name) -> std::string {
+        const std::string key = std::string(name) + ": ";
+        const size_t p = ser.find(key);
+        if (p == std::string::npos) return {};
+        const size_t s = p + key.size();
+        const size_t e = ser.find(';', s);
+        return ser.substr(s, (e == std::string::npos) ? std::string::npos : (e - s));
+    };
+
+    const std::string rt = ser_of("#rnd_typed");
+    const std::string vc = prop_of(rt, "--c");
+    const std::string vd = prop_of(rt, "--d");
+    GRAVITY_TEST_CHECK(!vc.empty() && vc != "0px" && vc == vd);
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#if_bang_v"), "--v").empty());
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#if_bang_c"), "--cu").empty());
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#sup_to"), "color") == "rgb(1, 2, 3)");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#bad_ln"), "grid-template-columns") == "10px 20px");
+    return 0;
+}
+
+int test_nogrid_repeat_and_container_style_sibling_funcs() {
+    static constexpr size_t kSerCap = 8192U;
+    static const std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "@property --len { syntax: '<length>'; initial-value: 0px; inherits: false; }"
+        "#ng { display: block; font-size: 1px; grid-template-columns: [a] 1em repeat(1, 2em [b] 3em) 4em [d]; }"
+        ".c { container-type: inline-size; }"
+        "#c1 { width: 100px; --len: 100px; }"
+        "#c2 { width: 400px; --len: 400px; }"
+        "span { --m1: no; --m2: no; }"
+        "@container style(--len: calc(100px * sibling-index())) { span { --m1: yes; } }"
+        "@container style(--len: calc(200px * sibling-count())) { span { --m2: yes; } }"
+        "</style></head><body>"
+        "<div id='ng'></div>"
+        "<div><div id='c1' class='c'><span id='t1'></span></div>"
+        "<div id='c2' class='c'><span id='t2'></span></div></div>"
+        "</body></html>";
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+    GRAVITY_TEST_CHECK(page.load_html(html, "https://test.invalid/") == GRAVITY_OK);
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* st = gravity_page_styles(page.handle());
+
+    auto ser_of = [&](const char* sel) -> std::string {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        if (nid == GRAVITY_NODE_INVALID) return {};
+        std::string buf(kSerCap, '\0');
+        size_t len = 0U;
+        if (gravity_css_serialize_node_computed_style(st, nid, buf.data(), buf.size(), &len) != GRAVITY_OK) {
+            return {};
+        }
+        buf.resize(len);
+        return buf;
+    };
+    auto prop_of = [](const std::string& ser, std::string_view name) -> std::string {
+        const std::string key = std::string(name) + ": ";
+        const size_t p = ser.find(key);
+        if (p == std::string::npos) return {};
+        const size_t s = p + key.size();
+        const size_t e = ser.find(';', s);
+        return ser.substr(s, (e == std::string::npos) ? std::string::npos : (e - s));
+    };
+
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#ng"), "grid-template-columns") ==
+                       "[a] 1px repeat(1, 2px [b] 3px) 4px [d]");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#t1"), "--m1") == "yes");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#t1"), "--m2") == "no");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#t2"), "--m1") == "no");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#t2"), "--m2") == "yes");
+    return 0;
+}
+
+int test_incremental_reuse_autorepeat_and_logical_sizing() {
+    static constexpr float kViewportW = 800.0F;
+    static constexpr float kViewportH = 600.0F;
+    static constexpr float kRootFontPx = 16.0F;
+    static constexpr uint64_t kSheetEpoch = 1U;
+    static constexpr size_t kSerCap = 8192U;
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head></head><body>"
+        "<div id='fixed_rep'></div>"
+        "<div id='intr_rep'></div>"
+        "<div id='htb'></div>"
+        "<div id='vrl'></div>"
+        "</body></html>";
+    static constexpr std::string_view kCss =
+        "#fixed_rep { grid-template-columns: 20px repeat(auto-fill, minmax(35px, auto)) 20px; }"
+        "#intr_rep { grid-template-columns: repeat(auto-fill, auto); }"
+        "#htb { inline-size: 120px; block-size: 45px; min-inline-size: 30px; max-inline-size: 200px; }"
+        "#vrl { writing-mode: vertical-rl; inline-size: 90px; block-size: 50px; min-block-size: 15px; max-block-size: 180px; }";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityCssStylesheet* sheet = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_parse_stylesheet(
+        kCss.data(), kCss.size(), GRAVITY_CSS_ORIGIN_AUTHOR,
+        gravity_default_allocator(), &sheet) == GRAVITY_OK);
+
+    GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+    opts.viewport_width_px = kViewportW;
+    opts.viewport_height_px = kViewportH;
+    opts.root_font_px = kRootFontPx;
+
+    const GravityCssStylesheet* sheets[1]{sheet};
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles_incremental(
+        doc, sheets, nullptr, 1U, kSheetEpoch, &opts,
+        gravity_default_allocator(), &styles) == GRAVITY_OK);
+
+    auto ser_of = [&](const char* sel) -> std::string {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        if (nid == GRAVITY_NODE_INVALID) return {};
+        std::string buf(kSerCap, '\0');
+        size_t len = 0U;
+        if (gravity_css_serialize_node_computed_style(styles, nid, buf.data(), buf.size(), &len) != GRAVITY_OK) {
+            return {};
+        }
+        buf.resize(len);
+        return buf;
+    };
+    auto prop_of = [](const std::string& ser, std::string_view name) -> std::string {
+        const std::string key = std::string(name) + ": ";
+        const size_t p = ser.find(key);
+        if (p == std::string::npos) return {};
+        const size_t s = p + key.size();
+        const size_t e = ser.find(';', s);
+        return ser.substr(s, (e == std::string::npos) ? std::string::npos : (e - s));
+    };
+
+    /* CSS Grid L1 §7.2.2.2: minmax(35px, auto) is <fixed-size>; bare auto is intrinsic. */
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#fixed_rep"), "grid-template-columns") ==
+                       "20px repeat(auto-fill, minmax(35px, auto)) 20px");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#intr_rep"), "grid-template-columns") == "none");
+
+    /* Logical sizing computed serialization in horizontal-tb and vertical-rl. */
+    const std::string htb = ser_of("#htb");
+    GRAVITY_TEST_CHECK(prop_of(htb, "inline-size") == "120px");
+    GRAVITY_TEST_CHECK(prop_of(htb, "block-size") == "45px");
+    GRAVITY_TEST_CHECK(prop_of(htb, "min-inline-size") == "30px");
+    GRAVITY_TEST_CHECK(prop_of(htb, "max-inline-size") == "200px");
+
+    const std::string vrl = ser_of("#vrl");
+    GRAVITY_TEST_CHECK(prop_of(vrl, "inline-size") == "90px");
+    GRAVITY_TEST_CHECK(prop_of(vrl, "block-size") == "50px");
+    GRAVITY_TEST_CHECK(prop_of(vrl, "min-block-size") == "15px");
+    GRAVITY_TEST_CHECK(prop_of(vrl, "max-block-size") == "180px");
+
+    /* Incremental leaf-attr mutation + O(N_live) StyleTree reuse keeps other nodes consistent. */
+    const GravityNodeId htb_node = gravity::CssSelector::parse("#htb").query_first(doc);
+    GRAVITY_TEST_CHECK(htb_node != GRAVITY_NODE_INVALID);
+    const GravityAtomTable* atoms = gravity_document_atoms_const(doc);
+    const GravityAtom style_atom = gravity_atom_lookup(atoms, "style", 5U);
+    static constexpr std::string_view kInlineStyle = "inline-size: 75px;";
+    GRAVITY_TEST_CHECK(gravity_dom_element_set_attr(
+        doc, htb_node, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID, style_atom,
+        kInlineStyle.data(), kInlineStyle.size()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles_incremental(
+        doc, sheets, nullptr, 1U, kSheetEpoch, &opts,
+        gravity_default_allocator(), &styles) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#htb"), "inline-size") == "75px");
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#vrl"), "inline-size") == "90px");
+
+    /* Full restyle reuse after removing #vrl resets removed node back to fallback style. */
+    const GravityNodeId vrl_node = gravity::CssSelector::parse("#vrl").query_first(doc);
+    GRAVITY_TEST_CHECK(vrl_node != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_remove_child(doc, vrl_node) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles_incremental(
+        doc, sheets, nullptr, 1U, kSheetEpoch, &opts,
+        gravity_default_allocator(), &styles) == GRAVITY_OK);
+    const GravityComputedStyle* removed_st = gravity_css_style_for_node(styles, vrl_node);
+    GRAVITY_TEST_CHECK(removed_st != nullptr && removed_st->width.unit == GRAVITY_LEN_AUTO);
+    GRAVITY_TEST_CHECK(prop_of(ser_of("#htb"), "inline-size") == "75px");
+
+    gravity_css_style_tree_destroy(styles);
+    gravity_css_stylesheet_destroy(sheet);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_calc_size_keyframes_append_and_contain_intrinsic_size() {
+    static constexpr float kExpectedCisW = 55.0F;
+    static constexpr float kExpectedCisH = 66.0F;
+    static constexpr float kExpectedCisSingle = 42.0F;
+    static constexpr float kTol = 1e-3F;
+    static constexpr std::string_view kKfInit =
+        "@keyframes a { from { width: 10px; } to { width: 20px; } }";
+    static constexpr std::string_view kKfTail =
+        " @keyframes b { from { width: 30px; } to { width: 40px; } }";
+    static constexpr std::string_view kBadTail = " div { color: red; }";
+    GravityCssStylesheet* kf_sheet = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_parse_stylesheet(
+        kKfInit.data(), kKfInit.size(), GRAVITY_CSS_ORIGIN_AUTHOR,
+        gravity_default_allocator(), &kf_sheet) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_stylesheet_is_keyframes_only(kf_sheet));
+    GRAVITY_TEST_CHECK(gravity_css_stylesheet_try_append_keyframes(
+        kf_sheet, kKfTail.data(), kKfTail.size()));
+    GRAVITY_TEST_CHECK(!gravity_css_stylesheet_try_append_keyframes(
+        kf_sheet, kBadTail.data(), kBadTail.size()));
+    gravity_css_stylesheet_destroy(kf_sheet);
+
+    static constexpr std::string_view kMixedCss =
+        "@keyframes k { from { opacity: 0; } to { opacity: 1; } } div { color: blue; }";
+    GravityCssStylesheet* mixed_sheet = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_parse_stylesheet(
+        kMixedCss.data(), kMixedCss.size(), GRAVITY_CSS_ORIGIN_AUTHOR,
+        gravity_default_allocator(), &mixed_sheet) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(!gravity_css_stylesheet_is_keyframes_only(mixed_sheet));
+    gravity_css_stylesheet_destroy(mixed_sheet);
+
+    static constexpr std::string_view kCss =
+        "#cis1 { contain: size; contain-intrinsic-size: 55px 66px; }"
+        "#cis2 { contain: size; contain-intrinsic-size: 55px none; }"
+        "#cis3 { contain: size; contain-intrinsic-size: auto 42px; }"
+        "#cis4 { contain: size; contain-intrinsic-width: 55px; contain-intrinsic-height: 66px; }"
+        "#st { width: stretch; }";
+    static constexpr std::string_view kHtml =
+        "<!DOCTYPE html><body>"
+        "<div id='cis1'></div><div id='cis2'></div>"
+        "<div id='cis3'></div><div id='cis4'></div><div id='st'></div></body>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityCssStylesheet* sheet = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_parse_stylesheet(
+        kCss.data(), kCss.size(), GRAVITY_CSS_ORIGIN_AUTHOR,
+        gravity_default_allocator(), &sheet) == GRAVITY_OK);
+    const GravityCssStylesheet* sheets[1] = {sheet};
+    const GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles(
+        doc, sheets, 1U, &opts, gravity_default_allocator(), &styles) == GRAVITY_OK);
+
+    auto ext_of = [&](const char* sel) -> const GravityComputedStyleExt* {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        return (nid != GRAVITY_NODE_INVALID) ? gravity_css_style_ext_for_node(styles, nid) : nullptr;
+    };
+    const auto* e1 = ext_of("#cis1");
+    GRAVITY_TEST_CHECK(e1 != nullptr);
+    GRAVITY_TEST_CHECK(e1->contain_intrinsic_width.unit == GRAVITY_LEN_PX &&
+                       std::fabs(e1->contain_intrinsic_width.value - kExpectedCisW) <= kTol);
+    GRAVITY_TEST_CHECK(e1->contain_intrinsic_height.unit == GRAVITY_LEN_PX &&
+                       std::fabs(e1->contain_intrinsic_height.value - kExpectedCisH) <= kTol);
+
+    const auto* e2 = ext_of("#cis2");
+    GRAVITY_TEST_CHECK(e2 != nullptr);
+    GRAVITY_TEST_CHECK(e2->contain_intrinsic_width.unit == GRAVITY_LEN_PX &&
+                       std::fabs(e2->contain_intrinsic_width.value - kExpectedCisW) <= kTol);
+    GRAVITY_TEST_CHECK(e2->contain_intrinsic_height.unit == GRAVITY_LEN_NONE);
+
+    const auto* e3 = ext_of("#cis3");
+    GRAVITY_TEST_CHECK(e3 != nullptr);
+    GRAVITY_TEST_CHECK(e3->contain_intrinsic_width.unit == GRAVITY_LEN_PX &&
+                       std::fabs(e3->contain_intrinsic_width.value - kExpectedCisSingle) <= kTol);
+    GRAVITY_TEST_CHECK(e3->contain_intrinsic_height.unit == GRAVITY_LEN_PX &&
+                       std::fabs(e3->contain_intrinsic_height.value - kExpectedCisSingle) <= kTol);
+
+    const auto* e4 = ext_of("#cis4");
+    GRAVITY_TEST_CHECK(e4 != nullptr);
+    GRAVITY_TEST_CHECK(e4->contain_intrinsic_width.unit == GRAVITY_LEN_PX &&
+                       std::fabs(e4->contain_intrinsic_width.value - kExpectedCisW) <= kTol);
+    GRAVITY_TEST_CHECK(e4->contain_intrinsic_height.unit == GRAVITY_LEN_PX &&
+                       std::fabs(e4->contain_intrinsic_height.value - kExpectedCisH) <= kTol);
+
+    const GravityNodeId st_nid = gravity::CssSelector::parse("#st").query_first(doc);
+    GRAVITY_TEST_CHECK(st_nid != GRAVITY_NODE_INVALID);
+    static constexpr size_t kSerCap = 32768U;
+    std::string buf(kSerCap, '\0');
+    size_t blen = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(
+        styles, st_nid, buf.data(), buf.size(), &blen) == GRAVITY_OK);
+    buf.resize(blen);
+    GRAVITY_TEST_CHECK(buf.find("width: stretch") != std::string::npos);
+
+    gravity_css_style_tree_destroy(styles);
+    gravity_css_stylesheet_destroy(sheet);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_scrollbar_gap_normal_bare_fit_content_and_font_em() {
+    static constexpr float kExpectedSbW = 16.0F;
+    static constexpr float kExpectedSbH = 16.0F;
+    static constexpr float kExpectedObliqueParent = 10.0F;
+    static constexpr float kTol = 0.05F;
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<div id='g'></div>"
+        "<div id='gap' style='row-gap: normal'></div>"
+        "<div id='fp'><div id='fc'></div></div>"
+        "</body></html>";
+    static constexpr std::string_view kCss =
+        "::-webkit-scrollbar { width: 16px; height: 16px; }"
+        "#g { display: grid; grid-template-columns: fit-content; }"
+        "#gap { row-gap: 18px; }"
+        "#fp { font-size: 10px; }"
+        "#fc { font-size: 100px; font-style: oblique calc(1em / 1px * 1deg); }";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(doc != nullptr);
+    GravityCssStylesheet* sheet = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_parse_stylesheet(
+                           kCss.data(), kCss.size(), GRAVITY_CSS_ORIGIN_AUTHOR,
+                           gravity_default_allocator(), &sheet) == GRAVITY_OK);
+    const GravityCssStylesheet* sheets[1] = {sheet};
+    const GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles(
+                           doc, sheets, 1U, &opts, gravity_default_allocator(), &styles) ==
+                       GRAVITY_OK);
+
+    float sb_w = 0.0F;
+    float sb_h = 0.0F;
+    GRAVITY_TEST_CHECK(gravity_css_style_tree_custom_scrollbar_size(styles, &sb_w, &sb_h));
+    GRAVITY_TEST_CHECK(std::fabs(sb_w - kExpectedSbW) <= kTol);
+    GRAVITY_TEST_CHECK(std::fabs(sb_h - kExpectedSbH) <= kTol);
+
+    const GravityNodeId g_nid = gravity::CssSelector::parse("#g").query_first(doc);
+    GRAVITY_TEST_CHECK(g_nid != GRAVITY_NODE_INVALID);
+    size_t col_cnt = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_grid_cols_for_node(styles, g_nid, &col_cnt) == nullptr &&
+                       col_cnt == 0U);
+
+    const GravityNodeId gap_nid = gravity::CssSelector::parse("#gap").query_first(doc);
+    GRAVITY_TEST_CHECK(gap_nid != GRAVITY_NODE_INVALID);
+    const GravityComputedStyle* gap_st = gravity_css_style_for_node(styles, gap_nid);
+    GRAVITY_TEST_CHECK(gap_st != nullptr && gap_st->row_gap.unit == GRAVITY_LEN_NONE);
+
+    const GravityNodeId fc_nid = gravity::CssSelector::parse("#fc").query_first(doc);
+    GRAVITY_TEST_CHECK(fc_nid != GRAVITY_NODE_INVALID);
+    const GravityComputedStyleExt* fc_ext = gravity_css_style_ext_for_node(styles, fc_nid);
+    GRAVITY_TEST_CHECK(fc_ext != nullptr && fc_ext->has_font_style_oblique_angle);
+    GRAVITY_TEST_CHECK(std::fabs(fc_ext->font_style_oblique_deg - kExpectedObliqueParent) <= kTol);
+
+    gravity_css_style_tree_destroy(styles);
+    gravity_css_stylesheet_destroy(sheet);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_clamp_partial_and_grid_lanes_shorthand_properties() {
+    constexpr std::string_view kClampMinIn = "clamp(none, 2px, 3em)";
+    constexpr std::string_view kClampMinExp = "min(2px, 3em)";
+    constexpr std::string_view kClampMaxIn = "clamp(1em, 2px, none)";
+    constexpr std::string_view kClampMaxExp = "max(1em, 2px)";
+    constexpr std::string_view kClampBothIn = "clamp(clamp(none, 2em, none), 4px, clamp(none, 6em, none))";
+    constexpr std::string_view kClampBothExp = "clamp(2em, 4px, 6em)";
+    constexpr std::string_view kPropMarginTop = "margin-top";
+    constexpr std::string_view kPropPack = "grid-lanes-pack";
+    constexpr std::string_view kPropDir = "grid-lanes-direction";
+    constexpr std::string_view kPropShorthand = "grid-lanes";
+    constexpr size_t kBufCap = 256U;
+
+    auto validate = [&](std::string_view prop, std::string_view val, std::string& out) -> bool {
+        char buf[kBufCap]{};
+        size_t len = 0U;
+        const bool ok = gravity_css_validate_inline_property(
+            prop.data(), prop.size(), val.data(), val.size(), buf, sizeof(buf), &len);
+        if (ok) out.assign(buf, len);
+        return ok;
+    };
+
+    std::string out;
+    GRAVITY_TEST_CHECK(validate(kPropMarginTop, kClampMinIn, out) && out == kClampMinExp);
+    GRAVITY_TEST_CHECK(validate(kPropMarginTop, kClampMaxIn, out) && out == kClampMaxExp);
+    GRAVITY_TEST_CHECK(validate(kPropMarginTop, kClampBothIn, out) && out == kClampBothExp);
+
+    GRAVITY_TEST_CHECK(gravity_css_is_supported_property(kPropPack.data(), kPropPack.size()));
+    GRAVITY_TEST_CHECK(gravity_css_is_supported_property(kPropDir.data(), kPropDir.size()));
+    GRAVITY_TEST_CHECK(gravity_css_is_supported_property(kPropShorthand.data(), kPropShorthand.size()));
+
+    GRAVITY_TEST_CHECK(validate(kPropPack, "normal", out) && out == "normal");
+    GRAVITY_TEST_CHECK(validate(kPropPack, "dense", out) && out == "dense");
+    GRAVITY_TEST_CHECK(!validate(kPropPack, "invalid", out));
+
+    GRAVITY_TEST_CHECK(validate(kPropDir, "row track-reverse fill-reverse", out) &&
+                       out == "row track-reverse fill-reverse");
+    GRAVITY_TEST_CHECK(validate(kPropDir, "normal", out) && out == "normal");
+    GRAVITY_TEST_CHECK(!validate(kPropDir, "track-reverse", out));
+
+    /* Canonical alias resolution for -webkit-animation-delay and intrinsic auto-repeat minmax(). */
+    {
+        static constexpr std::string_view kAlias = "-webkit-animation-delay";
+        char alias_buf[kBufCap]{};
+        size_t alias_len = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_canonical_property_name(
+            kAlias.data(), kAlias.size(), alias_buf, sizeof(alias_buf), &alias_len));
+        GRAVITY_TEST_CHECK(std::string_view(alias_buf, alias_len) == "animation-delay");
+        static constexpr std::string_view kIntrRep = "repeat(auto-fill, minmax(auto, min-content))";
+        GRAVITY_TEST_CHECK(gravity_css_supports_property_value(
+            "grid-template-columns", 21U, kIntrRep.data(), kIntrRep.size()));
+    }
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<div id='gl' style='display:grid-lanes;grid-lanes-direction:row track-reverse fill-reverse;"
+        "grid-lanes-pack:dense;grid-template-rows:50px 50px'></div>"
+        "</body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+    const GravityNodeId nid = gravity::CssSelector::parse("#gl").query_first(doc);
+    GRAVITY_TEST_CHECK(nid != GRAVITY_NODE_INVALID);
+    const uint8_t dir_bits = gravity_css_grid_lanes_direction(styles.handle(), nid);
+    GRAVITY_TEST_CHECK((dir_bits & GRAVITY_GRID_LANES_DIR_AXIS_MASK) == GRAVITY_GRID_LANES_DIR_ROW);
+    GRAVITY_TEST_CHECK((dir_bits & GRAVITY_GRID_LANES_DIR_FILL_REVERSE) != 0U);
+    GRAVITY_TEST_CHECK((dir_bits & GRAVITY_GRID_LANES_DIR_TRACK_REVERSE) != 0U);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_object_position_values5_specified_and_computed() {
+    static constexpr size_t kBufCap = 256U;
+    static constexpr size_t kSerCap = 32768U;
+    static constexpr std::string_view kProp = "object-position";
+
+    auto validate = [&](std::string_view val, std::string& out) -> bool {
+        char buf[kBufCap]{};
+        size_t len = 0U;
+        const bool ok = gravity_css_validate_inline_property(
+            kProp.data(), kProp.size(), val.data(), val.size(), buf, sizeof(buf), &len);
+        if (ok) out.assign(buf, len);
+        return ok;
+    };
+
+    std::string out;
+    GRAVITY_TEST_CHECK(validate("10%", out) && out == "10% center");
+    GRAVITY_TEST_CHECK(validate("right 40%", out) && out == "right 40%");
+    GRAVITY_TEST_CHECK(validate("x-start 10px", out) && out == "x-start 10px");
+    GRAVITY_TEST_CHECK(validate("center left", out) && out == "left center");
+    GRAVITY_TEST_CHECK(validate("bottom 10% right 20%", out) && out == "right 20% bottom 10%");
+    GRAVITY_TEST_CHECK(validate("y-end 20% left 10px", out) && out == "left 10px y-end 20%");
+    GRAVITY_TEST_CHECK(!validate("left right", out));
+    GRAVITY_TEST_CHECK(!validate("top 10px bottom 20px", out));
+    GRAVITY_TEST_CHECK(!validate("center 10px left", out));
+    GRAVITY_TEST_CHECK(!validate("center left 1px", out));
+    GRAVITY_TEST_CHECK(!validate("right 3% center", out));
+    GRAVITY_TEST_CHECK(!validate("left 4px top", out));
+    GRAVITY_TEST_CHECK(!validate("bottom right 8%", out));
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<div id='p1' style='object-position: right 30% top 60px'></div>"
+        "<div id='p2' style='object-position: right 20px bottom 10px'></div>"
+        "<div id='p3' style='object-position: x-end 10px top 20px'></div>"
+        "<div id='p4' style='object-position: left 10px y-end 20%'></div>"
+        "<div style='writing-mode: horizontal-tb; direction: rtl'>"
+        "  <div id='rtl_xs' style='object-position: x-start'></div>"
+        "  <div id='rtl_xe' style='object-position: x-end'></div>"
+        "</div>"
+        "<div style='writing-mode: vertical-rl; direction: rtl'>"
+        "  <div id='vrl_ys' style='object-position: y-start'></div>"
+        "  <div id='vrl_ye' style='object-position: y-end'></div>"
+        "</div>"
+        "<div style='writing-mode: sideways-lr; direction: ltr'>"
+        "  <div id='slr_ys' style='object-position: y-start'></div>"
+        "</div>"
+        "<div style='writing-mode: sideways-lr; direction: rtl'>"
+        "  <div id='slr_rtl_ys' style='object-position: y-start'></div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    auto prop_of = [&](const char* sel) -> std::string {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        if (nid == GRAVITY_NODE_INVALID) return {};
+        std::string buf(kSerCap, '\0');
+        size_t len = 0U;
+        if (gravity_css_serialize_node_computed_style(styles.handle(), nid, buf.data(), buf.size(), &len) != GRAVITY_OK) {
+            return {};
+        }
+        buf.resize(len);
+        const std::string needle = "object-position: ";
+        const size_t pos = buf.find(needle);
+        if (pos == std::string::npos) return {};
+        const size_t vs = pos + needle.size();
+        const size_t ve = buf.find(';', vs);
+        return (ve == std::string::npos) ? buf.substr(vs) : buf.substr(vs, ve - vs);
+    };
+
+    GRAVITY_TEST_CHECK(prop_of("#p1") == "70% 60px");
+    GRAVITY_TEST_CHECK(prop_of("#p2") == "calc(100% - 20px) calc(100% - 10px)");
+    GRAVITY_TEST_CHECK(prop_of("#p3") == "calc(100% - 10px) 20px");
+    GRAVITY_TEST_CHECK(prop_of("#p4") == "10px 80%");
+    GRAVITY_TEST_CHECK(prop_of("#rtl_xs") == "100% 50%");
+    GRAVITY_TEST_CHECK(prop_of("#rtl_xe") == "0% 50%");
+    GRAVITY_TEST_CHECK(prop_of("#vrl_ys") == "50% 100%");
+    GRAVITY_TEST_CHECK(prop_of("#vrl_ye") == "50% 0%");
+    GRAVITY_TEST_CHECK(prop_of("#slr_ys") == "50% 100%");
+    GRAVITY_TEST_CHECK(prop_of("#slr_rtl_ys") == "50% 0%");
+
+    gravity_document_destroy(doc);
+
+    /* Root overflow if() referencing a viewport-relative custom property breaks the scrollbar cycle. */
+    static constexpr std::string_view kVpCycleHtml =
+        "<!doctype html><html><head><style>"
+        "@property --vw-tracker { syntax: '<length>'; initial-value: 0px; inherits: false; }"
+        ":root { --vw-tracker: 100vw; overflow: if(style(--vw-tracker = 100px): scroll; else: hidden;); }"
+        "</style></head><body></body></html>";
+    GravityDocument* vp_doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kVpCycleHtml.data(), kVpCycleHtml.size(), nullptr, &vp_doc) == GRAVITY_OK);
+    auto vp_styles = gravity::StyleTree::resolve_document(vp_doc);
+    GRAVITY_TEST_CHECK(vp_styles.valid());
+    const GravityNodeId vp_root = gravity::CssSelector::parse(":root").query_first(vp_doc);
+    GRAVITY_TEST_CHECK(vp_root != GRAVITY_NODE_INVALID);
+    const GravityComputedStyle* vp_st = gravity_css_style_for_node(vp_styles.handle(), vp_root);
+    GRAVITY_TEST_CHECK(vp_st != nullptr &&
+                       vp_st->overflow_x == GRAVITY_OVERFLOW_VISIBLE &&
+                       vp_st->overflow_y == GRAVITY_OVERFLOW_VISIBLE);
+    gravity_document_destroy(vp_doc);
+    return 0;
+}
+
+int test_calc_mix_and_random_validation_and_if_scoping() {
+    auto validate_prop = [](std::string_view prop, std::string_view val, std::string& out_c) -> bool {
+        char buf[512] = {};
+        size_t len = 0U;
+        if (!gravity_css_validate_inline_property(prop.data(), prop.size(), val.data(), val.size(),
+                                                  buf, sizeof(buf), &len)) {
+            return false;
+        }
+        out_c.assign(buf, len);
+        return true;
+    };
+
+    std::string c;
+    /* calc-mix() specified serialization & weight validation */
+    GRAVITY_TEST_CHECK(validate_prop("scale", "calc-mix(1 100%)", c) && c == "calc(1)");
+    GRAVITY_TEST_CHECK(validate_prop("scale", "calc-mix(1 50%, 3 50%)", c) && c == "calc(2)");
+    GRAVITY_TEST_CHECK(validate_prop("scale", "calc-mix(1, 3, 5 50%)", c) && c == "calc(3.5)");
+    GRAVITY_TEST_CHECK(validate_prop("scale", "calc-mix(1 75%, 3 75%, 5, 7)", c) && c == "calc(2)");
+    GRAVITY_TEST_CHECK(validate_prop("scale", "calc-mix(1 25%, 3 25%)", c) && c == "calc(1)");
+    GRAVITY_TEST_CHECK(validate_prop("text-indent", "calc-mix(1% 0%, 3px 0%)", c) && c == "calc(0%)");
+    GRAVITY_TEST_CHECK(validate_prop("text-indent", "calc-mix(1px 0%, 3% 0%)", c) && c == "calc(0px)");
+    GRAVITY_TEST_CHECK(validate_prop("text-indent", "calc-mix(10px 75%, 3em 75%)", c) &&
+                       c == "calc-mix(10px 50%, 3em 50%)");
+    GRAVITY_TEST_CHECK(!validate_prop("scale", "calc-mix(1 150%, 3)", c));
+    GRAVITY_TEST_CHECK(!validate_prop("scale", "calc-mix(1 -50%, 3)", c));
+
+    /* random() parse-time validation & canonicalization */
+    GRAVITY_TEST_CHECK(validate_prop("width", "random(0px, 100px)", c) &&
+                       c == "random(element-scoped ua-width-1, 0px, 100px)");
+    GRAVITY_TEST_CHECK(validate_prop("width", "random(fixed 0.5, 0px, 100px)", c) && c == "calc(50px)");
+    GRAVITY_TEST_CHECK(validate_prop("width", "random(fixed 0.5, 0px, 100px, 3px)", c) && c == "calc(51px)");
+    GRAVITY_TEST_CHECK(validate_prop("width", "random(fixed calc(2 / 4), 0%, 100%)", c) &&
+                       c == "random(fixed calc(0.5), 0%, 100%)");
+    GRAVITY_TEST_CHECK(validate_prop("font-size", "random(property-scoped, 0px, 100px)", c) &&
+                       c == "random(ua-font-size, 0px, 100px)");
+    GRAVITY_TEST_CHECK(validate_prop("width", "random(property-index-scoped element-scoped, 0px, 100px)", c) &&
+                       c == "random(element-scoped ua-width-1, 0px, 100px)");
+    GRAVITY_TEST_CHECK(validate_prop("width", "random(--\\{ element-scoped, 0px, 100px, 3px)", c) &&
+                       c == "random(--\\{ element-scoped, 0px, 100px, 3px)");
+    GRAVITY_TEST_CHECK(validate_prop("rotate", "random(25deg, 1turn)", c) &&
+                       c == "random(element-scoped ua-rotate-1, 25deg, 360deg)");
+    GRAVITY_TEST_CHECK(validate_prop("transition-delay", "random(25ms, 50s)", c) &&
+                       c == "random(element-scoped ua-transition-delay-1, 0.025s, 50s)");
+    GRAVITY_TEST_CHECK(validate_prop("math-depth", "add(random(--foo, 0, 3))", c) &&
+                       c == "add(random(--foo, 0, 3))");
+    GRAVITY_TEST_CHECK(!validate_prop("width", "random()", c));
+    GRAVITY_TEST_CHECK(!validate_prop("width", "random(10deg, 20deg)", c));
+    GRAVITY_TEST_CHECK(!validate_prop("width", "random(fixed -1, 1px, 2px)", c));
+    GRAVITY_TEST_CHECK(!validate_prop("width", "random(fixed 0.5px, 1px, 2px)", c));
+    GRAVITY_TEST_CHECK(!validate_prop("width", "random(property-scoped ua-width-1, 1px, 2px)", c));
+    GRAVITY_TEST_CHECK(!validate_prop("width", "random(property-scoped property-index-scoped, 1px, 2px)", c));
+    GRAVITY_TEST_CHECK(!validate_prop("width", "random(--foo element-scoped element-scoped, 1px, 2px)", c));
+
+    /* random() inside if(style(...)) propagates RandomEvalContext cleanly */
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "#a { --p: if(style(random(property-scoped, 0, 1) = random(property-scoped, 0, 1)): yes; else: no;); }"
+        "</style></head><body><div id='a'></div></body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    const GravityNodeId na = gravity::CssSelector::parse("#a").query_first(doc);
+    std::string buf(8192U, '\0');
+    size_t len = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(st.handle(), na, buf.data(), buf.size(), &len) == GRAVITY_OK);
+    buf.resize(len);
+    GRAVITY_TEST_CHECK(buf.find("--p: yes") != std::string::npos);
+    gravity_document_destroy(doc);
+
+    /* random() non-finite propagation (NaN / +/-infinity) per CSS Values 5 */
+    static constexpr std::string_view kNonFiniteHtml =
+        "<!doctype html><html><head><style>"
+        "#n1 { scale: random(NaN, 100); }"
+        "#n2 { scale: random(10, NaN); }"
+        "#n3 { scale: random(10, 100, NaN); }"
+        "#i1 { scale: random(infinity, 100); }"
+        "#i2 { scale: random(10, infinity); }"
+        "#i3 { scale: random(10, 100, infinity); }"
+        "</style></head><body>"
+        "<div id='n1'></div><div id='n2'></div><div id='n3'></div>"
+        "<div id='i1'></div><div id='i2'></div><div id='i3'></div>"
+        "</body></html>";
+    GravityDocument* nf_doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kNonFiniteHtml.data(), kNonFiniteHtml.size(), nullptr, &nf_doc) == GRAVITY_OK);
+    auto nf_st = gravity::StyleTree::resolve_document(nf_doc);
+    GRAVITY_TEST_CHECK(nf_st.valid());
+    auto scale_of = [&](const char* sel) -> std::string {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(nf_doc);
+        if (n == GRAVITY_NODE_INVALID) return {};
+        std::string sbuf(8192U, '\0');
+        size_t slen = 0U;
+        if (gravity_css_serialize_node_computed_style(nf_st.handle(), n, sbuf.data(), sbuf.size(), &slen) != GRAVITY_OK) {
+            return {};
+        }
+        sbuf.resize(slen);
+        const std::string key = "scale: ";
+        const size_t pos = sbuf.find(key);
+        if (pos == std::string::npos) return {};
+        const size_t ve = sbuf.find(';', pos + key.size());
+        return (ve == std::string::npos) ? sbuf.substr(pos + key.size())
+                                         : sbuf.substr(pos + key.size(), ve - (pos + key.size()));
+    };
+    GRAVITY_TEST_CHECK(scale_of("#n1") == "0");
+    GRAVITY_TEST_CHECK(scale_of("#n2") == "0");
+    GRAVITY_TEST_CHECK(scale_of("#n3") == "0");
+    GRAVITY_TEST_CHECK(std::strtod(scale_of("#i1").c_str(), nullptr) >= 1e6);
+    GRAVITY_TEST_CHECK(scale_of("#i2") == "0");
+    GRAVITY_TEST_CHECK(scale_of("#i3") == "10");
+    gravity_document_destroy(nf_doc);
+    return 0;
+}
+
+int test_custom_function_random_scoping_rules() {
+    static constexpr size_t kStyleBufCap = 8192U;
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "@property --num1 { syntax: '<number>'; inherits: true; initial-value: 0; }"
+        "@property --num2 { syntax: '<number>'; inherits: true; initial-value: 0; }"
+        "@property --nums { syntax: '<number>+'; inherits: true; initial-value: 0; }"
+        "@function --ut_f() { result: random(property-index-scoped, 1, 1e9); }"
+        "@function --ut_g() { result: random(property-index-scoped, 1, 1e9); }"
+        "@function --ty_f() returns <number> { result: random(property-index-scoped, 1, 1e9); }"
+        "@function --ty_g() returns <number> { result: random(property-index-scoped, 1, 1e9); }"
+        "@function --es_f() returns <number> { result: random(element-scoped, 1, 1e9); }"
+        "@function --loc_f() returns <number>+ {"
+        "  --x: random(property-index-scoped, 1, 1e9);"
+        "  result: var(--x) var(--x);"
+        "}"
+        "@function --tp_f(--x <number>) {"
+        "  --x: random(property-index-scoped, 1, 1e9);"
+        "  result: var(--x);"
+        "}"
+        "#e1 { --num1: --ut_f(); --num2: --ut_f(); }"
+        "#e2 { --num1: --ut_g(); }"
+        "#t1 { --num1: --ty_f(); --num2: --ty_f(); }"
+        "#t2 { --num1: --ty_g(); }"
+        "#s1 { --nums: --es_f() --es_f(); }"
+        "#l1 { --nums: --loc_f(); }"
+        "#p1 { --num1: --tp_f(0); --num2: --tp_f(0); }"
+        "#p2 { --num1: --tp_f(0); }"
+        "</style></head><body>"
+        "<div id='e1'></div><div id='e2'></div>"
+        "<div id='t1'></div><div id='t2'></div>"
+        "<div id='s1'></div><div id='l1'></div>"
+        "<div id='p1'></div><div id='p2'></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+
+    auto prop_of = [&](const char* sel, const char* prop) -> std::string {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n == GRAVITY_NODE_INVALID) return {};
+        std::string buf(kStyleBufCap, '\0');
+        size_t len = 0U;
+        if (gravity_css_serialize_node_computed_style(st.handle(), n, buf.data(), buf.size(), &len) != GRAVITY_OK) {
+            return {};
+        }
+        buf.resize(len);
+        const std::string key = std::string(prop) + ": ";
+        const size_t pos = buf.find(key);
+        if (pos == std::string::npos) return {};
+        const size_t ve = buf.find(';', pos + key.size());
+        return (ve == std::string::npos) ? buf.substr(pos + key.size())
+                                         : buf.substr(pos + key.size(), ve - (pos + key.size()));
+    };
+    auto split_pair = [](const std::string& v) -> std::pair<std::string, std::string> {
+        const size_t sp = v.find(' ');
+        if (sp == std::string::npos) return {v, {}};
+        return {v.substr(0U, sp), v.substr(sp + 1U)};
+    };
+
+    /* Untyped result: deferred to caller property/index (equal across elements & f/g, distinct across props) */
+    const std::string e1_n1 = prop_of("#e1", "--num1");
+    const std::string e1_n2 = prop_of("#e1", "--num2");
+    const std::string e2_n1 = prop_of("#e2", "--num1");
+    GRAVITY_TEST_CHECK(!e1_n1.empty() && e1_n1 == e2_n1);
+    GRAVITY_TEST_CHECK(!e1_n2.empty() && e1_n1 != e1_n2);
+
+    /* Typed result: bound to fn:result (equal across props, distinct across functions) */
+    const std::string t1_n1 = prop_of("#t1", "--num1");
+    const std::string t1_n2 = prop_of("#t1", "--num2");
+    const std::string t2_n1 = prop_of("#t2", "--num1");
+    GRAVITY_TEST_CHECK(!t1_n1.empty() && t1_n1 == t1_n2);
+    GRAVITY_TEST_CHECK(!t2_n1.empty() && t1_n1 != t2_n1);
+
+    /* Typed result with element-scoped: distinct per invocation (hypothetical element) */
+    const auto [s1_a, s1_b] = split_pair(prop_of("#s1", "--nums"));
+    GRAVITY_TEST_CHECK(!s1_a.empty() && !s1_b.empty() && s1_a != s1_b);
+
+    /* Untyped local substituted twice into typed result: distinct index values */
+    const auto [l1_a, l1_b] = split_pair(prop_of("#l1", "--nums"));
+    GRAVITY_TEST_CHECK(!l1_a.empty() && !l1_b.empty() && l1_a != l1_b);
+
+    /* Typed parameter overridden in body: bound to fn:--x */
+    const std::string p1_n1 = prop_of("#p1", "--num1");
+    const std::string p1_n2 = prop_of("#p1", "--num2");
+    const std::string p2_n1 = prop_of("#p2", "--num1");
+    GRAVITY_TEST_CHECK(!p1_n1.empty() && p1_n1 == p1_n2 && p1_n1 == p2_n1);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_random_computed_fixed_pct_and_ua_early() {
+    static constexpr size_t kStyleBufCap = 8192U;
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "@property --transform-function { syntax: '<transform-function>'; inherits: true; initial-value: translate(3%); }"
+        "#w { width: random(fixed random(1, 2), 10px, 100px); }"
+        "#tr { translate: random(10%, 100%); flex-basis: random(10%, 30%); text-indent: random(10%, 30%); border-top-left-radius: random(10%, 30%); }"
+        "#tf { --transform-function: translate(random(30%, 10%)); }"
+        "#bg { background-image: radial-gradient(at 30% random(33%, 1%), silver random(30%, 10%, 1%), gold random(70%, 10%, 1%)); }"
+        "#cm { color: color-mix(in srgb, rgb(random(30, 10) 0 0), rgb(random(21, 10) 0 0)); }"
+        "#cm2 { color: color(srgb 0.1 0 0); }"
+        "#al { background-color: rgb(225, 215, 0, random(30%, 10%)); }"
+        "#ua { width: random(--foo ua-height-1, 1px, 300000px); height: random(--foo property-index-scoped, 1px, 300000px); }"
+        "#uv { --unreg: random(1px, 300000px); margin: var(--unreg) var(--unreg); }"
+        "</style></head><body>"
+        "<div id='w'></div><div id='tr'></div><div id='tf'></div><div id='bg'></div>"
+        "<div id='cm'></div><div id='cm2'></div><div id='al'></div><div id='ua'></div><div id='uv'></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+
+    auto prop_of = [&](const char* sel, const char* prop) -> std::string {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n == GRAVITY_NODE_INVALID) return {};
+        std::string buf(kStyleBufCap, '\0');
+        size_t len = 0U;
+        if (gravity_css_serialize_node_computed_style(st.handle(), n, buf.data(), buf.size(), &len) != GRAVITY_OK) {
+            return {};
+        }
+        buf.resize(len);
+        const std::string key = std::string(prop) + ": ";
+        size_t pos = std::string::npos;
+        if (buf.starts_with(key)) {
+            pos = 0U;
+        } else {
+            const std::string pkey = "; " + key;
+            const size_t found = buf.find(pkey);
+            if (found != std::string::npos) pos = found + 2U;
+        }
+        if (pos == std::string::npos) return {};
+        const size_t ve = buf.find(';', pos + key.size());
+        return (ve == std::string::npos) ? buf.substr(pos + key.size())
+                                         : buf.substr(pos + key.size(), ve - (pos + key.size()));
+    };
+
+    const std::string w_val = prop_of("#w", "width");
+    const std::string bg_val = prop_of("#bg", "background-image");
+    GRAVITY_TEST_CHECK(!w_val.empty() && w_val != "auto" && w_val != "100px");
+    GRAVITY_TEST_CHECK(prop_of("#tr", "translate").find("random(fixed ") != std::string::npos);
+    GRAVITY_TEST_CHECK(prop_of("#tr", "flex-basis").find("random(fixed ") != std::string::npos);
+    GRAVITY_TEST_CHECK(prop_of("#tr", "text-indent").find("random(fixed ") != std::string::npos);
+    GRAVITY_TEST_CHECK(prop_of("#tr", "border-top-left-radius").find("random(fixed ") != std::string::npos);
+    GRAVITY_TEST_CHECK(prop_of("#tf", "--transform-function").find("translate(random(fixed ") != std::string::npos);
+    GRAVITY_TEST_CHECK(bg_val.find("rgb(192, 192, 192)") != std::string::npos);
+    GRAVITY_TEST_CHECK(bg_val.find("rgb(255, 215, 0)") != std::string::npos);
+    GRAVITY_TEST_CHECK(prop_of("#cm", "color") == "color(srgb 0.1 0 0)");
+    GRAVITY_TEST_CHECK(prop_of("#cm2", "color") == "color(srgb 0.1 0 0)");
+    GRAVITY_TEST_CHECK(prop_of("#al", "background-color") == "rgba(225, 215, 0, 0.3)");
+    GRAVITY_TEST_CHECK(prop_of("#ua", "width") == prop_of("#ua", "height"));
+    GRAVITY_TEST_CHECK(prop_of("#uv", "margin-top") != prop_of("#uv", "margin-left"));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1228,5 +2158,17 @@ int main() {
     GRAVITY_RUN_TEST(test_batch10_11_values5_math_transforms_and_heading);
     GRAVITY_RUN_TEST(test_faz_b_slice1_css_selectors_values_and_cascade);
     GRAVITY_RUN_TEST(test_cascade_starting_style_and_host_mutation);
+    GRAVITY_RUN_TEST(test_border_spacing_calc_and_serialization);
+    GRAVITY_RUN_TEST(test_random_item_random_ua_ident_and_if_media);
+    GRAVITY_RUN_TEST(test_if_bang_supports_origin_line_names_and_typed_attr_random);
+    GRAVITY_RUN_TEST(test_nogrid_repeat_and_container_style_sibling_funcs);
+    GRAVITY_RUN_TEST(test_incremental_reuse_autorepeat_and_logical_sizing);
+    GRAVITY_RUN_TEST(test_calc_size_keyframes_append_and_contain_intrinsic_size);
+    GRAVITY_RUN_TEST(test_scrollbar_gap_normal_bare_fit_content_and_font_em);
+    GRAVITY_RUN_TEST(test_clamp_partial_and_grid_lanes_shorthand_properties);
+    GRAVITY_RUN_TEST(test_object_position_values5_specified_and_computed);
+    GRAVITY_RUN_TEST(test_calc_mix_and_random_validation_and_if_scoping);
+    GRAVITY_RUN_TEST(test_custom_function_random_scoping_rules);
+    GRAVITY_RUN_TEST(test_random_computed_fixed_pct_and_ua_early);
     GRAVITY_TEST_SUMMARY();
 }

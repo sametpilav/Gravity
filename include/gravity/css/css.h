@@ -585,6 +585,7 @@ typedef struct GravityCssCalcContext {
     uint32_t sibling_count;
     float container_width_px;
     float container_height_px;
+    float zoom_scale;
 } GravityCssCalcContext;
 
 typedef float (*GravityCssMeasureChFn)(float font_size_px,
@@ -607,6 +608,11 @@ typedef struct GravityCssResolveOptions {
     bool prefers_reduced_motion;
     GravityCssMeasureChFn measure_ch_px;
     void* measure_ch_user_ctx;
+    GravityStrSpan base_url;
+    const GravityStrSpan* loaded_font_families;
+    const float* loaded_font_ch_ratios; /* '0' advance / font-size; <= 0 when unavailable */
+    const float* loaded_font_lh_ratios; /* (ascent + descent) / font-size; <= 0 when unavailable */
+    size_t loaded_font_count;
 } GravityCssResolveOptions;
 
 typedef enum GravityCssTextDecorationLine {
@@ -636,7 +642,9 @@ typedef enum GravityCssListStyleType {
 typedef struct GravityCssFontFaceRule {
     char font_family[GRAVITY_CSS_FONT_FAMILY_MAX];
     char src_url[GRAVITY_CSS_URL_MAX];
+    char integrity[GRAVITY_CSS_FONT_FAMILY_MAX];
     uint16_t font_weight;
+    uint8_t credentials_mode; /* GravityCredentialsMode: 1=same-origin(anonymous), 2=include(use-credentials) */
     bool italic;
     bool has_src;
 } GravityCssFontFaceRule;
@@ -788,6 +796,17 @@ typedef struct GravityComputedStyleExt {
     bool word_break_break_all;
     uint8_t flex_basis_fn_kind; /* 0 = none, 1 = fit-content(), 2 = stretch() */
     GravityCssLength flex_basis_fn_arg;
+    GravityCssColor accent_color;
+    bool has_accent_color;
+    bool column_span_all;
+    uint8_t break_flags; /* bit 0: break-inside avoid, bit 1: break-before column, bit 2: break-after column */
+    GravityCssLength vertical_align_length; /* used when vertical_align == 6 (<length>|<percentage>) */
+    float zoom;           /* specified CSS zoom factor (> 0, default 1.0F) */
+    float effective_zoom; /* cumulative ancestor * own zoom (> 0, default 1.0F) */
+    float loaded_font_ch_ratio; /* > 0 when matched a loaded @font-face */
+    GravityCssLength contain_intrinsic_width;  /* CSS Sizing L4 contain-intrinsic-width (NONE = none) */
+    GravityCssLength contain_intrinsic_height; /* CSS Sizing L4 contain-intrinsic-height (NONE = none) */
+    uint32_t line_clamp; /* CSS Overflow 4 line-clamp / -webkit-line-clamp (0 = none) */
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -809,6 +828,13 @@ void gravity_css_stylesheet_destroy(GravityCssStylesheet* sheet);
  * element of the stylesheet's owner node). No-op for GRAVITY_NODE_INVALID. */
 void gravity_css_stylesheet_set_implicit_scope_root(GravityCssStylesheet* sheet,
                                                     GravityNodeId owner_parent);
+void gravity_css_stylesheet_set_base_url(GravityCssStylesheet* sheet,
+                                         const char* base_url_utf8,
+                                         size_t base_url_len);
+bool gravity_css_stylesheet_is_keyframes_only(const GravityCssStylesheet* sheet);
+bool gravity_css_stylesheet_try_append_keyframes(GravityCssStylesheet* sheet,
+                                                 const char* tail_utf8,
+                                                 size_t tail_len);
 size_t gravity_css_stylesheet_rule_count(const GravityCssStylesheet* sheet);
 size_t gravity_css_stylesheet_import_count(const GravityCssStylesheet* sheet);
 GravityStrSpan gravity_css_stylesheet_import_at(const GravityCssStylesheet* sheet, size_t index);
@@ -908,6 +934,10 @@ GravityStatus gravity_css_calc_eval(const char* expr,
 
 const GravityComputedStyleExt* gravity_css_style_ext_for_node(const GravityStyleTree* tree,
                                                                 GravityNodeId node);
+const GravityComputedStyleExt* gravity_css_before_style_ext_for_node(const GravityStyleTree* tree,
+                                                                       GravityNodeId node);
+const GravityComputedStyleExt* gravity_css_after_style_ext_for_node(const GravityStyleTree* tree,
+                                                                      GravityNodeId node);
 const GravityCssGridTrack* gravity_css_grid_auto_cols_for_node(const GravityStyleTree* tree,
                                                                 GravityNodeId node,
                                                                 size_t* out_count);
@@ -947,6 +977,16 @@ void gravity_css_grid_area_dimensions(const GravityStyleTree* tree,
                                     GravityNodeId node,
                                     size_t* out_cols,
                                     size_t* out_rows);
+enum {
+    GRAVITY_GRID_LANES_DIR_NORMAL = 0U,
+    GRAVITY_GRID_LANES_DIR_ROW = 1U,
+    GRAVITY_GRID_LANES_DIR_COLUMN = 2U,
+    GRAVITY_GRID_LANES_DIR_AXIS_MASK = 3U,
+    GRAVITY_GRID_LANES_DIR_FILL_REVERSE = 4U,
+    GRAVITY_GRID_LANES_DIR_TRACK_REVERSE = 8U
+};
+uint8_t gravity_css_grid_lanes_direction(const GravityStyleTree* tree,
+                                         GravityNodeId node);
 void gravity_css_grid_subgrid_meta(const GravityStyleTree* tree,
                                    GravityNodeId node,
                                    bool is_col,
@@ -974,6 +1014,15 @@ GravityStatus gravity_css_resolve_styles_scoped(
     size_t container_size_count,
     const GravityAllocator* allocator,
     GravityStyleTree** out_styles);
+GravityStatus gravity_css_resolve_styles_incremental(
+    GravityDocument* doc,
+    const GravityCssStylesheet* const* sheets,
+    const GravityNodeId* sheet_scopes,
+    size_t sheet_count,
+    uint64_t sheet_cache_epoch,
+    const GravityCssResolveOptions* options,
+    const GravityAllocator* allocator,
+    GravityStyleTree** inout_styles);
 
 size_t gravity_css_stylesheet_font_face_count(const GravityCssStylesheet* sheet);
 bool gravity_css_stylesheet_font_face_at(const GravityCssStylesheet* sheet,
@@ -983,6 +1032,9 @@ size_t gravity_css_style_tree_font_face_count(const GravityStyleTree* tree);
 bool gravity_css_style_tree_font_face_at(const GravityStyleTree* tree,
                                          size_t index,
                                          GravityCssFontFaceRule* out_rule);
+bool gravity_css_style_tree_custom_scrollbar_size(const GravityStyleTree* tree,
+                                                  float* out_width_px,
+                                                  float* out_height_px);
 
 const GravityComputedStyle* gravity_css_marker_style_for_node(const GravityStyleTree* tree,
                                                                 GravityNodeId node,
@@ -1084,6 +1136,29 @@ GravityStatus gravity_css_serialize_node_pre_anim_computed_style_with_box_metric
     char* out_buf,
     size_t out_cap,
     size_t* out_len);
+GravityStatus gravity_css_serialize_node_pre_anim_computed_style_with_grid_bounds(
+    const GravityStyleTree* tree,
+    GravityNodeId node,
+    const float* resolved_cols_px,
+    size_t resolved_col_count,
+    const float* resolved_rows_px,
+    size_t resolved_row_count,
+    size_t col_explicit_offset,
+    size_t col_explicit_count,
+    size_t row_explicit_offset,
+    size_t row_explicit_count,
+    float used_width_px,
+    float used_height_px,
+    bool has_used_width,
+    bool has_used_height,
+    float inset_basis_w_px,
+    float inset_basis_h_px,
+    bool has_inset_basis,
+    const float* used_margin_trbl_px,
+    const float* used_padding_trbl_px,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len);
 GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree* tree,
                                                           GravityNodeId node,
                                                           const char* pseudo_utf8,
@@ -1120,6 +1195,10 @@ bool gravity_css_eval_calc_size_slot(const GravityStyleTree* tree,
                                      float basis_resolved_px,
                                      float percentage_basis_px,
                                      float* out_px);
+bool gravity_css_fit_content_limit(const GravityStyleTree* tree,
+                                   GravityNodeId node,
+                                   uint8_t slot,
+                                   GravityCssLength* out_limit);
 bool gravity_css_resolve_border_radius_px(const GravityStyleTree* tree,
                                           GravityNodeId node,
                                           float border_box_width_px,

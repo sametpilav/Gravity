@@ -74,6 +74,13 @@ GravityStatus decode_webp_frame(const uint8_t* bytes,
                                 DecodedImageFrame& out_frame);
 #endif
 
+bool looks_like_ico(const uint8_t* bytes, size_t len) noexcept;
+uint32_t ico_frame_count(const uint8_t* bytes, size_t len) noexcept;
+GravityStatus decode_ico_frame(const uint8_t* bytes,
+                               size_t len,
+                               uint32_t frame_index,
+                               DecodedImageFrame& out_frame);
+
 #ifdef GRAVITY_HAVE_CODEC_FONT
 /* Font container unpackers (TTF / OTF CFF / WOFF1 / WOFF2 Brotli + OpenType shaping) */
 GravityStatus unpack_font_to_sfnt(const uint8_t* font_bytes,

@@ -32,6 +32,7 @@ GravityImageCodecPort gravity_codec_port_gif(void);
 GravityImageCodecPort gravity_codec_port_jpeg(void);
 GravityImageCodecPort gravity_codec_port_svg(void);
 GravityImageCodecPort gravity_codec_port_webp(void);
+GravityImageCodecPort gravity_codec_port_ico(void);
 
 GravityStatus gravity_codecs_register_all(GravityImageDecoderRegistry* registry);
 const GravityImageDecoderRegistry* gravity_codecs_registry(const GravityCodecs* codecs);

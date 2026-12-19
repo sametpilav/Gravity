@@ -458,6 +458,26 @@ GravityImageCodecPort gravity_codec_port_webp(void) {
     return p;
 }
 
+GravityImageCodecPort gravity_codec_port_ico(void) {
+    GravityImageCodecPort p{};
+    p.name = "ico";
+    p.probe = [](const uint8_t* bytes, size_t len, void*) -> bool {
+        return gravity::codecs_internal::looks_like_ico(bytes, len);
+    };
+    p.frame_count = [](const uint8_t* bytes, size_t len, void*) -> uint32_t {
+        return gravity::codecs_internal::ico_frame_count(bytes, len);
+    };
+    p.decode_frame = [](const uint8_t* bytes, size_t len, uint32_t fidx, GravityImageFrame* out,
+                        const GravityAllocator* alloc, void*) -> GravityStatus {
+        gravity::codecs_internal::DecodedImageFrame df;
+        const GravityStatus st = gravity::codecs_internal::decode_ico_frame(bytes, len, fidx, df);
+        if (st != GRAVITY_OK) return st;
+        return gravity::codecs_internal::copy_rgba_to_frame(df, alloc, out);
+    };
+    p.free_frame = gravity::codecs_internal::default_free_frame;
+    return p;
+}
+
 GravityStatus gravity_codecs_register_all(GravityImageDecoderRegistry* registry) {
     if (registry == nullptr) return GRAVITY_ERR_INVALID_ARG;
     const GravityImageCodecPort candidates[] = {
@@ -465,6 +485,7 @@ GravityStatus gravity_codecs_register_all(GravityImageDecoderRegistry* registry)
         gravity_codec_port_gif(),
         gravity_codec_port_jpeg(),
         gravity_codec_port_webp(),
+        gravity_codec_port_ico(),
         gravity_codec_port_svg(),
     };
     for (const GravityImageCodecPort& c : candidates) {

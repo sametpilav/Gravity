@@ -521,6 +521,17 @@ GravityRect compute_collapsed_cell_bg_rect(const GravityLayoutTree* layout,
     return compute_padding_box(cell_v);
 }
 
+GravityRect compute_effective_clip_rect(const GravityLayoutTree* layout,
+                                        GravityBoxId box_id,
+                                        const GravityLayoutBoxView& v) noexcept {
+    if (v.kind == GRAVITY_BOX_TABLE_CELL && v.style.overflow_x == GRAVITY_OVERFLOW_VISIBLE &&
+        v.style.overflow_y == GRAVITY_OVERFLOW_VISIBLE &&
+        gravity_layout_box_has_synthetic_clip(layout, box_id)) {
+        return v.content_box;
+    }
+    return compute_padding_box(v);
+}
+
 void emit_box_self_paint(const GravityLayoutTree* layout,
                          GravityBoxId box_id,
                          const GravityLayoutBoxView& v,
@@ -1351,7 +1362,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
                 }
                 cl.radii = GravityCssCornerRadii{};
             } else {
-                cl.rect = compute_padding_box(self_v);
+                cl.rect = compute_effective_clip_rect(layout, task.box, self_v);
                 cl.radii = compute_inner_radii(self_v.style.border_radius, self_v.border);
             }
             cl.dom_node = v.dom_node;
@@ -1541,7 +1552,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
             if (child_clips) {
                 GravityPaintCommand cl{};
                 cl.kind = GRAVITY_PAINT_PUSH_CLIP;
-                cl.rect = compute_padding_box(cv_paint);
+                cl.rect = compute_effective_clip_rect(layout, fr.box, cv_paint);
                 cl.radii = compute_inner_radii(cv_paint.style.border_radius, cv_paint.border);
                 cl.dom_node = cv.dom_node;
                 lane_bufs[next_buf].push_back(cl);

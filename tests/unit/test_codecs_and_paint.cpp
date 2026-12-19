@@ -1248,6 +1248,38 @@ int test_abspos_flex_data_uri_image_percentage_min_height() {
     return 0;
 }
 
+int test_ico_decoder_and_registry() {
+    constexpr uint32_t kIconDim = 2U;
+    constexpr uint32_t kRgbaBytes = kIconDim * kIconDim * 4U;
+    /* Valid 2x2 32bpp BGRA ICO container: ICONDIR(6) + ICONDIRENTRY(16) + BITMAPINFOHEADER(40) + XOR(16) + AND(8) */
+    const std::vector<uint8_t> kValidIco = {
+        0x00U, 0x00U, 0x01U, 0x00U, 0x01U, 0x00U,
+        0x02U, 0x02U, 0x00U, 0x00U, 0x01U, 0x00U, 0x20U, 0x00U, 0x40U, 0x00U, 0x00U, 0x00U, 0x16U, 0x00U, 0x00U, 0x00U,
+        0x28U, 0x00U, 0x00U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U,
+        0x01U, 0x00U, 0x20U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x10U, 0x00U, 0x00U, 0x00U,
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+        /* Bottom row (BGRA blue), top row (BGRA red) */
+        0xFFU, 0x00U, 0x00U, 0xFFU, 0xFFU, 0x00U, 0x00U, 0xFFU,
+        0x00U, 0x00U, 0xFFU, 0xFFU, 0x00U, 0x00U, 0xFFU, 0xFFU,
+        /* 2-row 1bpp AND mask padded to 4B each */
+        0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+    };
+    uint32_t w = 0U, h = 0U;
+    uint8_t* rgba = nullptr;
+    size_t rgba_len = 0U;
+    GRAVITY_TEST_CHECK(gravity_codecs_decode_image(
+                           kValidIco.data(), kValidIco.size(), nullptr, &w, &h, &rgba, &rgba_len) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(w == kIconDim && h == kIconDim && rgba_len == kRgbaBytes && rgba != nullptr);
+    /* Top-left pixel is red (from top-down flip of BMP DIB) */
+    GRAVITY_TEST_CHECK(rgba[0] == 0xFFU && rgba[1] == 0x00U && rgba[2] == 0x00U && rgba[3] == 0xFFU);
+    gravity_codecs_free_image(nullptr, rgba, rgba_len);
+
+    /* Truncated ICO must fail cleanly */
+    GRAVITY_TEST_CHECK(gravity_codecs_decode_image(
+                           kValidIco.data(), 12U, nullptr, &w, &h, &rgba, &rgba_len) != GRAVITY_OK);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1258,5 +1290,6 @@ int main() {
     GRAVITY_RUN_TEST(test_woff1_woff2_otf_cff_shaping_and_page_font_face);
     GRAVITY_RUN_TEST(test_phase25_arabic_contextual_indic_and_mark_shaping);
     GRAVITY_RUN_TEST(test_abspos_flex_data_uri_image_percentage_min_height);
+    GRAVITY_RUN_TEST(test_ico_decoder_and_registry);
     GRAVITY_TEST_SUMMARY();
 }

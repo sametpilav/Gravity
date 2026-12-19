@@ -227,6 +227,253 @@ int test_faz_b_slice1_cssom_scope_style_and_computed_shorthands() {
     return 0;
 }
 
+int test_shadow_range_selection_and_opaque_range_api() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<input id='inp' type='text' value='alpha beta'>"
+        "<div id='host'></div>"
+        "<div id='outer'>hello world</div>"
+        "<script>"
+        "const out = [];"
+        "const inp = document.getElementById('inp');"
+        "const orng = inp.createValueRange(2, 6);"
+        "out.push(orng instanceof AbstractRange && orng instanceof OpaqueRange);"
+        "out.push(orng.startContainer === undefined && orng.endContainer === undefined);"
+        "inp.value = 'alpha beta';"
+        "out.push(orng.startOffset + ':' + orng.endOffset + ':' + orng.collapsed);"
+        "inp.setRangeText('XYZ', 0, 1, 'preserve');\n"
+        "out.push(orng.startOffset + ':' + orng.endOffset);\n"
+        "inp.type = 'checkbox';\n"
+        "out.push(orng.startOffset + ':' + orng.endOffset + ':' + orng.collapsed);\n"
+        "const host = document.getElementById('host');\n"
+        "const sr = host.attachShadow({ mode: 'open', clonable: true });\n"
+        "sr.innerHTML = '<span>shadow word</span>';\n"
+        "const srClone = host.cloneNode(true);\n"
+        "out.push(!!(srClone.shadowRoot && srClone.shadowRoot.firstChild && srClone.shadowRoot.firstChild.textContent === 'shadow word'));\n"
+        "const erng = document.createRange();\n"
+        "erng.setStart(sr.firstChild.firstChild, 2);\n"
+        "erng.collapse(true);\n"
+        "erng.expand('word');\n"
+        "out.push(erng.toString());\n"
+        "const hl = new Highlight(document.createRange());\n"
+        "CSS.highlights.set('h1', hl);\n"
+        "out.push(Array.isArray(CSS.highlights.highlightsFromPoint(0, 0)));\n"
+        "console.log(out.join('|'));\n"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/opaque.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string clog(qjs.console_log());
+    if (clog.find("true|true|2:6:false|4:8|0:0:true|true|shadow|true") == std::string::npos) {
+        std::printf("Opaque log: [%s]\n", clog.c_str());
+    }
+    GRAVITY_TEST_CHECK(clog.find("true|true|2:6:false|4:8|0:0:true|true|shadow|true") !=
+                       std::string::npos);
+    return 0;
+}
+
+int test_observable_navigation_and_incumbent_abort() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<button id='btn'>Click</button>"
+        "<script>"
+        "(async () => {"
+        "  const piped = await Observable.from([1, 2, 3, 4]).filter(x => x % 2 === 0).map(x => x * 10).toArray();"
+        "  let returnedSync = false;"
+        "  const syncIt = { [Symbol.iterator](){ return { next(){ return { value: 7, done: false }; }, return(){ returnedSync = true; return { done: true }; } }; } };"
+        "  const ac = new AbortController();"
+        "  Observable.from(syncIt).subscribe(() => ac.abort(), { signal: ac.signal });"
+        "  const evP = document.getElementById('btn').when('ping').map(e => e.type).first();"
+        "  document.getElementById('btn').dispatchEvent(new Event('ping'));"
+        "  const firstEv = await evP;"
+        "  let navSig = null;"
+        "  navigation.addEventListener('navigate', e => { e.intercept({ handler: () => new Promise(() => {}) }); navSig = e.signal; });"
+        "  navigation.navigate('#step1');"
+        "  const sig1 = navSig;"
+        "  const wasActive = sig1 && !sig1.aborted;"
+        "  navigation.navigate('#step2');"
+        "  console.log([piped.join(','), returnedSync, firstEv, wasActive, sig1 && sig1.aborted].join('|'));"
+        "})();"
+        "</script></body></html>";
+
+    constexpr uint32_t kTickCount = 4U;
+    constexpr uint64_t kTickMs = 10U;
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/obs.html") == GRAVITY_OK);
+    for (uint32_t i = 0U; i < kTickCount; ++i) GRAVITY_TEST_CHECK(page.tick(kTickMs) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string clog(qjs.console_log());
+    if (clog.find("20,40|true|ping|true|true") == std::string::npos) {
+        std::printf("Obs log: [%s]\n", clog.c_str());
+    }
+    GRAVITY_TEST_CHECK(clog.find("20,40|true|ping|true|true") != std::string::npos);
+    return 0;
+}
+
+int test_computed_style_map_select_size_abspos_and_inf_calc() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "#cb { position: relative; width: 200px; height: 100px; padding: 10px; }"
+        "#ab { position: absolute; left: 20px; right: 30px; top: 10px; bottom: 10px; }"
+        "#om { width: calc-size(auto, size * 2); }"
+        "#inf { width: calc(infinity * 1px); }"
+        "</style></head><body>"
+        "<div id='cb'><div id='ab'></div></div>"
+        "<div style='width:200px'><div id='om'></div></div>"
+        "<div id='inf'></div>"
+        "<select id='sel' multiple size='3'><option>a</option><option>b</option></select>"
+        "<script>"
+        "const sel = document.getElementById('sel');"
+        "const sz1 = sel.size;"
+        "sel.size = 5;"
+        "const sz2 = sel.size + ':' + sel.getAttribute('size');"
+        "const om = document.getElementById('om').computedStyleMap().get('width').toString();"
+        "const infW = getComputedStyle(document.getElementById('inf')).width;"
+        "const abCs = getComputedStyle(document.getElementById('ab'));"
+        "const abPos = abCs.left + ',' + abCs.right;"
+        "console.log([sz1, sz2, om, parseFloat(infW) > 1e6, abPos].join('|'));"
+        "</script></body></html>";
+
+    constexpr uint32_t kTickCount = 2U;
+    constexpr uint64_t kTickMs = 10U;
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/typed_om.html") == GRAVITY_OK);
+    for (uint32_t i = 0U; i < kTickCount; ++i) GRAVITY_TEST_CHECK(page.tick(kTickMs) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string clog(qjs.console_log());
+    if (clog.find("3|5:5|400px|true|20px,30px") == std::string::npos) {
+        std::printf("TypedOM log: [%s]\n", clog.c_str());
+    }
+    GRAVITY_TEST_CHECK(clog.find("3|5:5|400px|true|20px,30px") !=
+                       std::string::npos);
+    return 0;
+}
+
+int test_keyframes_style_text_version_cache_invalidation() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style id='st'>"
+        "@keyframes a0 { from { width: 10px; } to { width: 30px; } }"
+        "</style></head><body><div id='t'></div><script>"
+        "const st = document.getElementById('st');"
+        "const t = document.getElementById('t');"
+        "t.style.animationName = 'a0';"
+        "t.style.animationDuration = '100s';"
+        "t.style.animationDelay = '-50s';"
+        "t.style.animationTimingFunction = 'linear';"
+        "const w0 = getComputedStyle(t).width;"
+        "const w0b = getComputedStyle(t).width;"
+        "st.textContent += '@keyframes a1 { from { width: 40px; } to { width: 60px; } }';"
+        "t.style.animationName = 'a1';"
+        "const w1 = getComputedStyle(t).width;"
+        "const tn = st.firstChild;"
+        "if (tn && tn.appendData) tn.appendData('@keyframes a2 { from { width: 80px; } to { width: 100px; } }');"
+        "t.style.animationName = 'a2';"
+        "const w2 = getComputedStyle(t).width;"
+        "console.log([w0, w0b, w1, w2].join('|'));"
+        "</script></body></html>";
+
+    constexpr uint32_t kTickCount = 2U;
+    constexpr uint64_t kTickMs = 10U;
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/kf_ver.html") == GRAVITY_OK);
+    for (uint32_t i = 0U; i < kTickCount; ++i) GRAVITY_TEST_CHECK(page.tick(kTickMs) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string clog(qjs.console_log());
+    if (clog.find("20px|20px|50px|90px") == std::string::npos) {
+        std::printf("KFVer log: [%s]\n", clog.c_str());
+    }
+    GRAVITY_TEST_CHECK(clog.find("20px|20px|50px|90px") != std::string::npos);
+    return 0;
+}
+
+int test_quickjs_at_rule_descriptor_filtering() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style id='s'>"
+        "@page { margin: 100px; margin: calc(0px * sibling-index()); }"
+        "@font-face { font-family: mf; font-weight: 300; font-weight: random(500, 900); }"
+        "@font-palette-values --p { font-family: mf; base-palette: 3; base-palette: random(10, 30); }"
+        "@counter-style --c { negative: --pass; negative: linear-gradient(green, green); negative: linear-gradient(red calc(20px * sibling-count()), pink); }"
+        "@font-feature-values mf { @swash { a: 1; } @swash { a: random(1, 3); } }"
+        "</style></head><body><script>"
+        "const r = document.getElementById('s').sheet.cssRules;"
+        "console.log([r[0].style.margin, r[1].style.fontWeight, r[2].basePalette, r[3].negative, r[4].swash.get('a')[0]].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/desc.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(qjs.console_log().find("100px|300|3|--pass|1") != std::string::npos);
+    return 0;
+}
+
+int test_quickjs_web_animations_object_keyframes_and_font_weight_clamp() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "@property --num { syntax: '<number>'; inherits: true; initial-value: 0; }"
+        "</style></head><body><div id='t'></div><script>"
+        "const t = document.getElementById('t');"
+        "const a1 = t.animate({ '--num': ['random(0, 100, 1)', '300'] }, { duration: 1000 });"
+        "const cnt = document.getAnimations().length;"
+        "document.getAnimations().forEach(a => { a.pause(); a.currentTime = 0; });"
+        "const v0 = parseFloat(getComputedStyle(t).getPropertyValue('--num'));"
+        "a1.currentTime = 500;"
+        "const v5 = parseFloat(getComputedStyle(t).getPropertyValue('--num'));"
+        "a1.cancel();"
+        "const a2 = t.animate([{ offset: 0, fontWeight: '100' }, { offset: 1, fontWeight: '300' }], { duration: 1000, easing: 'cubic-bezier(0, -1, 1, -1)' });"
+        "a2.pause(); a2.currentTime = 500;"
+        "const fw = getComputedStyle(t).getPropertyValue('font-weight');"
+        "console.log([cnt, v5 === v0 + (300 - v0) / 2, parseFloat(fw) >= 1].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/wa_obj.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(qjs.console_log().find("1|true|true") != std::string::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -234,5 +481,11 @@ int main() {
     GRAVITY_RUN_TEST(test_quickjs_syntax_error_isolation);
     GRAVITY_RUN_TEST(test_phase23_shadow_dom_custom_elements_and_parser);
     GRAVITY_RUN_TEST(test_faz_b_slice1_cssom_scope_style_and_computed_shorthands);
+    GRAVITY_RUN_TEST(test_shadow_range_selection_and_opaque_range_api);
+    GRAVITY_RUN_TEST(test_observable_navigation_and_incumbent_abort);
+    GRAVITY_RUN_TEST(test_computed_style_map_select_size_abspos_and_inf_calc);
+    GRAVITY_RUN_TEST(test_keyframes_style_text_version_cache_invalidation);
+    GRAVITY_RUN_TEST(test_quickjs_at_rule_descriptor_filtering);
+    GRAVITY_RUN_TEST(test_quickjs_web_animations_object_keyframes_and_font_weight_clamp);
     GRAVITY_TEST_SUMMARY();
 }

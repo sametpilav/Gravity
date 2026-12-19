@@ -807,6 +807,61 @@ int test_batch12_shadow_manual_slotting_movebefore_and_focus_related_target() {
     return 0;
 }
 
+int test_shadow_clonable_deep_and_shallow_copy() {
+    constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<div id='clonable_host'></div>"
+        "<div id='plain_host'></div>"
+        "</body></html>";
+
+    GravityHtmlParseOptions opts = gravity_html_default_options();
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), &opts, &doc) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(doc != nullptr);
+
+    const GravityNodeId clonable_host = gravity::CssSelector::parse("#clonable_host").query_first(doc);
+    const GravityNodeId plain_host = gravity::CssSelector::parse("#plain_host").query_first(doc);
+    const GravityNodeId c_sr = gravity_dom_attach_shadow(doc, clonable_host, GRAVITY_SHADOW_MODE_OPEN);
+    const GravityNodeId p_sr = gravity_dom_attach_shadow(doc, plain_host, GRAVITY_SHADOW_MODE_OPEN);
+    GRAVITY_TEST_CHECK(c_sr != GRAVITY_NODE_INVALID && p_sr != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(!gravity_dom_shadow_is_clonable(doc, c_sr));
+    GRAVITY_TEST_CHECK(gravity_dom_shadow_set_clonable(doc, c_sr, true) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_shadow_is_clonable(doc, c_sr));
+
+    const GravityAtom span_atom =
+        gravity_atom_lookup(gravity_document_atoms_const(doc), "span", 4U);
+    const GravityAtom safe_span = (span_atom != GRAVITY_ATOM_INVALID)
+                                      ? span_atom
+                                      : gravity_atom_intern_ascii_lower(gravity_document_atoms(doc), "span", 4U);
+    const GravityNodeId c_child = gravity_dom_create_element(doc, GRAVITY_NS_HTML, safe_span);
+    const GravityNodeId p_child = gravity_dom_create_element(doc, GRAVITY_NS_HTML, safe_span);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(doc, c_sr, c_child) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(doc, p_sr, p_child) == GRAVITY_OK);
+
+    /* Deep clone duplicates clonable shadow tree; shallow clone does not copy shadow children. */
+    GravityNodeId deep_c = GRAVITY_NODE_INVALID;
+    GRAVITY_TEST_CHECK(gravity_dom_clone_node(doc, clonable_host, true, &deep_c) == GRAVITY_OK);
+    const GravityNodeId deep_sr = gravity_dom_shadow_root(doc, deep_c);
+    GRAVITY_TEST_CHECK(deep_c != GRAVITY_NODE_INVALID && deep_sr != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_shadow_is_clonable(doc, deep_sr));
+    GRAVITY_TEST_CHECK(gravity_dom_node_first_child(doc, deep_sr) != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_node_first_child(doc, deep_sr) != c_child);
+
+    GravityNodeId shallow_c = GRAVITY_NODE_INVALID;
+    GRAVITY_TEST_CHECK(gravity_dom_clone_node(doc, clonable_host, false, &shallow_c) == GRAVITY_OK);
+    const GravityNodeId shallow_sr = gravity_dom_shadow_root(doc, shallow_c);
+    GRAVITY_TEST_CHECK(shallow_sr != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_node_first_child(doc, shallow_sr) == GRAVITY_NODE_INVALID);
+
+    GravityNodeId deep_p = GRAVITY_NODE_INVALID;
+    GRAVITY_TEST_CHECK(gravity_dom_clone_node(doc, plain_host, true, &deep_p) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(deep_p != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_shadow_root(doc, deep_p) == GRAVITY_NODE_INVALID);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -819,5 +874,6 @@ int main() {
     GRAVITY_RUN_TEST(test_phase14_mutation_observer_range_and_live_nodelist);
     GRAVITY_RUN_TEST(test_batch8_custom_defined_placeholder_and_option_disabled);
     GRAVITY_RUN_TEST(test_batch12_shadow_manual_slotting_movebefore_and_focus_related_target);
+    GRAVITY_RUN_TEST(test_shadow_clonable_deep_and_shallow_copy);
     GRAVITY_TEST_SUMMARY();
 }

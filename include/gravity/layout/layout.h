@@ -112,6 +112,8 @@ typedef struct GravityLayoutOptions {
     size_t scroll_offset_count;
     const GravityNodeIntrinsicSize* intrinsic_sizes;
     size_t intrinsic_size_count;
+    float scrollbar_width_px;
+    float scrollbar_height_px;
     bool pixel_snap;
 } GravityLayoutOptions;
 
@@ -171,6 +173,12 @@ bool gravity_layout_grid_resolved_tracks(const GravityLayoutTree* tree,
                                          size_t* out_col_count,
                                          const float** out_rows,
                                          size_t* out_row_count);
+bool gravity_layout_grid_resolved_track_bounds(const GravityLayoutTree* tree,
+                                               GravityBoxId box,
+                                               size_t* out_col_explicit_offset,
+                                               size_t* out_col_explicit_count,
+                                               size_t* out_row_explicit_offset,
+                                               size_t* out_row_explicit_count);
 bool gravity_layout_viewport_size(const GravityLayoutTree* tree,
                                   float* out_width_px,
                                   float* out_height_px);
@@ -238,6 +246,10 @@ size_t gravity_layout_node_client_rects(const GravityLayoutTree* tree,
                                         GravityNodeId node,
                                         GravityRect* out_rects,
                                         size_t cap);
+
+bool gravity_layout_get_precise_height(const GravityLayoutTree* tree,
+                                       GravityBoxId box,
+                                       double* out_height);
 
 #ifdef __cplusplus
 }

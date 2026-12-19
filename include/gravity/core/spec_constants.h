@@ -222,6 +222,8 @@ enum GravityLayoutAhemConstants {
 enum GravityLayoutPhase17Constants {
     GRAVITY_LAYOUT_SVG_DEFAULT_WIDTH = 300,
     GRAVITY_LAYOUT_SVG_DEFAULT_HEIGHT = 150,
+    GRAVITY_LAYOUT_CANVAS_DEFAULT_WIDTH = 300,
+    GRAVITY_LAYOUT_CANVAS_DEFAULT_HEIGHT = 150,
     GRAVITY_LAYOUT_INPUT_DEFAULT_WIDTH = 160,
     GRAVITY_LAYOUT_INPUT_DEFAULT_HEIGHT = 24,
     GRAVITY_LAYOUT_CHECKBOX_DEFAULT_SIZE = 14,
@@ -340,6 +342,8 @@ enum GravityPhase25Constants {
     /* Non-intrusive overflow scrollbar chrome geometry */
     GRAVITY_SCROLLBAR_THICKNESS_PX = 8,
     GRAVITY_SCROLLBAR_MIN_THUMB_PX = 16,
+    /* Classic ICB viewport scrollbar gutter subtracted for root `overflow: scroll` (CSS Values §6.1.2) */
+    GRAVITY_CLASSIC_SCROLLBAR_PX = 15,
     GRAVITY_TLS_SPKI_SHA256_BYTES = 32
 };
 

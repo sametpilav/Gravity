@@ -3,7 +3,9 @@
 
 #include "gravity/css/css.h"
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -47,6 +49,31 @@ struct Token {
     bool number_is_int = false;
     bool hash_is_id = false;
     char delim = '\0';
+    bool attr_tainted = false;
+    bool animation_tainted = false;
+    std::string url_base;
+
+    Token() = default;
+    Token(TokenKind k,
+          std::string t = {},
+          std::string u = {},
+          double nv = 0.0,
+          bool ni = false,
+          bool hp = false,
+          char d = '\0',
+          bool at = false,
+          bool anim_t = false,
+          std::string ub = {}) noexcept
+        : kind(k),
+          text(std::move(t)),
+          unit(std::move(u)),
+          number_value(nv),
+          number_is_int(ni),
+          hash_is_id(hp),
+          delim(d),
+          attr_tainted(at),
+          animation_tainted(anim_t),
+          url_base(std::move(ub)) {}
 };
 
 struct Declaration {
@@ -141,6 +168,7 @@ enum class PseudoKind {
     HostFn,
     HostContext,
     SlottedArg,
+    HasSlotted,
     Heading,
     InRange,
     OutOfRange,
@@ -164,11 +192,14 @@ enum class PseudoElementKind {
     FirstLetter,
     Placeholder,
     Marker,
+    BeforeMarker,
+    AfterMarker,
     Selection,
     Backdrop,
     Slotted,
     Part,
     FileSelectorButton,
+    DetailsContent,
     WebkitUnknown
 };
 
@@ -196,6 +227,7 @@ struct CompoundSelector {
     std::string required_type_ns;
     std::vector<std::string> ids;
     std::vector<std::string> classes;
+    std::vector<std::string> class_prefixes;
     std::vector<std::string> part_names;
     std::string webkit_pseudo_raw;
     size_t part_pseudo_split = 0U;
@@ -255,10 +287,31 @@ struct PropertyRule {
     std::string layer;
 };
 
+struct CustomFunctionParam {
+    std::string name;
+    bool is_typed = false;
+    std::string syntax;
+    std::vector<Token> default_tokens;
+};
+
+struct CustomFunctionRule {
+    std::string name;
+    std::vector<CustomFunctionParam> params;
+    bool has_return_type = false;
+    std::string return_syntax;
+    std::vector<std::pair<std::string, std::vector<Token>>> locals;
+    std::vector<Token> result_tokens;
+    std::string layer;
+    uint32_t source_order = 0U;
+};
+
 struct FontFaceEntry {
     std::string font_family;
     std::string src_url;
+    std::string integrity;
+    std::string layer;
     uint16_t font_weight = 400U;
+    uint8_t credentials_mode = 1U;
     bool italic = false;
     bool has_src = false;
 };
@@ -368,7 +421,8 @@ bool selector_matches_element_with_state(const ComplexSelector& sel,
                                          std::string_view target_fragment = {},
                                          GravityNodeId scope_root = GRAVITY_NODE_INVALID,
                                          GravityNodeId stylesheet_shadow_root = GRAVITY_NODE_INVALID,
-                                         HasEvalCache* has_cache = nullptr);
+                                         HasEvalCache* has_cache = nullptr,
+                                         GravityNodeId* out_part_host = nullptr);
 bool selector_targets_shadow_host(const ComplexSelector& sel) noexcept;
 bool complex_selector_matches_raw(const ComplexSelector& sel,
                                   const GravityDocument* doc,
@@ -386,13 +440,16 @@ bool eval_container_query(std::string_view query,
                           float width_px,
                           float height_px,
                           bool vertical_writing_mode,
-                          const GravityCssResolveOptions& opts) noexcept;
-bool eval_supports_tokens(const std::vector<Token>& tokens, size_t depth);
+                          const GravityCssResolveOptions& opts,
+                          uint32_t container_sib_index = 1U,
+                          uint32_t container_sib_count = 1U) noexcept;
+bool eval_supports_tokens(const std::vector<Token>& tokens, size_t depth, bool is_quirks = false);
 bool eval_media_tokens(const std::vector<Token>& tokens, const GravityCssResolveOptions& opts) noexcept;
 
 std::vector<std::vector<Token>> split_tokens_by_space(const std::vector<Token>& tokens);
 std::vector<std::vector<Token>> split_tokens_by_comma(const std::vector<Token>& tokens);
 std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start, size_t end);
+std::string serialize_token_slice_verbatim(const std::vector<Token>& tokens, size_t start, size_t end);
 bool parse_length_from_tokens(const std::vector<Token>& tokens,
                               const GravityCssCalcContext& ctx,
                               bool allow_auto,
@@ -416,8 +473,33 @@ bool parse_color_from_tokens(const std::vector<Token>& tokens,
 bool parse_color_with_scheme(const std::vector<Token>& tokens,
                              GravityCssColor current_color,
                              bool prefers_dark,
-                             GravityCssColor& out_color);
+                             GravityCssColor& out_color,
+                             const GravityCssCalcContext* calc_ctx = nullptr);
+bool parse_and_serialize_url_call(const std::vector<Token>& tokens,
+                                  std::string& out_canonical,
+                                  std::string* out_raw_url = nullptr,
+                                  bool* out_has_modifiers = nullptr);
+std::string resolve_css_relative_url(std::string_view base_url, std::string_view rel_url);
 bool parse_aspect_ratio_tokens(const std::vector<Token>& tokens, float& out_ratio);
+struct CssPositionAxis {
+    std::string keyword;
+    std::string offset;
+    bool has_offset = false;
+    bool offset_is_pct = false;
+    double offset_pct = 0.0;
+    bool offset_is_zero = false;
+    bool offset_is_neg = false;
+};
+struct CssPositionValue {
+    CssPositionAxis x{"center", {}, false, false, 0.0, false, false};
+    CssPositionAxis y{"center", {}, false, false, 0.0, false, false};
+};
+bool parse_css_position_tokens(const std::vector<Token>& toks,
+                               CssPositionValue& out_pos,
+                               std::string* out_canonical_specified);
+std::string format_css_position_computed(const CssPositionValue& pos,
+                                         GravityCssWritingMode writing_mode,
+                                         GravityCssDirection direction);
 bool parse_font_family_tokens(const std::vector<Token>& tokens, std::string& out_family);
 bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
                                        GravityCssColor current_color,
@@ -508,6 +590,25 @@ enum class CalcValueDomain : uint8_t {
 };
 
 bool is_css_math_function_name(std::string_view fn_lower) noexcept;
+bool evaluate_scalar_or_pct_calc_ex(const std::vector<Token>& tokens,
+                                    size_t start,
+                                    size_t end,
+                                    const GravityCssCalcContext& ctx,
+                                    bool allow_nonfinite,
+                                    bool allow_pct,
+                                    bool& out_is_pct,
+                                    double& out_val,
+                                    const CssFontMetricHint* metric_hint = nullptr);
+bool format_gradient_computed_string(const std::vector<Token>& tokens,
+                                     GravityCssColor current_color,
+                                     bool prefers_dark,
+                                     const GravityCssCalcContext* calc_ctx,
+                                     std::string& out_str);
+bool resolve_relative_css_color(const std::vector<Token>& tokens,
+                                GravityCssColor current_color,
+                                bool prefers_dark,
+                                std::array<double, 4>& out_srgb01,
+                                GravityCssColor& out_color);
 bool evaluate_resolution_calc_dppx(const std::vector<Token>& tokens,
                                    size_t start,
                                    size_t end,
@@ -586,6 +687,22 @@ struct ImportEntry {
     ScopeRuleBound scope_bound;
 };
 
+inline constexpr size_t kCssRuleIndexMinRules = 16U;
+
+struct RuleHashIndex {
+    std::unordered_map<std::string, std::vector<uint32_t>> by_id;
+    std::unordered_map<std::string, std::vector<uint32_t>> by_class;
+    std::unordered_map<std::string, std::vector<uint32_t>> by_tag;
+    std::vector<uint32_t> universal;
+    bool built = false;
+};
+
+void build_stylesheet_rule_index(GravityCssStylesheet& sheet);
+void collect_stylesheet_candidate_rules(const GravityCssStylesheet& sheet,
+                                        const GravityDocument* doc,
+                                        GravityNodeId node,
+                                        std::vector<uint32_t>& out_indices);
+
 } /* namespace gravity::css_internal */
 
 struct GravityCssStylesheet {
@@ -599,8 +716,13 @@ struct GravityCssStylesheet {
     std::vector<std::string> layer_order;
     std::vector<gravity::css_internal::LayerOp> layer_ops;
     std::vector<gravity::css_internal::PropertyRule> property_rules;
+    std::vector<gravity::css_internal::CustomFunctionRule> custom_functions;
     std::vector<gravity::css_internal::FontFaceEntry> font_faces;
     std::vector<gravity::css_internal::PageRule> page_rules;
+    std::string base_url;
+    gravity::css_internal::RuleHashIndex rule_index;
+    mutable std::unordered_map<std::string, std::vector<size_t>> keyframe_index;
+    mutable size_t keyframe_index_count = 0U;
 };
 
 struct GravityCssSelectorList {
@@ -617,6 +739,8 @@ struct GravityStyleTree {
     std::vector<GravityCssGridTrack> grid_auto_tracks;
     std::vector<GravityComputedStyle> before_styles;
     std::vector<GravityComputedStyle> after_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyleExt> before_ext_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyleExt> after_ext_styles;
     std::vector<bool> has_before;
     std::vector<bool> has_after;
     std::vector<std::string> before_texts;
@@ -624,12 +748,17 @@ struct GravityStyleTree {
     std::vector<std::string> before_content_urls;
     std::vector<std::string> after_content_urls;
     std::unordered_map<GravityNodeId, std::unordered_map<std::string, std::string>> custom_vars;
+    std::unordered_map<std::string, gravity::css_internal::CustomFunctionRule> custom_functions;
     std::vector<GravityCssFontFaceRule> font_faces;
     std::unordered_map<GravityNodeId, GravityComputedStyle> marker_styles;
     std::unordered_map<GravityNodeId, std::string> marker_texts;
+    std::unordered_map<GravityNodeId, GravityComputedStyle> before_marker_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyle> after_marker_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyle> placeholder_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyle> first_line_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyle> first_letter_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyle> file_selector_button_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyle> details_content_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyle> backdrop_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyleExt> backdrop_ext_styles;
     std::unordered_map<GravityNodeId, std::unordered_map<std::string, std::string>> backdrop_vars;
@@ -661,6 +790,12 @@ struct GravityStyleTree {
         GravityCssLength translate_x{};
         GravityCssLength translate_y{};
         float translate_z_px = 0.0F;
+        bool has_bg_image = false;
+        std::string bg_image_str;
+        bool has_color_srgb = false;
+        std::array<double, 4> color_srgb01{};
+        std::unordered_map<std::string, std::string> extra_ser_props;
+        std::unordered_map<std::string, std::string> extra_inh_props;
     };
     std::unordered_map<GravityNodeId, ExtraCssValues> extra_css_values;
 
@@ -680,6 +815,15 @@ struct GravityStyleTree {
         std::string ident;
     };
     struct NodeGridExtras {
+        static constexpr uint8_t kGridLanesPackNormal = 0U;
+        static constexpr uint8_t kGridLanesPackDense = 1U;
+        static constexpr uint8_t kGridLanesDirNormal = 0U;
+        static constexpr uint8_t kGridLanesDirRow = 1U;
+        static constexpr uint8_t kGridLanesDirColumn = 2U;
+        static constexpr uint8_t kGridLanesDirAxisMask = 3U;
+        static constexpr uint8_t kGridLanesDirFillReverse = 4U;
+        static constexpr uint8_t kGridLanesDirTrackReverse = 8U;
+
         NodeGridAxisNamedLines col_lines;
         NodeGridAxisNamedLines row_lines;
         NodeGridPlacementSide col_start;
@@ -690,14 +834,28 @@ struct GravityStyleTree {
         size_t area_rows = 0U;
         std::string col_subgrid_spec;
         std::string row_subgrid_spec;
+        std::string col_nogrid_spec;
+        std::string row_nogrid_spec;
         std::string area_css_str;
+        uint8_t grid_lanes_pack = kGridLanesPackNormal;
+        uint8_t grid_lanes_dir = kGridLanesDirNormal;
+        std::string grid_lanes_dir_raw;
+        std::string grid_lanes_tracks_raw;
+        std::string grid_lanes_areas_raw;
+        bool has_grid_lanes_shorthand = false;
+        bool force_col_none = false;
+        bool force_row_none = false;
+        bool expand_bare_subgrid_col = false;
+        bool expand_bare_subgrid_row = false;
     };
     std::unordered_map<GravityNodeId, NodeGridExtras> node_grid_extras;
+    std::unordered_map<GravityNodeId, std::string> node_object_position_canon;
 
     struct CalcSizeSlotData {
         bool active = false;
         bool is_any = false;
         bool is_content = false;
+        bool is_fit_content = false;
         GravityCssLength basis{};
         std::vector<gravity::css_internal::Token> expr_tokens;
         std::vector<gravity::css_internal::CalcSizeStep> steps;
@@ -713,6 +871,33 @@ struct GravityStyleTree {
         GravityCssLength vert{GRAVITY_LEN_PX, 0.0F, 0.0F};
     };
     std::unordered_map<GravityNodeId, std::array<BorderRadiusPair, 4>> border_radius_pairs;
+
+    /* Incremental leaf-append / leaf-attr style cache metadata. */
+    std::vector<GravityNodeId> visited_nodes;
+    const GravityDocument* cached_doc = nullptr;
+    uint64_t cached_doc_style_epoch = 0U;
+    uint64_t cached_sheet_cache_epoch = 0U;
+    std::vector<const GravityCssStylesheet*> cached_sheets;
+    std::vector<GravityNodeId> cached_scopes;
+    bool cached_valid = false;
+    bool cached_apply_ua = false;
+    bool cached_can_incremental_leaf = false;
+    bool cached_has_index_pseudo = false;
+    bool cached_has_any_custom_props = false;
+    bool cached_has_measure_ch = false;
+    bool cached_prefers_dark = false;
+    float cached_viewport_w = 0.0F;
+    float cached_viewport_h = 0.0F;
+    float cached_root_font_px = 0.0F;
+    float cached_animation_time_sec = 0.0F;
+    std::string cached_base_url;
+    std::string cached_doc_base_url;
+    size_t cached_total_kf_count = 0U;
+    std::shared_ptr<const void> cached_layer_reg;
+    std::shared_ptr<const void> cached_combined_idx;
+    bool has_custom_scrollbar = false;
+    float custom_scrollbar_w_px = 0.0F;
+    float custom_scrollbar_h_px = 0.0F;
 };
 
 #endif /* GRAVITY_CSS_INTERNAL_HPP */

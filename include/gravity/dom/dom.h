@@ -248,6 +248,10 @@ GravityStatus gravity_dom_shadow_set_manual_slotting(GravityDocument* doc,
                                                    GravityNodeId shadow_root,
                                                    bool manual);
 bool gravity_dom_shadow_is_manual_slotting(const GravityDocument* doc, GravityNodeId shadow_root);
+GravityStatus gravity_dom_shadow_set_clonable(GravityDocument* doc,
+                                              GravityNodeId shadow_root,
+                                              bool clonable);
+bool gravity_dom_shadow_is_clonable(const GravityDocument* doc, GravityNodeId shadow_root);
 GravityStatus gravity_dom_slot_assign_nodes(GravityDocument* doc,
                                             GravityNodeId slot_elem,
                                             const GravityNodeId* nodes,
@@ -374,6 +378,9 @@ GravityStatus gravity_dom_class_list_toggle(GravityDocument* doc,
 uint32_t gravity_dom_node_dirty_flags(const GravityDocument* doc, GravityNodeId node);
 void gravity_dom_mark_dirty(GravityDocument* doc, GravityNodeId node, uint32_t dirty_flags);
 void gravity_dom_clear_dirty_subtree(GravityDocument* doc, GravityNodeId root);
+bool gravity_dom_style_dirty_all(const GravityDocument* doc);
+const GravityNodeId* gravity_dom_style_dirty_leaves(const GravityDocument* doc, size_t* out_count);
+void gravity_dom_clear_style_dirty(GravityDocument* doc);
 void gravity_dom_set_top_layer(GravityDocument* doc, GravityNodeId node, bool in_top_layer);
 bool gravity_dom_is_top_layer(const GravityDocument* doc, GravityNodeId node);
 void gravity_dom_set_post_insert_deferred(GravityDocument* doc, GravityNodeId node, bool deferred);
@@ -412,6 +419,23 @@ GravityStrSpan gravity_dom_target_fragment(const GravityDocument* doc);
 GravityNodeId gravity_dom_flat_parent(const GravityDocument* doc, GravityNodeId node);
 void gravity_dom_set_custom_defined(GravityDocument* doc, GravityNodeId node, bool defined);
 bool gravity_dom_is_custom_defined(const GravityDocument* doc, GravityNodeId node);
+
+typedef enum GravityMediaStateFlag {
+    GRAVITY_MEDIA_PAUSED = 1U << 0U,
+    GRAVITY_MEDIA_PLAYING = 1U << 1U,
+    GRAVITY_MEDIA_SEEKING = 1U << 2U,
+    GRAVITY_MEDIA_BUFFERING = 1U << 3U,
+    GRAVITY_MEDIA_STALLED = 1U << 4U,
+    GRAVITY_MEDIA_MUTED = 1U << 5U,
+    GRAVITY_MEDIA_MUTED_OVERRIDE = 1U << 6U,
+    GRAVITY_MEDIA_VOLUME_LOCKED = 1U << 7U
+} GravityMediaStateFlag;
+
+void gravity_dom_set_media_state_flags(GravityDocument* doc,
+                                       GravityNodeId node,
+                                       uint8_t flags,
+                                       uint8_t mask);
+uint8_t gravity_dom_media_state_flags(const GravityDocument* doc, GravityNodeId node);
 
 GravityStatus gravity_dom_add_event_listener(GravityDocument* doc,
                                              GravityNodeId target,

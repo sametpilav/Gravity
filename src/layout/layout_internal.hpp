@@ -53,11 +53,15 @@ struct BoxRecord {
     bool synthetic_clip = false;
     bool is_visual_first_flex_line = false;
     bool is_visual_last_flex_line = false;
+    bool line_clamp_has_baseline = false;
+    float line_clamp_first_bl_offset = 0.0F;
+    float line_clamp_last_bl_offset = 0.0F;
     bool has_intrinsic_ratio_only = false;
     float intrinsic_hint_w = 0.0F;
     float intrinsic_hint_h = 0.0F;
     uint32_t multicol_count = 0U;
     float multicol_col_w = 0.0F;
+    double precise_border_h = -1.0;
     float multicol_gap = 0.0F;
     float sticky_shift_x = 0.0F;
     float sticky_shift_y = 0.0F;
@@ -68,6 +72,10 @@ struct BoxRecord {
     GravityNodeId pseudo_host_node = GRAVITY_NODE_INVALID;
     std::vector<float> resolved_grid_cols;
     std::vector<float> resolved_grid_rows;
+    size_t resolved_grid_col_explicit_offset = 0U;
+    size_t resolved_grid_row_explicit_offset = 0U;
+    size_t resolved_grid_col_explicit_count = 0U;
+    size_t resolved_grid_row_explicit_count = 0U;
 };
 
 inline bool is_vertical_writing_mode(GravityCssWritingMode wm) noexcept {
@@ -204,7 +212,8 @@ GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
                                 uint16_t font_weight,
                                 float letter_spacing_px = 0.0F,
                                 float word_spacing_px = 0.0F,
-                                bool force_default_metrics = false) noexcept;
+                                bool force_default_metrics = false,
+                                float override_advance_em = 0.0F) noexcept;
 
 IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                        GravityBoxId box,
@@ -236,6 +245,16 @@ float compute_box_baseline_offset(const GravityLayoutTree* tree,
                                   bool* out_has_baseline = nullptr,
                                   bool use_central_baseline = false,
                                   bool margin_bottom_fallback = true) noexcept;
+bool is_fieldset_element(const GravityLayoutTree* tree, GravityBoxId box) noexcept;
+GravityBoxId find_fieldset_rendered_legend(const GravityLayoutTree* tree,
+                                           GravityBoxId fieldset_box) noexcept;
+bool resolve_multicol_baseline_offset(const GravityLayoutTree* tree,
+                                      GravityBoxId mc_box,
+                                      bool use_last,
+                                      bool is_vert,
+                                      bool from_right,
+                                      bool mixed_uses_central,
+                                      float& out_abs_pos) noexcept;
 
 void layout_box_node(GravityLayoutTree* tree,
                      const GravityStyleTree* styles,
@@ -296,7 +315,8 @@ void layout_flex_container(GravityLayoutTree* tree,
                            bool has_definite_height,
                            const GravityLayoutOptions& opts,
                            size_t depth,
-                           float& out_used_height);
+                           float& out_used_height,
+                           float cb_content_height = -1.0F);
 
 void layout_grid_container(GravityLayoutTree* tree,
                            const GravityStyleTree* styles,
@@ -319,7 +339,8 @@ void layout_table_container(GravityLayoutTree* tree,
                             bool has_definite_height,
                             const GravityLayoutOptions& opts,
                             size_t depth,
-                            float& out_used_height);
+                            float& out_used_height,
+                            float avail_border_box_w = -1.0F);
 
 IntrinsicSizes compute_table_intrinsic_sizes(const GravityLayoutTree* tree,
                                              GravityBoxId table_box,
@@ -360,9 +381,12 @@ struct MulticolProjection {
     float col_gap = 0.0F;
     float page_block_size = 0.0F;
     float strip_origin_b = 0.0F;
+    float col_start_b = 0.0F;
     GravityRect content_rect{};
     std::vector<float> page_starts;
     std::vector<float> page_ends;
+    std::vector<GravityBoxId> leading_spanners;
+    std::vector<GravityBoxId> trailing_spanners;
 };
 
 } /* namespace gravity::layout_internal */

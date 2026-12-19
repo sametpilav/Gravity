@@ -58,7 +58,9 @@ struct DomNodeRecord {
     bool script_already_started;
     bool shadow_manual;
     bool shadow_delegates_focus;
+    bool shadow_clonable;
     bool is_indeterminate;
+    uint8_t media_state_flags;
 };
 
 struct DomAttrSlot {
@@ -67,6 +69,7 @@ struct DomAttrSlot {
 };
 
 constexpr uint32_t kInvalidAttrIdx = UINT32_MAX;
+constexpr uint32_t kMaxIncrementalStyleDirtyLeaves = 1024U;
 
 } /* namespace */
 
@@ -93,6 +96,9 @@ struct GravityDocument {
     char* target_fragment;
     size_t target_fragment_len;
     std::unordered_map<GravityNodeId, std::vector<std::string>>* custom_states;
+    GravityNodeId style_dirty_leaves[kMaxIncrementalStyleDirtyLeaves];
+    uint32_t style_dirty_leaf_count;
+    bool style_dirty_all;
 };
 
 namespace gravity::dom_internal {
@@ -112,6 +118,101 @@ uint64_t document_mutation_version(const GravityDocument* doc) noexcept {
 void increment_document_mutation_version(GravityDocument* doc) noexcept {
     if (doc != nullptr) {
         doc->mutation_version += 1U;
+    }
+}
+
+bool document_style_dirty_all(const GravityDocument* doc) noexcept {
+    return doc == nullptr || doc->style_dirty_all;
+}
+
+const GravityNodeId* document_style_dirty_leaves(const GravityDocument* doc, size_t* out_count) noexcept {
+    if (doc == nullptr) {
+        if (out_count != nullptr) *out_count = 0U;
+        return nullptr;
+    }
+    if (out_count != nullptr) *out_count = doc->style_dirty_leaf_count;
+    return doc->style_dirty_leaves;
+}
+
+void document_clear_style_dirty(GravityDocument* doc) noexcept {
+    if (doc == nullptr) return;
+    doc->style_dirty_all = false;
+    doc->style_dirty_leaf_count = 0U;
+}
+
+static bool is_style_structural_atom(GravityAtom atom) noexcept {
+    return atom == GRAVITY_ATOM_STYLE || atom == GRAVITY_ATOM_LINK || atom == GRAVITY_ATOM_BASE ||
+           atom == GRAVITY_ATOM_TEMPLATE || atom == GRAVITY_ATOM_SLOT || atom == GRAVITY_ATOM_TABLE ||
+           atom == GRAVITY_ATOM_THEAD || atom == GRAVITY_ATOM_TBODY || atom == GRAVITY_ATOM_TFOOT ||
+           atom == GRAVITY_ATOM_TR || atom == GRAVITY_ATOM_COL || atom == GRAVITY_ATOM_COLGROUP ||
+           atom == GRAVITY_ATOM_SVG || atom == GRAVITY_ATOM_INPUT || atom == GRAVITY_ATOM_SELECT ||
+           atom == GRAVITY_ATOM_OPTION || atom == GRAVITY_ATOM_OPTGROUP || atom == GRAVITY_ATOM_TEXTAREA ||
+           atom == GRAVITY_ATOM_IFRAME || atom == GRAVITY_ATOM_FRAME;
+}
+
+static bool is_node_connected_to_doc_root(const GravityDocument* doc, GravityNodeId node) noexcept {
+    GravityNodeId cur = node;
+    size_t hops = 0U;
+    const size_t limit = doc->node_count + 1U;
+    while (cur != GRAVITY_NODE_INVALID && cur < doc->node_count && hops < limit) {
+        if (cur == doc->root_node) return true;
+        const DomNodeRecord& r = doc->nodes[cur];
+        cur = (r.kind == GRAVITY_NODE_SHADOW_ROOT && r.shadow_host != GRAVITY_NODE_INVALID)
+                  ? r.shadow_host
+                  : r.parent;
+        ++hops;
+    }
+    return false;
+}
+
+static bool is_safe_incremental_style_leaf(const GravityDocument* doc,
+                                           GravityNodeId node,
+                                           bool require_last_sibling) noexcept {
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID || node >= doc->node_count) return false;
+    const DomNodeRecord& r = doc->nodes[node];
+    if (r.kind != GRAVITY_NODE_ELEMENT || r.first_child != GRAVITY_NODE_INVALID ||
+        r.shadow_root != GRAVITY_NODE_INVALID ||
+        (require_last_sibling && r.next_sibling != GRAVITY_NODE_INVALID) ||
+        r.parent == GRAVITY_NODE_INVALID || r.parent >= doc->node_count ||
+        r.ns != GRAVITY_NS_HTML || is_style_structural_atom(r.local_name)) {
+        return false;
+    }
+    const DomNodeRecord& pr = doc->nodes[r.parent];
+    if (pr.kind != GRAVITY_NODE_ELEMENT || pr.shadow_root != GRAVITY_NODE_INVALID ||
+        pr.ns != GRAVITY_NS_HTML || is_style_structural_atom(pr.local_name)) {
+        return false;
+    }
+    return is_node_connected_to_doc_root(doc, r.parent);
+}
+
+static void mark_dirty_preserve_style_tracking(GravityDocument* doc,
+                                               GravityNodeId node,
+                                               uint32_t dirty_flags) noexcept {
+    if (doc == nullptr) return;
+    doc->mutation_version += 1U;
+    GravityNodeId cur = node;
+    while (cur != GRAVITY_NODE_INVALID && cur < doc->node_count) {
+        doc->nodes[cur].dirty_flags |= dirty_flags;
+        if (doc->nodes[cur].kind == GRAVITY_NODE_SHADOW_ROOT &&
+            doc->nodes[cur].shadow_host != GRAVITY_NODE_INVALID &&
+            doc->nodes[cur].shadow_host < doc->node_count) {
+            cur = doc->nodes[cur].shadow_host;
+        } else {
+            cur = doc->nodes[cur].parent;
+        }
+    }
+}
+
+static void record_style_dirty_leaf(GravityDocument* doc, GravityNodeId leaf) noexcept {
+    if (doc == nullptr || doc->style_dirty_all) return;
+    for (uint32_t i = 0U; i < doc->style_dirty_leaf_count; ++i) {
+        if (doc->style_dirty_leaves[i] == leaf) return;
+    }
+    if (doc->style_dirty_leaf_count < kMaxIncrementalStyleDirtyLeaves) {
+        doc->style_dirty_leaves[doc->style_dirty_leaf_count++] = leaf;
+    } else {
+        doc->style_dirty_all = true;
+        doc->style_dirty_leaf_count = 0U;
     }
 }
 
@@ -328,7 +429,13 @@ GravityStatus remove_child_internal(GravityDocument* doc,
 
     unlink_child_raw(doc, child);
     doc->mutation_version += 1U;
-    gravity_dom_mark_dirty(doc, parent_id, GRAVITY_DIRTY_ALL);
+    if (doc->nodes[parent_id].kind == GRAVITY_NODE_ELEMENT &&
+        doc->nodes[parent_id].local_name == GRAVITY_ATOM_STYLE &&
+        doc->nodes[child].kind == GRAVITY_NODE_TEXT) {
+        gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, parent_id, GRAVITY_DIRTY_ALL);
+    } else {
+        gravity_dom_mark_dirty(doc, parent_id, GRAVITY_DIRTY_ALL);
+    }
 
     if (track_ranges) {
         gravity::dom_internal::notify_ranges_on_remove(doc, doc->runtime_ext, parent_id, remove_idx, child);
@@ -446,7 +553,13 @@ GravityStatus insert_before_internal(GravityDocument* doc,
 
     link_single_child_before(doc, parent, child, ref_child);
     doc->mutation_version += 1U;
-    gravity_dom_mark_dirty(doc, parent, GRAVITY_DIRTY_ALL);
+    if (ref_child == GRAVITY_NODE_INVALID &&
+        gravity::dom_internal::is_safe_incremental_style_leaf(doc, child, true)) {
+        gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, parent, GRAVITY_DIRTY_ALL);
+        gravity::dom_internal::record_style_dirty_leaf(doc, child);
+    } else {
+        gravity_dom_mark_dirty(doc, parent, GRAVITY_DIRTY_ALL);
+    }
 
     if (track_ranges) {
         gravity::dom_internal::notify_ranges_on_insert(doc, doc->runtime_ext, parent, ins_idx, 1U);
@@ -513,16 +626,29 @@ GravityStatus clone_node_subtree(GravityDocument* doc,
     if (root_dst == GRAVITY_NODE_INVALID) {
         return GRAVITY_ERR_OOM;
     }
-    if (!deep) {
-        *out_clone = root_dst;
-        return GRAVITY_OK;
-    }
-
     struct CopyWork {
         GravityNodeId src_parent;
         GravityNodeId dst_parent;
     };
     std::vector<CopyWork> stack;
+    auto maybe_clone_clonable_shadow = [&](GravityNodeId src_el, GravityNodeId dst_el) {
+        if (src_el == GRAVITY_NODE_INVALID || dst_el == GRAVITY_NODE_INVALID) return;
+        const GravityNodeId s_sr = doc->nodes[src_el].shadow_root;
+        if (s_sr == GRAVITY_NODE_INVALID || !doc->nodes[s_sr].shadow_clonable) return;
+        const GravityNodeId d_sr = gravity_dom_attach_shadow(doc, dst_el, doc->nodes[s_sr].shadow_mode);
+        if (d_sr != GRAVITY_NODE_INVALID) {
+            doc->nodes[d_sr].shadow_manual = doc->nodes[s_sr].shadow_manual;
+            doc->nodes[d_sr].shadow_delegates_focus = doc->nodes[s_sr].shadow_delegates_focus;
+            doc->nodes[d_sr].shadow_clonable = true;
+            if (deep) stack.push_back(CopyWork{s_sr, d_sr});
+        }
+    };
+    maybe_clone_clonable_shadow(root_src, root_dst);
+    if (!deep) {
+        *out_clone = root_dst;
+        return GRAVITY_OK;
+    }
+
     stack.push_back(CopyWork{root_src, root_dst});
     if (doc->nodes[root_src].template_content != GRAVITY_NODE_INVALID &&
         doc->nodes[root_dst].template_content != GRAVITY_NODE_INVALID) {
@@ -540,6 +666,7 @@ GravityStatus clone_node_subtree(GravityDocument* doc,
             if (dc == GRAVITY_NODE_INVALID) return GRAVITY_ERR_OOM;
             link_single_child_before(doc, w.dst_parent, dc, GRAVITY_NODE_INVALID);
             stack.push_back(CopyWork{sc, dc});
+            maybe_clone_clonable_shadow(sc, dc);
             if (doc->nodes[sc].template_content != GRAVITY_NODE_INVALID &&
                 doc->nodes[dc].template_content != GRAVITY_NODE_INVALID) {
                 stack.push_back(CopyWork{doc->nodes[sc].template_content,
@@ -749,6 +876,8 @@ GravityDocument* gravity_document_create(const GravityAllocator* allocator, size
     }
     doc->quirks_mode = GRAVITY_QUIRKS_NO;
     doc->mutation_version = 1U;
+    doc->style_dirty_all = true;
+    doc->style_dirty_leaf_count = 0U;
     return doc;
 }
 
@@ -1287,7 +1416,11 @@ GravityStatus gravity_dom_set_text_content(GravityDocument* doc,
         if (added == GRAVITY_NODE_INVALID) return GRAVITY_ERR_OOM;
         link_single_child_before(doc, node, added, GRAVITY_NODE_INVALID);
         doc->mutation_version += 1U;
-        gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_ALL);
+        if (k == GRAVITY_NODE_ELEMENT && doc->nodes[node].local_name == GRAVITY_ATOM_STYLE) {
+            gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, node, GRAVITY_DIRTY_ALL);
+        } else {
+            gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_ALL);
+        }
     }
     if (gravity::dom_internal::has_active_observers(doc->runtime_ext) &&
         (!removed.empty() || added != GRAVITY_NODE_INVALID)) {
@@ -1434,6 +1567,23 @@ bool gravity_dom_shadow_is_manual_slotting(const GravityDocument* doc, GravityNo
     return is_valid_node(doc, shadow_root) &&
            doc->nodes[shadow_root].kind == GRAVITY_NODE_SHADOW_ROOT &&
            doc->nodes[shadow_root].shadow_manual;
+}
+
+GravityStatus gravity_dom_shadow_set_clonable(GravityDocument* doc,
+                                              GravityNodeId shadow_root,
+                                              bool clonable) {
+    if (!is_valid_node(doc, shadow_root) ||
+        doc->nodes[shadow_root].kind != GRAVITY_NODE_SHADOW_ROOT) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    doc->nodes[shadow_root].shadow_clonable = clonable;
+    return GRAVITY_OK;
+}
+
+bool gravity_dom_shadow_is_clonable(const GravityDocument* doc, GravityNodeId shadow_root) {
+    return is_valid_node(doc, shadow_root) &&
+           doc->nodes[shadow_root].kind == GRAVITY_NODE_SHADOW_ROOT &&
+           doc->nodes[shadow_root].shadow_clonable;
 }
 
 GravityStatus gravity_dom_slot_assign_nodes(GravityDocument* doc,
@@ -1724,7 +1874,24 @@ GravityStatus gravity_dom_element_set_attr(GravityDocument* doc,
             const GravityStrSpan old_val = doc->attrs[idx].attr.value;
             doc->attrs[idx].attr.prefix = prefix;
             doc->attrs[idx].attr.value = GravityStrSpan{copy, value_len};
-            gravity_dom_mark_dirty(doc, elem, GRAVITY_DIRTY_ALL);
+            const bool val_unchanged =
+                (old_val.length == value_len &&
+                 (value_len == 0U || std::memcmp(old_val.data, copy, value_len) == 0));
+            const bool attr_is_safe_leaf_prop =
+                (ns == GRAVITY_NS_NONE) &&
+                (name == GRAVITY_ATOM_ATTR_STYLE || name == GRAVITY_ATOM_ATTR_CLASS ||
+                 name == GRAVITY_ATOM_ATTR_ID);
+            if (!val_unchanged) {
+                if (!gravity::dom_internal::is_node_connected_to_doc_root(doc, elem)) {
+                    gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, elem, GRAVITY_DIRTY_ALL);
+                } else if (attr_is_safe_leaf_prop &&
+                           gravity::dom_internal::is_safe_incremental_style_leaf(doc, elem, false)) {
+                    gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, elem, GRAVITY_DIRTY_ALL);
+                    gravity::dom_internal::record_style_dirty_leaf(doc, elem);
+                } else {
+                    gravity_dom_mark_dirty(doc, elem, GRAVITY_DIRTY_ALL);
+                }
+            }
             if (doc->runtime_ext != nullptr) {
                 const GravityStrSpan an = gravity_atom_name(doc->atoms, name);
                 gravity::dom_internal::notify_mutation(doc, doc->runtime_ext, elem,
@@ -1750,7 +1917,19 @@ GravityStatus gravity_dom_element_set_attr(GravityDocument* doc,
     }
     rec.last_attr_idx = new_idx;
     rec.attr_count += 1U;
-    gravity_dom_mark_dirty(doc, elem, GRAVITY_DIRTY_ALL);
+    const bool attr_is_safe_leaf_prop =
+        (ns == GRAVITY_NS_NONE) &&
+        (name == GRAVITY_ATOM_ATTR_STYLE || name == GRAVITY_ATOM_ATTR_CLASS ||
+         name == GRAVITY_ATOM_ATTR_ID);
+    if (!gravity::dom_internal::is_node_connected_to_doc_root(doc, elem)) {
+        gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, elem, GRAVITY_DIRTY_ALL);
+    } else if (attr_is_safe_leaf_prop &&
+               gravity::dom_internal::is_safe_incremental_style_leaf(doc, elem, false)) {
+        gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, elem, GRAVITY_DIRTY_ALL);
+        gravity::dom_internal::record_style_dirty_leaf(doc, elem);
+    } else {
+        gravity_dom_mark_dirty(doc, elem, GRAVITY_DIRTY_ALL);
+    }
     if (doc->runtime_ext != nullptr) {
         const GravityStrSpan an = gravity_atom_name(doc->atoms, name);
         gravity::dom_internal::notify_mutation(doc, doc->runtime_ext, elem,
@@ -2058,7 +2237,19 @@ static GravityStatus element_remove_attr_impl(GravityDocument* doc,
             else rec.first_attr_idx = next;
             if (idx == rec.last_attr_idx) rec.last_attr_idx = prev;
             if (rec.attr_count > 0U) rec.attr_count -= 1U;
-            gravity_dom_mark_dirty(doc, elem, GRAVITY_DIRTY_ALL);
+            const bool attr_is_safe_leaf_prop =
+                (ns == GRAVITY_NS_NONE) &&
+                (name == GRAVITY_ATOM_ATTR_STYLE || name == GRAVITY_ATOM_ATTR_CLASS ||
+                 name == GRAVITY_ATOM_ATTR_ID);
+            if (!gravity::dom_internal::is_node_connected_to_doc_root(doc, elem)) {
+                gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, elem, GRAVITY_DIRTY_ALL);
+            } else if (attr_is_safe_leaf_prop &&
+                       gravity::dom_internal::is_safe_incremental_style_leaf(doc, elem, false)) {
+                gravity::dom_internal::mark_dirty_preserve_style_tracking(doc, elem, GRAVITY_DIRTY_ALL);
+                gravity::dom_internal::record_style_dirty_leaf(doc, elem);
+            } else {
+                gravity_dom_mark_dirty(doc, elem, GRAVITY_DIRTY_ALL);
+            }
             if (doc->runtime_ext != nullptr) {
                 const GravityStrSpan an = gravity_atom_name(doc->atoms, name);
                 gravity::dom_internal::notify_mutation(doc, doc->runtime_ext, elem,
@@ -2357,6 +2548,8 @@ uint32_t gravity_dom_node_dirty_flags(const GravityDocument* doc, GravityNodeId 
 void gravity_dom_mark_dirty(GravityDocument* doc, GravityNodeId node, uint32_t dirty_flags) {
     if (doc == nullptr) return;
     doc->mutation_version += 1U;
+    doc->style_dirty_all = true;
+    doc->style_dirty_leaf_count = 0U;
     GravityNodeId cur = node;
     while (is_valid_node(doc, cur)) {
         doc->nodes[cur].dirty_flags |= dirty_flags;
@@ -2367,6 +2560,18 @@ void gravity_dom_mark_dirty(GravityDocument* doc, GravityNodeId node, uint32_t d
             cur = doc->nodes[cur].parent;
         }
     }
+}
+
+bool gravity_dom_style_dirty_all(const GravityDocument* doc) {
+    return gravity::dom_internal::document_style_dirty_all(doc);
+}
+
+const GravityNodeId* gravity_dom_style_dirty_leaves(const GravityDocument* doc, size_t* out_count) {
+    return gravity::dom_internal::document_style_dirty_leaves(doc, out_count);
+}
+
+void gravity_dom_clear_style_dirty(GravityDocument* doc) {
+    gravity::dom_internal::document_clear_style_dirty(doc);
 }
 
 void gravity_dom_clear_dirty_subtree(GravityDocument* doc, GravityNodeId root) {
@@ -2406,6 +2611,28 @@ void gravity_dom_set_custom_defined(GravityDocument* doc, GravityNodeId node, bo
 
 bool gravity_dom_is_custom_defined(const GravityDocument* doc, GravityNodeId node) {
     return is_valid_node(doc, node) && doc->nodes[node].is_custom_defined;
+}
+
+void gravity_dom_set_media_state_flags(GravityDocument* doc,
+                                       GravityNodeId node,
+                                       uint8_t flags,
+                                       uint8_t mask) {
+    if (!is_valid_node(doc, node)) return;
+    const uint8_t prev = doc->nodes[node].media_state_flags;
+    const uint8_t next = static_cast<uint8_t>((prev & ~mask) | (flags & mask));
+    if (prev != next) {
+        doc->nodes[node].media_state_flags = next;
+        gravity_dom_mark_dirty(doc, node, GRAVITY_DIRTY_STYLE);
+    }
+}
+
+uint8_t gravity_dom_media_state_flags(const GravityDocument* doc, GravityNodeId node) {
+    if (!is_valid_node(doc, node)) return 0U;
+    uint8_t flags = doc->nodes[node].media_state_flags;
+    if ((flags & static_cast<uint8_t>(GRAVITY_MEDIA_PLAYING | GRAVITY_MEDIA_PAUSED)) == 0U) {
+        flags |= static_cast<uint8_t>(GRAVITY_MEDIA_PAUSED);
+    }
+    return flags;
 }
 
 } /* extern "C" */

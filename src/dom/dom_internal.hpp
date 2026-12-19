@@ -60,6 +60,9 @@ void notify_ranges_on_char_data(GravityDocument* doc,
 
 uint64_t document_mutation_version(const GravityDocument* doc) noexcept;
 void increment_document_mutation_version(GravityDocument* doc) noexcept;
+bool document_style_dirty_all(const GravityDocument* doc) noexcept;
+const GravityNodeId* document_style_dirty_leaves(const GravityDocument* doc, size_t* out_count) noexcept;
+void document_clear_style_dirty(GravityDocument* doc) noexcept;
 
 } /* namespace gravity::dom_internal */
 

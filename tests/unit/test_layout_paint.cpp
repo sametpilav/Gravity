@@ -585,8 +585,11 @@ int test_wpt_layout_grid_flex_table_and_layer_backgrounds() {
     const auto tbl_cb = get_view("#tbl_cb");
     GRAVITY_TEST_CHECK(cap_b.border_box.y >= tbl_cb.border_box.y + 59.0F);
     GRAVITY_TEST_CHECK(approx(cap_b.border_box.width, tbl_cb.border_box.width));
+    /* CSS Tables L3: proportional rowspan height redistribution across row 0 (25px) and collapsed row 1 (40px):
+     * 80 * 25 / (25 + 40) = 30.769px (not full 80px). */
     const auto rspan = get_view("#rspan");
-    GRAVITY_TEST_CHECK(rspan.border_box.height <= 30.0F);
+    constexpr float kExpectedRspanPropH = 80.0F * 25.0F / (25.0F + 40.0F);
+    GRAVITY_TEST_CHECK(std::fabs(rspan.border_box.height - kExpectedRspanPropH) <= 1.0F);
 
     /* 5. Anonymous table fixup around table-row-group, vertical-align:top, and <col> cell background paint */
     const auto anon_host = get_view("#anon_host");
@@ -675,7 +678,7 @@ void spy_draw_text(const GravityRect* /*baseline_rect*/,
 int test_wpt_100_layout_bidi_paint_fixes() {
     const std::string layout_html =
         "<!doctype html><html><head><style>"
-        "body { margin: 0; font-size: 10px; line-height: 10px; }"
+        "body { margin: 0; font-family: Ahem; font-size: 10px; line-height: 10px; }"
         "</style></head><body>"
         "<div id='ib_clamp_host' style='display:inline-block'>"
         "  <div id='ib_clamp' style='width:1px;min-width:calc(5em - 0%);height:10px'></div>"
@@ -794,7 +797,7 @@ int test_wpt_100_layout_bidi_paint_fixes() {
     /* Paint verification: ::first-line coalesced FILL_RECT, U+00A0 NBSP, affine calc gradient */
     const std::string paint_html =
         "<!doctype html><html><head><style>"
-        "body { margin: 0; font-size: 10px; line-height: 10px; }"
+        "body { margin: 0; font-family: Ahem; font-size: 10px; line-height: 10px; }"
         ".fl_bg::first-line { background: #00ff00; color: #000000; }"
         "</style></head><body>"
         "<div id='fl_bg_box' class='fl_bg' style='width:200px'><span>AA</span><span>BB</span></div>"
@@ -861,7 +864,7 @@ int test_wpt_100_layout_bidi_paint_fixes() {
 int test_phase21a_calc_layout_fixes() {
     const std::string html =
         "<!doctype html><html><head><meta charset='utf-8'><style>"
-        "body { margin: 0; font-size: 10px; line-height: 10px; }"
+        "body { margin: 0; font-family: Ahem; font-size: 10px; line-height: 10px; }"
         "#fl_flag::first-letter { font-size: 20px; }"
         "</style></head><body>"
         "<p id='fl_flag'>&#x1F1EC;&#x1F1E7; UK</p>"
@@ -876,7 +879,7 @@ int test_phase21a_calc_layout_fixes() {
         "  <tr><td id='tf_x' style='width:calc(50% + 1px);padding:0'>x</td><td id='tf_y' style='width:100px;padding:0'>y</td></tr>"
         "</table>"
         "<p style='width:400px'><span id='if_parent' style='display:inline-flex'>"
-        "  <span id='if_child' style='display:inline-flex;min-width:0;max-width:calc(100% - 16px);box-sizing:border-box;padding:0 4px'>iiiiiiiiiiiii</span>"
+        "  <span id='if_child' style='display:inline-flex;font-family:Ahem;min-width:0;max-width:calc(100% - 16px);box-sizing:border-box;padding:0 4px'>iiiiiiiiiiiii</span>"
         "  <span style='display:inline-flex;width:16px;box-sizing:border-box;padding:0 4px'></span>"
         "</span></p>"
         "</body></html>";
@@ -1509,6 +1512,1331 @@ int test_batch9_oof_inline_vertical_grid_and_flex_baselines() {
     return 0;
 }
 
+int test_css_tables_conformance_fixes() {
+    constexpr float kViewportW = 600.0F;
+    constexpr float kViewportH = 800.0F;
+    /* 50 'X' chars at default 16px * 0.55em = 440px + 1px collapsed border = 441px (> 400px),
+     * so col 0 (width: 90%) computes to 441 * 0.9 = 396.9px. */
+    constexpr float kExpectedCol0PctPx = 441.0F * 0.9F;
+    constexpr float kColPctTolPx = 2.5F;
+    constexpr float kExpectedEmptyTbodyMinY = 20.0F;
+    constexpr float kExpectedTbodyRowSumH = 90.0F;
+    constexpr float kExpectedVertAbsHeightPx = 50.0F;
+    constexpr float kExpectedVertColBorderW = 132.0F;
+
+    const std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        /* 1. Replaced <input> with display:table stacks vertically rather than collapsing */
+        "<div>"
+        "  <input id='inp_a' type='text' style='display:table'>"
+        "  <input id='inp_b' type='text' style='display:table'>"
+        "</div>"
+        /* 2. Mixed 90% + auto column with wide nowrap colspan preserves 90% column */
+        "<table style='border-collapse:collapse;width:400px'>"
+        "  <tr><td id='pct_c0' style='width:90%;border:1px solid #000;padding:0'><div style='height:10px'></div></td><td style='border:1px solid #000;padding:0'></td></tr>"
+        "  <tr><td colspan='2' style='white-space:nowrap;border:1px solid #000;padding:0'>XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX</td></tr>"
+        "</table>"
+        /* 3. Explicit tbody height and empty tbody geometry */
+        "<table id='grp_tbl' style='border-spacing:0'>"
+        "  <tbody style='height:90px'><tr id='grp_r1'><td style='height:20px;padding:0'>A</td></tr><tr id='grp_r2'><td style='height:40px;padding:0'>B</td></tr></tbody>"
+        "  <tbody id='empty_tb'></tbody>"
+        "</table>"
+        /* 4. Vertical-rl collapsed borders on tbody and abspos vertical-lr definite height shrink */
+        "<table id='v_brd_tbl' style='writing-mode:vertical-rl;border-collapse:collapse'>"
+        "  <tbody style='border-top:10px solid red;border-bottom:20px solid green;border-left:10px solid blue;border-right:20px solid yellow'>"
+        "    <tr><td style='width:100px;height:100px;padding:1px'>X</td></tr>"
+        "  </tbody>"
+        "</table>"
+        "<div style='position:relative;width:200px;height:200px'>"
+        "  <table id='v_abs_tbl' style='position:absolute;height:50px;writing-mode:vertical-lr;border-spacing:2px'>"
+        "    <tr><td style='border:1px solid green;height:100px;padding:1px'><div style='height:20px'></div></td></tr>"
+        "  </table>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kViewportW;
+    opts.viewport_height_px = kViewportH;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    const auto inp_a = box("#inp_a");
+    const auto inp_b = box("#inp_b");
+    GRAVITY_TEST_CHECK(inp_a.border_box.height > 1.0F);
+    GRAVITY_TEST_CHECK(inp_b.border_box.y >= inp_a.border_box.y + inp_a.border_box.height - kColPctTolPx);
+
+    const auto pct_c0 = box("#pct_c0");
+    GRAVITY_TEST_CHECK(std::fabs(pct_c0.border_box.width - kExpectedCol0PctPx) <= kColPctTolPx);
+
+    const auto grp_tbl = box("#grp_tbl");
+    const auto grp_r1 = box("#grp_r1");
+    const auto grp_r2 = box("#grp_r2");
+    const auto empty_tb = box("#empty_tb");
+    GRAVITY_TEST_CHECK(approx(grp_r1.border_box.height + grp_r2.border_box.height, kExpectedTbodyRowSumH));
+    GRAVITY_TEST_CHECK(empty_tb.border_box.y >= grp_tbl.border_box.y + kExpectedEmptyTbodyMinY);
+
+    const auto v_brd_tbl = box("#v_brd_tbl");
+    const auto v_abs_tbl = box("#v_abs_tbl");
+    GRAVITY_TEST_CHECK(approx(v_brd_tbl.border_box.width, kExpectedVertColBorderW));
+    GRAVITY_TEST_CHECK(approx(v_brd_tbl.border_box.height, kExpectedVertColBorderW));
+    GRAVITY_TEST_CHECK(approx(v_abs_tbl.border_box.height, kExpectedVertAbsHeightPx));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_empty_fit_content_zoom_and_fr_freeze() {
+    constexpr float kViewportW = 600.0F;
+    constexpr float kViewportH = 800.0F;
+    constexpr float kFitCapPx = 40.0F;
+    constexpr float kFreezeRow0Px = 120.0F;
+    constexpr float kFreezeRow1Px = 80.0F;
+    constexpr size_t kSerBufCap = 8192U;
+
+    const std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='empty_g' style='display:grid;width:min-content;grid-auto-columns:200px;grid-auto-rows:200px'></div>"
+        "<div id='fc_g' style='display:grid;grid-template-columns:60px;grid-auto-rows:fit-content(40px);height:300px'>"
+        "  <div style='min-height:0'><div style='height:100px'></div></div>"
+        "</div>"
+        "<div id='zoom_g' style='display:grid;zoom:2;grid-template-columns:60px;grid-auto-rows:fit-content(40px);height:300px'>"
+        "  <div style='min-height:0'><div style='height:400px'></div></div>"
+        "</div>"
+        "<div id='fr_g' style='display:grid;grid-template-columns:50px;min-height:200px;max-height:100px;grid-template-rows:1fr 1fr'>"
+        "  <div style='height:120px'></div>"
+        "  <div style='height:20px'></div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kViewportW;
+    opts.viewport_height_px = kViewportH;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+    const auto empty_g = box("#empty_g");
+    GRAVITY_TEST_CHECK(approx(empty_g.border_box.width, 0.0F));
+    GRAVITY_TEST_CHECK(approx(empty_g.border_box.height, 0.0F));
+
+    const GravityNodeId fc_n = gravity::CssSelector::parse("#fc_g").query_first(doc);
+    const GravityNodeId zoom_n = gravity::CssSelector::parse("#zoom_g").query_first(doc);
+    const GravityNodeId fr_n = gravity::CssSelector::parse("#fr_g").query_first(doc);
+    const GravityLayoutBoxView fc_v = box("#fc_g");
+    const GravityLayoutBoxView fr_v = box("#fr_g");
+    GravityLayoutBoxView fc_ch{}, fr_c0{}, fr_c1{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(l.handle(), fc_v.first_child, &fc_ch));
+    GRAVITY_TEST_CHECK(approx(fc_ch.border_box.height, kFitCapPx));
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(l.handle(), fr_v.first_child, &fr_c0));
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(l.handle(), fr_c0.next_sibling, &fr_c1));
+    GRAVITY_TEST_CHECK(approx(fr_c0.border_box.height, kFreezeRow0Px));
+    GRAVITY_TEST_CHECK(approx(fr_c1.border_box.y - fr_c0.border_box.y, kFreezeRow0Px));
+    GRAVITY_TEST_CHECK(approx(fr_v.border_box.height, kFreezeRow0Px + kFreezeRow1Px));
+
+    std::string buf(kSerBufCap, '\0');
+    size_t slen = 0U;
+    const GravityLayoutBoxView zoom_v = box("#zoom_g");
+    GravityLayoutBoxView zoom_ch{};
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(l.handle(), zoom_v.first_child, &zoom_ch));
+    const float zoom_rows[1] = {zoom_ch.border_box.height};
+    slen = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style_ex(
+        st.handle(), zoom_n, nullptr, 0U, zoom_rows, 1U, buf.data(), buf.size(), &slen) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(buf.data(), slen).find("grid-template-rows: 40px;") != std::string_view::npos);
+    (void)fc_n;
+    (void)fr_n;
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_abspos_placement_fr_freeze_clip_and_implicit_offsets() {
+    static constexpr float kGapEndExpectedW = 115.0F;
+    static constexpr float kSpanBeforeLine1W = 15.0F;
+    static constexpr float kLeadOuterW = 30.0F;
+    static constexpr float kLeadInnerW = 10.0F;
+    static constexpr float kFrFreezeRow1H = 27.0F;
+    static constexpr float kSubUnitAutoW = 150.0F;
+    static constexpr float kSubUnitFrW = 50.0F;
+    static constexpr float kClipAutoMinW = 100.0F;
+    static constexpr float kBorderBoxMinW = 20.0F;
+    static constexpr float kMinHeightStretchH = 100.0F;
+    static constexpr size_t kSerBufCap = 8192U;
+
+    static constexpr float kViewportW = 800.0F;
+    static constexpr float kViewportH = 600.0F;
+    const std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='ag' style='display:grid;position:relative;padding:15px;width:500px;height:200px;"
+        "  grid-template-columns:100px 200px;grid-template-rows:50px 100px;column-gap:50px'>"
+        "  <div id='a_gap' style='position:absolute;left:0;right:0;top:0;height:10px;grid-column:auto / 2'></div>"
+        "  <div id='a_sp1' style='position:absolute;left:0;right:0;top:0;height:10px;grid-column:span 2 / 1'></div>"
+        "</div>"
+        "<div id='neg' style='display:grid;width:max-content;grid-template-columns:50px;"
+        "  grid-auto-columns:30px 10px'>"
+        "  <div id='n1' style='grid-column:-4 / -3'></div>"
+        "  <div id='n2' style='grid-column:-3 / -2'></div>"
+        "  <div id='n3' style='grid-column:1 / 2'></div>"
+        "</div>"
+        "<div id='imp_ser' style='display:grid;grid-template-columns:1px [a];width:max-content'>"
+        "  <div style='grid-column:-3 / -2;width:10px'></div>"
+        "</div>"
+        "<div id='fr_def' style='display:grid;height:70px;row-gap:33px;"
+        "  grid-template-rows:minmax(10px,1fr) minmax(10px,4fr)'>"
+        "  <div id='fr0'></div><div id='fr1'></div>"
+        "</div>"
+        "<div id='fr_sub' style='display:grid;width:200px;grid-template-columns:auto 0.25fr'>"
+        "  <div id='fs0'></div><div id='fs1'></div>"
+        "</div>"
+        "<div id='clip_g' style='display:grid;width:0;grid-template-columns:auto'>"
+        "  <div id='clip_i' style='overflow-x:clip;overflow-y:hidden'><div style='width:100px;height:10px'></div></div>"
+        "</div>"
+        "<div id='bb_g' style='display:grid;width:0;grid-template-columns:auto'>"
+        "  <div id='bb_i' style='box-sizing:border-box;width:10px;padding-left:20px'></div>"
+        "</div>"
+        "<div id='mh_g' style='display:grid;width:100px;min-height:100px'>"
+        "  <div id='mh_i'></div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions l_opts = gravity_layout_default_options();
+    l_opts.viewport_width_px = kViewportW;
+    l_opts.viewport_height_px = kViewportH;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &l_opts);
+    GRAVITY_TEST_CHECK(l.valid());
+
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    GRAVITY_TEST_CHECK(approx(box("#a_gap").border_box.width, kGapEndExpectedW));
+    GRAVITY_TEST_CHECK(approx(box("#a_sp1").border_box.width, kSpanBeforeLine1W));
+    GRAVITY_TEST_CHECK(approx(box("#n1").border_box.width, kLeadOuterW));
+    GRAVITY_TEST_CHECK(approx(box("#n2").border_box.width, kLeadInnerW));
+    GRAVITY_TEST_CHECK(approx(box("#fr1").border_box.height, kFrFreezeRow1H));
+    GRAVITY_TEST_CHECK(approx(box("#fs0").border_box.width, kSubUnitAutoW));
+    GRAVITY_TEST_CHECK(approx(box("#fs1").border_box.width, kSubUnitFrW));
+    GRAVITY_TEST_CHECK(approx(box("#clip_i").border_box.width, kClipAutoMinW));
+    GRAVITY_TEST_CHECK(approx(box("#bb_i").border_box.width, kBorderBoxMinW));
+    GRAVITY_TEST_CHECK(approx(box("#mh_i").border_box.height, kMinHeightStretchH));
+
+    const GravityNodeId imp_n = gravity::CssSelector::parse("#imp_ser").query_first(doc);
+    const GravityBoxId imp_b = l.box_for(imp_n);
+    const float* r_cols = nullptr;
+    size_t r_col_cnt = 0U;
+    size_t col_off = 0U;
+    size_t col_exp = 0U;
+    GRAVITY_TEST_CHECK(gravity_layout_grid_resolved_tracks(l.handle(), imp_b, &r_cols, &r_col_cnt, nullptr, nullptr));
+    GRAVITY_TEST_CHECK(gravity_layout_grid_resolved_track_bounds(l.handle(), imp_b, &col_off, &col_exp, nullptr, nullptr));
+    std::string buf(kSerBufCap, '\0');
+    size_t slen = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_pre_anim_computed_style_with_grid_bounds(
+        st.handle(), imp_n, r_cols, r_col_cnt, nullptr, 0U, col_off, col_exp, 0U, 0U,
+        0.0F, 0.0F, false, false, 0.0F, 0.0F, false, nullptr, nullptr,
+        buf.data(), buf.size(), &slen) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(std::string_view(buf.data(), slen).find("grid-template-columns: 10px 1px [a];") !=
+                       std::string_view::npos);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_placement_flex_fr_hit_test_first_line_and_rtl_baseline() {
+    static constexpr float kVpSize = 400.0F;
+    static constexpr float kExpectedNamedSpan1W = 50.0F;
+    static constexpr float kExpectedClampedRowH = 0.0F;
+    static constexpr float kExpectedSubFrGridH = 63.0F;
+    static constexpr float kExpectedFirstLineH = 100.0F;
+    static constexpr float kExpectedRtlColBlX = 15.0F;
+    static constexpr float kHitX = 150.0F;
+    static constexpr float kHitY = 150.0F;
+    static const std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "body{margin:0;}"
+        "#ht_g{display:grid;}"
+        "#ht_i1{height:100px;}"
+        "#ht_fl{float:left;width:50%;height:400px;background:hotpink;}"
+        "#ht_t{height:100px;background:cyan;}"
+        "#sp_g{display:grid;grid-template-columns:50px 100px [line] 200px [line];grid-auto-rows:20px;}"
+        "#sp_i{grid-column:span 2 line;grid-row:1;}"
+        "#mh_g{display:grid;width:150px;grid-template-rows:minmax(auto,0px);font:25px/1 Ahem;}"
+        "#mh_i{min-height:0px;}"
+        "#fr_g{display:grid;grid-template:minmax(10px,0.5fr) minmax(10px,2fr)/50px;grid-row-gap:33px;}"
+        "#fl_g{display:grid;}"
+        "#fl_i::first-line{line-height:100px;}"
+        "#rb_f{display:flex;flex-direction:column;direction:rtl;width:50px;height:20px;position:relative;}"
+        "#rb_s{width:10px;height:10px;align-self:baseline;}"
+        "#rb_b{width:30px;height:10px;margin-left:2px;margin-right:5px;align-self:baseline;}"
+        "</style></head><body>"
+        "<div id='ht_g'><div id='ht_i1'><div id='ht_fl'></div></div><div id='ht_t'></div></div>"
+        "<div id='sp_g'><div id='sp_i'></div></div>"
+        "<div id='mh_g'><div id='mh_i'>XXXX</div></div>"
+        "<div id='fr_g'><div></div><div></div></div>"
+        "<div id='fl_g'><div id='fl_i'>Hello</div></div>"
+        "<div id='rb_f'><span id='rb_s'></span><span id='rb_b'></span></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpSize;
+    opts.viewport_height_px = kVpSize;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    const GravityNodeId ht_t = gravity::CssSelector::parse("#ht_t").query_first(doc);
+    GRAVITY_TEST_CHECK(gravity_layout_hit_test(l.handle(), kHitX, kHitY) == ht_t);
+    GRAVITY_TEST_CHECK(approx(box("#sp_i").border_box.width, kExpectedNamedSpan1W));
+    GRAVITY_TEST_CHECK(approx(box("#mh_i").border_box.height, kExpectedClampedRowH));
+    GRAVITY_TEST_CHECK(approx(box("#fr_g").border_box.height, kExpectedSubFrGridH));
+    GRAVITY_TEST_CHECK(approx(box("#fl_i").border_box.height, kExpectedFirstLineH));
+    const GravityLayoutBoxView rbf = box("#rb_f");
+    const GravityLayoutBoxView rbs = box("#rb_s");
+    GRAVITY_TEST_CHECK(approx(rbs.border_box.x - rbf.border_box.x, kExpectedRtlColBlX));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_fit_content_minmax_pseudo_overflow_subgrid_and_lanes() {
+    static constexpr float kVpSize = 800.0F;
+    static constexpr float kZero = 0.0F;
+    static constexpr float kExpectedFloatWrapH = 100.0F;
+    static constexpr float kExpectedFitGridW = 100.0F;
+    static constexpr float kExpectedMinContentSpanW = 80.0F;
+    static constexpr float kExpectedAutoSpanW = 110.0F;
+    static constexpr float kExpectedTblRatioW = 16.0F;
+    static constexpr float kExpectedTblRatioH = 32.0F;
+    static constexpr float kExpectedEndOverflowX = 0.0F;
+    static constexpr float kExpectedCenterOverflowX = 20.0F;
+    static constexpr float kExpectedSmallItemY = 41.0F;
+    static constexpr float kExpectedLaneTrackW = 100.0F;
+    static constexpr float kExpectedLaneZeroW = 0.0F;
+    static constexpr float kExpectedMaxHeightEndY = -150.0F;
+
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "body{margin:0;font:10px/1 Ahem;}"
+        "#fc_g,#fc_c{display:inline-grid;}"
+        "#fc_g{grid-template-columns:fit-content(0%);}"
+        "#fc_c{grid-template-columns:fit-content(calc(0px + 0%));}"
+        ".fci{min-width:0;}"
+        ".fci::before,.fci::after{content:'';float:left;width:50px;height:50px;}"
+        "#mm_mc{display:inline-grid;grid-template-columns:minmax(30px,min-content) minmax(30px,min-content);width:max-content;}"
+        "#mm_au{display:inline-grid;grid-template-columns:auto auto;width:max-content;}"
+        ".sp2{grid-column:1/3;grid-row:1;}"
+        ".c2{grid-column:2;grid-row:1;}"
+        "#tb_g{display:inline-grid;width:24px;height:32px;}"
+        "#tb_i{display:table;height:100%;box-sizing:border-box;aspect-ratio:1/2;justify-self:start;}"
+        "#ov_e,#ov_c{display:inline-grid;position:relative;width:0;height:0;padding:40px;font:40px/1 Ahem;}"
+        "#ov_e{place-content:end;}#ov_c{place-content:center;}"
+        "#mh_ov{display:inline-grid;position:relative;grid-template-columns:50px 50px;grid-template-rows:150px 100px;max-width:100px;max-height:100px;align-content:unsafe end;}"
+        "#mh_i1{grid-column:2;grid-row:1;}"
+        "#ps_host::before{content:'';display:inline-block;width:25px;height:25px;vertical-align:top;}"
+        ".sgi{inline-size:40px;box-sizing:border-box;border:5px solid #f0f;line-height:0;margin:3px 0 5px;}"
+        ".sgs{width:20px;height:20px;box-sizing:border-box;border:5px solid #0ff;margin:3px 0 5px;}"
+        ".sgi span{display:inline-block;width:20px;height:20px;box-sizing:border-box;border:5px solid #fa0;}"
+        "#sg_o{display:grid;position:relative;grid-template:150px 150px 150px/100px 100px 100px;}"
+        "#sg_1{display:grid;grid-column:1/span 2;grid-row:1/span 3;grid-template:subgrid/subgrid;margin:5px 0 10px;border:5px solid #000;padding:10px 0 20px;}"
+        "#sg_2{display:grid;grid-column:1/span 2;grid-row:1/span 2;grid-template:subgrid/subgrid;margin:3px 0 7px;border:5px solid #000;padding:5px 0 10px;}"
+        "#gl_af{display:grid-lanes;width:1000px;grid-template-columns:repeat(auto-fit,100px);}"
+        "#gl_fc{display:inline grid-lanes;grid-template-columns:fit-content(0%);}"
+        "</style></head><body>"
+        "<div id='fc_g'><div id='fc_gi' class='fci'></div></div>"
+        "<div id='fc_c'><div id='fc_ci' class='fci'></div></div>"
+        "<div id='mm_mc'><div class='sp2'>XXXXX XXXXX</div><div class='c2'>XXXXX XXXXX</div></div>"
+        "<div id='mm_au'><div class='sp2'>XX XX XX</div><div class='c2'>XX XX XX</div></div>"
+        "<div id='tb_g'><div id='tb_i'></div></div>"
+        "<div id='ov_e'><div id='ov_ei'>X</div></div>"
+        "<div id='ov_c'><div id='ov_ci'>X</div></div>"
+        "<div id='mh_ov'><div id='mh_i1'></div></div>"
+        "<div id='ps_host'></div>"
+        "<div id='sg_o'>"
+        "  <div id='sg_1'><div id='sg_2'><div class='sgi' style='align-self:baseline;'><span></span><br><span></span></div></div></div>"
+        "  <div id='sg_sm' class='sgs' style='grid-column:3;grid-row:1;align-self:baseline;'></div>"
+        "</div>"
+        "<div id='gl_af'><div style='grid-column:1;height:100px;'></div><div style='grid-column:3;height:100px;'></div><div style='height:100px;'></div><div style='height:100px;'></div><div style='height:100px;'></div></div>"
+        "<div id='gl_fc'><div id='gl_fci' class='fci'></div></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpSize;
+    opts.viewport_height_px = kVpSize;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. fit-content(0%) & fit-content(calc(0px + 0%)) float wrapping at content_width == 0 */
+    GRAVITY_TEST_CHECK(approx(box("#fc_g").border_box.width, kExpectedFitGridW));
+    GRAVITY_TEST_CHECK(approx(box("#fc_gi").border_box.width, kZero));
+    GRAVITY_TEST_CHECK(approx(box("#fc_gi").border_box.height, kExpectedFloatWrapH));
+    GRAVITY_TEST_CHECK(approx(box("#fc_c").border_box.width, kExpectedFitGridW));
+    GRAVITY_TEST_CHECK(approx(box("#fc_ci").border_box.height, kExpectedFloatWrapH));
+
+    /* 2. §11.5.2 apply_intr_span min-content cap vs auto growth-limit distribution */
+    GRAVITY_TEST_CHECK(approx(box("#mm_mc").border_box.width, kExpectedMinContentSpanW));
+    GRAVITY_TEST_CHECK(approx(box("#mm_au").border_box.width, kExpectedAutoSpanW));
+
+    /* 3. display: table with aspect-ratio + definite height */
+    const GravityLayoutBoxView tbi = box("#tb_i");
+    GRAVITY_TEST_CHECK(approx(tbi.border_box.width, kExpectedTblRatioW));
+    GRAVITY_TEST_CHECK(approx(tbi.border_box.height, kExpectedTblRatioH));
+
+    /* 4. Negative free-space place-content & max-height overflow */
+    GRAVITY_TEST_CHECK(approx(box("#ov_ei").border_box.x - box("#ov_e").border_box.x, kExpectedEndOverflowX));
+    GRAVITY_TEST_CHECK(approx(box("#ov_ci").border_box.x - box("#ov_c").border_box.x, kExpectedCenterOverflowX));
+    GRAVITY_TEST_CHECK(approx(box("#mh_i1").border_box.y - box("#mh_ov").border_box.y, kExpectedMaxHeightEndY));
+
+    /* 5. ::before GravityComputedStyleExt getter preserves vertical-align: top (1U) */
+    const GravityNodeId ps_n = gravity::CssSelector::parse("#ps_host").query_first(doc);
+    const GravityComputedStyleExt* ps_bext = gravity_css_before_style_ext_for_node(st.handle(), ps_n);
+    GRAVITY_TEST_CHECK(ps_bext != nullptr && ps_bext->vertical_align == 1U);
+
+    /* 6. Nested subgrid baseline aligns outer border-box synthetic item to nested item */
+    GRAVITY_TEST_CHECK(approx(box("#sg_sm").border_box.y - box("#sg_o").border_box.y, kExpectedSmallItemY));
+
+    /* 7. grid-lanes §11.5 fit-content(0%) + §4.1 sequential auto-fit placement */
+    GRAVITY_TEST_CHECK(approx(box("#gl_fci").border_box.width, kExpectedLaneZeroW));
+    GRAVITY_TEST_CHECK(approx(box("#gl_fci").border_box.height, kExpectedFloatWrapH));
+    const GravityNodeId gl_af_n = gravity::CssSelector::parse("#gl_af").query_first(doc);
+    const float* gl_cols = nullptr;
+    size_t gl_col_cnt = 0U;
+    GRAVITY_TEST_CHECK(gravity_layout_grid_resolved_tracks(
+        l.handle(), l.box_for(gl_af_n), &gl_cols, &gl_col_cnt, nullptr, nullptr));
+    GRAVITY_TEST_CHECK(gl_cols != nullptr && gl_col_cnt >= 4U);
+    GRAVITY_TEST_CHECK(approx(gl_cols[0], kExpectedLaneTrackW));
+    GRAVITY_TEST_CHECK(approx(gl_cols[1], kExpectedLaneTrackW));
+    GRAVITY_TEST_CHECK(approx(gl_cols[2], kExpectedLaneTrackW));
+    GRAVITY_TEST_CHECK(approx(gl_cols[3], kExpectedLaneZeroW));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_lanes_aspect_ratio_nogrid_and_baseline_clamp() {
+    static constexpr float kVpW = 800.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr float kExpectedZero = 0.0F;
+    static constexpr float kExpectedRowItemCX = 20.0F;
+    static constexpr float kExpectedRowItemCY = 60.0F;
+    static constexpr float kExpectedPctH = 10.0F;
+    static constexpr float kExpectedPctW = 30.0F;
+    static constexpr float kExpectedSubgridRepeatW = 150.0F;
+    static constexpr float kExpectedOofStackH = 100.0F;
+    static constexpr float kExpectedRtlScrollW = 150.0F;
+    static constexpr float kExpectedTableRatioW = 24.0F;
+    static constexpr float kExpectedTableRatioH = 48.0F;
+
+    const std::string_view html =
+        "<!doctype html><html><head><style>"
+        "body{margin:0;}"
+        "#gl_row{display:grid-lanes;grid-template-rows:repeat(2,60px);position:relative;}"
+        "#gl_row div{height:60px;}"
+        "#gl_pct{display:inline grid-lanes;width:10px;height:10px;"
+        "grid-template-columns:3px auto 4px;place-items:start;}"
+        "#gl_pct_i{grid-area:2/2;max-height:100%;max-width:100%;}"
+        "#gl_pct_c{width:30px;height:30px;}"
+        "#gl_sg{display:grid-lanes;grid-template-columns:repeat(auto-fill,auto);"
+        "width:600px;height:200px;}"
+        "#gl_sg_sub{display:grid;grid-template-columns:subgrid;grid-auto-rows:50px;}"
+        "#gl_oof{display:grid-lanes;position:relative;width:100px;height:100px;"
+        "grid-template-columns:45px 45px;grid-template-rows:repeat(auto-fit,5px);gap:10px;}"
+        "#gl_oof_abs{position:absolute;grid-column:1;grid-row:1/-1;inset:0;}"
+        "#gl_rtl{display:grid-lanes;direction:rtl;width:100px;height:50px;"
+        "grid-template-rows:50px;overflow:hidden;}"
+        "#gl_rtl_i{width:150px;height:50px;}"
+        "#tbl_grid{display:inline-grid;width:24px;height:32px;}"
+        "#tbl_ar{display:table;height:100%;box-sizing:border-box;aspect-ratio:1/2;"
+        "justify-self:stretch;}"
+        "#nogrid{display:block;grid-template-columns:1px repeat(auto-fill,auto) 3px;}"
+        "#gt_area{display:grid;grid-template-areas:'a b' 'a b';"
+        "grid-template-columns:50px 50px;}"
+        "</style></head><body>"
+        "<div id='gl_row'>"
+        "  <div id='r_a' style='width:40px'></div>"
+        "  <div id='r_b' style='width:20px'></div>"
+        "  <div id='r_c' style='width:30px'></div>"
+        "</div>"
+        "<div id='gl_pct'><div id='gl_pct_i'><div id='gl_pct_c'></div></div></div>"
+        "<div id='gl_sg'>"
+        "  <div style='width:100px;height:100px'></div>"
+        "  <div id='gl_sg_sub' style='grid-column:auto/span 1'>"
+        "    <div style='width:100px'></div><div style='width:130px'></div>"
+        "  </div>"
+        "</div>"
+        "<div id='gl_oof'>"
+        "  <div style='height:45px'></div>"
+        "  <div style='height:100px'></div>"
+        "  <div style='height:45px'></div>"
+        "  <div id='gl_oof_abs'></div>"
+        "</div>"
+        "<div id='gl_rtl'><div id='gl_rtl_i'></div></div>"
+        "<div id='tbl_grid'><div id='tbl_ar'></div></div>"
+        "<div id='nogrid'></div>"
+        "<div id='gt_area'></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpW;
+    opts.viewport_height_px = kVpH;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. Row grid-lanes cycles strictly inside explicit rows (no spurious implicit rows) */
+    const GravityLayoutBoxView gl_row = box("#gl_row");
+    const GravityLayoutBoxView rc = box("#r_c");
+    GRAVITY_TEST_CHECK(approx(rc.border_box.x - gl_row.border_box.x, kExpectedRowItemCX));
+    GRAVITY_TEST_CHECK(approx(rc.border_box.y - gl_row.border_box.y, kExpectedRowItemCY));
+
+    /* 2. Column grid-lanes resolves item percentage block max-height against definite height */
+    const GravityLayoutBoxView gl_pct_i = box("#gl_pct_i");
+    GRAVITY_TEST_CHECK(approx(gl_pct_i.border_box.width, kExpectedPctW));
+    GRAVITY_TEST_CHECK(approx(gl_pct_i.border_box.height, kExpectedPctH));
+
+    /* 3. grid-lanes repeat(auto-fill, auto) with subgrid floor stretches tracks to 150px */
+    const GravityNodeId gl_sg_n = gravity::CssSelector::parse("#gl_sg").query_first(doc);
+    const float* sg_cols = nullptr;
+    size_t sg_col_cnt = 0U;
+    GRAVITY_TEST_CHECK(gravity_layout_grid_resolved_tracks(
+        l.handle(), l.box_for(gl_sg_n), &sg_cols, &sg_col_cnt, nullptr, nullptr));
+    GRAVITY_TEST_CHECK(sg_cols != nullptr && sg_col_cnt == 4U);
+    for (size_t i = 0U; i < 4U; ++i) {
+        GRAVITY_TEST_CHECK(approx(sg_cols[i], kExpectedSubgridRepeatW));
+    }
+
+    /* 4. grid-lanes stacking-axis OOF lines 1 / -1 span stacking range, not stacking template */
+    GRAVITY_TEST_CHECK(approx(box("#gl_oof_abs").border_box.height, kExpectedOofStackH));
+
+    /* 5. RTL row grid-lanes reports full stacking scrollWidth */
+    const GravityNodeId gl_rtl_n = gravity::CssSelector::parse("#gl_rtl").query_first(doc);
+    float rtl_sw = kExpectedZero;
+    float rtl_sh = kExpectedZero;
+    GRAVITY_TEST_CHECK(gravity_layout_box_scroll_size(l.handle(), l.box_for(gl_rtl_n), &rtl_sw, &rtl_sh));
+    GRAVITY_TEST_CHECK(approx(rtl_sw, kExpectedRtlScrollW));
+
+    /* 6. Stretched display:table grid item honors aspect-ratio over smaller % height */
+    const GravityLayoutBoxView tbl_ar = box("#tbl_ar");
+    GRAVITY_TEST_CHECK(approx(tbl_ar.border_box.width, kExpectedTableRatioW));
+    GRAVITY_TEST_CHECK(approx(tbl_ar.border_box.height, kExpectedTableRatioH));
+
+    /* 7. Non-grid intrinsic auto-repeat computes to "none" */
+    const GravityNodeId ng_n = gravity::CssSelector::parse("#nogrid").query_first(doc);
+    static constexpr size_t kCssBufCap = 8192U;
+    std::string cs_buf(kCssBufCap, '\0');
+    size_t cs_len = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(
+        st.handle(), ng_n, cs_buf.data(), cs_buf.size(), &cs_len) == GRAVITY_OK);
+    const std::string_view ng_cs(cs_buf.data(), cs_len);
+    GRAVITY_TEST_CHECK(ng_cs.find("grid-template-columns: none;") != std::string_view::npos);
+
+    /* 8. grid-template shorthand omits unnamed all-auto rows beside grid-template-areas */
+    const GravityNodeId gt_n = gravity::CssSelector::parse("#gt_area").query_first(doc);
+    cs_len = 0U;
+    GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(
+        st.handle(), gt_n, cs_buf.data(), cs_buf.size(), &cs_len) == GRAVITY_OK);
+    const std::string_view gt_cs(cs_buf.data(), cs_len);
+    GRAVITY_TEST_CHECK(
+        gt_cs.find("grid-template: \"a b\" \"a b\" / 50px 50px;") != std::string_view::npos);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_rule_index_subgrid_autofill_and_vertical_baseline() {
+    static constexpr float kVpW = 800.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr size_t kCssBufCap = 8192U;
+    static constexpr float kExpectedGlRow0 = 20.0F;
+    static constexpr float kExpectedGlRow1 = 30.0F;
+    static constexpr float kExpectedSgMidY = 30.0F;
+    static constexpr float kVrlBorderPx = 5.0F;
+    static constexpr float kVrlHalfSpanPx = 10.0F;
+    static constexpr float kHalfFactor = 0.5F;
+
+    /* 1. Multi-rule stylesheet (>16 rules) exercises RuleHashIndex + CombinedSheetRuleIndex
+     *    and lazy ::before/::after storage while preserving cascade source order. */
+    std::string html = "<!doctype html><html><head><style>\n";
+    html += "body{margin:0;}\n";
+    for (int i = 0; i < 20; ++i) {
+        html += ".dummy_" + std::to_string(i) + "{color:rgb(1,2,3);}\n";
+    }
+    html += "#idx_tgt{width:40px;height:20px;color:rgb(10,20,30);}\n";
+    html += ".idx_cls{color:rgb(1,2,3);}\n";
+    html += "div.idx_cls{color:rgb(4,5,6);}\n";
+    html += "#idx_pseudo::before{content:'x';width:5px;}\n";
+
+    /* 2. Orthogonal (vertical-lr) subgrid inside grid-lanes expands repeat(auto-fill, [...])
+     *    to span+1 bracketed line-name slots without swapping resolved axes. */
+    html += ".gl_sg_p{display:inline grid-lanes;grid-template-columns:20px 20px 20px 20px 20px 20px;}\n";
+    html += ".gl_sg_c{display:grid;grid-column:2/span 4;writing-mode:vertical-lr;"
+            "grid-template-rows:subgrid [] [] repeat(auto-fill,[x]) [] [] [x];}\n";
+    html += ".gl_sg_i{min-width:0;min-height:10px;}\n";
+
+    /* 3. Row grid-lanes does not leak implicit column widths across items in the same column. */
+    html += ".gl_row_wrap{width:10px;height:10px;}\n";
+    html += ".gl_row_g{display:grid-lanes;grid-template-rows:auto auto;font:10px/1 monospace;}\n";
+    html += ".gl_row_a{grid-row:1;grid-column:1;}\n";
+    html += ".gl_row_b{grid-row:1/-1;grid-column:1;min-height:50px;}\n";
+
+    /* 4. Subgrid Pass 1 line-name inheritance places grid-row: middle at row 2 (y=30). */
+    html += ".sg_root{display:inline-grid;grid-template-columns:auto;grid-template-rows:"
+            "[top-start] min-content [top-end middle-start] min-content [middle-end];}\n";
+    html += ".sg_axis{display:grid;grid-template-columns:subgrid;grid-template-rows:subgrid;"
+            "grid-column:1/-1;grid-row:1/-1;align-items:baseline;}\n";
+    html += ".sg_top{grid-row:top;height:30px;width:40px;}\n";
+    html += ".sg_mid{grid-row:middle;height:20px;width:40px;}\n";
+
+    /* 5. Vertical-rl empty box synthesizes central baseline (height/width*0.5). */
+    html += ".vrl_g{writing-mode:vertical-rl;display:grid;width:200px;"
+            "grid-template:100px/100px 100px;}\n";
+    html += ".vrl_a{width:40px;height:40px;align-self:baseline;box-sizing:border-box;"
+            "border:5px solid black;line-height:0;}\n";
+    html += ".vrl_b{width:30px;height:30px;align-self:baseline;}\n";
+    html += ".vrl_sp{display:inline-block;width:20px;height:20px;}\n";
+
+    html += "</style></head><body>\n";
+    html += "<div id='idx_tgt' class='idx_cls'></div>\n";
+    html += "<div id='idx_pseudo'></div>\n";
+    html += "<div class='gl_sg_p'><div id='sg_orth' class='gl_sg_c'><div class='gl_sg_i'></div></div></div>\n";
+    html += "<div class='gl_row_wrap'><div id='gl_row_t' class='gl_row_g'>"
+            "<div class='gl_row_a'>XX XX</div>"
+            "<div class='gl_row_b'>XXXXXX X XXX</div></div></div>\n";
+    html += "<div class='sg_root'><div class='sg_axis'>"
+            "<div class='sg_top'></div><div id='sg_mid_el' class='sg_mid'></div>"
+            "</div></div>\n";
+    html += "<div class='vrl_g'><div id='vrl_a' class='vrl_a'><span class='vrl_sp'></span></div>"
+            "<div id='vrl_b' class='vrl_b'></div></div>\n";
+    html += "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpW;
+    opts.viewport_height_px = kVpH;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+
+    std::string cs_buf(kCssBufCap, '\0');
+    auto cs_of = [&](const char* sel) -> std::string {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        size_t len = 0U;
+        if (n == GRAVITY_NODE_INVALID) return {};
+        GravityLayoutBoxView bv{};
+        const GravityBoxId bid = l.box_for(n);
+        const float* rc = nullptr;
+        size_t rcc = 0U;
+        const float* rr = nullptr;
+        size_t rrc = 0U;
+        if (bid != GRAVITY_BOX_INVALID && gravity_layout_get_box(l.handle(), bid, &bv)) {
+            (void)gravity_layout_grid_resolved_tracks(l.handle(), bid, &rc, &rcc, &rr, &rrc);
+        }
+        (void)gravity_css_serialize_node_computed_style_ex(
+            st.handle(), n, rc, rcc, rr, rrc, cs_buf.data(), cs_buf.size(), &len);
+        return std::string(cs_buf.data(), len);
+    };
+    auto box = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. RuleHashIndex + CombinedSheetRuleIndex + lazy ::before */
+    GRAVITY_TEST_CHECK(cs_of("#idx_tgt").find("color: rgb(10, 20, 30);") != std::string::npos);
+    const GravityNodeId ps_n = gravity::CssSelector::parse("#idx_pseudo").query_first(doc);
+    GravityStrSpan ps_txt{};
+    GRAVITY_TEST_CHECK(gravity_css_before_style_for_node(st.handle(), ps_n, &ps_txt) != nullptr);
+    GRAVITY_TEST_CHECK(ps_txt.length == 1U && ps_txt.data[0] == 'x');
+
+    /* 2. Orthogonal subgrid repeat(auto-fill, [x]) line-name expansion */
+    GRAVITY_TEST_CHECK(
+        cs_of("#sg_orth").find("grid-template-rows: subgrid [] [] [] [] [x];") != std::string::npos);
+
+    /* 3. Row grid-lanes auto-placed sizing tracks wrap cleanly */
+    const GravityNodeId gr_n = gravity::CssSelector::parse("#gl_row_t").query_first(doc);
+    const float* gr_rows = nullptr;
+    size_t gr_cnt = 0U;
+    GRAVITY_TEST_CHECK(gravity_layout_grid_resolved_tracks(
+        l.handle(), l.box_for(gr_n), nullptr, nullptr, &gr_rows, &gr_cnt));
+    GRAVITY_TEST_CHECK(gr_rows != nullptr && gr_cnt == 2U);
+    GRAVITY_TEST_CHECK(approx(gr_rows[0], kExpectedGlRow0) && approx(gr_rows[1], kExpectedGlRow1));
+
+    /* 4. Subgrid Pass 1 line-name inheritance */
+    const GravityLayoutBoxView sg_root = box(".sg_root");
+    const GravityLayoutBoxView sg_mid = box("#sg_mid_el");
+    GRAVITY_TEST_CHECK(approx(sg_mid.border_box.y - sg_root.border_box.y, kExpectedSgMidY));
+
+    /* 5. Vertical-rl empty box central baseline matches inline-block sibling center */
+    const GravityLayoutBoxView vrl_a = box("#vrl_a");
+    const GravityLayoutBoxView vrl_b = box("#vrl_b");
+    const float vrl_a_base = vrl_a.border_box.x + vrl_a.border_box.width - kVrlBorderPx - kVrlHalfSpanPx;
+    const float vrl_b_center = vrl_b.border_box.x + vrl_b.border_box.width * kHalfFactor;
+    GRAVITY_TEST_CHECK(approx(vrl_a_base, vrl_b_center));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_leading_br_grid_baseline_and_vert_inline_grid_over_offset() {
+    static constexpr float kViewportW = 800.0F;
+    static constexpr float kViewportH = 600.0F;
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kExpectedVertBlackX = 75.0F;
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; }"
+        ".g { display: grid; grid-auto-columns: 200px; font: 20px/1 monospace; width: 600px; position: relative; }"
+        ".g > div { grid-row: 1; align-self: baseline; }"
+        "#b4 { grid-column: 1; }"
+        "#b5 { grid-column: 2; }"
+        "#w { writing-mode: vertical-rl; text-orientation: sideways; line-height: 0; position: relative; }"
+        ".ig { display: inline-grid; grid-auto-flow: column; }"
+        ".i1 { width: 150px; height: 100px; }"
+        ".i2 { align-self: baseline; width: 75px; height: 50px; }"
+        ".i3 { width: 100px; height: 75px; }"
+        "#blk { display: inline-block; width: 20px; height: 10px; }"
+        "</style></head><body>"
+        "<div class='g'><div id='b4'>ahem</div><div id='b5'><br><div style='display:inline-block;width:10px;height:50px;'></div></div></div>"
+        "<div id='w'><div id='blk'></div><div class='ig'><div class='i1'></div><div class='i2'></div><div class='i3'></div></div></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions lopts = gravity_layout_default_options();
+    lopts.viewport_width_px = kViewportW;
+    lopts.viewport_height_px = kViewportH;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &lopts);
+    GRAVITY_TEST_CHECK(l.valid());
+
+    auto box_of = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    /* 1. Leading <br> creates a first line box whose baseline aligns with sibling text line. */
+    const GravityLayoutBoxView b4 = box_of("#b4");
+    const GravityLayoutBoxView b5 = box_of("#b5");
+    GRAVITY_TEST_CHECK(std::fabs(b4.border_box.y - b5.border_box.y) <= kTolPx);
+
+    /* 2. vertical-rl inline-grid over-offset selects baseline-aligned child (.i2 at x=75). */
+    const GravityLayoutBoxView w = box_of("#w");
+    const GravityLayoutBoxView blk = box_of("#blk");
+    GRAVITY_TEST_CHECK(std::fabs((blk.border_box.x - w.border_box.x) - kExpectedVertBlackX) <= kTolPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_vert_align_baselines_multicol_and_flex_wrap() {
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kMcExpectedGridW = 150.0F;
+    static constexpr float kMcExpectedDivOffX = 105.0F;
+    static constexpr float kMcExpectedBoxOffX = 10.0F;
+    static constexpr float kMcExpectedBoxW = 130.0F;
+    static constexpr float kFxExpectedGridW = 121.0F;
+    static constexpr float kFxExpectedDivOffX = 70.0F;
+    static constexpr float kFxExpectedBoxOffX = 10.0F;
+    static constexpr float kFxExpectedBoxW = 95.0F;
+    static constexpr float kFxExpectedLine1X = 50.0F;
+    static constexpr float kFxExpectedLine2X = 15.0F;
+    const std::string_view html =
+        "<!DOCTYPE html><style>"
+        ".t_mc { display:grid; grid-auto-flow:column; inline-size:200px; position:relative; line-height:0; margin:40px; padding:10px; writing-mode:vertical-rl; }"
+        ".t_mc > div { font-size:20px; }"
+        ".mc { columns:3; column-fill:auto; padding:10px; border:solid 10px; }"
+        ".mc > div { break-inside:avoid; break-before:column; break-after:column; }"
+        ".mc span, .t_mc span, .t_fx span { display:inline-block; width:1em; height:1em; }"
+        ".t_fx { display:grid; grid-auto-flow:column; position:relative; line-height:0; font-size:20px; inline-size:200px; padding:10px; border:solid 3px; writing-mode:vertical-rl; }"
+        ".fx { display:flex; border:solid 5px; padding:10px; }"
+        "</style>"
+        "<div id='mc_g' class='t_mc' style='align-items:first baseline;'>"
+        "  <div id='mc_d'><span></span></div>"
+        "  <div id='mc_b' class='mc'>"
+        "    <div id='mc_c1' style='font-size:10px'><span></span><br><span></span><br><span></span></div>"
+        "    <div id='mc_c2' style='font-size:30px'><span></span><br><span></span><br><span></span></div>"
+        "    <div id='mc_c3' style='font-size:20px'><span></span><br><span></span><br><span></span></div>"
+        "  </div>"
+        "</div>"
+        "<div id='fx_g' class='t_fx' style='align-items:first baseline;'>"
+        "  <div id='fx_d'><span></span></div>"
+        "  <div id='fx_b' class='fx' style='flex-wrap:wrap;inline-size:50px;'>"
+        "    <div id='fx_i1' style='font-size:20px'><span></span></div>"
+        "    <div id='fx_i2' style='font-size:30px'><span></span></div>"
+        "    <div id='fx_i3' style='font-size:10px'><span></span></div>"
+        "    <div id='fx_i4' style='font-size:35px'><span></span></div>"
+        "  </div>"
+        "</div>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GravityLayoutOptions l_opts = gravity_layout_default_options();
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &l_opts);
+    auto box_of = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+    const auto mc_g = box_of("#mc_g");
+    const auto mc_d = box_of("#mc_d");
+    const auto mc_b = box_of("#mc_b");
+    GRAVITY_TEST_CHECK(std::fabs(mc_g.border_box.width - kMcExpectedGridW) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((mc_d.border_box.x - mc_g.border_box.x) - kMcExpectedDivOffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((mc_b.border_box.x - mc_g.border_box.x) - kMcExpectedBoxOffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(mc_b.border_box.width - kMcExpectedBoxW) <= kTolPx);
+
+    const auto fx_g = box_of("#fx_g");
+    const auto fx_d = box_of("#fx_d");
+    const auto fx_b = box_of("#fx_b");
+    const auto fx_i1 = box_of("#fx_i1");
+    const auto fx_i3 = box_of("#fx_i3");
+    GRAVITY_TEST_CHECK(std::fabs(fx_g.border_box.width - kFxExpectedGridW) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((fx_d.border_box.x - (fx_g.border_box.x + fx_g.border.left)) - kFxExpectedDivOffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((fx_b.border_box.x - (fx_g.border_box.x + fx_g.border.left)) - kFxExpectedBoxOffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(fx_b.border_box.width - kFxExpectedBoxW) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((fx_i1.border_box.x - fx_b.border_box.x) - kFxExpectedLine1X) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((fx_i3.border_box.x - fx_b.border_box.x) - kFxExpectedLine2X) <= kTolPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_vert_mixed_and_sideways_middle_baselines() {
+    constexpr float kTolPx = 1.0F;
+    constexpr float kVgmB6OffX = 15.0F;
+    constexpr float kVgmB6W = 20.0F;
+    constexpr float kVgmB7OffX = 0.0F;
+    constexpr float kVgmB7W = 50.0F;
+    constexpr float kVgmB8OffX = 8.0F;
+    constexpr float kVgmB8W = 50.0F;
+    constexpr float kVgsSidewaysB3OffX = 50.0F;
+    constexpr float kVgsSidewaysB3W = 50.0F;
+    constexpr float kVgsSidewaysB4W = 20.0F;
+    constexpr float kVgsSidewaysB5W = 74.0F;
+    constexpr float kVgsLrB6OffX = 13.0F;
+    constexpr float kVgsLrB8OffX = 0.0F;
+    const std::string_view html =
+        "<!DOCTYPE html><style>"
+        ".vg { display:grid; grid-auto-columns:1fr; position:relative; font:20px/1 Ahem; height:600px; }"
+        ".vlr { writing-mode:vertical-lr; }"
+        ".vrl { writing-mode:vertical-rl; }"
+        ".bl { align-self:baseline; }"
+        "</style>"
+        "<div id='vg_m' class='vg vlr'>"
+        "  <div id='mb6' class='bl' style='grid-row:1;grid-column:1'>ahem</div>"
+        "  <div id='mb7' class='bl' style='grid-row:1;grid-column:2'><div style='display:inline-block;width:50px;height:1px'></div></div>"
+        "  <div id='mb8' class='bl' style='grid-row:1;grid-column:3'><div style='display:inline-block;width:50px;height:1px;vertical-align:middle'></div></div>"
+        "  <div style='grid-row:1;grid-column:4;width:100px'></div>"
+        "</div>"
+        "<div id='vg_s' class='vg vrl' style='text-orientation:sideways'>"
+        "  <div id='sb4' class='bl' style='grid-row:1;grid-column:1'>ahem</div>"
+        "  <div id='sb5' class='bl' style='grid-row:1;grid-column:2'><br><div style='display:inline-block;width:50px;height:1px'></div></div>"
+        "  <div id='sb3' class='bl' style='grid-row:1;grid-column:3'><div style='display:inline-block;width:50px;height:1px;vertical-align:middle'></div></div>"
+        "  <div style='grid-row:1;grid-column:4;width:100px'></div>"
+        "</div>"
+        "<div id='vg_slr' class='vg vlr' style='text-orientation:sideways'>"
+        "  <div id='lb6' class='bl' style='grid-row:1;grid-column:1'>ahem</div>"
+        "  <div id='lb7' class='bl' style='grid-row:1;grid-column:2'><div style='display:inline-block;width:50px;height:1px'></div></div>"
+        "  <div id='lb8' class='bl' style='grid-row:1;grid-column:3'><div style='display:inline-block;width:50px;height:1px;vertical-align:middle'></div></div>"
+        "  <div style='grid-row:1;grid-column:4;width:100px'></div>"
+        "</div>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GravityLayoutOptions l_opts = gravity_layout_default_options();
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &l_opts);
+    auto bo = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+    const auto vgm = bo("#vg_m"), mb6 = bo("#mb6"), mb7 = bo("#mb7"), mb8 = bo("#mb8");
+    GRAVITY_TEST_CHECK(std::fabs((mb6.border_box.x - vgm.border_box.x) - kVgmB6OffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(mb6.border_box.width - kVgmB6W) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((mb7.border_box.x - vgm.border_box.x) - kVgmB7OffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(mb7.border_box.width - kVgmB7W) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((mb8.border_box.x - vgm.border_box.x) - kVgmB8OffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(mb8.border_box.width - kVgmB8W) <= kTolPx);
+
+    const auto vgs = bo("#vg_s"), sb4 = bo("#sb4"), sb5 = bo("#sb5"), sb3 = bo("#sb3");
+    GRAVITY_TEST_CHECK(std::fabs(sb4.border_box.width - kVgsSidewaysB4W) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(sb5.border_box.width - kVgsSidewaysB5W) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(sb3.border_box.width - kVgsSidewaysB3W) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((sb3.border_box.x - vgs.border_box.x) - kVgsSidewaysB3OffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((sb4.border_box.x + sb4.border_box.width) -
+                                 (sb5.border_box.x + sb5.border_box.width)) <= kTolPx);
+
+    const auto vglr = bo("#vg_slr"), lb6 = bo("#lb6"), lb7 = bo("#lb7"), lb8 = bo("#lb8");
+    GRAVITY_TEST_CHECK(std::fabs((lb6.border_box.x - vglr.border_box.x) - kVgsLrB6OffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((lb7.border_box.x - vglr.border_box.x) - kVgsLrB6OffX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((lb8.border_box.x - vglr.border_box.x) - kVgsLrB8OffX) <= kTolPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_baseline_borderbox_last_span_cyclic_orth_and_table_lh() {
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kExpectedTableRowSumPx = 90.0F;
+    static constexpr float kExpectedCyclicPctHPx = 43.0F;
+    static constexpr float kExpectedCyclicOffYPx = 56.0F;
+    static constexpr float kExpectedLastSpanBaseOffYPx = 40.0F;
+    static constexpr float kExpectedVertSpan2dOffYPx = 30.0F;
+    static constexpr float kExpectedVertSpan2dGridOffYPx = 10.0F;
+
+    const std::string html =
+        "<!doctype html><style>"
+        "body{margin:0;}"
+        "#tbl{border-spacing:0;border-collapse:collapse;font-size:16px;}"
+        "#tbl td{border:1px solid blue;padding:5px;}"
+        "#cyc{display:inline-grid;grid:minmax(0px,1fr)/auto 50px 100px;align-items:baseline;text-orientation:sideways;font:15px/1 Ahem;}"
+        "#bwrap{font:10px/1 Ahem;position:relative;}"
+        "#g7,#g8{display:inline-grid;grid-template-columns:50px 50px;grid-template-rows:50px 50px;width:150px;}"
+        "#g7 .r1,#g8 .r1{grid-row:1;grid-column:1;}"
+        "#g7 .lb,#g8 .b1{grid-row:1/3;grid-column:1;margin:10px 10px 10px 0;}"
+        "#om{display:inline-grid;grid:min-content min-content/min-content;font:50px/1 Ahem;align-items:start;}"
+        "#g2d{display:grid;grid-template-columns:repeat(4,auto);width:fit-content;align-items:baseline;justify-items:baseline;font:16px/1 Ahem;}"
+        "#g2d span{border-width:2px 5px 8px 4px;border-style:solid;padding:6px 3px 7px 8px;margin:10px 6px 4px 12px;}"
+        "</style>"
+        "<table id='tbl'>"
+        "<tr><td id='sc' rowspan='5'>B<br>B<br>B<br>B<br>B</td></tr>"
+        "<tr id='r1'><td>a</td></tr>"
+        "<tr id='r2' style='visibility:collapse'><td>b</td></tr>"
+        "<tr id='r3'><td>c</td></tr>"
+        "<tr id='r4'><td>d</td></tr>"
+        "</table>"
+        "<div id='cyc'>"
+        "<div id='c1' style='font-size:30px;height:50%'>E</div>"
+        "<div style='font-size:20px'>E</div>"
+        "<div style='font-size:80px;height:80px;writing-mode:vertical-lr'>E</div>"
+        "</div>"
+        "<div id='bwrap'>"
+        "<div id='g7'><div class='r1'></div><div class='lb' style='align-self:last baseline'></div></div>"
+        "<div id='g8'><div class='b1'></div><div class='r1'></div></div>"
+        "</div>"
+        "<div id='om'>"
+        "<div id='omv' style='writing-mode:vertical-lr;grid-row:1/3;grid-column:1'>XX X X</div>"
+        "<div style='grid-row:1;grid-column:1'>X X</div>"
+        "</div>"
+        "<div id='g2d'>"
+        "<span id='s20' style='writing-mode:vertical-lr;font:20px/1 Ahem;height:20px;padding-left:30px'>A<br>A</span>"
+        "<span style='font:40px/1 Ahem;height:40px;writing-mode:vertical-lr'>A<br>A</span>"
+        "</div>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GravityLayoutOptions l_opts = gravity_layout_default_options();
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &l_opts);
+    auto bo = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    const auto sc = bo("#sc"), r1 = bo("#r1"), r3 = bo("#r3"), r4 = bo("#r4");
+    const float rsum = std::round(r1.border_box.height) +
+                       std::round(r3.border_box.height) +
+                       std::round(r4.border_box.height);
+    GRAVITY_TEST_CHECK(std::fabs(std::round(sc.border_box.height) - kExpectedTableRowSumPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(std::round(sc.border_box.height) - rsum) <= 0.01F);
+
+    const auto cyc = bo("#cyc"), c1 = bo("#c1");
+    GRAVITY_TEST_CHECK(std::fabs((c1.border_box.y - cyc.border_box.y) - kExpectedCyclicOffYPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(c1.border_box.height - kExpectedCyclicPctHPx) <= kTolPx);
+
+    const auto g7 = bo("#g7"), bwrap = bo("#bwrap");
+    GRAVITY_TEST_CHECK(std::fabs((g7.border_box.y - bwrap.border_box.y) - kExpectedLastSpanBaseOffYPx) <= kTolPx);
+
+    constexpr float kDefaultOmvCols = 3.0F;
+    constexpr float kDefaultOmvFontPx = 50.0F;
+    const auto omv = bo("#omv");
+    /* Spanned min-content rows derive 2x glyph vertical height so "XX X X" wraps to 3x50px = 150px. */
+    static_assert(kDefaultOmvCols * kDefaultOmvFontPx == 150.0F);
+    GRAVITY_TEST_CHECK(omv.border_box.width >= kDefaultOmvCols * kDefaultOmvFontPx - kTolPx);
+
+    const auto g2d = bo("#g2d"), s20 = bo("#s20");
+    GRAVITY_TEST_CHECK(std::fabs((s20.border_box.y - g2d.border_box.y) - kExpectedVertSpan2dOffYPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((bo("#g2d span:nth-child(2)").border_box.y - g2d.border_box.y) -
+                                 kExpectedVertSpan2dGridOffYPx) <= kTolPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_grid_orthogonal_row_col_row_rerun_and_definite_baseline_cap() {
+    constexpr float kViewportPx = 600.0F;
+    constexpr float kTolPx = 1.0F;
+    constexpr float kG1BlueWidthPx = 20.0F;
+    constexpr float kG1BlueHeightPx = 105.0F;
+    constexpr float kG1MagOffsetXPx = 180.0F;
+    constexpr float kG1MagWidthPx = 120.0F;
+    constexpr float kG1MagHeightPx = 60.0F;
+    constexpr float kG1OrgOffsetYPx = 105.0F;
+    constexpr float kG1OrgHeightPx = 95.0F;
+    constexpr float kG2MagOffsetXPx = 35.0F;
+    constexpr float kG2MagWidthPx = 265.0F;
+    constexpr float kG2OrgWidthPx = 100.0F;
+    constexpr float kG2OrgHeightPx = 170.0F;
+    constexpr float kG5BlueHeightPx = 115.0F;
+    constexpr float kG5MagWidthPx = 280.0F;
+    constexpr float kG5OrgHeightPx = 170.0F;
+    constexpr float kDefBaseItem3OffsetXPx = 175.0F;
+    constexpr float kDefBaseItem2OffsetXPx = 35.0F;
+
+    const std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='g1' style='display:grid;width:300px;height:200px;align-items:start;justify-items:start;font:10px/1 Ahem'>"
+        "  <div id='g1b' style='writing-mode:vertical-lr;grid-row:1;grid-column:1'>XX XXX X XXX XX</div>"
+        "  <div id='g1m' style='grid-row:1;grid-column:3'>XXXX XX X XX XX X XXX XX XXXXX XXX XXX XX X XXX XX XXX X XXX XX XX</div>"
+        "  <div id='g1o' style='writing-mode:vertical-lr;grid-row:2;grid-column:2'>XXX X XXX XXX XXX XX X XXXXX XXX XX X XXXXX XX X XX XX X XXX XXX XXX XX X XXXX XXX XXX XXX XX X XXX XX XXXXX XXX XXX XX X XXX XX XXX  XXX XXX XX X XXX XX X XXX XX XX</div>"
+        "</div>"
+        "<div id='g2' style='display:grid;width:300px;height:200px;align-items:start;justify-items:start;font:10px/1 Ahem'>"
+        "  <div id='g2b' style='writing-mode:vertical-lr;grid-row:1/3;grid-column:1'>XX XXX X XXX XX</div>"
+        "  <div id='g2m' style='grid-row:1;grid-column:3'>XXXX XX X XX XX X XXX XX XXXXX XXX XXX XX X XXX XX XXX X XXX XX XX</div>"
+        "  <div id='g2o' style='writing-mode:vertical-lr;grid-row:2;grid-column:2/4'>XXX X XXX XXX XXX XX X XXXXX XXX XX X XXXXX XX X XX XX X XXX XXX XXX XX X XXXX XXX XXX XXX XX X XXX XX XXXXX XXX XXX XX X XXX XX XXX  XXX XXX XX X XXX XX X XXX XX XX</div>"
+        "</div>"
+        "<div id='g5' style='display:grid;width:300px;height:200px;align-items:start;justify-items:start;font:10px/1 Ahem'>"
+        "  <div id='g5b' style='writing-mode:vertical-lr;grid-row:1/3;grid-column:1'>XX XXX X XXX XX</div>"
+        "  <div id='g5m' style='grid-row:1;grid-column:2'>XXXX XX X XX XX X XXX XX XXXXX XXX XXX XX X XXX XX XXX X XXX XX XX</div>"
+        "  <div id='g5o' style='writing-mode:vertical-lr;grid-row:2/4;grid-column:2/3'>XXX X XXX XXX XXX XX X XXXXX XXX XX X XXXXX XX X XX XX X XXX XXX XXX XX X XXXX XXX XXX XXX XX X XXX XX XXXXX XXX XXX XX X XXX XX XXX  XXX XXX XX X XXX XX X XXX XX XX</div>"
+        "</div>"
+        "<div id='cb' style='display:inline-grid;justify-items:baseline;grid-template-rows:100px 100px;width:200px;text-orientation:sideways;font:15px/1 Ahem'>"
+        "  <div style='grid-row:1;grid-column:1;writing-mode:vertical-lr;font-size:50px;padding-left:25px'>E</div>"
+        "  <div id='cb2' style='grid-row:2;grid-column:1'>EE E EE EEEE E EE EEE EE E</div>"
+        "  <div id='cb3' style='grid-row:1/3;grid-column:2;width:25px'></div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kViewportPx;
+    opts.viewport_height_px = kViewportPx;
+    opts.text_port.measure_text = wpt100_ahem_measure;
+    auto l = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(l.valid());
+    auto bo = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView v{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(l.handle(), l.box_for(n), &v);
+        return v;
+    };
+
+    const auto g1 = bo("#g1"), g1b = bo("#g1b"), g1m = bo("#g1m"), g1o = bo("#g1o");
+    GRAVITY_TEST_CHECK(std::fabs(g1b.border_box.width - kG1BlueWidthPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g1b.border_box.height - kG1BlueHeightPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((g1m.border_box.x - g1.border_box.x) - kG1MagOffsetXPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g1m.border_box.width - kG1MagWidthPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g1m.border_box.height - kG1MagHeightPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((g1o.border_box.y - g1.border_box.y) - kG1OrgOffsetYPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g1o.border_box.height - kG1OrgHeightPx) <= kTolPx);
+
+    const auto g2 = bo("#g2"), g2m = bo("#g2m"), g2o = bo("#g2o");
+    GRAVITY_TEST_CHECK(std::fabs((g2m.border_box.x - g2.border_box.x) - kG2MagOffsetXPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g2m.border_box.width - kG2MagWidthPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g2o.border_box.width - kG2OrgWidthPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g2o.border_box.height - kG2OrgHeightPx) <= kTolPx);
+
+    const auto g5b = bo("#g5b"), g5m = bo("#g5m"), g5o = bo("#g5o");
+    GRAVITY_TEST_CHECK(std::fabs(g5b.border_box.height - kG5BlueHeightPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g5m.border_box.width - kG5MagWidthPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(g5o.border_box.height - kG5OrgHeightPx) <= kTolPx);
+
+    const auto cb = bo("#cb"), cb2 = bo("#cb2"), cb3 = bo("#cb3");
+    GRAVITY_TEST_CHECK(std::fabs((cb2.border_box.x - cb.border_box.x) - kDefBaseItem2OffsetXPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((cb3.border_box.x - cb.border_box.x) - kDefBaseItem3OffsetXPx) <= kTolPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_flex_intrinsic_height_bounds_and_grid_max_size_padding() {
+    static constexpr float kVpW = 800.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kFlexSingleHPx = 45.0F;
+    static constexpr float kFlexColWrapMinHPx = 70.0F;
+    static constexpr float kFlexColWrapMaxHPx = 130.0F;
+    static constexpr float kGridPadPctHPx = 160.0F;
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "body{margin:0;}"
+        ".fx{display:inline-flex;border:5px solid black;}"
+        ".fx > div{width:25px;height:25px;border:5px solid gray;}"
+        ".min{height:0;min-height:min-content;}"
+        ".max{height:200px;max-height:min-content;}"
+        ".wrap_c{flex-flow:column wrap;}"
+        ".wrap_c > div{width:25px;height:50px;border:5px solid gray;flex-shrink:0;}"
+        ".gm{display:grid;grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);"
+        "max-width:300px;max-height:200px;box-sizing:border-box;padding:10%;}"
+        ".gi{grid-column:-2;grid-row:-2;background:lime;}"
+        "</style></head><body>"
+        "<div id='fmin' class='fx min'><div></div></div>"
+        "<div id='fmax' class='fx max'><div></div></div>"
+        "<div id='fcmin' class='fx min wrap_c'><div></div><div></div></div>"
+        "<div id='fcmax' class='fx max wrap_c'><div></div><div></div></div>"
+        "<div style='width:min-content'><div id='gm' class='gm'><div class='gi'>x</div></div></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpW;
+    opts.viewport_height_px = kVpH;
+    auto lt = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(lt.valid());
+
+    auto h_of = [&](const char* sel) -> float {
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        GravityLayoutBoxView bv{};
+        if (n == GRAVITY_NODE_INVALID || !gravity_layout_get_box(lt.handle(), lt.box_for(n), &bv)) {
+            return -1.0F;
+        }
+        return bv.border_box.height;
+    };
+
+    const float fmin_h = h_of("#fmin");
+    const float fmax_h = h_of("#fmax");
+    const float fcmin_h = h_of("#fcmin");
+    const float fcmax_h = h_of("#fcmax");
+    const float gm_h = h_of("#gm");
+    GRAVITY_TEST_CHECK(std::fabs(fmin_h - kFlexSingleHPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(fmax_h - kFlexSingleHPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(fcmin_h - kFlexColWrapMinHPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(fcmax_h - kFlexColWrapMaxHPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(gm_h - kGridPadPctHPx) <= kTolPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_line_clamp_baselines_horz_and_vertical() {
+    static constexpr float kVpW = 800.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kHorzLastOffsetYPx = 110.0F;
+    static constexpr float kVrlFirstOffsetXPx = 105.0F;
+    static constexpr float kVrlLastOffsetXPx = 25.0F;
+    static constexpr float kVlrFirstOffsetXPx = 25.0F;
+    static constexpr float kVlrLastOffsetXPx = 105.0F;
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "body{margin:0;}"
+        ".t{display:flex;inline-size:100px;position:relative;line-height:0;padding:10px;}"
+        ".t > div{font-size:30px;}"
+        ".lc{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;"
+        "line-clamp:3 no-ellipsis;border:solid 10px;font-size:40px !important;overflow:hidden;}"
+        "span{display:inline-block;width:1em;height:1em;}"
+        ".vrl{writing-mode:vertical-rl;}"
+        ".vlr{writing-mode:vertical-lr;}"
+        "</style></head><body>"
+        "<div id='th' class='t' style='align-items:last baseline'>"
+        "  <div id='ph'><span></span></div>"
+        "  <div class='lc'><span></span><br><span></span><br><span></span><br><span></span><br><span></span></div>"
+        "</div>"
+        "<div id='tvrl1' class='t vrl' style='align-items:first baseline'>"
+        "  <div id='pvrl1'><span></span></div>"
+        "  <div class='lc'><span></span><div><span></span><br><span></span><br><span></span><br><span></span></div></div>"
+        "</div>"
+        "<div id='tvrl2' class='t vrl' style='align-items:last baseline'>"
+        "  <div id='pvrl2'><span></span></div>"
+        "  <div class='lc'><span></span><div><span></span><br><span></span><br><span></span><br><span></span></div></div>"
+        "</div>"
+        "<div id='tvlr1' class='t vlr' style='align-items:first baseline'>"
+        "  <div id='pvlr1'><span></span></div>"
+        "  <div class='lc'><span></span><div><span></span><br><span></span><br><span></span><br><span></span></div></div>"
+        "</div>"
+        "<div id='tvlr2' class='t vlr' style='align-items:last baseline'>"
+        "  <div id='pvlr2'><span></span></div>"
+        "  <div class='lc'><span></span><div><span></span><br><span></span><br><span></span><br><span></span></div></div>"
+        "</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpW;
+    opts.viewport_height_px = kVpH;
+    auto lt = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(lt.valid());
+
+    auto bo = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView bv{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(lt.handle(), lt.box_for(n), &bv);
+        return bv;
+    };
+
+    GRAVITY_TEST_CHECK(std::fabs((bo("#ph").border_box.y - bo("#th").border_box.y) - kHorzLastOffsetYPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((bo("#pvrl1").border_box.x - bo("#tvrl1").border_box.x) - kVrlFirstOffsetXPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((bo("#pvrl2").border_box.x - bo("#tvrl2").border_box.x) - kVrlLastOffsetXPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((bo("#pvlr1").border_box.x - bo("#tvlr1").border_box.x) - kVlrFirstOffsetXPx) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((bo("#pvlr2").border_box.x - bo("#tvlr2").border_box.x) - kVlrLastOffsetXPx) <= kTolPx);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_table_width_redistribution_and_empty_baseline_rules() {
+    static constexpr float kVpW = 800.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kColAutoExpectedW = 120.0F;
+    static constexpr float kColPctExpectedW = 55.0F;
+    static constexpr float kInlineTblExpectedH = 50.0F;
+    static constexpr float kNormEmptyTblExpectedH = 50.0F;
+    static constexpr float kAfterRowspanExpectedY = 15.0F;
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; }"
+        ".twr td { padding: 0; }"
+        ".twr div { height: 10px; }"
+        ".itbl { display: inline-table; border: 15px solid green; width: 0; height: 0; vertical-align: baseline; border-spacing: 0; }"
+        ".itbl td { padding: 4px; }"
+        ".cbox { position: relative; font: 50px/1 monospace; height: 100px; }"
+        "</style></head><body>"
+        "<table id='t4' class='twr' style='width:max-content; border-spacing:0'><tr>"
+        "<td id='t4_c0'><div style='display:inline-block;width:50px'></div><div style='display:inline-block;width:50px'></div></td>"
+        "<td style='width:100px'><div style='display:inline-block;width:50px'></div><div style='display:inline-block;width:25px'></div></td>"
+        "<td id='t4_c2' style='width:20%'><div style='display:inline-block;width:50px'></div><div style='display:inline-block;width:25px'></div></td>"
+        "</tr></table>"
+        "<div class='cbox'>Xp<table id='it1' class='itbl'><tr style='height:20px'></tr><tr></tr></table></div>"
+        "<div id='c2' class='cbox'>Xp<table class='itbl'>"
+        "<tr><td rowspan='2' style='height:80px'></td><td></td></tr>"
+        "<tr><td></td></tr>"
+        "</table><div id='after_rs' style='display:inline-block'>pX</div></div>"
+        "<div id='norm_empty' style='display:table; min-width:50px; height:50px;'>"
+        "<div style='display:table-row; height:100px;'></div></div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpW;
+    opts.viewport_height_px = kVpH;
+    auto lt = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(lt.valid());
+
+    auto bo = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView bv{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(lt.handle(), lt.box_for(n), &bv);
+        return bv;
+    };
+
+    GRAVITY_TEST_CHECK(std::fabs(bo("#t4_c0").border_box.width - kColAutoExpectedW) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(bo("#t4_c2").border_box.width - kColPctExpectedW) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(bo("#it1").border_box.height - kInlineTblExpectedH) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(bo("#norm_empty").border_box.height - kNormEmptyTblExpectedH) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs((bo("#after_rs").border_box.y - bo("#c2").border_box.y) -
+                                 kAfterRowspanExpectedY) <= kTolPx);
+
+    gravity_document_destroy(doc);
+
+    /* Grid Lanes L3: auto-placed span-1 items contribute virtually to non-definite baseline tracks */
+    static constexpr float kGlExpectedH = 128.0F;
+    static constexpr std::string_view kGlHtml =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; }"
+        ".gl { display: grid-lanes; width: 300px; align-items: baseline; line-height: 1; "
+        "grid-template-rows: minmax(0px, auto) 30px minmax(0px, auto); }"
+        "</style></head><body><div id='gl' class='gl'>"
+        "<div style='font-size:20px;width:60px'>E</div>"
+        "<div style='font-size:20px;width:60px'>E</div>"
+        "<div style='font-size:30px;width:60px'>E</div>"
+        "<div style='font-size:40px;padding-top:25px;width:60px;grid-row:span 2'>E</div>"
+        "<div style='font-size:20px;padding-bottom:5px;width:60px;grid-row:3'>E</div>"
+        "</div></body></html>";
+    GravityDocument* gl_doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kGlHtml.data(), kGlHtml.size(), nullptr, &gl_doc) == GRAVITY_OK);
+    auto gl_st = gravity::StyleTree::resolve_document(gl_doc);
+    GRAVITY_TEST_CHECK(gl_st.valid());
+    auto gl_lt = gravity::LayoutTree::compute(gl_doc, gl_st.handle(), &opts);
+    GRAVITY_TEST_CHECK(gl_lt.valid());
+    GravityLayoutBoxView gl_bv{};
+    const GravityNodeId gl_n = gravity::CssSelector::parse("#gl").query_first(gl_doc);
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(gl_lt.handle(), gl_lt.box_for(gl_n), &gl_bv));
+    GRAVITY_TEST_CHECK(std::fabs(gl_bv.border_box.height - kGlExpectedH) <= kTolPx);
+    gravity_document_destroy(gl_doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1529,5 +2857,20 @@ int main() {
     GRAVITY_RUN_TEST(test_phase25_uax9_bidi_and_overflow_scrollbars);
     GRAVITY_RUN_TEST(test_phase27_vertical_baseline_subgrid_and_br_clear);
     GRAVITY_RUN_TEST(test_batch9_oof_inline_vertical_grid_and_flex_baselines);
+    GRAVITY_RUN_TEST(test_css_tables_conformance_fixes);
+    GRAVITY_RUN_TEST(test_grid_empty_fit_content_zoom_and_fr_freeze);
+    GRAVITY_RUN_TEST(test_grid_abspos_placement_fr_freeze_clip_and_implicit_offsets);
+    GRAVITY_RUN_TEST(test_grid_placement_flex_fr_hit_test_first_line_and_rtl_baseline);
+    GRAVITY_RUN_TEST(test_grid_fit_content_minmax_pseudo_overflow_subgrid_and_lanes);
+    GRAVITY_RUN_TEST(test_grid_lanes_aspect_ratio_nogrid_and_baseline_clamp);
+    GRAVITY_RUN_TEST(test_rule_index_subgrid_autofill_and_vertical_baseline);
+    GRAVITY_RUN_TEST(test_leading_br_grid_baseline_and_vert_inline_grid_over_offset);
+    GRAVITY_RUN_TEST(test_vert_align_baselines_multicol_and_flex_wrap);
+    GRAVITY_RUN_TEST(test_vert_mixed_and_sideways_middle_baselines);
+    GRAVITY_RUN_TEST(test_grid_baseline_borderbox_last_span_cyclic_orth_and_table_lh);
+    GRAVITY_RUN_TEST(test_grid_orthogonal_row_col_row_rerun_and_definite_baseline_cap);
+    GRAVITY_RUN_TEST(test_flex_intrinsic_height_bounds_and_grid_max_size_padding);
+    GRAVITY_RUN_TEST(test_line_clamp_baselines_horz_and_vertical);
+    GRAVITY_RUN_TEST(test_table_width_redistribution_and_empty_baseline_rules);
     GRAVITY_TEST_SUMMARY();
 }

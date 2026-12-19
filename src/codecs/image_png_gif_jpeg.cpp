@@ -1398,4 +1398,178 @@ GravityStatus decode_jpeg(const uint8_t* bytes,
 }
 #endif
 
+bool looks_like_ico(const uint8_t* bytes, size_t len) noexcept {
+    constexpr size_t kIcoHeaderSize = 6U;
+    constexpr size_t kIcoDirEntrySize = 16U;
+    constexpr uint16_t kIcoTypeIcon = 1U;
+    if (bytes == nullptr || len < kIcoHeaderSize + kIcoDirEntrySize) return false;
+    const uint16_t reserved = read_le16(bytes);
+    const uint16_t img_type = read_le16(bytes + 2U);
+    const uint16_t img_count = read_le16(bytes + 4U);
+    return reserved == 0U && img_type == kIcoTypeIcon && img_count > 0U;
+}
+
+uint32_t ico_frame_count(const uint8_t* bytes, size_t len) noexcept {
+    if (!looks_like_ico(bytes, len)) return 0U;
+    return 1U;
+}
+
+GravityStatus decode_ico_frame(const uint8_t* bytes,
+                               size_t len,
+                               uint32_t frame_index,
+                               DecodedImageFrame& out_frame) {
+    if (!looks_like_ico(bytes, len) || frame_index > 0U) return GRAVITY_ERR_INVALID_ARG;
+    constexpr size_t kIcoHeaderSize = 6U;
+    constexpr size_t kIcoDirEntrySize = 16U;
+    constexpr uint32_t kIcoDim256 = 256U;
+    constexpr uint32_t kMaxIconDim = 4096U;
+    constexpr size_t kBmpInfoHeaderSize = 40U;
+    constexpr uint32_t kBmpRgb = 0U;
+    constexpr uint32_t kBmpBitfields = 3U;
+    constexpr size_t kRgbQuadBytes = 4U;
+    constexpr size_t kRowAlignBits = 31U;
+    constexpr size_t kBitsPerByte = 8U;
+    constexpr uint16_t kBpp1 = 1U;
+    constexpr uint16_t kBpp4 = 4U;
+    constexpr uint16_t kBpp8 = 8U;
+    constexpr uint16_t kBpp24 = 24U;
+    constexpr uint16_t kBpp32 = 32U;
+
+    auto read_le32_u = [](const uint8_t* p) noexcept -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+               (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
+    };
+
+    const uint16_t count = read_le16(bytes + 4U);
+    size_t best_off = 0U;
+    size_t best_size = 0U;
+    uint32_t best_w = 0U;
+    uint32_t best_h = 0U;
+    for (uint16_t idx = 0U; idx < count; ++idx) {
+        const size_t eoff = kIcoHeaderSize + static_cast<size_t>(idx) * kIcoDirEntrySize;
+        if (eoff + kIcoDirEntrySize > len) break;
+        const uint32_t ew = (bytes[eoff + 0U] == 0U) ? kIcoDim256 : bytes[eoff + 0U];
+        const uint32_t eh = (bytes[eoff + 1U] == 0U) ? kIcoDim256 : bytes[eoff + 1U];
+        const uint32_t data_sz = read_le32_u(bytes + eoff + 8U);
+        const uint32_t data_off = read_le32_u(bytes + eoff + 12U);
+        if (data_sz == 0U || static_cast<size_t>(data_off) > len ||
+            static_cast<size_t>(data_sz) > len - static_cast<size_t>(data_off)) {
+            continue;
+        }
+        if (ew >= best_w && eh >= best_h) {
+            best_w = ew;
+            best_h = eh;
+            best_off = static_cast<size_t>(data_off);
+            best_size = static_cast<size_t>(data_sz);
+        }
+    }
+    if (best_size == 0U) return GRAVITY_ERR_SYNTAX;
+    const uint8_t* pay = bytes + best_off;
+
+#ifdef GRAVITY_HAVE_CODEC_PNG
+    if (looks_like_png(pay, best_size)) {
+        return decode_png_frame(pay, best_size, 0U, out_frame);
+    }
+#endif
+
+    if (best_size < kBmpInfoHeaderSize) return GRAVITY_ERR_SYNTAX;
+    const uint32_t hdr_size = read_le32_u(pay + 0U);
+    if (hdr_size < kBmpInfoHeaderSize || hdr_size > best_size) return GRAVITY_ERR_SYNTAX;
+    const int32_t dib_w_signed = static_cast<int32_t>(read_le32_u(pay + 4U));
+    const int32_t dib_h_signed = static_cast<int32_t>(read_le32_u(pay + 8U));
+    const uint16_t bpp = read_le16(pay + 14U);
+    const uint32_t comp = read_le32_u(pay + 16U);
+    const uint32_t clr_used = read_le32_u(pay + 32U);
+    if (dib_w_signed <= 0 || (comp != kBmpRgb && comp != kBmpBitfields)) return GRAVITY_ERR_SYNTAX;
+
+    const uint32_t w = static_cast<uint32_t>(dib_w_signed);
+    /* In ICO DIBs biHeight encodes XOR+AND heights (2x icon height). */
+    const uint32_t raw_h = (dib_h_signed >= 0) ? static_cast<uint32_t>(dib_h_signed)
+                                               : static_cast<uint32_t>(-dib_h_signed);
+    const uint32_t h = (best_h > 0U && raw_h == best_h * 2U) ? best_h : (raw_h / 2U);
+    const bool top_down = (dib_h_signed < 0);
+    if (w == 0U || h == 0U || w > kMaxIconDim || h > kMaxIconDim) return GRAVITY_ERR_SYNTAX;
+
+    size_t pos = hdr_size;
+    uint32_t pal_cnt = 0U;
+    if (bpp <= kBpp8) {
+        pal_cnt = (clr_used > 0U) ? std::min(clr_used, 1U << bpp) : (1U << bpp);
+    }
+    const size_t pal_bytes = static_cast<size_t>(pal_cnt) * kRgbQuadBytes;
+    if (pos + pal_bytes > best_size) return GRAVITY_ERR_SYNTAX;
+    const uint8_t* palette = pay + pos;
+    pos += pal_bytes;
+
+    const size_t xor_stride =
+        ((static_cast<size_t>(w) * bpp + kRowAlignBits) / (kRowAlignBits + 1U)) * kRgbQuadBytes;
+    const size_t xor_bytes = xor_stride * h;
+    if (pos + xor_bytes > best_size) return GRAVITY_ERR_SYNTAX;
+    const uint8_t* xor_pixels = pay + pos;
+    pos += xor_bytes;
+
+    const size_t and_stride =
+        ((static_cast<size_t>(w) + kRowAlignBits) / (kRowAlignBits + 1U)) * kRgbQuadBytes;
+    const bool has_and_mask = (pos + and_stride * h <= best_size);
+    const uint8_t* and_mask = has_and_mask ? (pay + pos) : nullptr;
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * kRgbaStride, 0U);
+    for (uint32_t y = 0U; y < h; ++y) {
+        const uint32_t sy = top_down ? y : (h - 1U - y);
+        const uint8_t* row = xor_pixels + static_cast<size_t>(sy) * xor_stride;
+        const uint8_t* mrow = has_and_mask ? (and_mask + static_cast<size_t>(sy) * and_stride) : nullptr;
+        for (uint32_t x = 0U; x < w; ++x) {
+            uint8_t r = 0U, g = 0U, b = 0U;
+            uint8_t a = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+            if (bpp == kBpp1 || bpp == kBpp4 || bpp == kBpp8) {
+                uint32_t idx = 0U;
+                if (bpp == kBpp8) {
+                    idx = row[x];
+                } else if (bpp == kBpp4) {
+                    const uint8_t bv = row[x >> 1U];
+                    idx = ((x & 1U) == 0U) ? (bv >> 4U) : (bv & 0x0FU);
+                } else {
+                    const uint8_t bv = row[x / kBitsPerByte];
+                    const uint32_t shift = (kBitsPerByte - 1U) - (x % kBitsPerByte);
+                    idx = (bv >> shift) & 1U;
+                }
+                if (idx < pal_cnt) {
+                    const size_t po = static_cast<size_t>(idx) * kRgbQuadBytes;
+                    b = palette[po + 0U];
+                    g = palette[po + 1U];
+                    r = palette[po + 2U];
+                }
+            } else if (bpp == kBpp24) {
+                const size_t po = static_cast<size_t>(x) * 3U;
+                b = row[po + 0U];
+                g = row[po + 1U];
+                r = row[po + 2U];
+            } else if (bpp == kBpp32) {
+                const size_t po = static_cast<size_t>(x) * 4U;
+                b = row[po + 0U];
+                g = row[po + 1U];
+                r = row[po + 2U];
+                a = row[po + 3U];
+            } else {
+                return GRAVITY_ERR_SYNTAX;
+            }
+            if (mrow != nullptr && bpp != kBpp32) {
+                const uint8_t mb = mrow[x / kBitsPerByte];
+                const uint32_t mshift = (kBitsPerByte - 1U) - (x % kBitsPerByte);
+                if (((mb >> mshift) & 1U) != 0U) a = 0U;
+            }
+            const size_t di = (static_cast<size_t>(y) * w + x) * kRgbaStride;
+            rgba[di + 0U] = r;
+            rgba[di + 1U] = g;
+            rgba[di + 2U] = b;
+            rgba[di + 3U] = a;
+        }
+    }
+
+    out_frame.width = w;
+    out_frame.height = h;
+    out_frame.delay_ms = 0U;
+    out_frame.rgba = std::move(rgba);
+    return GRAVITY_OK;
+}
+
 } /* namespace gravity::codecs_internal */

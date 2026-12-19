@@ -381,14 +381,25 @@ bool dimension_unit_to_px(std::string_view u,
     const double root_font = ctx.root_font_px > 0.0F
                                  ? static_cast<double>(ctx.root_font_px)
                                  : static_cast<double>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-    const double cur_font = ctx.font_px > 0.0F ? static_cast<double>(ctx.font_px) : root_font;
+    const double cur_font =
+        (ctx.font_px > 0.0F || (ctx.font_px == 0.0F && ctx.root_font_px > 0.0F))
+            ? static_cast<double>(ctx.font_px)
+            : root_font;
     const double vw = static_cast<double>(ctx.viewport_width_px);
     const double vh = static_cast<double>(ctx.viewport_height_px);
-    const double cqw_px = (ctx.container_width_px > 0.0F) ? static_cast<double>(ctx.container_width_px) : vw;
-    const double cqh_px = (ctx.container_height_px > 0.0F) ? static_cast<double>(ctx.container_height_px) : vh;
+    const double cqw_px =
+        (ctx.container_width_px > 0.0F ||
+         (ctx.container_width_px == 0.0F && ctx.container_height_px < 0.0F))
+            ? static_cast<double>(ctx.container_width_px)
+            : vw;
+    const double cqh_px =
+        (ctx.container_height_px > 0.0F) ? static_cast<double>(ctx.container_height_px) : vh;
     const double dpi = static_cast<double>(GRAVITY_CSS_DPI_BASE);
+    const double zoom = (ctx.zoom_scale > 0.0F && std::isfinite(ctx.zoom_scale))
+                            ? static_cast<double>(ctx.zoom_scale)
+                            : 1.0;
 
-    if (u == "px") { out_px = val; return true; }
+    if (u == "px") { out_px = val * zoom; return true; }
     if (u == "em") { out_px = val * cur_font; return true; }
     if (u == "rem") { out_px = val * root_font; return true; }
     if (u == "ch") {
@@ -466,76 +477,76 @@ bool dimension_unit_to_px(std::string_view u,
         out_px = val * rlh;
         return true;
     }
-    if (u == "in") { out_px = val * dpi; return true; }
+    if (u == "in") { out_px = val * dpi * zoom; return true; }
     if (u == "pt") {
-        out_px = val * dpi / static_cast<double>(GRAVITY_CSS_POINTS_PER_INCH);
+        out_px = val * dpi * zoom / static_cast<double>(GRAVITY_CSS_POINTS_PER_INCH);
         return true;
     }
     if (u == "pc") {
-        out_px = val * dpi / static_cast<double>(GRAVITY_CSS_PICAS_PER_INCH);
+        out_px = val * dpi * zoom / static_cast<double>(GRAVITY_CSS_PICAS_PER_INCH);
         return true;
     }
     if (u == "cm") {
-        out_px = val * dpi * static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN) /
+        out_px = val * dpi * zoom * static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN) /
                  static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM);
         return true;
     }
     if (u == "mm") {
-        out_px = val * dpi * static_cast<double>(GRAVITY_CSS_MM_PER_INCH_DEN) /
+        out_px = val * dpi * zoom * static_cast<double>(GRAVITY_CSS_MM_PER_INCH_DEN) /
                  static_cast<double>(GRAVITY_CSS_MM_PER_INCH_NUM);
         return true;
     }
     if (u == "q") {
-        out_px = val * dpi * static_cast<double>(GRAVITY_CSS_Q_PER_INCH_DEN) /
+        out_px = val * dpi * zoom * static_cast<double>(GRAVITY_CSS_Q_PER_INCH_DEN) /
                  static_cast<double>(GRAVITY_CSS_Q_PER_INCH_NUM);
         return true;
     }
     if (u == "vw" || u == "dvw" || u == "svw" || u == "lvw") {
-        out_px = val * vw / kPercentDivisor;
+        out_px = val * vw * zoom / kPercentDivisor;
         return true;
     }
     if (u == "vh" || u == "dvh" || u == "svh" || u == "lvh") {
-        out_px = val * vh / kPercentDivisor;
+        out_px = val * vh * zoom / kPercentDivisor;
         return true;
     }
     if (u == "cqw") {
-        out_px = val * cqw_px / kPercentDivisor;
+        out_px = val * cqw_px * zoom / kPercentDivisor;
         return true;
     }
     if (u == "cqh") {
-        out_px = val * cqh_px / kPercentDivisor;
+        out_px = val * cqh_px * zoom / kPercentDivisor;
         return true;
     }
     if (u == "vi" || u == "svi" || u == "lvi" || u == "dvi") {
-        out_px = val * ((ctx.vertical_writing_mode != 0U) ? vh : vw) / kPercentDivisor;
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? vh : vw) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "cqi") {
-        out_px = val * ((ctx.vertical_writing_mode != 0U) ? cqh_px : cqw_px) / kPercentDivisor;
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? cqh_px : cqw_px) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "vb" || u == "svb" || u == "lvb" || u == "dvb") {
-        out_px = val * ((ctx.vertical_writing_mode != 0U) ? vw : vh) / kPercentDivisor;
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? vw : vh) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "cqb") {
-        out_px = val * ((ctx.vertical_writing_mode != 0U) ? cqw_px : cqh_px) / kPercentDivisor;
+        out_px = val * ((ctx.vertical_writing_mode != 0U) ? cqw_px : cqh_px) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "vmin" || u == "dvmin" || u == "svmin" || u == "lvmin") {
-        out_px = val * std::min(vw, vh) / kPercentDivisor;
+        out_px = val * std::min(vw, vh) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "cqmin") {
-        out_px = val * std::min(cqw_px, cqh_px) / kPercentDivisor;
+        out_px = val * std::min(cqw_px, cqh_px) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "vmax" || u == "dvmax" || u == "svmax" || u == "lvmax") {
-        out_px = val * std::max(vw, vh) / kPercentDivisor;
+        out_px = val * std::max(vw, vh) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "cqmax") {
-        out_px = val * std::max(cqw_px, cqh_px) / kPercentDivisor;
+        out_px = val * std::max(cqw_px, cqh_px) * zoom / kPercentDivisor;
         return true;
     }
     if (u == "fr") {
@@ -584,7 +595,8 @@ bool parse_color_function(const std::vector<Token>& tokens,
                           size_t idx,
                           GravityCssColor current_color,
                           bool prefers_dark,
-                          GravityCssColor& out) {
+                          GravityCssColor& out,
+                          const GravityCssCalcContext* calc_ctx = nullptr) {
     const std::string fn = ascii_lower(tokens[idx].text);
     const bool is_rgb = (fn == "rgb" || fn == "rgba");
     const bool is_hsl = (fn == "hsl" || fn == "hsla");
@@ -606,7 +618,7 @@ bool parse_color_function(const std::vector<Token>& tokens,
         const auto args = split_fn_args_by_comma(tokens, idx, closed);
         if (!closed || args.size() != 2U) return false;
         return gravity::css_internal::parse_color_with_scheme(
-            args[prefers_dark ? 1U : 0U], current_color, prefers_dark, out);
+            args[prefers_dark ? 1U : 0U], current_color, prefers_dark, out, calc_ctx);
     }
 
     if (is_mix) {
@@ -637,7 +649,7 @@ bool parse_color_function(const std::vector<Token>& tokens,
             }
             return !color_toks.empty() &&
                    gravity::css_internal::parse_color_with_scheme(
-                       color_toks, current_color, prefers_dark, c_out);
+                       color_toks, current_color, prefers_dark, c_out, calc_ctx);
         };
         GravityCssColor c1{};
         GravityCssColor c2{};
@@ -674,6 +686,91 @@ bool parse_color_function(const std::vector<Token>& tokens,
         return true;
     }
 
+    /* Relative Color Syntax (CSS Color 5): <color-fn>(from <origin> c0 c1 c2 [/ a]) */
+    {
+        size_t p_from = idx + 1U;
+        while (p_from < tokens.size() && tokens[p_from].kind == TokenKind::Whitespace) ++p_from;
+        if (p_from < tokens.size() && tokens[p_from].kind == TokenKind::Ident &&
+            ascii_lower(tokens[p_from].text) == "from") {
+            size_t fn_end = idx + 1U;
+            size_t fd = 1U;
+            while (fn_end < tokens.size() && fd > 0U) {
+                if (tokens[fn_end].kind == TokenKind::Function ||
+                    tokens[fn_end].kind == TokenKind::LeftParen) {
+                    ++fd;
+                } else if (tokens[fn_end].kind == TokenKind::RightParen) {
+                    --fd;
+                    if (fd == 0U) break;
+                }
+                ++fn_end;
+            }
+            if (fd != 0U) return false;
+            size_t p_orig = p_from + 1U;
+            while (p_orig < fn_end && tokens[p_orig].kind == TokenKind::Whitespace) ++p_orig;
+            if (p_orig >= fn_end) return false;
+            size_t orig_end = p_orig + 1U;
+            if (tokens[p_orig].kind == TokenKind::Function ||
+                tokens[p_orig].kind == TokenKind::LeftParen) {
+                size_t od = 1U;
+                while (orig_end < fn_end && od > 0U) {
+                    if (tokens[orig_end].kind == TokenKind::Function ||
+                        tokens[orig_end].kind == TokenKind::LeftParen) {
+                        ++od;
+                    } else if (tokens[orig_end].kind == TokenKind::RightParen) {
+                        --od;
+                    }
+                    ++orig_end;
+                }
+                if (od != 0U) return false;
+            }
+            const std::vector<Token> orig_toks(tokens.begin() + static_cast<ptrdiff_t>(p_orig),
+                                               tokens.begin() + static_cast<ptrdiff_t>(orig_end));
+            GravityCssColor origin{};
+            if (!gravity::css_internal::parse_color_with_scheme(
+                    orig_toks, current_color, prefers_dark, origin, calc_ctx)) {
+                return false;
+            }
+            std::vector<Token> rem_toks;
+            rem_toks.reserve((fn_end - orig_end) + 2U);
+            if (is_color_fn) {
+                /* Keep optional colorspace keyword before channel substitution */
+            }
+            auto sub_ident = [&](const std::string& lw, double& out_v, bool& is_none_val) -> bool {
+                is_none_val = false;
+                if (lw == "alpha") {
+                    out_v = static_cast<double>(origin.a) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+                    return true;
+                }
+                if (is_rgb) {
+                    if (lw == "r") { out_v = static_cast<double>(origin.r); return true; }
+                    if (lw == "g") { out_v = static_cast<double>(origin.g); return true; }
+                    if (lw == "b") { out_v = static_cast<double>(origin.b); return true; }
+                } else if (is_color_fn) {
+                    if (lw == "r") { out_v = static_cast<double>(origin.r) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX); return true; }
+                    if (lw == "g") { out_v = static_cast<double>(origin.g) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX); return true; }
+                    if (lw == "b") { out_v = static_cast<double>(origin.b) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX); return true; }
+                }
+                return false;
+            };
+            rem_toks.push_back(tokens[idx]);
+            for (size_t k = orig_end; k < fn_end; ++k) {
+                const Token& tk = tokens[k];
+                if (tk.kind == TokenKind::Ident) {
+                    const std::string lw = ascii_lower(tk.text);
+                    double cv = 0.0;
+                    bool is_n = false;
+                    if (sub_ident(lw, cv, is_n)) {
+                        rem_toks.push_back(Token{TokenKind::Number, {}, {}, cv, false, false, '\0'});
+                        continue;
+                    }
+                }
+                rem_toks.push_back(tk);
+            }
+            rem_toks.push_back(Token{TokenKind::RightParen, ")", {}, 0.0, false, false, '\0'});
+            return parse_color_function(rem_toks, 0U, current_color, prefers_dark, out, calc_ctx);
+        }
+    }
+
     std::vector<Token> args;
     size_t i = idx + 1U;
     size_t depth = 1U;
@@ -693,6 +790,8 @@ bool parse_color_function(const std::vector<Token>& tokens,
             }
             if (md != 0U) return false;
             GravityCssCalcContext mctx{};
+            if (calc_ctx != nullptr) mctx = *calc_ctx;
+            mctx.percentage_basis_px = -1.0F;
             bool is_pct = false;
             double mval = 0.0;
             double ang_deg = 0.0;
@@ -1085,6 +1184,18 @@ bool try_parse_math_ident_const(std::string_view kw, double& out_val) noexcept {
     return false;
 }
 
+CalcDim collapse_pct_to_len(CalcDim d) noexcept {
+    return CalcDim{static_cast<int8_t>(d.len + d.pct), 0, d.angle, d.time, d.res, d.fr};
+}
+
+double css_pow_eval(double a, double b) noexcept {
+    /* CSS Values 4 Section 10.6: NaN is infectious and pow(+/-1, +/-Inf) is NaN */
+    if (std::isnan(a) || std::isnan(b) || (std::fabs(a) == 1.0 && std::isinf(b))) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return std::pow(a, b);
+}
+
 bool combine_dims_additive(CalcVal& a,
                            CalcVal& b,
                            bool pct_resolves_to_len,
@@ -1094,17 +1205,14 @@ bool combine_dims_additive(CalcVal& a,
         return true;
     }
     if (pct_resolves_to_len) {
-        auto coerce_len = [](CalcVal& v) {
-            if (v.dim.is_pure_pct()) {
-                v.dim = CalcDim{1, 0, 0, 0, 0, 0};
-                v.has_pct_operand = true;
-            }
-        };
-        if ((a.dim.is_pure_len() && b.dim.is_pure_pct()) ||
-            (a.dim.is_pure_pct() && b.dim.is_pure_len())) {
-            coerce_len(a);
-            coerce_len(b);
-            out_dim = CalcDim{1, 0, 0, 0, 0, 0};
+        const CalcDim ca = collapse_pct_to_len(a.dim);
+        const CalcDim cb = collapse_pct_to_len(b.dim);
+        if (ca == cb && (a.dim.pct != 0 || b.dim.pct != 0)) {
+            a.dim = ca;
+            b.dim = ca;
+            a.has_pct_operand = true;
+            b.has_pct_operand = true;
+            out_dim = ca;
             return true;
         }
     }
@@ -1191,6 +1299,9 @@ private:
     void skip_ws() noexcept { pos_ = skip_ws_from(pos_); }
 
     double to_px(const CalcVal& v) const noexcept {
+        if (!v.has_pct_operand || (v.pct == 0.0 && !std::signbit(v.pct))) {
+            return v.px;
+        }
         return v.px + (v.pct / kPercentDivisor) * static_cast<double>(ctx_.percentage_basis_px);
     }
 
@@ -1213,14 +1324,14 @@ private:
                 if (op == '*') {
                     if (out.is_scalar()) {
                         const double s = out.px;
-                        out.px = rhs.px * s;
+                        out.px = rhs.dim.is_pure_pct() ? 0.0 : (rhs.px * s);
                         out.pct = rhs.has_pct_operand ? (rhs.pct * s) : 0.0;
                         out.dim = rhs.dim;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
                         out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
                         out.has_non_affine_pct = out.has_non_affine_pct || rhs.has_non_affine_pct;
                     } else if (rhs.is_scalar()) {
-                        out.px *= rhs.px;
+                        out.px = out.dim.is_pure_pct() ? 0.0 : (out.px * rhs.px);
                         out.pct = out.has_pct_operand ? (out.pct * rhs.px) : 0.0;
                         out.has_deferred = out.has_deferred || rhs.has_deferred;
                         out.has_pct_operand = out.has_pct_operand || rhs.has_pct_operand;
@@ -1246,9 +1357,13 @@ private:
                 } else {
                     if (rhs.is_scalar()) {
                         const double den = rhs.px;
-                        out.px = (out.px == 0.0 && den == 0.0)
-                                     ? std::numeric_limits<double>::quiet_NaN()
-                                     : (out.px / den);
+                        if (out.dim.is_pure_pct()) {
+                            out.px = 0.0;
+                        } else {
+                            out.px = (out.px == 0.0 && den == 0.0)
+                                         ? std::numeric_limits<double>::quiet_NaN()
+                                         : (out.px / den);
+                        }
                         out.pct = out.has_pct_operand
                                       ? ((out.pct == 0.0 && den == 0.0)
                                              ? std::numeric_limits<double>::quiet_NaN()
@@ -1375,6 +1490,115 @@ private:
             std::vector<CalcVal> args;
             std::string round_mode = "nearest";
             bool progress_no_clamp = false;
+            if (fn == "calc-mix") {
+                struct MixItem {
+                    CalcVal val{};
+                    CalcVal weight{};
+                    bool has_weight = false;
+                };
+                std::vector<MixItem> items;
+                while (pos_ < end_) {
+                    skip_ws();
+                    if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                        tokens_[pos_].kind == TokenKind::Eof || tokens_[pos_].kind == TokenKind::Comma) {
+                        return false;
+                    }
+                    MixItem it;
+                    if (!parse_expr(it.val, depth + 1, false)) return false;
+                    skip_ws();
+                    if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Comma &&
+                        tokens_[pos_].kind != TokenKind::RightParen &&
+                        tokens_[pos_].kind != TokenKind::Eof) {
+                        if (!parse_expr(it.weight, depth + 1, false)) return false;
+                        if (!it.weight.dim.is_pure_pct()) return false;
+                        it.has_weight = true;
+                        skip_ws();
+                    }
+                    items.push_back(it);
+                    if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Comma) {
+                        ++pos_;
+                        skip_ws();
+                        if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                            tokens_[pos_].kind == TokenKind::Eof) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                    if (tokens_[pos_].kind != TokenKind::RightParen || items.empty()) return false;
+                    ++pos_;
+                } else if (items.empty()) {
+                    return false;
+                }
+                CalcDim udim = items[0].val.dim;
+                bool any_def = false;
+                bool all_pct_ops = true;
+                bool any_non_aff = false;
+                for (size_t k = 0U; k < items.size(); ++k) {
+                    if (k > 0U &&
+                        !combine_dims_additive(items[0].val, items[k].val, pct_resolves_to_len_, udim)) {
+                        return false;
+                    }
+                    if (items[k].val.has_deferred) any_def = true;
+                    if (!items[k].val.has_pct_operand) all_pct_ops = false;
+                    if (items[k].val.has_non_affine_pct) any_non_aff = true;
+                    if (items[k].has_weight && items[k].weight.has_deferred) any_def = true;
+                }
+                if (any_def) {
+                    out = CalcVal{0.0, 0.0, udim, true, all_pct_ops, any_non_aff};
+                    return true;
+                }
+                std::vector<double> ws(items.size(), 0.0);
+                double sum_exp = 0.0;
+                size_t miss_cnt = 0U;
+                for (size_t k = 0U; k < items.size(); ++k) {
+                    if (items[k].has_weight) {
+                        const double w = std::clamp(items[k].weight.pct, 0.0, kPercentDivisor);
+                        ws[k] = w;
+                        sum_exp += w;
+                    } else {
+                        ++miss_cnt;
+                    }
+                }
+                if (miss_cnt > 0U) {
+                    const double rem = std::max(0.0, kPercentDivisor - sum_exp);
+                    const double mw = rem / static_cast<double>(miss_cnt);
+                    for (size_t k = 0U; k < items.size(); ++k) {
+                        if (!items[k].has_weight) ws[k] = mw;
+                    }
+                }
+                double sum_w = 0.0;
+                for (const double w : ws) sum_w += w;
+                if (sum_w <= kZeroEpsilon) {
+                    const bool first_pct = items[0].val.has_pct_operand &&
+                                           std::fabs(items[0].val.px) < kZeroEpsilon &&
+                                           ctx_.percentage_basis_px < 0.0F;
+                    out = CalcVal{0.0, 0.0, items[0].val.dim, false, first_pct, false};
+                    return true;
+                }
+                const double norm = (sum_w > kPercentDivisor) ? sum_w : kPercentDivisor;
+                double acc_px = 0.0;
+                double acc_pct = 0.0;
+                bool res_has_pct = false;
+                for (size_t k = 0U; k < items.size(); ++k) {
+                    const double f = ws[k] / norm;
+                    if (f <= 0.0) continue;
+                    const CalcVal& cv = items[k].val;
+                    if (cv.is_scalar()) {
+                        acc_px += cv.px * f;
+                    } else if (ctx_.percentage_basis_px >= 0.0F && pct_resolves_to_len_) {
+                        acc_px += to_px(cv) * f;
+                    } else {
+                        acc_px += cv.px * f;
+                        acc_pct += cv.pct * f;
+                        if (cv.has_pct_operand) res_has_pct = true;
+                    }
+                }
+                out = CalcVal{acc_px, acc_pct, udim, false, res_has_pct, false};
+                return true;
+            }
             if (fn == "round") {
                 skip_ws();
                 if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident) {
@@ -1608,7 +1832,8 @@ private:
                 }
                 const double v = val_of(args[0]);
                 const double s = std::isnan(v) ? v : ((v > 0.0) ? 1.0 : ((v < 0.0) ? -1.0 : v));
-                out = CalcVal{s, 0.0, CalcDim{}, args[0].has_deferred, false, false};
+                out = CalcVal{s, 0.0, CalcDim{}, args[0].has_deferred,
+                              args[0].has_pct_operand, args[0].has_non_affine_pct};
                 return true;
             }
             if ((fn == "sin" || fn == "cos" || fn == "tan") && args.size() == 1U) {
@@ -1643,17 +1868,32 @@ private:
                 out = CalcVal{std::atan2(y, x), 0.0, adim, any_deferred(), false, false};
                 return true;
             }
+            const bool all_pct_ops = [&]() noexcept {
+                for (const CalcVal& cv : args) {
+                    if (cv.has_pct_operand) return true;
+                }
+                return false;
+            }();
+            const bool any_non_aff = [&]() noexcept {
+                for (const CalcVal& cv : args) {
+                    if (cv.has_non_affine_pct) return true;
+                }
+                return false;
+            }();
             if (fn == "sqrt" && args.size() == 1U && args[0].is_scalar()) {
-                out = CalcVal{std::sqrt(args[0].px), 0.0, CalcDim{}, args[0].has_deferred, false, false};
+                out = CalcVal{std::sqrt(args[0].px), 0.0, CalcDim{}, args[0].has_deferred,
+                              args[0].has_pct_operand, args[0].has_deferred || args[0].has_non_affine_pct};
                 return true;
             }
             if (fn == "pow" && args.size() == 2U && args[0].is_scalar() && args[1].is_scalar()) {
-                out = CalcVal{std::pow(args[0].px, args[1].px), 0.0, CalcDim{},
-                              args[0].has_deferred || args[1].has_deferred, false, false};
+                const bool def = args[0].has_deferred || args[1].has_deferred;
+                out = CalcVal{css_pow_eval(args[0].px, args[1].px), 0.0, CalcDim{}, def,
+                              all_pct_ops, def || any_non_aff};
                 return true;
             }
             if (fn == "exp" && args.size() == 1U && args[0].is_scalar()) {
-                out = CalcVal{std::exp(args[0].px), 0.0, CalcDim{}, args[0].has_deferred, false, false};
+                out = CalcVal{std::exp(args[0].px), 0.0, CalcDim{}, args[0].has_deferred,
+                              args[0].has_pct_operand, args[0].has_deferred || args[0].has_non_affine_pct};
                 return true;
             }
             if (fn == "log" && (args.size() == 1U || args.size() == 2U) && args[0].is_scalar()) {
@@ -1670,12 +1910,18 @@ private:
                         v = std::log(a) / std::log(b);
                     }
                 }
-                out = CalcVal{v, 0.0, CalcDim{}, any_deferred(), false, false};
+                const bool def = any_deferred();
+                out = CalcVal{v, 0.0, CalcDim{}, def, all_pct_ops, def || any_non_aff};
                 return true;
             }
             if (fn == "hypot") {
                 CalcDim udim{};
                 if (!unify_all_args(udim)) return false;
+                if (any_nan()) {
+                    out = CalcVal{std::numeric_limits<double>::quiet_NaN(), 0.0, udim,
+                                  false, all_pct_ops, any_non_aff};
+                    return true;
+                }
                 if (any_deferred() && !all_pure_pct()) {
                     out = CalcVal{1.0, 0.0, udim, true, true, true};
                     return true;
@@ -1687,7 +1933,7 @@ private:
                     acc = std::hypot(acc, v);
                 }
                 out = CalcVal{pp ? 0.0 : acc, pp ? acc : 0.0, udim, any_deferred(),
-                              args[0].has_pct_operand, pp && args.size() > 1U};
+                              all_pct_ops, (pp && args.size() > 1U) || any_non_aff};
                 return true;
             }
             if (fn == "progress" && args.size() == 3U) {
@@ -1751,8 +1997,9 @@ private:
                     if (std::isinf(a)) {
                         res = std::numeric_limits<double>::quiet_NaN();
                     } else if (std::isinf(raw_b)) {
-                        if (a == 0.0) res = std::signbit(raw_b) ? -0.0 : 0.0;
-                        else res = ((a < 0.0) == (raw_b < 0.0)) ? a : raw_b;
+                        res = (std::signbit(a) != std::signbit(raw_b))
+                                  ? std::numeric_limits<double>::quiet_NaN()
+                                  : a;
                     } else {
                         res = a - raw_b * std::floor(a / raw_b);
                         if (res == 0.0) res = std::signbit(raw_b) ? -0.0 : 0.0;
@@ -1889,7 +2136,11 @@ bool evaluate_calc_tokens(const std::vector<Token>& tokens,
         v.is_time() || v.is_angle() || v.is_res()) {
         return false;
     }
-    if (!v.is_scalar() && !v.dim.is_pure_len() && !v.dim.is_pure_pct() && !v.dim.is_pure_fr()) {
+    const CalcDim collapsed = collapse_pct_to_len(v.dim);
+    const bool valid_pct_len_combo =
+        pct_resolves_to_len && collapsed.is_pure_len() && (v.dim.pct != 0);
+    if (!v.is_scalar() && !v.dim.is_pure_len() && !v.dim.is_pure_pct() && !v.dim.is_pure_fr() &&
+        !valid_pct_len_combo) {
         return false;
     }
     if (out_is_scalar != nullptr) *out_is_scalar = v.is_scalar();
@@ -1897,17 +2148,17 @@ bool evaluate_calc_tokens(const std::vector<Token>& tokens,
         out_len = GravityCssLength{GRAVITY_LEN_FR, static_cast<float>(v.px), 0.0F};
         return true;
     }
-    if (v.has_non_affine_pct && ctx.percentage_basis_px < 0.0F) {
+    if ((v.has_non_affine_pct || v.has_deferred) && ctx.percentage_basis_px < 0.0F) {
         if (out_is_deferred != nullptr) *out_is_deferred = true;
         out_len = GravityCssLength{GRAVITY_LEN_CALC, static_cast<float>(v.px), static_cast<float>(v.pct)};
         return true;
     }
-    if ((v.has_deferred || v.has_pct_operand || v.dim.is_pure_pct()) && ctx.percentage_basis_px < 0.0F) {
+    if ((v.has_pct_operand || v.dim.is_pure_pct()) && ctx.percentage_basis_px < 0.0F) {
         if (out_is_deferred != nullptr) *out_is_deferred = true;
     }
-    if ((v.dim.is_pure_pct() ||
-         (!v.has_non_affine_pct && !v.has_deferred && v.dim.is_pure_len() &&
-          std::fabs(v.pct) >= kZeroEpsilon)) &&
+    if ((v.dim.is_pure_pct() || (v.dim.is_pure_len() && std::fabs(v.pct) >= kZeroEpsilon)) &&
+        !v.has_non_affine_pct && !v.has_deferred &&
+        std::isfinite(v.pct) && std::isfinite(v.px) &&
         std::fabs(v.px) < kZeroEpsilon && ctx.percentage_basis_px < 0.0F) {
         out_len = GravityCssLength{GRAVITY_LEN_PERCENT, static_cast<float>(v.pct), 0.0F};
         return true;
@@ -1953,6 +2204,141 @@ bool evaluate_scalar_or_pct_calc(const std::vector<Token>& tokens,
 
 } /* namespace */
 
+bool evaluate_scalar_or_pct_calc_ex(const std::vector<Token>& tokens,
+                                    size_t start,
+                                    size_t end,
+                                    const GravityCssCalcContext& ctx,
+                                    bool allow_nonfinite,
+                                    bool allow_pct,
+                                    bool& out_is_pct,
+                                    double& out_val,
+                                    const CssFontMetricHint* metric_hint) {
+    const bool pct_len = allow_pct && (ctx.percentage_basis_px >= 0.0F);
+    CalcParser parser(tokens, start, end, ctx, metric_hint, false, 0.0, pct_len);
+    CalcVal v;
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || v.is_none) {
+        return false;
+    }
+    if (v.is_scalar()) {
+        if (!allow_pct && v.has_pct_operand) return false;
+        out_is_pct = false;
+        out_val = v.px;
+        return allow_nonfinite || std::isfinite(out_val);
+    }
+    if (allow_pct && pct_len && collapse_pct_to_len(v.dim).is_scalar()) {
+        out_is_pct = false;
+        out_val = v.px + (v.pct / kPercentDivisor) * static_cast<double>(ctx.percentage_basis_px);
+        return allow_nonfinite || std::isfinite(out_val);
+    }
+    if (allow_pct && v.dim.is_pure_pct() && std::fabs(v.px) < kZeroEpsilon) {
+        out_is_pct = true;
+        out_val = v.pct;
+        return allow_nonfinite || std::isfinite(out_val);
+    }
+    return false;
+}
+
+bool resolve_relative_css_color(const std::vector<Token>& tokens,
+                                GravityCssColor current_color,
+                                bool prefers_dark,
+                                std::array<double, 4>& out_srgb01,
+                                GravityCssColor& out_color) {
+    size_t s = 0U;
+    while (s < tokens.size() && tokens[s].kind == TokenKind::Whitespace) ++s;
+    if (s >= tokens.size() || tokens[s].kind != TokenKind::Function) return false;
+    const std::string fn = ascii_lower(tokens[s].text);
+    size_t p = s + 1U;
+    while (p < tokens.size() && tokens[p].kind == TokenKind::Whitespace) ++p;
+    const bool is_from = (p < tokens.size() && tokens[p].kind == TokenKind::Ident &&
+                          ascii_lower(tokens[p].text) == "from");
+    const bool is_color_srgb =
+        (fn == "color" && p < tokens.size() && tokens[p].kind == TokenKind::Ident &&
+         ascii_lower(tokens[p].text) == "srgb");
+    const bool is_color_mix = (fn == "color-mix");
+    if (!is_from && !is_color_srgb && !is_color_mix) {
+        return false;
+    }
+    if (!parse_color_function(tokens, s, current_color, prefers_dark, out_color)) {
+        return false;
+    }
+    out_srgb01[0] = static_cast<double>(out_color.r) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+    out_srgb01[1] = static_cast<double>(out_color.g) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+    out_srgb01[2] = static_cast<double>(out_color.b) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+    out_srgb01[3] = static_cast<double>(out_color.a) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+    if (is_color_srgb) {
+        size_t cp = p + 1U;
+        std::vector<double> vals;
+        while (cp < tokens.size() && tokens[cp].kind != TokenKind::RightParen) {
+            if (tokens[cp].kind == TokenKind::Whitespace ||
+                (tokens[cp].kind == TokenKind::Delim && tokens[cp].delim == '/')) {
+                ++cp;
+                continue;
+            }
+            if (tokens[cp].kind == TokenKind::Number) {
+                vals.push_back(tokens[cp].number_value);
+            } else if (tokens[cp].kind == TokenKind::Percentage) {
+                vals.push_back(tokens[cp].number_value / kPercentDivisor);
+            } else if (tokens[cp].kind == TokenKind::Ident && ascii_lower(tokens[cp].text) == "none") {
+                vals.push_back(0.0);
+            } else {
+                vals.clear();
+                break;
+            }
+            ++cp;
+        }
+        if (vals.size() == 3U || vals.size() == 4U) {
+            out_srgb01[0] = vals[0];
+            out_srgb01[1] = vals[1];
+            out_srgb01[2] = vals[2];
+            out_srgb01[3] = (vals.size() == 4U) ? clamp_01(vals[3]) : 1.0;
+        }
+    }
+    if (is_color_mix) {
+        bool closed = false;
+        const auto args = split_fn_args_by_comma(tokens, s, closed);
+        if (closed && args.size() == 3U) {
+            std::string space = "srgb";
+            for (const auto& st : split_tokens_by_space(args[0])) {
+                if (!st.empty() && st[0].kind == TokenKind::Ident) {
+                    const std::string kw = ascii_lower(st[0].text);
+                    if (kw != "in") space = kw;
+                }
+            }
+            if (space == "srgb") {
+                auto parse_mi = [&](const std::vector<Token>& item, GravityCssColor& co,
+                                    double& po, bool& hp) -> bool {
+                    hp = false; po = 0.0;
+                    std::vector<Token> ct;
+                    for (const Token& tk : item) {
+                        if (tk.kind == TokenKind::Percentage) { po = tk.number_value; hp = true; }
+                        else if (tk.kind != TokenKind::Whitespace) { ct.push_back(tk); }
+                    }
+                    return !ct.empty() &&
+                           parse_color_with_scheme(ct, current_color, prefers_dark, co);
+                };
+                GravityCssColor c1{}, c2{};
+                double p1 = 0.0, p2 = 0.0;
+                bool h1 = false, h2 = false;
+                if (parse_mi(args[1], c1, p1, h1) && parse_mi(args[2], c2, p2, h2)) {
+                    if (!h1 && !h2) { p1 = 50.0; p2 = 50.0; }
+                    else if (h1 && !h2) { p2 = kPercentDivisor - p1; }
+                    else if (!h1 && h2) { p1 = kPercentDivisor - p2; }
+                    const double sm = p1 + p2;
+                    if (sm > 0.0) {
+                        const double w1 = p1 / sm, w2 = p2 / sm;
+                        const double inv255 = 1.0 / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+                        out_srgb01[0] = (static_cast<double>(c1.r) * w1 + static_cast<double>(c2.r) * w2) * inv255;
+                        out_srgb01[1] = (static_cast<double>(c1.g) * w1 + static_cast<double>(c2.g) * w2) * inv255;
+                        out_srgb01[2] = (static_cast<double>(c1.b) * w1 + static_cast<double>(c2.b) * w2) * inv255;
+                        out_srgb01[3] = (static_cast<double>(c1.a) * w1 + static_cast<double>(c2.a) * w2) * inv255;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool evaluate_angle_calc_deg(const std::vector<Token>& tokens,
                              size_t start,
                              size_t end,
@@ -1960,7 +2346,7 @@ bool evaluate_angle_calc_deg(const std::vector<Token>& tokens,
                              double& out_deg) {
     CalcParser parser(tokens, start, end, ctx, nullptr, false, 0.0, false);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_angle()) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_angle() || v.has_pct_operand) {
         return false;
     }
     out_deg = v.px * (kHalfCircleDeg / kPiConst);
@@ -1974,7 +2360,7 @@ bool evaluate_time_calc_sec(const std::vector<Token>& tokens,
                             double& out_sec) {
     CalcParser parser(tokens, start, end, ctx, nullptr, false, 0.0, false);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_time()) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_time() || v.has_pct_operand) {
         return false;
     }
     out_sec = v.px;
@@ -1988,7 +2374,7 @@ bool evaluate_resolution_calc_dppx(const std::vector<Token>& tokens,
                                    double& out_dppx) {
     CalcParser parser(tokens, start, end, ctx, nullptr, false, 0.0, false);
     CalcVal v;
-    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_res()) {
+    if (!parser.parse_expr(v, 0) || !parser.at_end() || !v.is_res() || v.has_pct_operand) {
         return false;
     }
     out_dppx = v.px;
@@ -2232,7 +2618,7 @@ std::string fmt_ast_number(double v) {
     if (std::isnan(v)) return "NaN";
     if (std::isinf(v)) return (v > 0.0) ? "infinity" : "-infinity";
     constexpr double kZeroSnapEps = 1e-12;
-    if (std::fabs(v) < kZeroSnapEps) return "0";
+    if (std::fabs(v) < kZeroSnapEps) return std::signbit(v) ? "-0" : "0";
     const double rv = std::round(v * kCanonRoundScale) / kCanonRoundScale;
     if (std::fabs(rv) < kCanonIntEps) return "0";
     if (std::fabs(rv - std::round(rv)) < kCanonIntEps && std::fabs(rv) < kCanonMaxExactInt) {
@@ -2292,11 +2678,14 @@ bool combine_ast_dims(const CalcDim& a,
         out_dim = a;
         return true;
     }
-    if (pct_resolves_to_len &&
-        ((a.is_pure_len() && b.is_pure_pct()) || (a.is_pure_pct() && b.is_pure_len()))) {
-        out_dim = CalcDim{1, 0, 0, 0, 0, 0};
-        out_mixed_pct_len = true;
-        return true;
+    if (pct_resolves_to_len) {
+        const CalcDim ca = collapse_pct_to_len(a);
+        const CalcDim cb = collapse_pct_to_len(b);
+        if (ca == cb && (a.pct != 0 || b.pct != 0)) {
+            out_dim = ca;
+            out_mixed_pct_len = true;
+            return true;
+        }
     }
     return false;
 }
@@ -2310,6 +2699,9 @@ AstPtr make_num_ast(double v) {
 }
 
 AstPtr make_dim_ast(double v, std::string unit, CalcDim d) {
+    if (unit == "%" && v == 0.0 && std::signbit(v)) {
+        v = 0.0;
+    }
     auto n = std::make_shared<AstNode>();
     n->kind = AstKind::Dimension;
     n->val = v;
@@ -2534,7 +2926,87 @@ private:
                         ++pos_;
                     }
                 }
-            } else if (fn == "progress") {
+            } else if (fn == "calc-mix") {
+                std::vector<AstPtr> mix_args;
+                CalcDim udim{};
+                bool has_dim = false;
+                bool local_saw_pct = false;
+                while (pos_ < end_) {
+                    skip_ws();
+                    if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                        tokens_[pos_].kind == TokenKind::Eof || tokens_[pos_].kind == TokenKind::Comma) {
+                        return false;
+                    }
+                    AstPtr val_ast;
+                    if (!parse_expr(val_ast, depth + 1, false)) return false;
+                    if (!has_dim) {
+                        udim = val_ast->dim;
+                        has_dim = true;
+                    } else if (!combine_ast_dims(udim, val_ast->dim, pct_to_len_, udim, local_saw_pct)) {
+                        return false;
+                    }
+                    AstPtr w_ast;
+                    skip_ws();
+                    if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Comma &&
+                        tokens_[pos_].kind != TokenKind::RightParen &&
+                        tokens_[pos_].kind != TokenKind::Eof) {
+                        const bool is_fn_w = (tokens_[pos_].kind == TokenKind::Function);
+                        const std::string w_fn_name =
+                            is_fn_w ? ascii_lower(tokens_[pos_].text) : std::string{};
+                        const bool saved_mix_pct = saw_pct_operand_;
+                        if (!parse_expr(w_ast, depth + 1, false)) return false;
+                        saw_pct_operand_ = saved_mix_pct;
+                        if (!w_ast->dim.is_pure_pct()) return false;
+                        if (is_fn_w && resolve_ctx_ == nullptr) {
+                            auto wrap = std::make_shared<AstNode>();
+                            wrap->kind = AstKind::Func;
+                            wrap->name = w_fn_name;
+                            wrap->dim = w_ast->dim;
+                            wrap->args = {w_ast};
+                            w_ast = wrap;
+                        } else if (!is_fn_w && w_ast->kind == AstKind::Dimension &&
+                                   w_ast->unit == "%" &&
+                                   (w_ast->val < 0.0 || w_ast->val > kPercentDivisor)) {
+                            return false;
+                        } else if (resolve_ctx_ != nullptr && w_ast->kind == AstKind::Dimension &&
+                                   w_ast->unit == "%" && std::isfinite(w_ast->val)) {
+                            w_ast = make_dim_ast(std::clamp(w_ast->val, 0.0, kPercentDivisor), "%", w_ast->dim);
+                        }
+                        skip_ws();
+                    } else {
+                        auto nw = std::make_shared<AstNode>();
+                        nw->kind = AstKind::NoneKw;
+                        w_ast = nw;
+                    }
+                    mix_args.push_back(std::move(val_ast));
+                    mix_args.push_back(std::move(w_ast));
+                    if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Comma) {
+                        ++pos_;
+                        skip_ws();
+                        if (pos_ >= end_ || tokens_[pos_].kind == TokenKind::RightParen ||
+                            tokens_[pos_].kind == TokenKind::Eof) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
+                    if (tokens_[pos_].kind != TokenKind::RightParen || mix_args.empty()) return false;
+                    ++pos_;
+                } else if (mix_args.empty()) {
+                    return false;
+                }
+                auto mix_node = std::make_shared<AstNode>();
+                mix_node->kind = AstKind::Func;
+                mix_node->name = "calc-mix";
+                mix_node->dim = udim;
+                mix_node->args = std::move(mix_args);
+                out = mix_node;
+                saw_pct_operand_ = saw_pct_operand_ || local_saw_pct;
+                return true;
+            }
+            if (fn == "progress") {
                 skip_ws();
                 if (pos_ < end_ && tokens_[pos_].kind == TokenKind::Ident &&
                     ascii_lower(tokens_[pos_].text) == "no-clamp") {
@@ -2543,6 +3015,8 @@ private:
                     skip_ws();
                 }
             }
+            const bool saved_saw_pct = saw_pct_operand_;
+            if (fn == "progress") saw_pct_operand_ = false;
             const bool allow_none = (fn == "clamp");
             std::vector<AstPtr> args;
             while (pos_ < end_) {
@@ -2565,6 +3039,13 @@ private:
                     continue;
                 }
                 break;
+            }
+            if (fn == "progress") {
+                bool all_pure_pct_args = (args.size() == 3U);
+                for (const AstPtr& pa : args) {
+                    if (!pa->dim.is_pure_pct()) { all_pure_pct_args = false; break; }
+                }
+                saw_pct_operand_ = all_pure_pct_args ? saved_saw_pct : (saved_saw_pct || saw_pct_operand_);
             }
             if (pos_ < end_ && tokens_[pos_].kind != TokenKind::Eof) {
                 if (tokens_[pos_].kind != TokenKind::RightParen || args.empty()) return false;
@@ -2913,10 +3394,11 @@ AstPtr simplify_calc_ast(const AstPtr& node) {
             }
             /* Absorb scalar multiplier into a single Dimension factor */
             if (kept.size() == 1U && kept[0]->kind == AstKind::Dimension) {
-                const double prod_v = kept[0]->val * num_acc;
+                double prod_v = kept[0]->val * num_acc;
                 if (!std::isfinite(prod_v)) {
                     return make_typed_nonfinite_ast(prod_v, kept[0]->dim, kept[0]->unit);
                 }
+                if (kept[0]->unit == "%" && prod_v == 0.0 && std::signbit(prod_v)) prod_v = 0.0;
                 return make_dim_ast(prod_v, kept[0]->unit, kept[0]->dim);
             }
             std::vector<AstPtr> out_factors;
@@ -2980,7 +3462,9 @@ AstPtr simplify_calc_ast(const AstPtr& node) {
                     bool merged = false;
                     for (auto& kv : by_unit) {
                         if (kv.first == t->unit) {
-                            kv.second = make_dim_ast(kv.second->val + t->val, t->unit, t->dim);
+                            double mv = kv.second->val + t->val;
+                            if (t->unit == "%" && mv == 0.0 && std::signbit(mv)) mv = 0.0;
+                            kv.second = make_dim_ast(mv, t->unit, t->dim);
                             merged = true;
                             break;
                         }
@@ -3059,6 +3543,96 @@ AstPtr simplify_calc_ast(const AstPtr& node) {
             if (node->name == "clamp" && sargs.size() == 3U &&
                 sargs[0]->kind == AstKind::NoneKw && sargs[2]->kind == AstKind::NoneKw) {
                 return sargs[1];
+            }
+            if (node->name == "calc-mix" && !sargs.empty() && (sargs.size() % 2U) == 0U) {
+                const size_t n_items = sargs.size() / 2U;
+                bool weights_foldable = true;
+                std::vector<double> ws(n_items, 0.0);
+                double sum_exp = 0.0;
+                size_t miss_cnt = 0U;
+                for (size_t k = 0U; k < n_items; ++k) {
+                    const AstPtr& wa = sargs[k * 2U + 1U];
+                    if (wa->kind == AstKind::NoneKw) {
+                        ++miss_cnt;
+                    } else if (wa->kind == AstKind::Dimension && wa->unit == "%" &&
+                               std::isfinite(wa->val) && wa->val >= 0.0 && wa->val <= kPercentDivisor) {
+                        ws[k] = wa->val;
+                        sum_exp += wa->val;
+                    } else {
+                        weights_foldable = false;
+                    }
+                }
+                if (weights_foldable) {
+                    if (miss_cnt > 0U) {
+                        const double rem = std::max(0.0, kPercentDivisor - sum_exp);
+                        const double mw = rem / static_cast<double>(miss_cnt);
+                        for (size_t k = 0U; k < n_items; ++k) {
+                            if (sargs[k * 2U + 1U]->kind == AstKind::NoneKw) ws[k] = mw;
+                        }
+                    }
+                    double sum_w = 0.0;
+                    for (const double w : ws) sum_w += w;
+                    if (sum_w <= kZeroEpsilon) {
+                        const AstPtr& v0 = sargs[0];
+                        const std::string zu = dim_canonical_unit(v0->dim);
+                        if (zu.empty()) return make_num_ast(0.0);
+                        return make_dim_ast(0.0, zu, v0->dim);
+                    }
+                    const double scale = (sum_w > kPercentDivisor) ? (kPercentDivisor / sum_w) : 1.0;
+                    for (double& w : ws) w *= scale;
+                    const CalcDim pct_dim{0, 1, 0, 0, 0, 0};
+                    std::vector<AstPtr> kept_args;
+                    kept_args.reserve(sargs.size());
+                    bool vals_foldable = true;
+                    std::string first_u;
+                    bool has_first_u = false;
+                    for (size_t k = 0U; k < n_items; ++k) {
+                        if (ws[k] <= kZeroEpsilon) continue;
+                        const AstPtr& va = sargs[k * 2U];
+                        kept_args.push_back(va);
+                        kept_args.push_back(make_dim_ast(ws[k], "%", pct_dim));
+                        if (va->kind == AstKind::Number) {
+                            if (!has_first_u) { first_u.clear(); has_first_u = true; }
+                            else if (!first_u.empty()) vals_foldable = false;
+                        } else if (va->kind == AstKind::Dimension &&
+                                   (is_canonical_spec_unit(va->unit) || va->unit == "%")) {
+                            if (!has_first_u) { first_u = va->unit; has_first_u = true; }
+                            else if (first_u != va->unit) vals_foldable = false;
+                        } else {
+                            vals_foldable = false;
+                        }
+                    }
+                    if (vals_foldable && !kept_args.empty()) {
+                        double acc = 0.0;
+                        for (size_t k = 0U; k < kept_args.size(); k += 2U) {
+                            acc += kept_args[k]->val * (kept_args[k + 1U]->val / kPercentDivisor);
+                        }
+                        if (first_u.empty()) return make_num_ast(acc);
+                        return make_dim_ast(acc, first_u, kept_args[0]->dim);
+                    }
+                    auto fn_out = std::make_shared<AstNode>(*node);
+                    fn_out->args = std::move(kept_args);
+                    return fn_out;
+                }
+                auto fn_out = std::make_shared<AstNode>(*node);
+                fn_out->args = std::move(sargs);
+                return fn_out;
+            }
+            if (node->name == "clamp" && sargs.size() == 3U && sargs[0]->kind == AstKind::NoneKw) {
+                auto mn = std::make_shared<AstNode>();
+                mn->kind = AstKind::Func;
+                mn->name = "min";
+                mn->dim = node->dim;
+                mn->args = {sargs[1], sargs[2]};
+                return simplify_calc_ast(mn);
+            }
+            if (node->name == "clamp" && sargs.size() == 3U && sargs[2]->kind == AstKind::NoneKw) {
+                auto mx = std::make_shared<AstNode>();
+                mx->kind = AstKind::Func;
+                mx->name = "max";
+                mx->dim = node->dim;
+                mx->args = {sargs[0], sargs[1]};
+                return simplify_calc_ast(mx);
             }
             /* Propagate NaN constants across min/max/clamp when compatible or single-kind */
             for (const AstPtr& a : sargs) {
@@ -3154,7 +3728,7 @@ AstPtr simplify_calc_ast(const AstPtr& node) {
                 } else if (fn == "sqrt") {
                     res = std::sqrt(val_of(sargs[0]));
                 } else if (fn == "pow") {
-                    res = std::pow(val_of(sargs[0]), val_of(sargs[1]));
+                    res = css_pow_eval(val_of(sargs[0]), val_of(sargs[1]));
                 } else if (fn == "exp") {
                     res = std::exp(val_of(sargs[0]));
                 } else if (fn == "log") {
@@ -3172,8 +3746,15 @@ AstPtr simplify_calc_ast(const AstPtr& node) {
                         }
                     }
                 } else if (fn == "hypot") {
+                    bool any_nan_h = false;
                     res = std::fabs(val_of(sargs[0]));
-                    for (size_t i = 1U; i < sargs.size(); ++i) res = std::hypot(res, val_of(sargs[i]));
+                    if (std::isnan(val_of(sargs[0]))) any_nan_h = true;
+                    for (size_t i = 1U; i < sargs.size(); ++i) {
+                        const double hv = val_of(sargs[i]);
+                        if (std::isnan(hv)) any_nan_h = true;
+                        res = std::hypot(res, hv);
+                    }
+                    if (any_nan_h) res = std::numeric_limits<double>::quiet_NaN();
                 } else if (fn == "progress" && sargs.size() == 3U) {
                     const double val = val_of(sargs[0]), lo = val_of(sargs[1]), hi = val_of(sargs[2]);
                     const double num = val - lo, den = hi - lo;
@@ -3199,8 +3780,9 @@ AstPtr simplify_calc_ast(const AstPtr& node) {
                     } else if (fn == "mod") {
                         if (std::isinf(a)) res = std::numeric_limits<double>::quiet_NaN();
                         else if (std::isinf(rb)) {
-                            res = (a == 0.0) ? (std::signbit(rb) ? -0.0 : 0.0)
-                                             : (((a < 0.0) == (rb < 0.0)) ? a : rb);
+                            res = (std::signbit(a) != std::signbit(rb))
+                                      ? std::numeric_limits<double>::quiet_NaN()
+                                      : a;
                         } else {
                             res = a - rb * std::floor(a / rb);
                             if (res == 0.0) res = std::signbit(rb) ? -0.0 : 0.0;
@@ -3303,9 +3885,18 @@ std::string serialize_ast_inner(const AstPtr& node, bool wrap_sum_parens) {
                     out.append(fmt_ast_number(-ch->val));
                     out.append(ch->unit);
                 } else if (ch->kind == AstKind::Product) {
-                    out.append(" + (");
-                    out.append(serialize_ast_inner(ch, false));
-                    out.push_back(')');
+                    if (!ch->args.empty() && ch->args[0]->kind == AstKind::Number &&
+                        std::isfinite(ch->args[0]->val) && ch->args[0]->val < 0.0) {
+                        auto pos_prod = std::make_shared<AstNode>(*ch);
+                        pos_prod->args[0] = make_num_ast(-ch->args[0]->val);
+                        out.append(" - (");
+                        out.append(serialize_ast_inner(pos_prod, false));
+                        out.push_back(')');
+                    } else {
+                        out.append(" + (");
+                        out.append(serialize_ast_inner(ch, false));
+                        out.push_back(')');
+                    }
                 } else {
                     out.append(" + ");
                     out.append(serialize_ast_inner(ch, false));
@@ -3336,6 +3927,18 @@ std::string serialize_ast_inner(const AstPtr& node, bool wrap_sum_parens) {
                 out.append(node->round_mode);
                 need_comma = true;
             }
+            if (node->name == "calc-mix") {
+                for (size_t k = 0U; k + 1U < node->args.size(); k += 2U) {
+                    if (k > 0U) out.append(", ");
+                    out.append(serialize_ast_inner(node->args[k], false));
+                    if (node->args[k + 1U] && node->args[k + 1U]->kind != AstKind::NoneKw) {
+                        out.push_back(' ');
+                        out.append(serialize_ast_inner(node->args[k + 1U], false));
+                    }
+                }
+                out.push_back(')');
+                return out;
+            }
             bool add_noclamp_sp = (node->name == "progress" && node->round_mode == "no-clamp");
             for (const AstPtr& a : node->args) {
                 if (need_comma) out.append(", ");
@@ -3359,12 +3962,12 @@ bool ast_matches_domain(const CalcDim& d,
         case CalcValueDomain::Any: return true;
         case CalcValueDomain::Number:
         case CalcValueDomain::Integer:
-            return d.is_scalar();
+            return d.is_scalar() || (allow_pct && collapse_pct_to_len(d).is_scalar());
         case CalcValueDomain::Length:
             return d.is_pure_len() && !saw_pct_operand;
         case CalcValueDomain::LengthPercentage:
             if (d.is_pure_len()) return allow_pct || !saw_pct_operand;
-            return allow_pct && d.is_pure_pct();
+            return allow_pct && (d.is_pure_pct() || collapse_pct_to_len(d).is_pure_len());
         case CalcValueDomain::Percentage:
             return d.is_pure_pct();
         case CalcValueDomain::Angle:
@@ -3521,7 +4124,18 @@ bool canonicalize_calc_size_value(const std::vector<Token>& tokens,
                 return false;
             }
             if (!allow_pct && dummy_len.unit == GRAVITY_LEN_PERCENT) return false;
-            basis_str = serialize_token_slice(basis_toks, 0U, basis_toks.size());
+            if (!is_def && dummy_len.unit == GRAVITY_LEN_PX && basis_toks.size() == 1U &&
+                basis_toks[0].kind == TokenKind::Dimension) {
+                const std::string bu = ascii_lower(basis_toks[0].unit);
+                if (bu == "px" || bu == "in" || bu == "cm" || bu == "mm" || bu == "q" ||
+                    bu == "pc" || bu == "pt") {
+                    basis_str = fmt_ast_number(static_cast<double>(dummy_len.value)) + "px";
+                } else {
+                    basis_str = serialize_token_slice(basis_toks, 0U, basis_toks.size());
+                }
+            } else {
+                basis_str = serialize_token_slice(basis_toks, 0U, basis_toks.size());
+            }
         }
     }
 
@@ -3582,8 +4196,36 @@ bool is_css_math_function_name(std::string_view fn_lower) noexcept {
            fn_lower == "asin" || fn_lower == "acos" || fn_lower == "atan" ||
            fn_lower == "atan2" || fn_lower == "sqrt" || fn_lower == "pow" ||
            fn_lower == "hypot" || fn_lower == "log" || fn_lower == "exp" ||
-           fn_lower == "progress" ||
+           fn_lower == "progress" || fn_lower == "calc-mix" ||
            fn_lower == "sibling-index" || fn_lower == "sibling-count";
+}
+
+static std::string serialize_css_ident_str(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() + 4U);
+    constexpr char kHex[] = "0123456789abcdef";
+    const bool neg_start = (raw.size() >= 2U && raw[0] == '-' &&
+                            ((raw[1] >= '0' && raw[1] <= '9') || raw[1] == '-'));
+    for (size_t idx = 0U; idx < raw.size(); ++idx) {
+        const unsigned char c = static_cast<unsigned char>(raw[idx]);
+        const bool is_ident_char =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c >= 0x80U;
+        if (c <= 0x1FU || c == 0x7FU ||
+            (idx == 0U && c >= '0' && c <= '9') ||
+            (idx == 1U && neg_start && c >= '0' && c <= '9')) {
+            out.push_back('\\');
+            if (c >= 16U) out.push_back(kHex[(c >> 4U) & 0x0FU]);
+            out.push_back(kHex[c & 0x0FU]);
+            out.push_back(' ');
+        } else if (!is_ident_char) {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
 }
 
 std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start, size_t end) {
@@ -3596,6 +4238,8 @@ std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start
             case TokenKind::Percentage: out.append(t.text); out.push_back('%'); break;
             case TokenKind::Dimension: out.append(t.text); out.append(t.unit); break;
             case TokenKind::String: out.push_back('"'); out.append(t.text); out.push_back('"'); break;
+            case TokenKind::Url: out.append("url(\""); out.append(t.text); out.append("\")"); break;
+            case TokenKind::Ident: out.append(serialize_css_ident_str(t.text)); break;
             case TokenKind::RightParen:
                 if (!out.empty() && out.back() == ' ' &&
                     (out.size() < 2U || out[out.size() - 2U] != ',')) {
@@ -3620,6 +4264,39 @@ std::string serialize_token_slice(const std::vector<Token>& tokens, size_t start
         }
     }
     return trim_ascii_ws(out);
+}
+
+std::string serialize_token_slice_verbatim(const std::vector<Token>& tokens, size_t start, size_t end) {
+    std::string out;
+    auto ends_with_ident_or_num = [](TokenKind k) noexcept {
+        return k == TokenKind::Ident || k == TokenKind::Number ||
+               k == TokenKind::Percentage || k == TokenKind::Dimension ||
+               k == TokenKind::Hash;
+    };
+    auto starts_needing_sep = [](TokenKind k) noexcept {
+        return k == TokenKind::Ident || k == TokenKind::Function ||
+               k == TokenKind::Number || k == TokenKind::Percentage ||
+               k == TokenKind::Dimension || k == TokenKind::LeftParen;
+    };
+    TokenKind prev_kind = TokenKind::Eof;
+    for (size_t i = start; i < end && tokens[i].kind != TokenKind::Eof; ++i) {
+        const Token& t = tokens[i];
+        if (prev_kind != TokenKind::Eof && ends_with_ident_or_num(prev_kind) &&
+            starts_needing_sep(t.kind)) {
+            out.append("/**/");
+        }
+        switch (t.kind) {
+            case TokenKind::Function: out.append(t.text); out.push_back('('); break;
+            case TokenKind::Hash: out.push_back('#'); out.append(t.text); break;
+            case TokenKind::Percentage: out.append(t.text); out.push_back('%'); break;
+            case TokenKind::Dimension: out.append(t.text); out.append(t.unit); break;
+            case TokenKind::String: out.push_back('"'); out.append(t.text); out.push_back('"'); break;
+            case TokenKind::Url: out.append("url("); out.append(t.text); out.push_back(')'); break;
+            default: out.append(t.text); break;
+        }
+        prev_kind = t.kind;
+    }
+    return out;
 }
 
 std::vector<std::vector<Token>> split_tokens_by_space(const std::vector<Token>& tokens) {
@@ -3773,7 +4450,8 @@ bool parse_length_from_tokens(const std::vector<Token>& tokens,
 bool parse_color_with_scheme(const std::vector<Token>& tokens,
                              GravityCssColor current_color,
                              bool prefers_dark,
-                             GravityCssColor& out_color) {
+                             GravityCssColor& out_color,
+                             const GravityCssCalcContext* calc_ctx) {
     size_t active_count = 0U;
     size_t first_idx = tokens.size();
     for (size_t i = 0U; i < tokens.size(); ++i) {
@@ -3805,9 +4483,210 @@ bool parse_color_with_scheme(const std::vector<Token>& tokens,
         return false;
     }
     if (t.kind == TokenKind::Function) {
-        return parse_color_function(tokens, first_idx, current_color, prefers_dark, out_color);
+        return parse_color_function(tokens, first_idx, current_color, prefers_dark, out_color, calc_ctx);
     }
     return false;
+}
+
+bool parse_and_serialize_url_call(const std::vector<Token>& tokens,
+                                  std::string& out_canonical,
+                                  std::string* out_raw_url,
+                                  bool* out_has_modifiers) {
+    if (out_has_modifiers != nullptr) *out_has_modifiers = false;
+    size_t s = 0U;
+    size_t e = tokens.size();
+    while (s < e && tokens[s].kind == TokenKind::Whitespace) ++s;
+    while (e > s && (tokens[e - 1U].kind == TokenKind::Whitespace ||
+                     tokens[e - 1U].kind == TokenKind::Eof)) {
+        --e;
+    }
+    if (s >= e) return false;
+    auto esc_css_str = [](std::string_view raw) {
+        std::string res;
+        res.reserve(raw.size());
+        for (const char ch : raw) {
+            if (ch == '"' || ch == '\\') res.push_back('\\');
+            res.push_back(ch);
+        }
+        return res;
+    };
+    if (e - s == 1U && tokens[s].kind == TokenKind::Url) {
+        if (out_raw_url != nullptr) *out_raw_url = tokens[s].text;
+        out_canonical = "url(\"" + esc_css_str(tokens[s].text) + "\")";
+        return true;
+    }
+    if (e - s < 3U || tokens[s].kind != TokenKind::Function ||
+        ascii_lower(tokens[s].text) != "url" || tokens[e - 1U].kind != TokenKind::RightParen) {
+        return false;
+    }
+    size_t p = s + 1U;
+    const size_t inner_end = e - 1U;
+    while (p < inner_end && tokens[p].kind == TokenKind::Whitespace) ++p;
+    if (p >= inner_end || tokens[p].kind != TokenKind::String) {
+        return false;
+    }
+    const std::string raw_url = tokens[p].text;
+    ++p;
+
+    bool has_co = false;
+    std::string co_val;
+    bool has_int = false;
+    std::string int_val;
+    bool has_rp = false;
+    std::string rp_val;
+    while (p < inner_end) {
+        while (p < inner_end && tokens[p].kind == TokenKind::Whitespace) ++p;
+        if (p >= inner_end) break;
+        if (tokens[p].kind != TokenKind::Function) return false;
+        const std::string mfn = ascii_lower(tokens[p].text);
+        size_t md = 1U;
+        size_t mj = p + 1U;
+        while (mj < inner_end && md > 0U) {
+            if (tokens[mj].kind == TokenKind::Function || tokens[mj].kind == TokenKind::LeftParen) ++md;
+            else if (tokens[mj].kind == TokenKind::RightParen) {
+                --md;
+                if (md == 0U) break;
+            }
+            ++mj;
+        }
+        if (md != 0U) return false;
+        std::vector<Token> marg;
+        for (size_t k = p + 1U; k < mj; ++k) {
+            if (tokens[k].kind != TokenKind::Whitespace) marg.push_back(tokens[k]);
+        }
+        if (marg.size() != 1U) return false;
+        if (mfn == "cross-origin") {
+            if (has_co || marg[0].kind != TokenKind::Ident) return false;
+            const std::string v = ascii_lower(marg[0].text);
+            if (v != "anonymous" && v != "use-credentials") return false;
+            has_co = true;
+            co_val = v;
+        } else if (mfn == "integrity") {
+            if (has_int || marg[0].kind != TokenKind::String) return false;
+            has_int = true;
+            int_val = marg[0].text;
+        } else if (mfn == "referrer-policy") {
+            if (has_rp || marg[0].kind != TokenKind::Ident) return false;
+            const std::string v = ascii_lower(marg[0].text);
+            if (v != "no-referrer" && v != "no-referrer-when-downgrade" && v != "same-origin" &&
+                v != "origin" && v != "strict-origin" && v != "origin-when-cross-origin" &&
+                v != "strict-origin-when-cross-origin" && v != "unsafe-url") {
+                return false;
+            }
+            has_rp = true;
+            rp_val = v;
+        } else {
+            return false;
+        }
+        p = mj + 1U;
+    }
+    if (out_raw_url != nullptr) *out_raw_url = raw_url;
+    if (out_has_modifiers != nullptr) *out_has_modifiers = (has_co || has_int || has_rp);
+    out_canonical = "url(\"" + esc_css_str(raw_url) + "\"";
+    if (has_co) out_canonical.append(" cross-origin(" + co_val + ")");
+    if (has_int) out_canonical.append(" integrity(\"" + esc_css_str(int_val) + "\")");
+    if (has_rp) out_canonical.append(" referrer-policy(" + rp_val + ")");
+    out_canonical.push_back(')');
+    return true;
+}
+
+std::string resolve_css_relative_url(std::string_view base_url, std::string_view rel_url) {
+    if (rel_url.empty()) return std::string{};
+    if (base_url.empty()) return std::string(rel_url);
+    /* Check if rel_url has an RFC 3986 scheme (alpha *(alpha / digit / + / - / . ) ":") */
+    const size_t colon = rel_url.find(':');
+    const size_t slash = rel_url.find('/');
+    const size_t qmark = rel_url.find('?');
+    const size_t hash = rel_url.find('#');
+    if (colon != std::string_view::npos && colon > 0U &&
+        (slash == std::string_view::npos || colon < slash) &&
+        (qmark == std::string_view::npos || colon < qmark) &&
+        (hash == std::string_view::npos || colon < hash)) {
+        auto is_scheme_char = [](unsigned char c) noexcept {
+            return std::isalnum(c) != 0 || c == '+' || c == '-' || c == '.';
+        };
+        if (std::isalpha(static_cast<unsigned char>(rel_url[0])) != 0) {
+            bool all_ok = true;
+            for (size_t i = 1U; i < colon; ++i) {
+                if (!is_scheme_char(static_cast<unsigned char>(rel_url[i]))) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) return std::string(rel_url);
+        }
+    }
+    const size_t scheme_sep = base_url.find("://");
+    if (scheme_sep == std::string_view::npos) return std::string(rel_url);
+    const std::string_view scheme = base_url.substr(0U, scheme_sep);
+    const size_t auth_start = scheme_sep + 3U;
+    const size_t path_start = base_url.find_first_of("/?#", auth_start);
+    const std::string_view origin =
+        (path_start == std::string_view::npos) ? base_url : base_url.substr(0U, path_start);
+    if (rel_url.starts_with("//")) {
+        return std::string(scheme) + ":" + std::string(rel_url);
+    }
+    if (rel_url.front() == '#') {
+        return std::string(rel_url);
+    }
+    if (rel_url.front() == '?') {
+        const size_t base_q = base_url.find_first_of("?#");
+        const std::string_view clean_base =
+            (base_q == std::string_view::npos) ? base_url : base_url.substr(0U, base_q);
+        return std::string(clean_base) + std::string(rel_url);
+    }
+    std::string_view base_path = "/";
+    if (path_start != std::string_view::npos && base_url[path_start] == '/') {
+        const size_t path_end = base_url.find_first_of("?#", path_start);
+        base_path = (path_end == std::string_view::npos)
+                        ? base_url.substr(path_start)
+                        : base_url.substr(path_start, path_end - path_start);
+    }
+    std::string_view rel_path = rel_url;
+    std::string_view rel_tail;
+    const size_t rq = rel_url.find_first_of("?#");
+    if (rq != std::string_view::npos) {
+        rel_path = rel_url.substr(0U, rq);
+        rel_tail = rel_url.substr(rq);
+    }
+    std::string combined;
+    if (!rel_path.empty() && rel_path.front() == '/') {
+        combined = std::string(rel_path);
+    } else {
+        const size_t last_sl = base_path.rfind('/');
+        const std::string_view dir =
+            (last_sl == std::string_view::npos) ? std::string_view("/")
+                                                : base_path.substr(0U, last_sl + 1U);
+        combined = std::string(dir) + std::string(rel_path);
+    }
+    /* Normalize dot segments per RFC 3986 §5.2.4 */
+    std::vector<std::string_view> segs;
+    size_t i = 0U;
+    bool trailing_slash = combined.ends_with('/');
+    while (i < combined.size()) {
+        if (combined[i] == '/') { ++i; continue; }
+        const size_t next = combined.find('/', i);
+        const std::string_view seg = (next == std::string::npos)
+                                         ? std::string_view(combined).substr(i)
+                                         : std::string_view(combined).substr(i, next - i);
+        i = (next == std::string::npos) ? combined.size() : (next + 1U);
+        if (seg == ".") {
+            if (next == std::string::npos) trailing_slash = true;
+            continue;
+        }
+        if (seg == "..") {
+            if (!segs.empty()) segs.pop_back();
+            if (next == std::string::npos) trailing_slash = true;
+            continue;
+        }
+        segs.push_back(seg);
+    }
+    std::string norm_path = "/";
+    for (size_t si = 0U; si < segs.size(); ++si) {
+        norm_path.append(segs[si]);
+        if (si + 1U < segs.size() || trailing_slash) norm_path.push_back('/');
+    }
+    return std::string(origin) + norm_path + std::string(rel_tail);
 }
 
 bool parse_color_from_tokens(const std::vector<Token>& tokens,
@@ -3961,9 +4840,19 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                         has_prelude = true;
                     } else if (lw == "from" && is_con && wi + 1U < first_words.size()) {
                         double fd = 0.0;
-                        if (parse_angle_deg(first_words[wi + 1U][0], fd)) {
+                        const auto& ang_w = first_words[wi + 1U];
+                        if (ang_w.size() == 1U && parse_angle_deg(ang_w[0], fd)) {
                             angle_deg = fd;
                             has_prelude = true;
+                        } else if (!ang_w.empty() && ang_w[0].kind == TokenKind::Function &&
+                                   is_css_math_function_name(ascii_lower(ang_w[0].text))) {
+                            if (!evaluate_angle_calc_deg(ang_w, 0U, ang_w.size(), stop_ctx, fd)) {
+                                return false;
+                            }
+                            angle_deg = fd;
+                            has_prelude = true;
+                        } else {
+                            return false;
                         }
                     } else if (lw == "at") {
                         has_prelude = true;
@@ -4031,10 +4920,18 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                         stop_args.begin() + static_cast<std::ptrdiff_t>(ti),
                         stop_args.begin() + static_cast<std::ptrdiff_t>(end_ti + 1U));
                     double deg_s = 0.0;
+                    double pct_s = 0.0;
+                    bool is_pct_s = false;
                     GravityCssLength len_m{};
                     if (is_con && evaluate_angle_calc_deg(math_toks, 0U, math_toks.size(), stop_ctx, deg_s)) {
                         stop_positions.push_back(ParsedStopPos{
                             static_cast<float>(deg_s / kHueCircleDeg), 0.0F, false});
+                    } else if (is_con &&
+                               evaluate_scalar_or_pct_calc_ex(math_toks, 0U, math_toks.size(), stop_ctx,
+                                                              false, true, is_pct_s, pct_s) &&
+                               is_pct_s) {
+                        stop_positions.push_back(ParsedStopPos{
+                            static_cast<float>(pct_s / kPercentDivisor), 0.0F, false});
                     } else if (!is_con &&
                                parse_length_from_tokens(math_toks, stop_ctx, false, len_m)) {
                         if (len_m.unit == GRAVITY_LEN_PX) {
@@ -4159,6 +5056,109 @@ bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
         tokens, current_color, out_grad, dummy_kind, dummy_rep, cx, cy);
 }
 
+bool format_gradient_computed_string(const std::vector<Token>& tokens,
+                                     GravityCssColor current_color,
+                                     bool prefers_dark,
+                                     const GravityCssCalcContext* calc_ctx,
+                                     std::string& out_str) {
+    GravityCssGradient dummy_g{};
+    GravityCssGradientKind dummy_k{};
+    bool dummy_r = false;
+    float dcx = 50.0F, dcy = 50.0F;
+    if (!parse_gradient_ex_from_tokens(
+            tokens, current_color, dummy_g, dummy_k, dummy_r, dcx, dcy, calc_ctx)) {
+        return false;
+    }
+    GravityCssCalcContext stop_ctx{};
+    if (calc_ctx != nullptr) {
+        stop_ctx = *calc_ctx;
+    } else {
+        stop_ctx.viewport_width_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_WIDTH);
+        stop_ctx.viewport_height_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT);
+        stop_ctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+        stop_ctx.font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    }
+    stop_ctx.percentage_basis_px = -1.0F;
+
+    size_t fn_idx = 0U;
+    while (fn_idx < tokens.size() && tokens[fn_idx].kind != TokenKind::Function) ++fn_idx;
+    if (fn_idx >= tokens.size()) return false;
+    const std::string fn = ascii_lower(tokens[fn_idx].text);
+    bool closed = false;
+    const auto args = split_fn_args_by_comma(tokens, fn_idx, closed);
+    if (!closed || args.size() < 2U) return false;
+
+    auto fmt_num = [](double v) -> std::string {
+        if (std::fabs(v) < 1e-6) v = 0.0;
+        const double rounded = std::round(v);
+        if (std::fabs(v - rounded) < 1e-5) {
+            return std::to_string(static_cast<long long>(rounded));
+        }
+        char buf[kCalcNumFmtBufSize];
+        std::snprintf(buf, sizeof(buf), "%.6g", v);
+        return std::string(buf);
+    };
+    auto fmt_col = [&](const std::vector<Token>& ctoks, std::string& out_c) -> bool {
+        GravityCssColor c{};
+        if (!gravity::css_internal::parse_color_with_scheme(
+                ctoks, current_color, prefers_dark, c, &stop_ctx)) {
+            return false;
+        }
+        if (c.a == GRAVITY_CSS_CHANNEL_MAX) {
+            out_c = "rgb(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " +
+                    std::to_string(c.b) + ")";
+        } else {
+            out_c = "rgba(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " +
+                    std::to_string(c.b) + ", " +
+                    fmt_num(static_cast<double>(c.a) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)) +
+                    ")";
+        }
+        return true;
+    };
+
+    out_str = fn + "(";
+    for (size_t ai = 0U; ai < args.size(); ++ai) {
+        if (ai > 0U) out_str.append(", ");
+        const auto parts = split_tokens_by_space(args[ai]);
+        if (ai == 0U && parts.size() == 1U && !parts[0].empty() &&
+            parts[0][0].kind == TokenKind::Function &&
+            is_css_math_function_name(ascii_lower(parts[0][0].text))) {
+            double deg = 0.0;
+            if (evaluate_angle_calc_deg(parts[0], 0U, parts[0].size(), stop_ctx, deg)) {
+                out_str.append(fmt_num(deg));
+                out_str.append("deg");
+                continue;
+            }
+        }
+        for (size_t pi = 0U; pi < parts.size(); ++pi) {
+            if (pi > 0U) out_str.push_back(' ');
+            const auto& p = parts[pi];
+            std::string col_s;
+            if (fmt_col(p, col_s)) {
+                out_str.append(col_s);
+                continue;
+            }
+            if (!p.empty() && p[0].kind == TokenKind::Function &&
+                is_css_math_function_name(ascii_lower(p[0].text))) {
+                double deg_s = 0.0;
+                std::string comp_s;
+                if (format_deferred_calc_computed(p, stop_ctx, nullptr, comp_s)) {
+                    out_str.append(comp_s);
+                    continue;
+                }
+                if (evaluate_angle_calc_deg(p, 0U, p.size(), stop_ctx, deg_s)) {
+                    out_str.append(fmt_num(deg_s));
+                    out_str.append("deg");
+                    continue;
+                }
+            }
+            out_str.append(serialize_token_slice(p, 0U, p.size()));
+        }
+    }
+    out_str.push_back(')');
+    return true;
+}
+
 bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
                                     float font_px,
                                     GravityCssTransform2D& out_xf,
@@ -4196,6 +5196,16 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
         }
         for (int i = 0; i < 16; ++i) out[i] = r[i];
     };
+    GravityCssCalcContext tctx{};
+    if (calc_ctx != nullptr) {
+        tctx = *calc_ctx;
+        if (tctx.font_px <= 0.0F && font_px > 0.0F) tctx.font_px = font_px;
+    } else {
+        tctx.root_font_px = font_px > 0.0F ? font_px : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+        tctx.font_px = tctx.root_font_px;
+        tctx.percentage_basis_px = -1.0F;
+    }
+
     static constexpr float kTransformPctDiv = 100.0F;
     auto read_num = [&](const std::vector<Token>& vt, float& v) -> bool {
         size_t s = 0U, e = vt.size();
@@ -4208,7 +5218,7 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
         if (parse_scalar_number_ex(
                 std::vector<Token>(vt.begin() + static_cast<ptrdiff_t>(s),
                                    vt.begin() + static_cast<ptrdiff_t>(e)),
-                calc_ctx != nullptr ? *calc_ctx : GravityCssCalcContext{}, true, dv)) {
+                tctx, true, dv)) {
             if (std::isnan(dv)) v = 0.0F;
             else if (std::isinf(dv)) {
                 constexpr float kTransformInfClamp = 1.0e7F;
@@ -4220,15 +5230,6 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
         }
         return false;
     };
-
-    GravityCssCalcContext tctx{};
-    if (calc_ctx != nullptr) {
-        tctx = *calc_ctx;
-        if (tctx.font_px <= 0.0F && font_px > 0.0F) tctx.font_px = font_px;
-    } else {
-        tctx.root_font_px = font_px > 0.0F ? font_px : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
-        tctx.font_px = tctx.root_font_px;
-    }
 
     bool any_fn = false;
     for (size_t i = 0U; i < tokens.size(); ++i) {
@@ -4307,6 +5308,36 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
             }
             op4[0] = op.a;
             op4[5] = op.d;
+            any_fn = true;
+        } else if (fn == "rotate3d" && args.size() == 4U) {
+            float ax = 0.0F, ay = 0.0F, az = 0.0F;
+            double deg = 0.0;
+            if (!read_num(args[0], ax) || !read_num(args[1], ay) || !read_num(args[2], az) ||
+                !evaluate_angle_calc_deg(args[3], 0U, args[3].size(), tctx, deg)) {
+                return false;
+            }
+            if (!std::isfinite(deg)) deg = 0.0;
+            const double len = std::sqrt(static_cast<double>(ax) * ax +
+                                         static_cast<double>(ay) * ay +
+                                         static_cast<double>(az) * az);
+            if (len > 1e-12) {
+                const double ux = ax / len, uy = ay / len, uz = az / len;
+                const double rad = deg * (kPiConst / kHalfCircleDeg);
+                const double c = std::cos(rad);
+                const double s = std::sin(rad);
+                const double omc = 1.0 - c;
+                op4[0] = static_cast<float>(c + ux * ux * omc);
+                op4[1] = static_cast<float>(ux * uy * omc - uz * s);
+                op4[2] = static_cast<float>(ux * uz * omc + uy * s);
+                op4[4] = static_cast<float>(uy * ux * omc + uz * s);
+                op4[5] = static_cast<float>(c + uy * uy * omc);
+                op4[6] = static_cast<float>(uy * uz * omc - ux * s);
+                op4[8] = static_cast<float>(uz * ux * omc - uy * s);
+                op4[9] = static_cast<float>(uz * uy * omc + ux * s);
+                op4[10] = static_cast<float>(c + uz * uz * omc);
+                op.a = op4[0]; op.b = op4[4]; op.c = op4[1]; op.d = op4[5];
+            }
+            step_3d = true;
             any_fn = true;
         } else if (fn == "rotate" || fn == "rotatez" || fn == "rotatex" || fn == "rotatey") {
             double deg = 0.0;
@@ -4953,7 +5984,8 @@ void parse_grid_track_list_ex(const std::vector<Token>& tokens,
             }
         } else {
             GravityCssLength len{};
-            if (parse_length_from_tokens(grp, ctx, true, len)) {
+            if (parse_length_from_tokens(grp, ctx, true, len) &&
+                len.unit != GRAVITY_LEN_FIT_CONTENT) {
                 out_tracks.push_back(GravityCssGridTrack{len, len, false});
                 pushed_track = true;
             }
