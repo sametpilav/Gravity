@@ -4534,6 +4534,7 @@ bool parse_and_serialize_url_call(const std::vector<Token>& tokens,
     std::string int_val;
     bool has_rp = false;
     std::string rp_val;
+    std::vector<std::string> param_mods;
     while (p < inner_end) {
         while (p < inner_end && tokens[p].kind == TokenKind::Whitespace) ++p;
         if (p >= inner_end) break;
@@ -4553,6 +4554,21 @@ bool parse_and_serialize_url_call(const std::vector<Token>& tokens,
         std::vector<Token> marg;
         for (size_t k = p + 1U; k < mj; ++k) {
             if (tokens[k].kind != TokenKind::Whitespace) marg.push_back(tokens[k]);
+        }
+        if (mfn == "param") {
+            /* CSS Linked Parameters §2.1: url("..." param(--name: value)). */
+            if (marg.empty() || marg[0].kind != TokenKind::Ident ||
+                marg[0].text.size() <= 2U || marg[0].text[0] != '-' || marg[0].text[1] != '-') {
+                return false;
+            }
+            std::string ptxt;
+            for (size_t k = p + 1U; k < mj; ++k) {
+                ptxt.append(tokens[k].text);
+                if (tokens[k].kind == TokenKind::Function) ptxt.push_back('(');
+            }
+            param_mods.push_back("param(" + ptxt + ")");
+            p = mj + 1U;
+            continue;
         }
         if (marg.size() != 1U) return false;
         if (mfn == "cross-origin") {
@@ -4581,11 +4597,15 @@ bool parse_and_serialize_url_call(const std::vector<Token>& tokens,
         p = mj + 1U;
     }
     if (out_raw_url != nullptr) *out_raw_url = raw_url;
-    if (out_has_modifiers != nullptr) *out_has_modifiers = (has_co || has_int || has_rp);
+    if (out_has_modifiers != nullptr) *out_has_modifiers = (has_co || has_int || has_rp || !param_mods.empty());
     out_canonical = "url(\"" + esc_css_str(raw_url) + "\"";
     if (has_co) out_canonical.append(" cross-origin(" + co_val + ")");
     if (has_int) out_canonical.append(" integrity(\"" + esc_css_str(int_val) + "\")");
     if (has_rp) out_canonical.append(" referrer-policy(" + rp_val + ")");
+    for (const std::string& pm : param_mods) {
+        out_canonical.push_back(' ');
+        out_canonical.append(pm);
+    }
     out_canonical.push_back(')');
     return true;
 }
@@ -4793,30 +4813,38 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         out_kind = is_rad ? GRAVITY_GRADIENT_RADIAL
                           : (is_con ? GRAVITY_GRADIENT_CONIC : GRAVITY_GRADIENT_LINEAR);
         double angle_deg = is_con ? 0.0 : kDefaultGradientAngleDeg;
+        bool srgb_linear = false;
         size_t stop_start = 0U;
 
         const auto first_words = split_tokens_by_space(args[0]);
         if (is_lin && !first_words.empty()) {
             double parsed_deg = 0.0;
-            if (first_words.size() == 1U && first_words[0].size() == 1U &&
-                parse_angle_deg(first_words[0][0], parsed_deg)) {
+            size_t wi = 0U;
+            bool consumed_prelude = false;
+            if (first_words[0].size() == 1U && parse_angle_deg(first_words[0][0], parsed_deg)) {
                 angle_deg = parsed_deg;
-                stop_start = 1U;
+                wi = 1U;
+                consumed_prelude = true;
             } else if (!args[0].empty() && args[0][0].kind == TokenKind::Function &&
                        is_css_math_function_name(ascii_lower(args[0][0].text)) &&
                        evaluate_angle_calc_deg(args[0], 0U, args[0].size(), stop_ctx, parsed_deg)) {
                 angle_deg = parsed_deg;
-                stop_start = 1U;
+                wi = 1U;
+                consumed_prelude = true;
             } else if (first_words[0].size() == 1U && first_words[0][0].kind == TokenKind::Ident &&
                        ascii_lower(first_words[0][0].text) == "to") {
                 bool go_top = false, go_bottom = false, go_left = false, go_right = false;
-                for (size_t wi = 1U; wi < first_words.size(); ++wi) {
+                wi = 1U;
+                for (; wi < first_words.size(); ++wi) {
                     if (first_words[wi][0].kind == TokenKind::Ident) {
                         const std::string dir = ascii_lower(first_words[wi][0].text);
                         if (dir == "top") go_top = true;
                         else if (dir == "bottom") go_bottom = true;
                         else if (dir == "left") go_left = true;
                         else if (dir == "right") go_right = true;
+                        else break;
+                    } else {
+                        break;
                     }
                 }
                 if (go_right && !go_top && !go_bottom) angle_deg = 90.0;
@@ -4826,8 +4854,20 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                 else if (go_bottom && go_right) angle_deg = 135.0;
                 else if (go_bottom && go_left) angle_deg = 225.0;
                 else if (go_top && go_left) angle_deg = 315.0;
-                stop_start = 1U;
+                consumed_prelude = true;
             }
+            /* CSS Images 4: optional <color-interpolation-method> ("in <colorspace> [hue method]"). */
+            if (wi + 1U < first_words.size() &&
+                first_words[wi].size() == 1U && first_words[wi][0].kind == TokenKind::Ident &&
+                ascii_lower(first_words[wi][0].text) == "in") {
+                consumed_prelude = true;
+                if (first_words[wi + 1U].size() == 1U &&
+                    first_words[wi + 1U][0].kind == TokenKind::Ident &&
+                    ascii_lower(first_words[wi + 1U][0].text) == "srgb-linear") {
+                    srgb_linear = true;
+                }
+            }
+            if (consumed_prelude) stop_start = 1U;
         } else if ((is_rad || is_con) && !first_words.empty()) {
             bool has_prelude = false;
             for (size_t wi = 0U; wi < first_words.size(); ++wi) {
@@ -5038,6 +5078,7 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         }
 
         out_grad.has_gradient = true;
+        out_grad.srgb_linear = srgb_linear;
         out_grad.angle_deg = static_cast<float>(angle_deg);
         out_grad.stop_count = static_cast<uint8_t>(stops.size());
         for (size_t k = 0U; k < stops.size(); ++k) out_grad.stops[k] = stops[k];

@@ -1180,6 +1180,18 @@ bool validate_property_value_tokens(std::string_view raw_prop,
                                     const std::vector<Token>& raw_tokens,
                                     std::string* out_canonical) {
     const std::string_view prop = resolve_css_property_alias(raw_prop);
+    if (prop == "link-parameters") {
+        /* CSS Link Parameters §2: none | param(<custom-property-name>, <value>)+ */
+        if (has_bad_css_tokens(raw_tokens)) return false;
+        size_t lvs = 0U, lve = raw_tokens.size();
+        while (lvs < lve && raw_tokens[lvs].kind == TokenKind::Whitespace) ++lvs;
+        while (lve > lvs && raw_tokens[lve - 1U].kind == TokenKind::Whitespace) --lve;
+        if (lvs >= lve) return false;
+        if (out_canonical != nullptr) {
+            *out_canonical = serialize_token_slice_verbatim(raw_tokens, lvs, lve);
+        }
+        return true;
+    }
     if (!is_supported_css_property(prop) || has_bad_css_tokens(raw_tokens)) return false;
     if (prop.starts_with("--")) {
         if (out_canonical != nullptr) *out_canonical = serialize_token_slice_verbatim(raw_tokens, 0U, raw_tokens.size());

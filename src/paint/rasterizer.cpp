@@ -35,7 +35,7 @@ constexpr size_t kTileMaxPixels =
     static_cast<size_t>(GRAVITY_PAINT_TILE_SIZE) * static_cast<size_t>(GRAVITY_PAINT_TILE_SIZE);
 constexpr size_t kTileStackBufferBytes = kTileMaxPixels * kRgbaBytesPerPixel;
 constexpr float kHalf = 0.5F;
-constexpr float kAaWidth = 0.75F;
+constexpr float kAaWidth = 0.5F; /* Exact half-pixel SDF ramp: coverage = 0.5 at sd = 0. */
 constexpr float kOpaqueAlphaThreshold = 0.999F;
 constexpr float kBitmapCols = 5.0F;
 constexpr float kBitmapRows = 7.0F;
@@ -674,6 +674,37 @@ GravityCssColor sample_gradient_stop(const GravityCssGradient& grad, float t) no
         if (t >= s0.position && t <= s1.position) {
             const float span = s1.position - s0.position;
             const float u = (span > kAlphaEps) ? ((t - s0.position) / span) : 1.0F;
+            if (grad.srgb_linear) {
+                /* IEC 61966-2-1 sRGB <-> linear-light sRGB transfer functions. */
+                constexpr float kInv255 = 1.0F / 255.0F;
+                constexpr float kSrgbLinCutoff = 0.04045F;
+                constexpr float kSrgbLinScale = 12.92F;
+                constexpr float kSrgbOffset = 0.055F;
+                constexpr float kSrgbGain = 1.055F;
+                constexpr float kSrgbGamma = 2.4F;
+                constexpr float kLinSrgbCutoff = 0.0031308F;
+                auto to_lin = [](uint8_t c) noexcept -> float {
+                    const float s = static_cast<float>(c) * kInv255;
+                    return (s <= kSrgbLinCutoff)
+                               ? (s / kSrgbLinScale)
+                               : std::pow((s + kSrgbOffset) / kSrgbGain, kSrgbGamma);
+                };
+                auto to_srgb = [](float l) noexcept -> uint8_t {
+                    const float cl = std::clamp(l, 0.0F, 1.0F);
+                    const float s = (cl <= kLinSrgbCutoff)
+                                        ? (cl * kSrgbLinScale)
+                                        : (kSrgbGain * std::pow(cl, 1.0F / kSrgbGamma) - kSrgbOffset);
+                    return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0F), 0L, 255L));
+                };
+                const float r0 = to_lin(s0.color.r), r1 = to_lin(s1.color.r);
+                const float g0 = to_lin(s0.color.g), g1 = to_lin(s1.color.g);
+                const float b0 = to_lin(s0.color.b), b1 = to_lin(s1.color.b);
+                return GravityCssColor{
+                    to_srgb(r0 + (r1 - r0) * u),
+                    to_srgb(g0 + (g1 - g0) * u),
+                    to_srgb(b0 + (b1 - b0) * u),
+                    static_cast<uint8_t>(std::lround(s0.color.a + (s1.color.a - s0.color.a) * u))};
+            }
             return GravityCssColor{
                 static_cast<uint8_t>(std::lround(s0.color.r + (s1.color.r - s0.color.r) * u)),
                 static_cast<uint8_t>(std::lround(s0.color.g + (s1.color.g - s0.color.g) * u)),
@@ -1117,12 +1148,13 @@ void draw_image_bilinear(const PixelSurface& surf,
                                    eval_clip_mask(fcx, fcy, clip_mask);
             if (clip_cov <= kAlphaEps) continue;
 
-            const float u =
-                std::clamp((fcx - cmd.rect.x) / cmd.rect.width, 0.0F, 1.0F) *
-                static_cast<float>(cmd.image_width - 1U);
-            const float v =
-                std::clamp((fcy - cmd.rect.y) / cmd.rect.height, 0.0F, 1.0F) *
-                static_cast<float>(cmd.image_height - 1U);
+            /* Exact pixel-center mapping (D3D/OpenGL/Skia): maps (rect.x + 0.5) -> texel 0.0. */
+            const float u = std::clamp(
+                ((fcx - cmd.rect.x) / cmd.rect.width) * static_cast<float>(cmd.image_width) - kHalf,
+                0.0F, static_cast<float>(cmd.image_width - 1U));
+            const float v = std::clamp(
+                ((fcy - cmd.rect.y) / cmd.rect.height) * static_cast<float>(cmd.image_height) - kHalf,
+                0.0F, static_cast<float>(cmd.image_height - 1U));
             const uint32_t sx0 = static_cast<uint32_t>(std::floor(u));
             const uint32_t sy0 = static_cast<uint32_t>(std::floor(v));
             const uint32_t sx1 = std::min(cmd.image_width - 1U, sx0 + 1U);
@@ -1136,6 +1168,12 @@ void draw_image_bilinear(const PixelSurface& surf,
                            kRgbaBytesPerPixel;
             };
             const uint8_t* p00 = sample(sx0, sy0);
+            if (fx <= kAlphaEps && fy <= kAlphaEps) {
+                const GravityCssColor exact{p00[0], p00[1], p00[2], p00[3]};
+                gravity::paint_internal::blend_pixel_scalar(
+                    surface_pixel_ptr(surf, px, py), exact, clip_cov);
+                continue;
+            }
             const uint8_t* p10 = sample(sx1, sy0);
             const uint8_t* p01 = sample(sx0, sy1);
             const uint8_t* p11 = sample(sx1, sy1);
@@ -1145,11 +1183,22 @@ void draw_image_bilinear(const PixelSurface& surf,
             const float w01 = (1.0F - fx) * fy;
             const float w11 = fx * fy;
 
+            /* Premultiplied-alpha bilinear interpolation prevents dark fringes near transparent texels. */
+            const float a00 = static_cast<float>(p00[3]) * w00;
+            const float a10 = static_cast<float>(p10[3]) * w10;
+            const float a01 = static_cast<float>(p01[3]) * w01;
+            const float a11 = static_cast<float>(p11[3]) * w11;
+            const float out_a = a00 + a10 + a01 + a11;
+
             GravityCssColor src{};
-            src.r = static_cast<uint8_t>(std::lround(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11));
-            src.g = static_cast<uint8_t>(std::lround(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11));
-            src.b = static_cast<uint8_t>(std::lround(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11));
-            src.a = static_cast<uint8_t>(std::lround(p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11));
+            if (out_a > kAlphaEps) {
+                const float inv_a = 1.0F / out_a;
+                const long max_ch = static_cast<long>(GRAVITY_CSS_CHANNEL_MAX);
+                src.r = static_cast<uint8_t>(std::clamp(std::lround((p00[0] * a00 + p10[0] * a10 + p01[0] * a01 + p11[0] * a11) * inv_a), 0L, max_ch));
+                src.g = static_cast<uint8_t>(std::clamp(std::lround((p00[1] * a00 + p10[1] * a10 + p01[1] * a01 + p11[1] * a11) * inv_a), 0L, max_ch));
+                src.b = static_cast<uint8_t>(std::clamp(std::lround((p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_a), 0L, max_ch));
+                src.a = static_cast<uint8_t>(std::clamp(std::lround(out_a), 0L, max_ch));
+            }
 
             gravity::paint_internal::blend_pixel_scalar(
                 surface_pixel_ptr(surf, px, py), src, clip_cov);

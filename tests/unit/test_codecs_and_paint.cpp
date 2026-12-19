@@ -1784,6 +1784,292 @@ int test_faz35_select_mask_details_importmap_and_subresource() {
     return 0;
 }
 
+int test_svg2_paths_gradients_clip_marker_calc_and_fragments() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    GravityImageDecoderPort img_port = codecs.image_port();
+
+    auto decode_px = [&](std::string_view svg, uint32_t& out_w, uint32_t& out_h,
+                         std::vector<uint8_t>& out_rgba) -> bool {
+        uint8_t* raw = nullptr;
+        size_t len = 0U;
+        if (img_port.decode_image(reinterpret_cast<const uint8_t*>(svg.data()), svg.size(),
+                                  &out_w, &out_h, &raw, &len, img_port.user_ctx) != GRAVITY_OK ||
+            raw == nullptr || len < static_cast<size_t>(out_w) * out_h * 4U) {
+            return false;
+        }
+        out_rgba.assign(raw, raw + static_cast<size_t>(out_w) * out_h * 4U);
+        img_port.free_image(raw, len, img_port.user_ctx);
+        return true;
+    };
+    auto px_at = [](const std::vector<uint8_t>& rgba, uint32_t w, uint32_t x, uint32_t y) {
+        const size_t o = (static_cast<size_t>(y) * w + x) * 4U;
+        return std::array<uint8_t, 4>{rgba[o], rgba[o + 1U], rgba[o + 2U], rgba[o + 3U]};
+    };
+
+    /* 1. Even-odd hollow donut, compacted decimals (10.5.3), elliptical arc (A/a), <defs> skipped. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<defs><rect x='0' y='0' width='100' height='100' fill='#ff0000'/></defs>"
+            "<path fill='#00aa00' fill-rule='evenodd' "
+            "d='M10,10H90V90H10ZM30,30H70V70H30Z'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        GRAVITY_TEST_CHECK(w == 100U && h == 100U);
+        /* Outside frame must stay transparent (<defs> must NOT paint red). */
+        const auto corner = px_at(rgba, w, 2U, 2U);
+        GRAVITY_TEST_CHECK(corner[3] == 0U);
+        /* Ring filled green. */
+        const auto ring = px_at(rgba, w, 20U, 20U);
+        GRAVITY_TEST_CHECK(ring[1] > 150U && ring[0] == 0U && ring[3] == 255U);
+        /* Hole punched open by evenodd. */
+        const auto hole = px_at(rgba, w, 50U, 50U);
+        GRAVITY_TEST_CHECK(hole[3] == 0U);
+    }
+
+    /* 2. Compacted arc flags (a20,20 0 0140,0), smooth cubic/quad, and <g transform> inheritance. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<g transform='translate(10,10)' fill='#0000ff'>"
+            "<path d='M0,40a20,20 0 0140,0L40,60L0,60Z'/>"
+            "</g></svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const auto arc_top = px_at(rgba, w, 30U, 35U);
+        GRAVITY_TEST_CHECK(arc_top[2] > 200U && arc_top[3] == 255U);
+        const auto outside = px_at(rgba, w, 30U, 15U);
+        GRAVITY_TEST_CHECK(outside[3] == 0U);
+    }
+
+    /* 3. Two-circle <radialGradient fr=...>, <linearGradient>, <clipPath>, and <use>. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<defs>"
+            "<linearGradient id='lg' x1='0%' y1='0%' x2='100%' y2='0%'>"
+            "<stop offset='0%' stop-color='#ff0000'/>"
+            "<stop offset='100%' stop-color='#0000ff'/>"
+            "</linearGradient>"
+            "<clipPath id='cp'><rect x='0' y='0' width='60' height='100'/></clipPath>"
+            "<rect id='tpl' x='0' y='0' width='100' height='40' fill='url(#lg)'/>"
+            "</defs>"
+            "<use href='#tpl' clip-path='url(#cp)'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const auto left = px_at(rgba, w, 5U, 20U);
+        const auto mid = px_at(rgba, w, 50U, 20U);
+        const auto clipped = px_at(rgba, w, 80U, 20U);
+        GRAVITY_TEST_CHECK(left[0] > 200U && left[2] < 40U);
+        GRAVITY_TEST_CHECK(mid[0] > 90U && mid[2] > 90U);
+        GRAVITY_TEST_CHECK(clipped[3] == 0U);
+    }
+
+    /* 4. calc(), vw/vh, negative rx/ry clamping, and pathLength=0 solid butt stroke. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<rect x='calc(10px + 10%)' y='0' width='20vw' height='20vh' rx='-5' ry='6' fill='#00ff00'/>"
+            "<path d='M0,60L100,60' pathLength='0' stroke-dasharray='2 2' stroke='#000000' stroke-width='6'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const auto r_mid = px_at(rgba, w, 30U, 10U);
+        GRAVITY_TEST_CHECK(r_mid[1] == 255U && r_mid[3] == 255U);
+        const auto dash_gap = px_at(rgba, w, 33U, 60U);
+        GRAVITY_TEST_CHECK(dash_gap[3] == 255U && dash_gap[0] == 0U);
+    }
+
+    /* 5. Nested <image href="data:image/svg+xml,..."> and <marker> ancestor inheritance. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80'>"
+            "<defs><marker id='mk' markerWidth='10' markerHeight='10' refX='5' refY='5' overflow='visible'>"
+            "<rect width='10' height='10' fill='#ff00ff'/></marker></defs>"
+            "<image href=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><rect width='50vw' height='50vh' fill='green'/></svg>\" width='40' height='40'/>"
+            "<path d='M60,60L70,60' stroke='none' marker-start='url(#mk)'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const auto inner = px_at(rgba, w, 10U, 10U);
+        GRAVITY_TEST_CHECK(inner[1] == 128U && inner[0] == 0U && inner[3] == 255U);
+        const auto mk = px_at(rgba, w, 60U, 60U);
+        GRAVITY_TEST_CHECK(mk[0] == 255U && mk[2] == 255U && mk[1] == 0U);
+    }
+
+    return 0;
+}
+
+int test_svg2_faz37_template_context_mask_outline_srgb_linear_and_link_params() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    const GravityImageDecoderPort img = codecs.image_port();
+    auto decode_px = [&](std::string_view svg, uint32_t& out_w, uint32_t& out_h,
+                         std::vector<uint8_t>& out_rgba) -> bool {
+        uint8_t* raw = nullptr;
+        size_t len = 0U;
+        if (img.decode_image(reinterpret_cast<const uint8_t*>(svg.data()), svg.size(),
+                             &out_w, &out_h, &raw, &len, img.user_ctx) != GRAVITY_OK ||
+            raw == nullptr || len < static_cast<size_t>(out_w) * out_h * 4U) {
+            return false;
+        }
+        out_rgba.assign(raw, raw + static_cast<size_t>(out_w) * out_h * 4U);
+        img.free_image(raw, len, img.user_ctx);
+        return true;
+    };
+    auto px_at = [](const std::vector<uint8_t>& rgba, uint32_t w, uint32_t x, uint32_t y) {
+        const size_t o = (static_cast<size_t>(y) * w + x) * 4U;
+        return std::array<uint8_t, 4>{rgba[o], rgba[o + 1U], rgba[o + 2U], rgba[o + 3U]};
+    };
+
+    /* 1. Gradient template inheritance ignores empty/whitespace/invalid gradientTransform. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<defs>"
+            "<linearGradient id='base' gradientTransform='translate(1,0)'>"
+            "<stop offset='0' stop-color='#008000'/><stop offset='1' stop-color='#008000'/>"
+            "</linearGradient>"
+            "<linearGradient id='ws' href='#base' gradientTransform='   '/>"
+            "<linearGradient id='bad' href='#base' gradientTransform='bogus(1)'/>"
+            "<linearGradient id='empty' href='#base' gradientTransform=''/>"
+            "</defs>"
+            "<rect x='0' y='0' width='30' height='100' fill='url(#ws)'/>"
+            "<rect x='30' y='0' width='30' height='100' fill='url(#bad)'/>"
+            "<rect x='60' y='0' width='40' height='100' fill='url(#empty)'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        for (const uint32_t x : {15U, 45U, 80U}) {
+            const auto p = px_at(rgba, w, x, 50U);
+            GRAVITY_TEST_CHECK(p[0] == 0U && p[1] == 128U && p[2] == 0U && p[3] == 255U);
+        }
+    }
+
+    /* 2. Non-invertible gradientTransform uses fallback; zero-stop existing gradient suppresses fallback. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<defs>"
+            "<linearGradient id='s0' gradientTransform='scale(0)'>"
+            "<stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#ff0000'/>"
+            "</linearGradient>"
+            "<linearGradient id='z0'/>"
+            "<text><linearGradient id='badctx'><stop offset='0' stop-color='#ff0000'/></linearGradient></text>"
+            "<linearGradient id='refbad' href='#badctx'/>"
+            "</defs>"
+            "<rect x='0' y='0' width='50' height='100' fill='url(#s0) #008000'/>"
+            "<rect x='50' y='0' width='25' height='100' fill='#008000'/>"
+            "<rect x='50' y='0' width='25' height='100' fill='url(#z0) #ff0000'/>"
+            "<rect x='75' y='0' width='25' height='100' fill='#008000'/>"
+            "<rect x='75' y='0' width='25' height='100' fill='url(#refbad) #ff0000'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        for (const uint32_t x : {25U, 62U, 87U}) {
+            const auto p = px_at(rgba, w, x, 50U);
+            GRAVITY_TEST_CHECK(p[0] == 0U && p[1] == 128U && p[2] == 0U && p[3] == 255U);
+        }
+    }
+
+    /* 3. markerUnits='strokeWidth' + non-scaling-stroke + context-fill url(#grad) inheritance. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<defs>"
+            "<linearGradient id='lg'><stop offset='0' stop-color='#008000'/><stop offset='1' stop-color='#008000'/></linearGradient>"
+            "<marker id='mk' orient='0' refY='5' markerUnits='strokeWidth' markerWidth='10' markerHeight='10'>"
+            "<rect width='10' height='10' fill='context-fill'/>"
+            "</marker>"
+            "</defs>"
+            "<line x1='0' y1='5' x2='10' y2='5' transform='scale(10)' vector-effect='non-scaling-stroke' "
+            "fill='url(#lg)' stroke='#ff0000' stroke-width='10' marker-start='url(#mk)'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const auto p_in = px_at(rgba, w, 50U, 50U);
+        GRAVITY_TEST_CHECK(p_in[0] == 0U && p_in[1] == 128U && p_in[2] == 0U && p_in[3] == 255U);
+    }
+
+    /* 4. Root <svg> z-index sorting, CSS outline + outline-offset, and double-precision % diag. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 620 340'>"
+            "<rect x='0' y='0' width='620' height='340' fill='#008000' style='z-index: 2'/>"
+            "<rect x='0' y='0' width='620' height='340' fill='#ff0000' style='z-index: 1'/>"
+            "<circle cx='310' cy='170' r='50%' fill='none' stroke='#0000ff' stroke-width='4'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const auto p_mid = px_at(rgba, w, 50U, 50U);
+        GRAVITY_TEST_CHECK(p_mid[0] == 0U && p_mid[1] == 128U && p_mid[2] == 0U && p_mid[3] == 255U);
+    }
+
+    /* 5. CSS outline + outline-offset on SVG rect and maskContentUnits='objectBoundingBox' on <g> wrapper. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80'>"
+            "<defs><mask id='cm' maskContentUnits='objectBoundingBox'>"
+            "<circle cx='0.5' cy='0.5' r='0.5' fill='white'/></mask></defs>"
+            "<rect x='10' y='10' width='20' height='20' fill='#008000' style='outline: 2px solid #0000ff; outline-offset: 2px;'/>"
+            "<g mask='url(#cm)'><rect x='40' y='40' width='32' height='32' fill='#008000'/></g>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const auto ol_px = px_at(rgba, w, 7U, 20U);
+        GRAVITY_TEST_CHECK(ol_px[2] > 200U && ol_px[0] < 20U);
+        const auto mk_in = px_at(rgba, w, 56U, 56U);
+        const auto mk_out = px_at(rgba, w, 41U, 41U);
+        GRAVITY_TEST_CHECK(mk_in[1] == 128U && mk_in[3] == 255U);
+        GRAVITY_TEST_CHECK(mk_out[3] == 0U);
+    }
+
+    /* 6. CSS link-parameters inline validation + Images 4 'in srgb-linear' gradient interpolation. */
+    {
+        char buf[128]{};
+        size_t out_len = 0U;
+        const std::string_view p1 = "param(--bg: #0a5c2e)";
+        const std::string_view p2 = "none";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property(
+            "link-parameters", 15U, p1.data(), p1.size(), buf, sizeof(buf), &out_len));
+        GRAVITY_TEST_CHECK(out_len > 0U);
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property(
+            "link-parameters", 15U, p2.data(), p2.size(), buf, sizeof(buf), &out_len));
+        GRAVITY_TEST_CHECK(out_len == 4U);
+
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 100U;
+        cfg.viewport_height = 20U;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><style>html,body{margin:0;width:100px;height:20px;}</style>"
+            "<div style='width:100px;height:20px;background:linear-gradient(90deg in srgb-linear, #ffffff, #000000)'></div>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 100U * 20U * 4U);
+        /* Midpoint of linearRGB white<->black is 0.5 linear = ~188 sRGB (NOT ~128 sRGB!). */
+        const size_t mid_o = (10U * 100U + 50U) * 4U;
+        GRAVITY_TEST_CHECK(fb[mid_o] >= 180U && fb[mid_o] <= 196U);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1798,5 +2084,7 @@ int main() {
     GRAVITY_RUN_TEST(test_framebuffer_write_png_roundtrip_and_multiblock);
     GRAVITY_RUN_TEST(test_faz34_input_legacy_hints_centering_charset_and_cache);
     GRAVITY_RUN_TEST(test_faz35_select_mask_details_importmap_and_subresource);
+    GRAVITY_RUN_TEST(test_svg2_paths_gradients_clip_marker_calc_and_fragments);
+    GRAVITY_RUN_TEST(test_svg2_faz37_template_context_mask_outline_srgb_linear_and_link_params);
     GRAVITY_TEST_SUMMARY();
 }

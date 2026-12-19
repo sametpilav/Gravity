@@ -11682,6 +11682,109 @@ void resolve_single_node_styles(const GravityDocument* doc,
                 }
             }
         }
+        /* SVG 2 §8.5: transform attribute on outermost <svg> maps to CSS transform presentation hint. */
+        if (tag == "svg") {
+            const GravityNodeId par = gravity_dom_node_parent(doc, node);
+            const bool is_outer_svg =
+                (par == GRAVITY_NODE_INVALID ||
+                 gravity_dom_node_namespace(doc, par) != GRAVITY_NS_SVG);
+            if (is_outer_svg) {
+                for (size_t ai = 0U; ai < nattrs; ++ai) {
+                    GravityAttrView av{};
+                    if (!gravity_dom_element_attr_at(doc, node, ai, &av) ||
+                        av.name_str.data == nullptr || av.value.data == nullptr ||
+                        av.value.length == 0U ||
+                        !gravity_str_eq_ascii_ci(av.name_str, GravityStrSpan{"transform", 9U})) {
+                        continue;
+                    }
+                    const std::string_view raw_tf(av.value.data, av.value.length);
+                    std::string css_tf;
+                    size_t ti = 0U;
+                    while (ti < raw_tf.size()) {
+                        while (ti < raw_tf.size() && (raw_tf[ti] == ' ' || raw_tf[ti] == '\t' ||
+                                                      raw_tf[ti] == '\n' || raw_tf[ti] == '\r' ||
+                                                      raw_tf[ti] == ',')) {
+                            ++ti;
+                        }
+                        if (ti >= raw_tf.size()) break;
+                        const size_t ns = ti;
+                        while (ti < raw_tf.size() && ((raw_tf[ti] >= 'a' && raw_tf[ti] <= 'z') ||
+                                                      (raw_tf[ti] >= 'A' && raw_tf[ti] <= 'Z'))) {
+                            ++ti;
+                        }
+                        const std::string fn = ascii_lower(raw_tf.substr(ns, ti - ns));
+                        while (ti < raw_tf.size() && (raw_tf[ti] == ' ' || raw_tf[ti] == '\t')) ++ti;
+                        if (fn.empty() || ti >= raw_tf.size() || raw_tf[ti] != '(') break;
+                        ++ti;
+                        const size_t cl = raw_tf.find(')', ti);
+                        if (cl == std::string_view::npos) break;
+                        const std::string_view args = raw_tf.substr(ti, cl - ti);
+                        ti = cl + 1U;
+                        std::vector<std::string> nums;
+                        size_t ai2 = 0U;
+                        while (ai2 < args.size()) {
+                            while (ai2 < args.size() && (args[ai2] == ' ' || args[ai2] == '\t' ||
+                                                         args[ai2] == '\n' || args[ai2] == '\r' ||
+                                                         args[ai2] == ',')) {
+                                ++ai2;
+                            }
+                            if (ai2 >= args.size()) break;
+                            const size_t num_s = ai2;
+                            if (args[ai2] == '+' || args[ai2] == '-') ++ai2;
+                            bool dot = false;
+                            while (ai2 < args.size() && ((args[ai2] >= '0' && args[ai2] <= '9') ||
+                                                         (args[ai2] == '.' && !dot))) {
+                                if (args[ai2] == '.') dot = true;
+                                ++ai2;
+                            }
+                            if (ai2 < args.size() && (args[ai2] == 'e' || args[ai2] == 'E')) {
+                                ++ai2;
+                                if (ai2 < args.size() && (args[ai2] == '+' || args[ai2] == '-')) ++ai2;
+                                while (ai2 < args.size() && args[ai2] >= '0' && args[ai2] <= '9') ++ai2;
+                            }
+                            if (ai2 == num_s) break;
+                            nums.emplace_back(args.substr(num_s, ai2 - num_s));
+                        }
+                        if (nums.empty()) continue;
+                        if (!css_tf.empty()) css_tf.push_back(' ');
+                        if (fn == "translate") {
+                            css_tf += "translate(" + nums[0] + "px" +
+                                      (nums.size() >= 2U ? (", " + nums[1] + "px") : std::string{}) + ")";
+                        } else if (fn == "translatex") {
+                            css_tf += "translateX(" + nums[0] + "px)";
+                        } else if (fn == "translatey") {
+                            css_tf += "translateY(" + nums[0] + "px)";
+                        } else if (fn == "rotate") {
+                            if (nums.size() >= 3U) {
+                                css_tf += "translate(" + nums[1] + "px, " + nums[2] + "px) rotate(" +
+                                          nums[0] + "deg) translate(-" + nums[1] + "px, -" + nums[2] + "px)";
+                            } else {
+                                css_tf += "rotate(" + nums[0] + "deg)";
+                            }
+                        } else if (fn == "skewx") {
+                            css_tf += "skewX(" + nums[0] + "deg)";
+                        } else if (fn == "skewy") {
+                            css_tf += "skewY(" + nums[0] + "deg)";
+                        } else if (fn == "scale" || fn == "scalex" || fn == "scaley" || fn == "matrix") {
+                            css_tf += fn + "(";
+                            for (size_t ni = 0U; ni < nums.size(); ++ni) {
+                                if (ni > 0U) css_tf += ", ";
+                                css_tf += nums[ni];
+                            }
+                            css_tf.push_back(')');
+                        }
+                    }
+                    if (!css_tf.empty()) {
+                        std::vector<Token> ttoks;
+                        tokenize_css(css_tf, ttoks);
+                        if (!ttoks.empty()) {
+                            push_pres_decl("transform", std::move(ttoks));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         for (uint32_t pi = 0U; pi < pres_decls.size(); ++pi) {
             CascadeKey pk{};
             pk.tier = compute_tier(GRAVITY_CSS_ORIGIN_AUTHOR, false, false);

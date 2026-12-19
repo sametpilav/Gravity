@@ -57,6 +57,8 @@ class SpecProgressTests(unittest.TestCase):
 [wpt-url-conformance] 915 / 915 passed (100.0%)
 [wpt-css-reftest] css-flexbox    120 / 120 passed (pool=120, 42.0 ms)
 [wpt-css-reftests] total full-pool: 1330 / 1330 passed (100.0%, pool=1330, 1705.8 ms)
+[wpt-svg-reftest] shapes                   24 /   29 passed ( 82.8%)
+[wpt-svg-reftests] total: 388 / 712 passed (54.49%, non_blank=286 [40.17%], blank=102, 1300.0 ms, 28 workers)
 [wpt-testharness] dom       599 /  600 files  ( 4200 /  4205 subtests) | core: 599/600 (99.83%) files
 [wpt-testharness] TOTAL    2700 / 2720 files  (15000 / 15100 subtests) | core: 2700/2720 files
 """
@@ -68,6 +70,9 @@ class SpecProgressTests(unittest.TestCase):
         self.assertEqual(by_label["wpt-url-conformance"], (915, 915))
         self.assertEqual(by_label["wpt-css-reftests"], (1330, 1330))
         self.assertEqual(by_label["reftest:css-flexbox"], (120, 120))
+        self.assertEqual(by_label["svg:shapes"], (24, 29))
+        self.assertEqual(by_label["wpt-svg-reftests (non-blank)"], (286, 712))
+        self.assertEqual(by_label["wpt-svg-reftests (raw)"], (388, 712))
         self.assertEqual(by_label["dom (files)"], (599, 600))
         self.assertEqual(by_label["dom (subtests)"], (4200, 4205))
         self.assertEqual(by_label["TOTAL (files)"], (2700, 2720))

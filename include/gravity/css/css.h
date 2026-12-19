@@ -370,6 +370,7 @@ typedef struct GravityCssGradientStop {
 
 typedef struct GravityCssGradient {
     bool has_gradient;
+    bool srgb_linear; /* CSS Images 4: "in srgb-linear" color interpolation method */
     float angle_deg;
     uint8_t stop_count;
     GravityCssGradientStop stops[GRAVITY_CSS_MAX_GRADIENT_STOPS];

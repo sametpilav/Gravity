@@ -508,6 +508,18 @@ if(GRAVITY_BUILD_TESTS)
                 --report-json "${CMAKE_CURRENT_BINARY_DIR}/wpt_css_full_pool_report.json"
         DEPENDS gravity_test_css_layout_conformance
         COMMENT "Running full eligible WPT CSS Reftest pool with JSON/HTML/Markdown reports")
+    if(GRAVITY_ENABLE_BUILTIN_CODECS)
+        add_executable(gravity_test_svg_conformance tests/conformance/test_svg_conformance.cpp)
+        target_link_libraries(gravity_test_svg_conformance PRIVATE gravity_engine gravity_codecs)
+        if(GRAVITY_ENABLE_QUICKJS)
+            target_link_libraries(gravity_test_svg_conformance PRIVATE gravity_script_quickjs)
+            target_compile_definitions(gravity_test_svg_conformance PRIVATE GRAVITY_HAVE_QUICKJS=1)
+        endif()
+        target_compile_definitions(gravity_test_svg_conformance PRIVATE
+            GRAVITY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        gravity_apply_strict_flags(gravity_test_svg_conformance)
+        add_test(NAME conformance_svg COMMAND gravity_test_svg_conformance --jobs 28 --min-pct 80 --min-non-blank-pct 65)
+    endif()
     if(GRAVITY_ENABLE_QUICKJS)
         add_executable(gravity_test_wpt_webplatform_conformance
             tests/conformance/test_wpt_webplatform_conformance.cpp)

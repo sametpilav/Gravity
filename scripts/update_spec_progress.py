@@ -68,6 +68,7 @@ RUNNER_CONNECTED_SUITES: frozenset[str] = frozenset({
     "css/css-images",
     "css/css-transforms",
     "css/css-pseudo",
+    "svg",
 })
 
 TEST_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm", ".xhtml", ".svg"})
@@ -324,6 +325,24 @@ def parse_conformance_metrics(output: str) -> list[MetricResult]:
             metrics.append(MetricResult("WPT Testharness", f"{name} (files)", int(mm.group(2)), int(mm.group(3))))
             metrics.append(MetricResult("WPT Testharness", f"{name} (subtests)", int(mm.group(4)), int(mm.group(5))))
 
+    for mm in re.finditer(
+        r"\[wpt-svg-reftest\]\s+([a-z0-9_-]+)\s+(\d+)\s*/\s*(\d+)\s+passed",
+        output,
+        re.IGNORECASE,
+    ):
+        label = f"svg:{mm.group(1)}"
+        if not any(x.label == label for x in metrics):
+            metrics.append(MetricResult("SVG 2 Reftest", label, int(mm.group(2)), int(mm.group(3))))
+
+    svg_tot = re.search(
+        r"\[wpt-svg-reftests\]\s*total:\s*(\d+)\s*/\s*(\d+)\s+passed\s*\([^,]+,\s*non_blank=(\d+)\s*\[",
+        output,
+        re.IGNORECASE,
+    )
+    if svg_tot:
+        metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (non-blank)", int(svg_tot.group(3)), int(svg_tot.group(2))))
+        metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (raw)", int(svg_tot.group(1)), int(svg_tot.group(2))))
+
     return metrics
 
 
@@ -351,6 +370,10 @@ def run_conformance_suites(build_dir: pathlib.Path, jobs: int, timeout_s: int) -
         ("tree", [str(build_dir / "gravity_test_tree_conformance.exe")]),
         ("url", [str(build_dir / "gravity_test_url_conformance.exe")]),
         ("css-reftest", [str(build_dir / "gravity_test_css_layout_conformance.exe"), "--full-pool"]),
+        (
+            "svg-reftest",
+            [str(build_dir / "gravity_test_svg_conformance.exe"), "--jobs", str(jobs)],
+        ),
         (
             "wpt-webplatform",
             [
@@ -466,11 +489,15 @@ def render_progress_markdown(
         if m.group in ("HTML Tokenizer", "HTML Tree", "URL / IDNA")
     )
     reftest_m = by_label.get("wpt-css-reftests")
+    svg_nb_m = by_label.get("wpt-svg-reftests (non-blank)")
+    svg_raw_m = by_label.get("wpt-svg-reftests (raw)")
     th_files_m = by_label.get("TOTAL (files)")
     th_subs_m = by_label.get("TOTAL (subtests)")
 
     core_pct = _pct(core_passed, core_total) if core_total > 0 else None
     reftest_pct = reftest_m.pct if reftest_m and reftest_m.total > 0 else None
+    svg_nb_pct = svg_nb_m.pct if svg_nb_m and svg_nb_m.total > 0 else None
+    svg_raw_pct = svg_raw_m.pct if svg_raw_m and svg_raw_m.total > 0 else None
     th_files_pct = th_files_m.pct if th_files_m and th_files_m.total > 0 else None
     th_subs_pct = th_subs_m.pct if th_subs_m and th_subs_m.total > 0 else None
     ssim_pct = (mean_ssim_val * PERCENT_SCALE) if mean_ssim_val is not None else None
@@ -480,6 +507,8 @@ def render_progress_markdown(
         headline_parts.append(f"core {core_pct:.2f}%")
     if reftest_pct is not None:
         headline_parts.append(f"reftest {reftest_pct:.2f}%")
+    if svg_nb_pct is not None:
+        headline_parts.append(f"svg {svg_nb_pct:.2f}% ({svg_raw_pct:.2f}% raw)" if svg_raw_pct is not None else f"svg {svg_nb_pct:.2f}%")
     if th_files_pct is not None:
         sub_txt = f" ({th_subs_pct:.2f}% alt)" if th_subs_pct is not None else ""
         headline_parts.append(f"th {th_files_pct:.2f}%{sub_txt}")
@@ -487,10 +516,19 @@ def render_progress_markdown(
 
     prev_row = history_rows[-1] if history_rows else ""
     prev_th_pct = _extract_last_percent(prev_row, r"th\s+([0-9]+(?:\.[0-9]+)?)%")
+    prev_svg_pct = _extract_last_percent(prev_row, r"svg\s+([0-9]+(?:\.[0-9]+)?)%")
     prev_ssim_pct = _extract_last_percent(prev_row, r"\|\s*`([0-9]+(?:\.[0-9]+)?)%`\s*\(")
-    delta_cell = f"Δth {_format_delta(th_files_pct, prev_th_pct)} · ΔSSIM {_format_delta(ssim_pct, prev_ssim_pct)}"
+    delta_cell = (
+        f"Δsvg {_format_delta(svg_nb_pct, prev_svg_pct)} · "
+        f"Δth {_format_delta(th_files_pct, prev_th_pct)} · "
+        f"ΔSSIM {_format_delta(ssim_pct, prev_ssim_pct)}"
+    )
 
-    executed_pool = (reftest_m.total if reftest_m else 0) + (th_files_m.total if th_files_m else 0)
+    executed_pool = (
+        (reftest_m.total if reftest_m else 0)
+        + (svg_raw_m.total if svg_raw_m else 0)
+        + (th_files_m.total if th_files_m else 0)
+    )
     pool_coverage_pct = _pct(executed_pool, total_files)
     suite_connected = sum(1 for s in suites if s.exists and s.rel_path in RUNNER_CONNECTED_SUITES)
     suite_connected_pct = _pct(suite_connected, total_suites)
@@ -520,6 +558,10 @@ def render_progress_markdown(
         lines.append(f"| Çekirdek (Tokenizer + Tree + URL/IDNA) | `{core_passed} / {core_total}` | **`{core_pct:.2f}%`** | `{make_progress_bar(core_pct)}` |")
     if reftest_m and reftest_pct is not None:
         lines.append(f"| CSS Layout Reftest (koşulan) | `{reftest_m.passed} / {reftest_m.total}` | **`{reftest_pct:.2f}%`** | `{make_progress_bar(reftest_pct)}` |")
+    if svg_nb_m and svg_nb_pct is not None:
+        lines.append(f"| SVG 2 WPT Reftest (gerçek non-blank) | `{svg_nb_m.passed} / {svg_nb_m.total}` | **`{svg_nb_pct:.2f}%`** | `{make_progress_bar(svg_nb_pct)}` |")
+    if svg_raw_m and svg_raw_pct is not None:
+        lines.append(f"| SVG 2 WPT Reftest (ham toplam) | `{svg_raw_m.passed} / {svg_raw_m.total}` | **`{svg_raw_pct:.2f}%`** | `{make_progress_bar(svg_raw_pct)}` |")
     if th_files_m and th_files_pct is not None:
         lines.append(f"| WPT Testharness (dosya) | `{th_files_m.passed} / {th_files_m.total}` | **`{th_files_pct:.2f}%`** | `{make_progress_bar(th_files_pct)}` |")
     if th_subs_m and th_subs_pct is not None:

@@ -11741,6 +11741,47 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  });\n"
         "  Object.defineProperty(globalThis.HTMLIFrameElement.prototype, 'src', { get(){ return this.getAttribute('src')||''; }, set(v){ this.setAttribute('src', String(v)); }, enumerable:true, configurable:true });\n"
         "  globalThis.SVGElement = class SVGElement extends globalThis.Element {};\n"
+        "  const _mkSvgXfObj = () => ({ type: 1, matrix: { a:1,b:0,c:0,d:1,e:0,f:0 }, _raw: '',\n"
+        "    setTranslate(x,y){ this.type=2; this.matrix={a:1,b:0,c:0,d:1,e:+x||0,f:+y||0}; this._raw='translate('+(+x||0)+','+(+y||0)+')'; },\n"
+        "    setScale(x,y){ this.type=3; this.matrix={a:+x||0,b:0,c:0,d:+y||0,e:0,f:0}; this._raw='scale('+(+x||0)+','+(+y||0)+')'; },\n"
+        "    setRotate(a,cx=0,cy=0){ const r=(+a||0)*Math.PI/180; this.type=4; this.matrix={a:Math.cos(r),b:Math.sin(r),c:-Math.sin(r),d:Math.cos(r),e:0,f:0}; this._raw='rotate('+(+a||0)+' '+(+cx||0)+' '+(+cy||0)+')'; },\n"
+        "    setMatrix(m){ this.type=1; this.matrix={a:+m.a,b:+m.b,c:+m.c,d:+m.d,e:+m.e,f:+m.f}; this._raw='matrix('+m.a+','+m.b+','+m.c+','+m.d+','+m.e+','+m.f+')'; }\n"
+        "  });\n"
+        "  const _mkSvgXfList = (el, attr) => {\n"
+        "    const _parse = () => { const v = (el.getAttribute(attr)||'').trim(); return v ? (v.match(/[a-zA-Z]+\\s*\\([^)]*\\)/g) || []) : []; };\n"
+        "    const list = {\n"
+        "      get numberOfItems() { return _parse().length; },\n"
+        "      get length() { return _parse().length; },\n"
+        "      clear() { el.setAttribute(attr, ''); el.removeAttribute(attr); },\n"
+        "      getItem(i) { const ps = _parse(); if (i < 0 || i >= ps.length) throw new DOMException('IndexSizeError','IndexSizeError'); const o = _mkSvgXfObj(); o._raw = ps[i]; return o; },\n"
+        "      initialize(item) { el.setAttribute(attr, item && item._raw ? item._raw : ''); return item; },\n"
+        "      appendItem(item) { const ps = _parse(); if (item && item._raw) ps.push(item._raw); el.setAttribute(attr, ps.join(' ')); return item; },\n"
+        "      removeItem(i) { const ps = _parse(); if (i < 0 || i >= ps.length) throw new DOMException('IndexSizeError','IndexSizeError'); const r = ps.splice(i,1)[0]; el.setAttribute(attr, ps.join(' ')); const o = _mkSvgXfObj(); o._raw = r; return o; }\n"
+        "    };\n"
+        "    return { baseVal: list, animVal: list };\n"
+        "  };\n"
+        "  globalThis.SVGElement.prototype.createSVGTransform = function(){ return _mkSvgXfObj(); };\n"
+        "  globalThis.SVGElement.prototype.getTotalLength = function(){\n"
+        "    const t = String(this.localName||'').toLowerCase();\n"
+        "    const num = (a,d=0) => { const v = parseFloat(this.getAttribute(a)); return Number.isFinite(v) ? v : d; };\n"
+        "    if (t==='circle') return 2*Math.PI*Math.max(0,num('r'));\n"
+        "    if (t==='rect') return 2*(Math.max(0,num('width'))+Math.max(0,num('height')));\n"
+        "    if (t==='line') return Math.hypot(num('x2')-num('x1'), num('y2')-num('y1'));\n"
+        "    return 0;\n"
+        "  };\n"
+        "  if (globalThis.HTMLImageElement && !globalThis.HTMLImageElement.prototype.decode) {\n"
+        "    globalThis.HTMLImageElement.prototype.decode = function(){ return Promise.resolve(); };\n"
+        "  }\n"
+        "  ['gradientTransform','patternTransform','transform'].forEach(p => {\n"
+        "    Object.defineProperty(globalThis.SVGElement.prototype, p, { get(){ return _mkSvgXfList(this, p); }, enumerable:true, configurable:true });\n"
+        "  });\n"
+        "  Object.defineProperty(globalThis.SVGElement.prototype, 'viewBox', { get(){\n"
+        "    const el = this;\n"
+        "    const rd = () => { const a = (el.getAttribute('viewBox')||'').trim().split(/[\\s,]+/).map(Number); return a.length===4 && a.every(Number.isFinite) ? a : [0,0,0,0]; };\n"
+        "    const wr = (i, v) => { const a = rd(); a[i] = Number(v); el.setAttribute('viewBox', a.join(' ')); };\n"
+        "    const rect = { get x(){ return rd()[0]; }, set x(v){ wr(0,v); }, get y(){ return rd()[1]; }, set y(v){ wr(1,v); }, get width(){ return rd()[2]; }, set width(v){ wr(2,v); }, get height(){ return rd()[3]; }, set height(v){ wr(3,v); } };\n"
+        "    return { baseVal: rect, animVal: rect };\n"
+        "  }, enumerable:true, configurable:true });\n"
         "  globalThis.DOMRect = DOMRectReadOnly;\n"
         "  globalThis.NodeList = globalThis._gravityNodeList || Array; globalThis.HTMLCollection = globalThis._gravityHTMLCollection || Array;\n"
         "  const _selObj = { _rs: [], get rangeCount(){ return this._rs.length; }, get isCollapsed(){ return this._rs.length===0 || this._rs[0].collapsed; }, get anchorNode(){ return this._rs[0]?this._rs[0].startContainer:null; }, get anchorOffset(){ return this._rs[0]?this._rs[0].startOffset:0; }, get focusNode(){ return this._rs[0]?this._rs[0].endContainer:null; }, get focusOffset(){ return this._rs[0]?this._rs[0].endOffset:0; }, getRangeAt(i){ if(i<0||i>=this._rs.length) throw new DOMException('IndexSizeError','IndexSizeError'); return this._rs[i]; }, addRange(r){ if(r) this._rs=[r]; }, removeAllRanges(){ this._rs=[]; }, collapse(n,o=0){ const r=document.createRange(); r.setStart(n,o); this._rs=[r]; }, collapseToStart(){ if(this._rs[0]) this._rs[0].collapse(true); }, collapseToEnd(){ if(this._rs[0]) this._rs[0].collapse(false); }, toString(){ return this._rs[0]?this._rs[0].toString():''; } };\n"
@@ -15127,6 +15168,72 @@ GravityStatus port_dispatch_event(void* raw_vm,
                 JS_FreeValue(ctx, fe);
             }
             JS_FreeValue(ctx, fctor);
+        }
+        JS_FreeValue(ctx, el);
+        JS_FreeValue(ctx, glob);
+        pump_microtasks(vm);
+        return GRAVITY_OK;
+    }
+    if (ev_sv == "load" && target != GRAVITY_NODE_INVALID && get_host_doc(vm) != nullptr &&
+        target != gravity_document_root(get_host_doc(vm))) {
+        JSContext* ctx = vm->ctx;
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JSValue el = make_element_js(ctx, target);
+        if (JS_IsObject(el)) {
+            JSValue ctor = JS_GetPropertyStr(ctx, glob, "Event");
+            if (JS_IsFunction(ctx, ctor)) {
+                JSValue init_obj = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, init_obj, "bubbles", JS_FALSE);
+                JS_SetPropertyStr(ctx, init_obj, "cancelable", JS_FALSE);
+                JSValueConst cargs[2] = {JS_NewString(ctx, event_name), init_obj};
+                JSValue ev = JS_CallConstructor(ctx, ctor, 2, const_cast<JSValue*>(cargs));
+                JS_FreeValue(ctx, const_cast<JSValue&>(cargs[0]));
+                JS_FreeValue(ctx, init_obj);
+                if (JS_IsObject(ev)) {
+                    (void)JS_DefinePropertyValueStr(ctx, ev, "isTrusted", JS_TRUE, JS_PROP_ENUMERABLE);
+                    JSValue de = JS_GetPropertyStr(ctx, el, "dispatchEvent");
+                    if (JS_IsFunction(ctx, de)) {
+                        JSValue dr = JS_Call(ctx, de, el, 1, &ev);
+                        if (JS_IsException(dr)) record_js_exception(vm);
+                        JS_FreeValue(ctx, dr);
+                    }
+                    JS_FreeValue(ctx, de);
+                    JSValue onl = JS_GetPropertyStr(ctx, el, "onload");
+                    if (JS_IsFunction(ctx, onl)) {
+                        JSValue r = JS_Call(ctx, onl, el, 1, &ev);
+                        if (JS_IsException(r)) record_js_exception(vm);
+                        JS_FreeValue(ctx, r);
+                    } else {
+                        JSValue ga = JS_GetPropertyStr(ctx, el, "getAttribute");
+                        if (JS_IsFunction(ctx, ga)) {
+                            JSValue k = JS_NewString(ctx, "onload");
+                            JSValue av = JS_Call(ctx, ga, el, 1, &k);
+                            JS_FreeValue(ctx, k);
+                            if (JS_IsString(av)) {
+                                const char* cs = JS_ToCString(ctx, av);
+                                if (cs != nullptr && cs[0] != '\0') {
+                                    const std::string code = std::string("(function(event){") + cs + "})";
+                                    JSValue fn = JS_Eval(ctx, code.c_str(), code.size(), "<onload>", JS_EVAL_TYPE_GLOBAL);
+                                    if (JS_IsFunction(ctx, fn)) {
+                                        JSValue r = JS_Call(ctx, fn, el, 1, &ev);
+                                        if (JS_IsException(r)) record_js_exception(vm);
+                                        JS_FreeValue(ctx, r);
+                                    } else if (JS_IsException(fn)) {
+                                        record_js_exception(vm);
+                                    }
+                                    JS_FreeValue(ctx, fn);
+                                }
+                                if (cs != nullptr) JS_FreeCString(ctx, cs);
+                            }
+                            JS_FreeValue(ctx, av);
+                        }
+                        JS_FreeValue(ctx, ga);
+                    }
+                    JS_FreeValue(ctx, onl);
+                }
+                JS_FreeValue(ctx, ev);
+            }
+            JS_FreeValue(ctx, ctor);
         }
         JS_FreeValue(ctx, el);
         JS_FreeValue(ctx, glob);
