@@ -57,12 +57,14 @@ GravityStatus decode_jpeg(const uint8_t* bytes,
 #endif
 
 #ifdef GRAVITY_HAVE_CODEC_SVG
+struct GravityLoadedFont;
 bool looks_like_svg(const uint8_t* bytes, size_t len) noexcept;
 GravityStatus decode_svg_vector(const uint8_t* bytes,
                                 size_t len,
                                 uint32_t& out_w,
                                 uint32_t& out_h,
-                                std::vector<uint8_t>& out_rgba);
+                                std::vector<uint8_t>& out_rgba,
+                                const GravityLoadedFont* svg_font = nullptr);
 #endif
 
 #ifdef GRAVITY_HAVE_CODEC_WEBP
@@ -153,6 +155,13 @@ void font_engine_destroy(GravityLoadedFont* f);
 GravityStatus font_engine_load(GravityLoadedFont* f, const uint8_t* bytes, size_t len);
 GravityStatus font_engine_add(GravityLoadedFont* f, const uint8_t* bytes, size_t len);
 bool font_engine_has_font(const GravityLoadedFont* f) noexcept;
+bool font_engine_glyph_advance_em(const GravityLoadedFont* f,
+                                  uint32_t cp,
+                                  float& out_adv_em) noexcept;
+bool font_engine_glyph_kern_em(const GravityLoadedFont* f,
+                               uint32_t left_cp,
+                               uint32_t right_cp,
+                               float& out_kern_em) noexcept;
 bool font_engine_rasterize(GravityLoadedFont* f,
                            uint32_t cp,
                            float fs,

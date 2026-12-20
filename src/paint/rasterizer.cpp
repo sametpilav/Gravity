@@ -1520,7 +1520,8 @@ void draw_text_shadow_aa(const PixelSurface& surf,
                                        static_cast<float>(rw), static_cast<float>(rh)},
                            use_simd, nullptr, cmd.text_shadow.offset_x_px, cmd.text_shadow.offset_y_px);
 
-    const float sigma = std::max(kHalf, cmd.text_shadow.blur_px);
+    /* CSS Backgrounds 3 §7.1.1 / Text Decoration 3 §4: Gaussian sigma is half the blur radius. */
+    const float sigma = std::max(kHalf, cmd.text_shadow.blur_px * kHalf);
     const int rad = std::clamp(static_cast<int>(std::ceil(sigma * kBlurSigmaRadiusMult)), 1, kBlurMaxRadiusPx);
     std::vector<float> kern(static_cast<size_t>(rad * 2 + 1));
     float ksum = 0.0F;
@@ -1959,7 +1960,10 @@ GravityRect command_drawable_bounds(const GravityPaintCommand& cmd,
 GravityRect compute_transformed_dst_bounds(const GravityRect& src_bounds,
                                            const GravityCssTransform2D& xf,
                                            const GravityCssTransform3D& xf3d,
-                                           const GravityRect& origin_rect) noexcept;
+                                           const GravityRect& origin_rect,
+                                           bool has_origin = false,
+                                           float origin_off_x = 0.0F,
+                                           float origin_off_y = 0.0F) noexcept;
 
 PreparedScene prepare_scene(const GravityDisplayList* list,
                             const GravityRect& base_clip,
@@ -1975,6 +1979,8 @@ PreparedScene prepare_scene(const GravityDisplayList* list,
         size_t push_idx = 0U;
     };
     std::vector<LayerEntry> layer_stack;
+    std::vector<std::vector<GravityRect>> saved_clips;
+    std::vector<std::vector<std::pair<bool, uint32_t>>> saved_shapes;
 
     for (size_t i = 0U; i < n; ++i) {
         GravityPaintCommand cmd{};
@@ -2067,11 +2073,31 @@ PreparedScene prepare_scene(const GravityDisplayList* list,
                     scene.cmds[le.push_idx].subtree_has_offscreen = true;
                 }
                 layer_stack.push_back(LayerEntry{GRAVITY_PAINT_PUSH_TRANSFORM, i});
+                /* CSS Transforms 1 §2: ancestor clips apply post-transform at POP_TRANSFORM, not in local space. */
+                saved_clips.push_back(clip_stack);
+                saved_shapes.push_back(shape_stack);
+                if (!cmd.transform_3d.has_3d) {
+                    const float det_s = std::fabs(cmd.transform.a * cmd.transform.d -
+                                                  cmd.transform.b * cmd.transform.c);
+                    if (det_s > kDetEps && det_s < 1.0F && cmd.rect.width > 0.0F && cmd.rect.height > 0.0F) {
+                        clip_stack = {union_rect(clip_stack.back(), cmd.rect)};
+                        shape_stack.clear();
+                    }
+                }
                 break;
             case GRAVITY_PAINT_POP_TRANSFORM:
                 if (!layer_stack.empty() && layer_stack.back().push_kind == GRAVITY_PAINT_PUSH_TRANSFORM) {
                     const size_t pidx = layer_stack.back().push_idx;
                     layer_stack.pop_back();
+                    if (!saved_clips.empty()) {
+                        clip_stack = std::move(saved_clips.back());
+                        saved_clips.pop_back();
+                    }
+                    if (!saved_shapes.empty()) {
+                        shape_stack = std::move(saved_shapes.back());
+                        saved_shapes.pop_back();
+                    }
+                    pc.active_clip = clip_stack.back();
                     scene.cmds[pidx].match_idx = static_cast<int32_t>(i);
                     pc.match_idx = static_cast<int32_t>(pidx);
                     GravityRect tx_bounds = scene.cmds[pidx].bounds;
@@ -2079,7 +2105,10 @@ PreparedScene prepare_scene(const GravityDisplayList* list,
                         tx_bounds = intersect_rect(
                             compute_transformed_dst_bounds(
                                 tx_bounds, scene.cmds[pidx].cmd.transform,
-                                scene.cmds[pidx].cmd.transform_3d, scene.cmds[pidx].cmd.rect),
+                                scene.cmds[pidx].cmd.transform_3d, scene.cmds[pidx].cmd.rect,
+                                scene.cmds[pidx].cmd.has_transform_origin,
+                                scene.cmds[pidx].cmd.transform_origin_x,
+                                scene.cmds[pidx].cmd.transform_origin_y),
                             pc.active_clip);
                     }
                     if (!layer_stack.empty()) {
@@ -2289,10 +2318,15 @@ void rasterize_tile_batch(const PixelSurface& dst,
 GravityRect compute_transformed_dst_bounds(const GravityRect& src_bounds,
                                            const GravityCssTransform2D& xf,
                                            const GravityCssTransform3D& xf3d,
-                                           const GravityRect& origin_rect) noexcept {
+                                           const GravityRect& origin_rect,
+                                           bool has_origin,
+                                           float origin_off_x,
+                                           float origin_off_y) noexcept {
     if (src_bounds.width <= 0.0F || src_bounds.height <= 0.0F) return GravityRect{};
-    const float ox = origin_rect.x + origin_rect.width * kHalf;
-    const float oy = origin_rect.y + origin_rect.height * kHalf;
+    const float ox = has_origin ? (origin_rect.x + origin_off_x)
+                                : (origin_rect.x + origin_rect.width * kHalf);
+    const float oy = has_origin ? (origin_rect.y + origin_off_y)
+                                : (origin_rect.y + origin_rect.height * kHalf);
     const float sx[2]{src_bounds.x - kTransformMarginPx, src_bounds.x + src_bounds.width + kTransformMarginPx};
     const float sy[2]{src_bounds.y - kTransformMarginPx, src_bounds.y + src_bounds.height + kTransformMarginPx};
     float min_x = 0.0F, min_y = 0.0F, max_x = 0.0F, max_y = 0.0F;
@@ -2327,13 +2361,16 @@ GravityRect compute_transformed_dst_bounds(const GravityRect& src_bounds,
 }
 
 void composite_transform_tiled(const PixelSurface& parent,
-                               const std::vector<uint8_t>& layer_rgba,
+                               const PixelSurface& src_surf,
                                const GravityCssTransform2D& xf,
                                const GravityCssTransform3D& xf3d,
                                const GravityRect& origin_rect,
                                const GravityRect& src_bounds,
                                const GravityRect& clip,
-                               const GravityJobSystemPort& job_sys) {
+                               const GravityJobSystemPort& job_sys,
+                               bool has_origin = false,
+                               float origin_off_x = 0.0F,
+                               float origin_off_y = 0.0F) {
     /* Build 3x3 planar homography H mapping (dx, dy, 1) -> (x', y', w') */
     std::array<float, 9> h{};
     if (xf3d.has_3d) {
@@ -2360,14 +2397,17 @@ void composite_transform_tiled(const PixelSurface& parent,
         -(h[0] * h[7] - h[1] * h[6]) * inv_det,
         (h[0] * h[4] - h[1] * h[3]) * inv_det};
 
-    const float ox = origin_rect.x + origin_rect.width * kHalf;
-    const float oy = origin_rect.y + origin_rect.height * kHalf;
+    const float ox = has_origin ? (origin_rect.x + origin_off_x)
+                                : (origin_rect.x + origin_rect.width * kHalf);
+    const float oy = has_origin ? (origin_rect.y + origin_off_y)
+                                : (origin_rect.y + origin_rect.height * kHalf);
     const GravityRect full{
         static_cast<float>(parent.origin_x), static_cast<float>(parent.origin_y),
         static_cast<float>(parent.width), static_cast<float>(parent.height)};
     const GravityRect dst_rect =
         intersect_rect(intersect_rect(full, clip),
-                       compute_transformed_dst_bounds(src_bounds, xf, xf3d, origin_rect));
+                       compute_transformed_dst_bounds(src_bounds, xf, xf3d, origin_rect,
+                                                      has_origin, origin_off_x, origin_off_y));
     int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
     if (!compute_clipped_bounds(parent, dst_rect, clip, bx0, by0, bx1, by1)) return;
 
@@ -2381,16 +2421,31 @@ void composite_transform_tiled(const PixelSurface& parent,
     const bool pure_translate =
         (!xf3d.has_3d && std::fabs(xf.a - 1.0F) <= kDetEps && std::fabs(xf.d - 1.0F) <= kDetEps &&
          std::fabs(xf.b) <= kDetEps && std::fabs(xf.c) <= kDetEps);
+    const bool axis_aligned =
+        (!xf3d.has_3d && std::fabs(xf.b) <= kDetEps && std::fabs(xf.c) <= kDetEps);
+    auto is_exact_int_scale = [](float s) noexcept -> bool {
+        const float a = std::fabs(s);
+        return a >= 2.0F - kDetEps && std::fabs(a - std::round(a)) <= kDetEps;
+    };
+    const bool exact_int_upscale =
+        (axis_aligned && !pure_translate && is_exact_int_scale(xf.a) && is_exact_int_scale(xf.d));
 
     struct WarpCtx {
         const PixelSurface& parent;
-        const std::vector<uint8_t>& layer_rgba;
+        const PixelSurface& src_surf;
         std::array<float, 9> h_inv;
         float tx;
         float ty;
         float ox;
         float oy;
+        float clamp_x0;
+        float clamp_y0;
+        float clamp_x1;
+        float clamp_y1;
+        bool use_rect_clamp;
         bool pure_translate;
+        bool axis_aligned;
+        bool exact_int_upscale;
         int bx0;
         int by0;
         int bx1;
@@ -2398,7 +2453,16 @@ void composite_transform_tiled(const PixelSurface& parent,
         int32_t tx0;
         int32_t ty0;
         int32_t tiles_x;
-    } wctx{parent, layer_rgba, h_inv, xf.tx, xf.ty, ox, oy, pure_translate,
+    } wctx{parent, src_surf, h_inv, xf.tx, xf.ty, ox, oy,
+           origin_rect.x - static_cast<float>(src_surf.origin_x),
+           origin_rect.y - static_cast<float>(src_surf.origin_y),
+           origin_rect.x + origin_rect.width - static_cast<float>(src_surf.origin_x),
+           origin_rect.y + origin_rect.height - static_cast<float>(src_surf.origin_y),
+           (axis_aligned && !pure_translate && origin_rect.width >= 1.0F && origin_rect.height >= 1.0F &&
+            src_bounds.x >= origin_rect.x - kHalf && src_bounds.y >= origin_rect.y - kHalf &&
+            src_bounds.x + src_bounds.width <= origin_rect.x + origin_rect.width + kHalf &&
+            src_bounds.y + src_bounds.height <= origin_rect.y + origin_rect.height + kHalf),
+           pure_translate, axis_aligned, exact_int_upscale,
            bx0, by0, bx1, by1, tx0, ty0, tiles_x};
 
     auto run_warp = [](size_t t_start, size_t t_end, uint32_t /*worker*/, void* raw) {
@@ -2425,22 +2489,111 @@ void composite_transform_tiled(const PixelSurface& parent,
                         sx = c->ox + (c->h_inv[0] * dx + c->h_inv[1] * dy + c->h_inv[2]) / sw - kHalf;
                         sy = c->oy + (c->h_inv[3] * dx + c->h_inv[4] * dy + c->h_inv[5]) / sw - kHalf;
                     }
-                    const float lsx = sx - static_cast<float>(c->parent.origin_x);
-                    const float lsy = sy - static_cast<float>(c->parent.origin_y);
-                    if (lsx < 0.0F || lsy < 0.0F ||
-                        lsx > static_cast<float>(c->parent.width - 1U) ||
-                        lsy > static_cast<float>(c->parent.height - 1U)) {
+                    float lsx = sx - static_cast<float>(c->src_surf.origin_x);
+                    float lsy = sy - static_cast<float>(c->src_surf.origin_y);
+                    const float max_x = static_cast<float>(c->src_surf.width - 1U);
+                    const float max_y = static_cast<float>(c->src_surf.height - 1U);
+                    if (c->axis_aligned && !c->pure_translate) {
+                        /* Clamp outer half-texel on axis-aligned scale so pixel centers inside the box don't bleed or drop. */
+                        const float lx0 = c->use_rect_clamp ? std::max(0.0F, c->clamp_x0) : 0.0F;
+                        const float ly0 = c->use_rect_clamp ? std::max(0.0F, c->clamp_y0) : 0.0F;
+                        const float lx1 = c->use_rect_clamp ? std::min(static_cast<float>(c->src_surf.width), c->clamp_x1)
+                                                            : static_cast<float>(c->src_surf.width);
+                        const float ly1 = c->use_rect_clamp ? std::min(static_cast<float>(c->src_surf.height), c->clamp_y1)
+                                                            : static_cast<float>(c->src_surf.height);
+                        if (lsx < lx0 - kHalf || lsy < ly0 - kHalf ||
+                            lsx >= lx1 - kHalf || lsy >= ly1 - kHalf) {
+                            continue;
+                        }
+                        lsx = std::clamp(lsx, lx0, std::max(lx0, std::min(max_x, lx1 - 1.0F)));
+                        lsy = std::clamp(lsy, ly0, std::max(ly0, std::min(max_y, ly1 - 1.0F)));
+                    } else if (lsx < 0.0F || lsy < 0.0F || lsx > max_x || lsy > max_y) {
+                        continue;
+                    }
+                    if (c->exact_int_upscale) {
+                        /* Integer axis-aligned upscale: sample the exact containing source texel
+                           without bilinear bleed across hard internal color boundaries. */
+                        const float scx = sx + kHalf - static_cast<float>(c->src_surf.origin_x);
+                        const float scy = sy + kHalf - static_cast<float>(c->src_surf.origin_y);
+                        const int ix = static_cast<int>(std::floor(scx));
+                        const int iy = static_cast<int>(std::floor(scy));
+                        if (ix < 0 || iy < 0 ||
+                            ix >= static_cast<int>(c->src_surf.width) ||
+                            iy >= static_cast<int>(c->src_surf.height)) {
+                            continue;
+                        }
+                        const uint8_t* sp = c->src_surf.rgba +
+                            (static_cast<size_t>(iy) * c->src_surf.stride_px + static_cast<size_t>(ix)) *
+                                kRgbaBytesPerPixel;
+                        if (sp[3] == 0U) continue;
+                        gravity::paint_internal::blend_pixel_scalar(
+                            surface_pixel_ptr(c->parent, px, py),
+                            GravityCssColor{sp[0], sp[1], sp[2], sp[3]}, 1.0F);
+                        continue;
+                    }
+                    static constexpr float kAreaBoxMinInvScale = 1.05F;
+                    static constexpr float kAreaBoxMaxFootprint = 16.0F;
+                    if (c->axis_aligned && !c->pure_translate &&
+                        (std::fabs(c->h_inv[0]) > kAreaBoxMinInvScale ||
+                         std::fabs(c->h_inv[4]) > kAreaBoxMinInvScale)) {
+                        /* Exact premultiplied area box filter for axis-aligned minification (Nyquist anti-aliasing). */
+                        const float inv_sx = std::min(kAreaBoxMaxFootprint, std::fabs(c->h_inv[0]));
+                        const float inv_sy = std::min(kAreaBoxMaxFootprint, std::fabs(c->h_inv[4]));
+                        const float scx = sx + kHalf - static_cast<float>(c->src_surf.origin_x);
+                        const float scy = sy + kHalf - static_cast<float>(c->src_surf.origin_y);
+                        const float fx0 = scx - inv_sx * kHalf;
+                        const float fx1 = scx + inv_sx * kHalf;
+                        const float fy0 = scy - inv_sy * kHalf;
+                        const float fy1 = scy + inv_sy * kHalf;
+                        const int ix0 = std::max(0, static_cast<int>(std::floor(fx0)));
+                        const int iy0 = std::max(0, static_cast<int>(std::floor(fy0)));
+                        const int ix1 = std::min(static_cast<int>(c->src_surf.width), static_cast<int>(std::ceil(fx1)));
+                        const int iy1 = std::min(static_cast<int>(c->src_surf.height), static_cast<int>(std::ceil(fy1)));
+                        const float area = inv_sx * inv_sy;
+                        if (ix1 > ix0 && iy1 > iy0 && area > kDetEps) {
+                            float acc_r = 0.0F, acc_g = 0.0F, acc_b = 0.0F, acc_a = 0.0F;
+                            for (int iy = iy0; iy < iy1; ++iy) {
+                                const float wy = std::min(static_cast<float>(iy + 1), fy1) -
+                                                 std::max(static_cast<float>(iy), fy0);
+                                if (wy <= 0.0F) continue;
+                                const uint8_t* row = c->src_surf.rgba +
+                                    static_cast<size_t>(iy) * c->src_surf.stride_px * kRgbaBytesPerPixel;
+                                for (int ix = ix0; ix < ix1; ++ix) {
+                                    const float wx = std::min(static_cast<float>(ix + 1), fx1) -
+                                                     std::max(static_cast<float>(ix), fx0);
+                                    if (wx <= 0.0F) continue;
+                                    const uint8_t* sp = row + static_cast<size_t>(ix) * kRgbaBytesPerPixel;
+                                    if (sp[3] == 0U) continue;
+                                    const float wt = wx * wy;
+                                    const float pa = static_cast<float>(sp[3]) * wt;
+                                    acc_r += static_cast<float>(sp[0]) * pa;
+                                    acc_g += static_cast<float>(sp[1]) * pa;
+                                    acc_b += static_cast<float>(sp[2]) * pa;
+                                    acc_a += pa;
+                                }
+                            }
+                            const float out_a = acc_a / area;
+                            if (out_a > kHalf) {
+                                const GravityCssColor src{
+                                    static_cast<uint8_t>(std::clamp(std::lround(acc_r / acc_a), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX))),
+                                    static_cast<uint8_t>(std::clamp(std::lround(acc_g / acc_a), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX))),
+                                    static_cast<uint8_t>(std::clamp(std::lround(acc_b / acc_a), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX))),
+                                    static_cast<uint8_t>(std::clamp(std::lround(out_a), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)))};
+                                gravity::paint_internal::blend_pixel_scalar(
+                                    surface_pixel_ptr(c->parent, px, py), src, 1.0F);
+                            }
+                        }
                         continue;
                     }
                     const int sx0 = static_cast<int>(std::floor(lsx));
                     const int sy0 = static_cast<int>(std::floor(lsy));
-                    const int sx1 = std::min(static_cast<int>(c->parent.width) - 1, sx0 + 1);
-                    const int sy1 = std::min(static_cast<int>(c->parent.height) - 1, sy0 + 1);
+                    const int sx1 = std::min(static_cast<int>(c->src_surf.width) - 1, sx0 + 1);
+                    const int sy1 = std::min(static_cast<int>(c->src_surf.height) - 1, sy0 + 1);
                     const float fx = lsx - static_cast<float>(sx0);
                     const float fy = lsy - static_cast<float>(sy0);
                     auto sptr = [&](int x, int y) -> const uint8_t* {
-                        return c->layer_rgba.data() +
-                               (static_cast<size_t>(y) * c->parent.width + static_cast<size_t>(x)) *
+                        return c->src_surf.rgba +
+                               (static_cast<size_t>(y) * c->src_surf.stride_px + static_cast<size_t>(x)) *
                                    kRgbaBytesPerPixel;
                     };
                     const uint8_t* p00 = sptr(sx0, sy0);
@@ -2643,16 +2796,41 @@ void rasterize_range(const PixelSurface& dst,
             if (pc.match_idx > static_cast<int32_t>(i)) {
                 const size_t pop_idx = static_cast<size_t>(pc.match_idx);
                 if (pc.bounds.width > 0.0F && pc.bounds.height > 0.0F) {
+                    /* Size offscreen buffer to cover oversized pre-transform boxes (e.g. width:200% with scale(0.1)). */
+                    constexpr uint32_t kMaxTransformOffscreenDim = 4096U;
+                    constexpr size_t kMaxTransformOffscreenPixels = 4U * 1024U * 1024U;
+                    int32_t ox0 = dst.origin_x;
+                    int32_t oy0 = dst.origin_y;
+                    int32_t ox1 = dst.origin_x + static_cast<int32_t>(dst.width);
+                    int32_t oy1 = dst.origin_y + static_cast<int32_t>(dst.height);
+                    const float det_s = std::fabs(pc.cmd.transform.a * pc.cmd.transform.d -
+                                                  pc.cmd.transform.b * pc.cmd.transform.c);
+                    if (!pc.cmd.transform_3d.has_3d && det_s > kDetEps && det_s < 1.0F &&
+                        pc.cmd.rect.width > 0.0F && pc.cmd.rect.height > 0.0F) {
+                        const int32_t rx0 = std::min(ox0, static_cast<int32_t>(std::floor(pc.cmd.rect.x)));
+                        const int32_t ry0 = std::min(oy0, static_cast<int32_t>(std::floor(pc.cmd.rect.y)));
+                        const int32_t rx1 = std::max(ox1, static_cast<int32_t>(std::ceil(pc.cmd.rect.x + pc.cmd.rect.width)));
+                        const int32_t ry1 = std::max(oy1, static_cast<int32_t>(std::ceil(pc.cmd.rect.y + pc.cmd.rect.height)));
+                        const int64_t rw = static_cast<int64_t>(rx1) - rx0;
+                        const int64_t rh = static_cast<int64_t>(ry1) - ry0;
+                        if (rw > 0 && rh > 0 &&
+                            rw <= static_cast<int64_t>(kMaxTransformOffscreenDim) &&
+                            rh <= static_cast<int64_t>(kMaxTransformOffscreenDim) &&
+                            static_cast<size_t>(rw) * static_cast<size_t>(rh) <= kMaxTransformOffscreenPixels) {
+                            ox0 = rx0; oy0 = ry0; ox1 = rx1; oy1 = ry1;
+                        }
+                    }
+                    const uint32_t ow = static_cast<uint32_t>(ox1 - ox0);
+                    const uint32_t oh = static_cast<uint32_t>(oy1 - oy0);
                     std::vector<uint8_t> off(
-                        static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height) *
-                            kRgbaBytesPerPixel,
-                        0U);
-                    const PixelSurface off_surf{
-                        off.data(), dst.origin_x, dst.origin_y, dst.width, dst.height, dst.width};
+                        static_cast<size_t>(ow) * static_cast<size_t>(oh) * kRgbaBytesPerPixel, 0U);
+                    const PixelSurface off_surf{off.data(), ox0, oy0, ow, oh, ow};
                     rasterize_range(off_surf, scene, i + 1U, pop_idx, use_simd, job_sys);
                     composite_transform_tiled(
-                        dst, off, pc.cmd.transform, pc.cmd.transform_3d, pc.cmd.rect, pc.bounds,
-                        scene.cmds[pop_idx].active_clip, job_sys);
+                        dst, off_surf, pc.cmd.transform, pc.cmd.transform_3d, pc.cmd.rect, pc.bounds,
+                        scene.cmds[pop_idx].active_clip, job_sys,
+                        pc.cmd.has_transform_origin, pc.cmd.transform_origin_x,
+                        pc.cmd.transform_origin_y);
                 }
                 i = pop_idx;
                 seg_start = pop_idx + 1U;

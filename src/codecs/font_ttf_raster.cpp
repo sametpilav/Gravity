@@ -770,6 +770,41 @@ bool font_engine_has_font(const GravityLoadedFont* f) noexcept {
     return f != nullptr && !f->faces.empty() && f->faces[0]->font.valid;
 }
 
+bool font_engine_glyph_advance_em(const GravityLoadedFont* f,
+                                  uint32_t cp,
+                                  float& out_adv_em) noexcept {
+    if (!font_engine_has_font(f)) return false;
+    uint16_t gid = 0U;
+    bool synth_bold = false;
+    const size_t fi = select_face_for_cp(f, cp, GRAVITY_CSS_FONT_WEIGHT_NORMAL, gid, synth_bold);
+    (void)synth_bold;
+    if (gid == 0U) return false;
+    const ParsedTrueTypeFont& pf = f->faces[fi]->font;
+    if (pf.units_per_em == 0U) return false;
+    out_adv_em = glyph_advance_units(pf, gid) / static_cast<float>(pf.units_per_em);
+    return true;
+}
+
+bool font_engine_glyph_kern_em(const GravityLoadedFont* f,
+                               uint32_t left_cp,
+                               uint32_t right_cp,
+                               float& out_kern_em) noexcept {
+    out_kern_em = 0.0F;
+    if (!font_engine_has_font(f)) return false;
+    uint16_t lgid = 0U, rgid = 0U;
+    bool sb = false;
+    const size_t lfi = select_face_for_cp(f, left_cp, GRAVITY_CSS_FONT_WEIGHT_NORMAL, lgid, sb);
+    const size_t rfi = select_face_for_cp(f, right_cp, GRAVITY_CSS_FONT_WEIGHT_NORMAL, rgid, sb);
+    (void)sb;
+    if (lgid == 0U || rgid == 0U || lfi != rfi) return false;
+    const ParsedTrueTypeFont& pf = f->faces[lfi]->font;
+    if (pf.units_per_em == 0U) return false;
+    const int16_t kd = lookup_kern_delta(pf.shaping, lgid, rgid);
+    if (kd == 0) return false;
+    out_kern_em = static_cast<float>(kd) / static_cast<float>(pf.units_per_em);
+    return true;
+}
+
 bool font_engine_rasterize(GravityLoadedFont* f,
                            uint32_t cp,
                            float fs,

@@ -602,6 +602,9 @@ bool evaluate_scalar_or_pct_calc_ex(const std::vector<Token>& tokens,
                                     bool& out_is_pct,
                                     double& out_val,
                                     const CssFontMetricHint* metric_hint = nullptr);
+bool format_gradient_specified_string(const std::vector<Token>& tokens,
+                                      GravityCssColor current_color,
+                                      std::string& out_str);
 bool format_gradient_computed_string(const std::vector<Token>& tokens,
                                      GravityCssColor current_color,
                                      bool prefers_dark,

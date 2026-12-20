@@ -587,7 +587,38 @@ void gravity_codecs_free_image(const GravityAllocator* allocator,
 
 GravityImageDecoderPort gravity_codecs_image_port(GravityCodecs* codecs) {
     if (codecs == nullptr || codecs->registry == nullptr) return GravityImageDecoderPort{};
-    return gravity_image_registry_as_image_port(codecs->registry);
+    GravityImageDecoderPort port = gravity_image_registry_as_image_port(codecs->registry);
+#if defined(GRAVITY_HAVE_CODEC_SVG) && defined(GRAVITY_HAVE_CODEC_FONT)
+    port.user_ctx = codecs;
+    port.decode_image = [](const uint8_t* bytes, size_t len, uint32_t* out_w, uint32_t* out_h,
+                           uint8_t** out_rgba, size_t* out_rgba_len, void* ctx) -> GravityStatus {
+        auto* c = static_cast<GravityCodecs*>(ctx);
+        if (c == nullptr || bytes == nullptr || len == 0U) return GRAVITY_ERR_INVALID_ARG;
+        if (gravity::codecs_internal::looks_like_svg(bytes, len) &&
+            gravity::codecs_internal::font_engine_has_font(c->font)) {
+            gravity::codecs_internal::DecodedImageFrame df;
+            const GravityStatus st = gravity::codecs_internal::decode_svg_vector(
+                bytes, len, df.width, df.height, df.rgba, c->font);
+            if (st != GRAVITY_OK) return st;
+            GravityImageFrame frame{};
+            const GravityStatus cst =
+                gravity::codecs_internal::copy_rgba_to_frame(df, c->allocator, &frame);
+            if (cst != GRAVITY_OK) return cst;
+            if (out_w != nullptr) *out_w = frame.width;
+            if (out_h != nullptr) *out_h = frame.height;
+            if (out_rgba != nullptr) *out_rgba = frame.rgba;
+            if (out_rgba_len != nullptr) *out_rgba_len = frame.rgba_len;
+            return GRAVITY_OK;
+        }
+        return gravity_image_registry_as_image_port(c->registry)
+            .decode_image(bytes, len, out_w, out_h, out_rgba, out_rgba_len, c->registry);
+    };
+    port.free_image = [](uint8_t* rgba, size_t len, void* ctx) {
+        auto* c = static_cast<GravityCodecs*>(ctx);
+        gravity_codecs_free_image(c != nullptr ? c->allocator : nullptr, rgba, len);
+    };
+#endif
+    return port;
 }
 
 GravityStatus gravity_codecs_load_ttf(GravityCodecs* codecs,

@@ -880,7 +880,41 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
     }
 
     const GravityNodeId img_node = (v.pseudo_kind != 0U) ? v.pseudo_host_node : v.dom_node;
-    if (const StoredNodeImage* img = find_node_image(list, img_node, v.pseudo_kind)) {
+    const StoredNodeImage* baked_img =
+        (v.pseudo_kind == GRAVITY_NODE_IMAGE_CONTENT)
+            ? find_node_image(list, img_node, GRAVITY_NODE_IMAGE_CONTENT_BAKED_TRANSFORM)
+            : nullptr;
+    const StoredNodeImage* ov_img =
+        (v.pseudo_kind == GRAVITY_NODE_IMAGE_CONTENT &&
+         v.style.overflow_x == GRAVITY_OVERFLOW_VISIBLE &&
+         v.style.overflow_y == GRAVITY_OVERFLOW_VISIBLE)
+            ? find_node_image(list, img_node, GRAVITY_NODE_IMAGE_OVERFLOW_CONTENT)
+            : nullptr;
+    if (baked_img != nullptr) {
+        GravityPaintCommand im{};
+        im.kind = GRAVITY_PAINT_DRAW_IMAGE;
+        im.rect = v.content_box.width > 0.0F && v.content_box.height > 0.0F ? v.content_box
+                                                                            : v.border_box;
+        im.radii = v.style.border_radius;
+        im.image_rgba = baked_img->rgba.data();
+        im.image_width = baked_img->width;
+        im.image_height = baked_img->height;
+        im.dom_node = v.dom_node;
+        out_cmds.push_back(im);
+    } else if (ov_img != nullptr) {
+        GravityPaintCommand im{};
+        im.kind = GRAVITY_PAINT_DRAW_IMAGE;
+        const GravityRect base_r = v.content_box.width > 0.0F && v.content_box.height > 0.0F ? v.content_box
+                                                                                             : v.border_box;
+        im.rect = GravityRect{base_r.x, base_r.y, static_cast<float>(ov_img->width),
+                              static_cast<float>(ov_img->height)};
+        im.radii = v.style.border_radius;
+        im.image_rgba = ov_img->rgba.data();
+        im.image_width = ov_img->width;
+        im.image_height = ov_img->height;
+        im.dom_node = v.dom_node;
+        out_cmds.push_back(im);
+    } else if (const StoredNodeImage* img = find_node_image(list, img_node, v.pseudo_kind)) {
         GravityPaintCommand im{};
         im.kind = GRAVITY_PAINT_DRAW_IMAGE;
         im.rect = v.content_box.width > 0.0F && v.content_box.height > 0.0F ? v.content_box
@@ -1281,14 +1315,27 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
         }
         const size_t inherited_clip_pops = task.cmds.size();
 
+        const bool svg_baked_transform =
+            (v.pseudo_kind == GRAVITY_NODE_IMAGE_CONTENT &&
+             find_node_image(list, v.dom_node, GRAVITY_NODE_IMAGE_CONTENT_BAKED_TRANSFORM) != nullptr);
         const bool pushed_transform =
-            v.style.transform.has_transform || (ctx_ext != nullptr && ctx_ext->transform_3d.has_3d);
+            !svg_baked_transform &&
+            (v.style.transform.has_transform || (ctx_ext != nullptr && ctx_ext->transform_3d.has_3d));
         if (pushed_transform) {
             GravityPaintCommand xf{};
             xf.kind = GRAVITY_PAINT_PUSH_TRANSFORM;
             xf.rect = v.border_box;
             xf.transform = v.style.transform;
-            if (ctx_ext != nullptr) xf.transform_3d = ctx_ext->transform_3d;
+            if (ctx_ext != nullptr) {
+                xf.transform_3d = ctx_ext->transform_3d;
+                if (ctx_ext->has_transform_origin) {
+                    xf.has_transform_origin = true;
+                    xf.transform_origin_x = ctx_ext->transform_origin_x_px +
+                        v.border_box.width * ctx_ext->transform_origin_x_pct;
+                    xf.transform_origin_y = ctx_ext->transform_origin_y_px +
+                        v.border_box.height * ctx_ext->transform_origin_y_pct;
+                }
+            }
             xf.dom_node = v.dom_node;
             out_cmds.push_back(xf);
         }

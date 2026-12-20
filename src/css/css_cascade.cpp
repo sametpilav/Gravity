@@ -1,3 +1,4 @@
+#include "css_color.hpp"
 #include "css_internal.hpp"
 #include "gravity/core/spec_constants.h"
 
@@ -5311,7 +5312,17 @@ void apply_resolved_properties(PropMap& prop_map,
     };
 
     /* 2. Inherited properties: color, font-weight, font-style, font-family, line-height, text-align, white-space, visibility, letter/word-spacing */
+    CssColorValue resolved_color_val = css_color_from_u8(parent_style.color);
     {
+        auto pcit = parent_extra_vals.extra_ser_props.find("color");
+        if (pcit != parent_extra_vals.extra_ser_props.end() && !pcit->second.empty()) {
+            std::vector<Token> ptks;
+            tokenize_css(pcit->second, ptks);
+            CssColorValue pcv{};
+            if (parse_css_color_value(ptks, resolved_color_val, opts.prefers_dark_color_scheme, pcv)) {
+                resolved_color_val = pcv;
+            }
+        }
         auto it = prop_map.find("color");
         const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
         const int mode = eval_keyword("color", true, w);
@@ -5319,18 +5330,42 @@ void apply_resolved_properties(PropMap& prop_map,
             style.color = parent_style.color;
             extra_vals.has_color_srgb = parent_extra_vals.has_color_srgb;
             extra_vals.color_srgb01 = parent_extra_vals.color_srgb01;
+            if (pcit != parent_extra_vals.extra_ser_props.end()) {
+                extra_vals.extra_ser_props["color"] = pcit->second;
+            }
         } else if (mode == 2) {
             style.color = initial_style.color;
+            resolved_color_val = css_color_from_u8(initial_style.color);
             extra_vals.has_color_srgb = false;
-        } else if (resolve_relative_css_color(w->tokens, parent_style.color,
-                                              opts.prefers_dark_color_scheme,
-                                              extra_vals.color_srgb01, style.color)) {
-            extra_vals.has_color_srgb = true;
-        } else if (!parse_color_with_scheme(w->tokens, parent_style.color,
-                                            opts.prefers_dark_color_scheme, style.color)) {
-            style.color = parent_style.color;
-            extra_vals.has_color_srgb = parent_extra_vals.has_color_srgb;
-            extra_vals.color_srgb01 = parent_extra_vals.color_srgb01;
+        } else {
+            CssColorValue cv{};
+            if (parse_css_color_value(w->tokens, resolved_color_val,
+                                      opts.prefers_dark_color_scheme, cv, &font_prop_ctx)) {
+                resolved_color_val = cv;
+                style.color = css_color_to_u8(cv);
+                if (!cv.is_legacy_srgb || cv.has_missing_channel()) {
+                    extra_vals.extra_ser_props["color"] = serialize_computed_css_color(cv);
+                    if (cv.space == CssColorSpace::Srgb) {
+                        extra_vals.has_color_srgb = true;
+                        extra_vals.color_srgb01 = {cv.c[0], cv.c[1], cv.c[2], cv.alpha};
+                    }
+                }
+            } else if (resolve_relative_css_color(w->tokens, parent_style.color,
+                                                  opts.prefers_dark_color_scheme,
+                                                  extra_vals.color_srgb01, style.color)) {
+                extra_vals.has_color_srgb = true;
+                resolved_color_val = css_color_from_u8(style.color);
+            } else if (!parse_color_with_scheme(w->tokens, parent_style.color,
+                                                opts.prefers_dark_color_scheme, style.color)) {
+                style.color = parent_style.color;
+                extra_vals.has_color_srgb = parent_extra_vals.has_color_srgb;
+                extra_vals.color_srgb01 = parent_extra_vals.color_srgb01;
+                if (pcit != parent_extra_vals.extra_ser_props.end()) {
+                    extra_vals.extra_ser_props["color"] = pcit->second;
+                }
+            } else {
+                resolved_color_val = css_color_from_u8(style.color);
+            }
         }
     }
     {
@@ -6292,8 +6327,31 @@ void apply_resolved_properties(PropMap& prop_map,
             dst = init_val;
         }
     };
-    apply_color_prop("background-color", style.background_color, initial_style.background_color,
-                     parent_style.background_color);
+    {
+        auto it = prop_map.find("background-color");
+        const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
+        const int mode = eval_keyword("background-color", false, w);
+        if (mode == 1) {
+            style.background_color = parent_style.background_color;
+            auto pbg = parent_extra_vals.extra_ser_props.find("background-color");
+            if (pbg != parent_extra_vals.extra_ser_props.end()) {
+                extra_vals.extra_ser_props["background-color"] = pbg->second;
+            }
+        } else if (mode == 2) {
+            style.background_color = initial_style.background_color;
+        } else {
+            CssColorValue bgcv{};
+            if (parse_css_color_value(w->tokens, resolved_color_val,
+                                      opts.prefers_dark_color_scheme, bgcv, &font_prop_ctx)) {
+                style.background_color = css_color_to_u8(bgcv);
+                if (!bgcv.is_legacy_srgb || bgcv.has_missing_channel()) {
+                    extra_vals.extra_ser_props["background-color"] = serialize_computed_css_color(bgcv);
+                }
+            } else {
+                style.background_color = initial_style.background_color;
+            }
+        }
+    }
     apply_color_prop("border-top-color", style.border_top_color, style.color,
                      parent_style.border_top_color);
     apply_color_prop("border-right-color", style.border_right_color, style.color,
@@ -7653,6 +7711,137 @@ void apply_resolved_properties(PropMap& prop_map,
                     extra_vals.translate_y = ty;
                     extra_vals.translate_z_px = tz;
                 }
+            }
+        }
+    }
+    /* CSS Transforms 2 §2: compose individual transform properties with transform: translate * rotate * scale * transform. */
+    {
+        auto mul_2d = [](const GravityCssTransform2D& l, const GravityCssTransform2D& r) {
+            GravityCssTransform2D o{};
+            o.has_transform = true;
+            o.a = l.a * r.a + l.c * r.b;
+            o.b = l.b * r.a + l.d * r.b;
+            o.c = l.a * r.c + l.c * r.d;
+            o.d = l.b * r.c + l.d * r.d;
+            o.tx = l.a * r.tx + l.c * r.ty + l.tx;
+            o.ty = l.b * r.tx + l.d * r.ty + l.ty;
+            return o;
+        };
+        const bool has_ind_tr = extra_vals.has_translate &&
+                                extra_vals.translate_x.unit == GRAVITY_LEN_PX &&
+                                extra_vals.translate_y.unit == GRAVITY_LEN_PX;
+        const bool has_ind_rot = ext.has_rotate && !ext.rotate_has_axis;
+        const bool has_ind_sc = ext.has_scale;
+        if (has_ind_tr || has_ind_rot || has_ind_sc) {
+            GravityCssTransform2D acc{true, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+            if (has_ind_tr) {
+                const GravityCssTransform2D t{true, 1.0F, 0.0F, 0.0F, 1.0F,
+                                              extra_vals.translate_x.value,
+                                              extra_vals.translate_y.value};
+                acc = mul_2d(acc, t);
+            }
+            if (has_ind_rot) {
+                constexpr float kDegToRadF = 3.14159265358979323846F / 180.0F;
+                const float rad = ext.rotate_angle_deg * kDegToRadF;
+                const float cs = std::cos(rad);
+                const float sn = std::sin(rad);
+                const GravityCssTransform2D r{true, cs, sn, -sn, cs, 0.0F, 0.0F};
+                acc = mul_2d(acc, r);
+            }
+            if (has_ind_sc) {
+                const GravityCssTransform2D s{true, ext.scale_x, 0.0F, 0.0F, ext.scale_y, 0.0F, 0.0F};
+                acc = mul_2d(acc, s);
+            }
+            if (style.transform.has_transform) {
+                acc = mul_2d(acc, style.transform);
+            }
+            style.transform = acc;
+        }
+        /* CSS Viewport §2: translation lengths are scaled by effective zoom inside parse_transform_ex_from_tokens
+           (both parse_length_from_tokens and matrix/matrix3d tx/ty/tz), so avoid double-scaling here. */
+    }
+    if (auto it = prop_map.find("transform-origin"); it != prop_map.end()) {
+        const CandidateDecl* w = select_winning_candidate(it->second);
+        const int mode = eval_keyword("transform-origin", false, w);
+        if (mode == 1) {
+            ext.has_transform_origin = parent_ext.has_transform_origin;
+            ext.transform_origin_x_px = parent_ext.transform_origin_x_px;
+            ext.transform_origin_x_pct = parent_ext.transform_origin_x_pct;
+            ext.transform_origin_y_px = parent_ext.transform_origin_y_px;
+            ext.transform_origin_y_pct = parent_ext.transform_origin_y_pct;
+        } else if (mode == 2) {
+            ext.has_transform_origin = false;
+            ext.transform_origin_x_px = 0.0F;
+            ext.transform_origin_x_pct = 0.5F;
+            ext.transform_origin_y_px = 0.0F;
+            ext.transform_origin_y_pct = 0.5F;
+        } else if (w != nullptr) {
+            const auto parts = split_tokens_by_space(w->tokens);
+            auto parse_org_axis = [&](const std::vector<Token>& pts, bool is_y,
+                                      float& out_px, float& out_pct) -> bool {
+                if (pts.size() == 1U && pts[0].kind == TokenKind::Ident) {
+                    const std::string kw = ascii_lower(pts[0].text);
+                    out_px = 0.0F;
+                    if (kw == "center") { out_pct = 0.5F; return true; }
+                    if (!is_y && kw == "left") { out_pct = 0.0F; return true; }
+                    if (!is_y && kw == "right") { out_pct = 1.0F; return true; }
+                    if (is_y && kw == "top") { out_pct = 0.0F; return true; }
+                    if (is_y && kw == "bottom") { out_pct = 1.0F; return true; }
+                    return false;
+                }
+                GravityCssLength lv{};
+                bool is_def = false;
+                if (parse_length_or_deferred_calc(pts, elem_ctx, false, lv, is_def, &font_metric_hint)) {
+                    if (lv.unit == GRAVITY_LEN_PERCENT) {
+                        out_px = 0.0F;
+                        out_pct = lv.value * 0.01F;
+                        return true;
+                    }
+                    if (lv.unit == GRAVITY_LEN_CALC) {
+                        out_px = lv.value;
+                        out_pct = lv.percent * 0.01F;
+                        return true;
+                    }
+                    out_px = lv.value;
+                    out_pct = 0.0F;
+                    return true;
+                }
+                return false;
+            };
+            float ox_px = 0.0F, ox_pct = 0.5F, oy_px = 0.0F, oy_pct = 0.5F;
+            bool ok = false;
+            if (parts.size() == 1U) {
+                if (parts[0].size() == 1U && parts[0][0].kind == TokenKind::Ident) {
+                    const std::string kw = ascii_lower(parts[0][0].text);
+                    if (kw == "top" || kw == "bottom") {
+                        ok = parse_org_axis(parts[0], true, oy_px, oy_pct);
+                    } else {
+                        ok = parse_org_axis(parts[0], false, ox_px, ox_pct);
+                    }
+                } else {
+                    ok = parse_org_axis(parts[0], false, ox_px, ox_pct);
+                }
+            } else if (parts.size() >= 2U) {
+                const bool p0_y_only = (parts[0].size() == 1U && parts[0][0].kind == TokenKind::Ident &&
+                                        (ascii_lower(parts[0][0].text) == "top" ||
+                                         ascii_lower(parts[0][0].text) == "bottom"));
+                const bool p1_x_only = (parts[1].size() == 1U && parts[1][0].kind == TokenKind::Ident &&
+                                        (ascii_lower(parts[1][0].text) == "left" ||
+                                         ascii_lower(parts[1][0].text) == "right"));
+                if (p0_y_only || p1_x_only) {
+                    ok = parse_org_axis(parts[1], false, ox_px, ox_pct) &&
+                         parse_org_axis(parts[0], true, oy_px, oy_pct);
+                } else {
+                    ok = parse_org_axis(parts[0], false, ox_px, ox_pct) &&
+                         parse_org_axis(parts[1], true, oy_px, oy_pct);
+                }
+            }
+            if (ok) {
+                ext.has_transform_origin = true;
+                ext.transform_origin_x_px = ox_px;
+                ext.transform_origin_x_pct = ox_pct;
+                ext.transform_origin_y_px = oy_px;
+                ext.transform_origin_y_pct = oy_pct;
             }
         }
     }
@@ -10051,6 +10240,95 @@ void apply_resolved_properties(PropMap& prop_map,
             }
         }
     }
+    if (auto it_pa = prop_map.find("position-area"); it_pa != prop_map.end()) {
+        const CandidateDecl* w = select_winning_candidate(it_pa->second);
+        const int mode = eval_keyword("position-area", false, w);
+        if (mode == 1) {
+            auto pit = parent_extra_vals.extra_ser_props.find("position-area");
+            if (pit != parent_extra_vals.extra_ser_props.end()) {
+                extra_vals.extra_ser_props["position-area"] = pit->second;
+            }
+        } else if (mode == 2) {
+            extra_vals.extra_ser_props["position-area"] = "none";
+        } else if (w != nullptr) {
+            const auto pa_parts = split_tokens_by_space(w->tokens);
+            auto short_block_inline = [](const std::string& kw) -> std::string {
+                auto strip = [&](std::string_view pfx) -> std::string {
+                    const size_t pos = kw.find(pfx);
+                    if (pos == std::string::npos) return {};
+                    return kw.substr(0U, pos) + kw.substr(pos + pfx.size());
+                };
+                if (std::string s = strip("block-"); !s.empty()) return s;
+                if (std::string s = strip("inline-"); !s.empty()) return s;
+                return kw;
+            };
+            auto ambig_to_axis = [](const std::string& kw, const char* axis) -> std::string {
+                const bool is_span = (kw.rfind("span-", 0U) == 0U);
+                const std::string rest = is_span ? kw.substr(5U) : kw;
+                const bool is_self = (rest.rfind("self-", 0U) == 0U);
+                const std::string tail = is_self ? rest.substr(5U) : rest;
+                return std::string(is_span ? "span-" : "") + (is_self ? "self-" : "") + axis + "-" + tail;
+            };
+            auto pa_grp = [](std::string_view kw) -> int {
+                if (kw == "none") return 0;
+                if (kw == "span-all") return 1;
+                if (kw == "center") return 2;
+                if (kw == "left" || kw == "right" || kw == "span-left" || kw == "span-right" ||
+                    kw == "x-start" || kw == "x-end" || kw == "span-x-start" || kw == "span-x-end" ||
+                    kw == "self-x-start" || kw == "self-x-end" || kw == "span-self-x-start" || kw == "span-self-x-end") return 3;
+                if (kw == "top" || kw == "bottom" || kw == "span-top" || kw == "span-bottom" ||
+                    kw == "y-start" || kw == "y-end" || kw == "span-y-start" || kw == "span-y-end" ||
+                    kw == "self-y-start" || kw == "self-y-end" || kw == "span-self-y-start" || kw == "span-self-y-end") return 4;
+                if (kw.find("self-block-") != std::string_view::npos) return 7;
+                if (kw.find("self-inline-") != std::string_view::npos) return 8;
+                if (kw.find("block-") != std::string_view::npos) return 5;
+                if (kw.find("inline-") != std::string_view::npos) return 6;
+                if (kw.find("self-start") != std::string_view::npos || kw.find("self-end") != std::string_view::npos) return 10;
+                if (kw == "start" || kw == "end" || kw == "span-start" || kw == "span-end") return 9;
+                return -1;
+            };
+            if (pa_parts.size() == 1U && pa_parts[0].size() == 1U && pa_parts[0][0].kind == TokenKind::Ident) {
+                const std::string k0 = ascii_lower(pa_parts[0][0].text);
+                if (pa_grp(k0) >= 0) extra_vals.extra_ser_props["position-area"] = k0;
+            } else if (pa_parts.size() == 2U && pa_parts[0].size() == 1U && pa_parts[1].size() == 1U &&
+                       pa_parts[0][0].kind == TokenKind::Ident && pa_parts[1][0].kind == TokenKind::Ident) {
+                const std::string k0 = ascii_lower(pa_parts[0][0].text);
+                const std::string k1 = ascii_lower(pa_parts[1][0].text);
+                const int g0 = pa_grp(k0), g1 = pa_grp(k1);
+                if (g0 > 0 && g1 > 0) {
+                    std::string out_pa;
+                    if (g0 == 1 && g1 == 1) out_pa = "span-all";
+                    else if (g0 == 2 && g1 == 2) out_pa = "center";
+                    else if ((g0 == 1 && g1 == 2) || (g0 == 2 && g1 == 1)) out_pa = k0 + " " + k1;
+                    else if (g0 == 1 && (g1 == 3 || g1 == 4 || g1 == 5 || g1 == 6 || g1 == 7 || g1 == 8)) out_pa = k1;
+                    else if (g1 == 1 && (g0 == 3 || g0 == 4 || g0 == 5 || g0 == 6 || g0 == 7 || g0 == 8)) out_pa = k0;
+                    else if (g0 == 1 && (g1 == 9 || g1 == 10)) out_pa = ambig_to_axis(k1, "inline");
+                    else if (g1 == 1 && (g0 == 9 || g0 == 10)) out_pa = ambig_to_axis(k0, "block");
+                    else if (g0 == 3 && g1 == 4) out_pa = k0 + " " + k1;
+                    else if (g0 == 4 && g1 == 3) out_pa = k1 + " " + k0;
+                    else if ((g0 == 5 && g1 == 6) || (g0 == 7 && g1 == 8)) {
+                        const std::string s0 = short_block_inline(k0), s1 = short_block_inline(k1);
+                        out_pa = (s0 == s1) ? s0 : (s0 + " " + s1);
+                    } else if ((g0 == 6 && g1 == 5) || (g0 == 8 && g1 == 7)) {
+                        const std::string s0 = short_block_inline(k1), s1 = short_block_inline(k0);
+                        out_pa = (s0 == s1) ? s0 : (s0 + " " + s1);
+                    } else if ((g0 == 9 && g1 == 9) || (g0 == 10 && g1 == 10)) {
+                        out_pa = (k0 == k1) ? k0 : (k0 + " " + k1);
+                    } else if (g0 == 3 && g1 == 2) out_pa = k0 + " center";
+                    else if (g0 == 2 && g1 == 3) out_pa = k1 + " center";
+                    else if (g0 == 2 && g1 == 4) out_pa = "center " + k1;
+                    else if (g0 == 4 && g1 == 2) out_pa = "center " + k0;
+                    else if ((g0 == 5 || g0 == 7) && g1 == 2) out_pa = short_block_inline(k0) + " center";
+                    else if (g0 == 2 && (g1 == 5 || g1 == 7)) out_pa = short_block_inline(k1) + " center";
+                    else if ((g0 == 6 || g0 == 8) && g1 == 2) out_pa = "center " + short_block_inline(k0);
+                    else if (g0 == 2 && (g1 == 6 || g1 == 8)) out_pa = "center " + short_block_inline(k1);
+                    else if ((g0 == 9 || g0 == 10) && g1 == 2) out_pa = k0 + " center";
+                    else if (g0 == 2 && (g1 == 9 || g1 == 10)) out_pa = "center " + k1;
+                    if (!out_pa.empty()) extra_vals.extra_ser_props["position-area"] = std::move(out_pa);
+                }
+            }
+        }
+    }
     if (out_tree != nullptr && node != GRAVITY_NODE_INVALID) {
         const bool any_extra =
             extra_vals.has_tab_size || extra_vals.has_letter_spacing || extra_vals.has_word_spacing ||
@@ -11687,8 +11965,23 @@ void resolve_single_node_styles(const GravityDocument* doc,
                 }
             }
         }
-        /* SVG 2 §8.5: transform attribute on outermost <svg> maps to CSS transform presentation hint. */
+        /* SVG 2 §6.5 / §8.5: presentation attributes on outermost <svg> (display, visibility, transform). */
         if (tag == "svg") {
+            for (size_t ai = 0U; ai < nattrs; ++ai) {
+                GravityAttrView av{};
+                if (!gravity_dom_element_attr_at(doc, node, ai, &av) ||
+                    av.name_str.data == nullptr || av.value.data == nullptr ||
+                    av.value.length == 0U) {
+                    continue;
+                }
+                if (gravity_str_eq_ascii_ci(av.name_str, GravityStrSpan{"display", 7U}) ||
+                    gravity_str_eq_ascii_ci(av.name_str, GravityStrSpan{"visibility", 10U})) {
+                    const std::string pname = ascii_lower(std::string_view(av.name_str.data, av.name_str.length));
+                    std::vector<Token> ptoks;
+                    tokenize_css(std::string_view(av.value.data, av.value.length), ptoks);
+                    if (!ptoks.empty()) push_pres_decl(pname.c_str(), std::move(ptoks));
+                }
+            }
             const GravityNodeId par = gravity_dom_node_parent(doc, node);
             const bool is_outer_svg =
                 (par == GRAVITY_NODE_INVALID ||
@@ -15658,30 +15951,50 @@ GravityStatus serialize_computed_style_impl(const GravityStyleTree* tree,
     if (ox == oy) append_kv(ser, "overflow", overflow_str(ox));
     else append_kv(ser, "overflow", std::string(overflow_str(ox)) + " " + overflow_str(oy));
 
-    if (xtra != nullptr && xtra->has_color_srgb) {
-        std::string cs = "color(srgb ";
-        auto append_c01 = [&](double v) {
-            if (std::fabs(v) < 1e-6) v = 0.0;
-            const double r = std::round(v);
-            if (std::fabs(v - r) < 1e-5) {
-                cs.append(std::to_string(static_cast<long long>(r)));
-            } else {
-                append_num(cs, static_cast<float>(v));
+    if (xtra != nullptr) {
+        if (auto cit = xtra->extra_ser_props.find("color");
+            cit != xtra->extra_ser_props.end() && !cit->second.empty()) {
+            append_kv(ser, "color", cit->second);
+        } else if (xtra->has_color_srgb) {
+            std::string cs = "color(srgb ";
+            auto append_c01 = [&](double v) {
+                if (std::fabs(v) < 1e-6) v = 0.0;
+                const double r = std::round(v);
+                if (std::fabs(v - r) < 1e-5) {
+                    cs.append(std::to_string(static_cast<long long>(r)));
+                } else {
+                    append_num(cs, static_cast<float>(v));
+                }
+            };
+            append_c01(xtra->color_srgb01[0]); cs.push_back(' ');
+            append_c01(xtra->color_srgb01[1]); cs.push_back(' ');
+            append_c01(xtra->color_srgb01[2]);
+            if (xtra->color_srgb01[3] < 1.0 - 1e-5) {
+                cs.append(" / ");
+                append_c01(xtra->color_srgb01[3]);
             }
-        };
-        append_c01(xtra->color_srgb01[0]); cs.push_back(' ');
-        append_c01(xtra->color_srgb01[1]); cs.push_back(' ');
-        append_c01(xtra->color_srgb01[2]);
-        if (xtra->color_srgb01[3] < 1.0 - 1e-5) {
-            cs.append(" / ");
-            append_c01(xtra->color_srgb01[3]);
+            cs.push_back(')');
+            append_kv(ser, "color", cs);
+        } else {
+            append_color(ser, "color", style->color);
         }
-        cs.push_back(')');
-        append_kv(ser, "color", cs);
+        if (auto bgit = xtra->extra_ser_props.find("background-color");
+            bgit != xtra->extra_ser_props.end() && !bgit->second.empty()) {
+            append_kv(ser, "background-color", bgit->second);
+        } else {
+            append_color(ser, "background-color", style->background_color);
+        }
+        if (auto pait = xtra->extra_ser_props.find("position-area");
+            pait != xtra->extra_ser_props.end() && !pait->second.empty()) {
+            append_kv(ser, "position-area", pait->second);
+        } else {
+            append_kv(ser, "position-area", "none");
+        }
     } else {
         append_color(ser, "color", style->color);
+        append_color(ser, "background-color", style->background_color);
+        append_kv(ser, "position-area", "none");
     }
-    append_color(ser, "background-color", style->background_color);
     append_kv(ser, "background-image",
               (xtra != nullptr && xtra->has_bg_image && !xtra->bg_image_str.empty())
                   ? xtra->bg_image_str

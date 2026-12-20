@@ -37,6 +37,7 @@ constexpr uint32_t kQuickJsTimeoutMs = 2500U;
 constexpr uint64_t kScriptTickMs = 16U;
 constexpr int kScriptMaxTicks = 12;
 constexpr int kTestRenderedExtraTicks = 4;
+constexpr int kReftestWaitMaxTicks = 40;
 constexpr std::string_view kTestRenderedShimJs =
     "<script>requestAnimationFrame(function(){requestAnimationFrame(function(){"
     "if(document&&document.documentElement&&document.documentElement.dispatchEvent){"
@@ -110,6 +111,24 @@ bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
         if (ok) return true;
     }
     return false;
+}
+
+std::string substitute_wpt_sub(std::string s) {
+    auto rep = [&](std::string_view from, std::string_view to) {
+        size_t p = 0U;
+        while ((p = s.find(from, p)) != std::string::npos) {
+            s.replace(p, from.size(), to);
+            p += to.size();
+        }
+    };
+    rep("{{hosts[alt][]}}", "alt.web-platform.test");
+    rep("{{hosts[][www]}}", "www.web-platform.test");
+    rep("{{host}}", "web-platform.test");
+    rep(":{{ports[https][0]}}", "");
+    rep(":{{ports[http][0]}}", "");
+    rep("{{ports[https][0]}}", "443");
+    rep("{{ports[http][0]}}", "80");
+    return s;
 }
 
 bool read_file_text(const fs::path& p, std::string& out) {
@@ -369,16 +388,7 @@ std::string strip_svg_metadata_links(std::string xml) {
         }
     };
     remove_tag_blocks(xml, "<metadata", "</metadata>");
-    /* In XML/SVG documents, <script> bodies commonly use <![CDATA[...]]> which HTML5 <script> rejects. */
-    {
-        size_t pos = 0U;
-        while ((pos = xml.find("<![CDATA[", pos)) != std::string::npos) {
-            const size_t end = xml.find("]]>", pos + 9U);
-            if (end == std::string::npos) break;
-            xml.erase(end, 3U);
-            xml.erase(pos, 9U);
-        }
-    }
+    /* Keep <![CDATA[...]]> intact: WHATWG §13.2.5.42 natively parses CDATA sections inside <svg> foreign content. */
     for (std::string_view self_tag : {"<html:link", "<html:meta", "<xhtml:link", "<xhtml:meta"}) {
         size_t pos = 0U;
         while (pos < xml.size()) {
@@ -435,7 +445,7 @@ struct LocalWptTransportCtx {
 struct LocalWptRespHolder {
     std::string body;
     std::string ct;
-    GravityHttpHeaderView hdr[1]{};
+    GravityHttpHeaderView hdr[2]{};
 };
 
 GravityStatus local_wpt_execute(const GravityTransportRequest* req,
@@ -449,10 +459,25 @@ GravityStatus local_wpt_execute(const GravityTransportRequest* req,
     if (href.data == nullptr || href.length == 0U) return GRAVITY_ERR_NOT_FOUND;
     std::string url(href.data, href.length);
     if (const size_t h = url.find('#'); h != std::string::npos) url.resize(h);
+    const bool send_acao_star =
+        (url.find("pipe=header(Access-Control-Allow-Origin,*)") != std::string::npos);
     if (const size_t q = url.find('?'); q != std::string::npos) url.resize(q);
-    constexpr std::string_view kPrefix = "http://web-platform.test/";
-    if (!url.starts_with(kPrefix)) return GRAVITY_ERR_NOT_FOUND;
-    std::string rel = url.substr(kPrefix.size());
+    constexpr std::string_view kHttpPrefix = "http://web-platform.test/";
+    constexpr std::string_view kWwwHttpPrefix = "http://www.web-platform.test/";
+    constexpr std::string_view kHttpsPrefix = "https://web-platform.test/";
+    constexpr std::string_view kAltHttpsPrefix = "https://alt.web-platform.test/";
+    std::string rel;
+    if (url.starts_with(kHttpPrefix)) {
+        rel = url.substr(kHttpPrefix.size());
+    } else if (url.starts_with(kWwwHttpPrefix)) {
+        rel = url.substr(kWwwHttpPrefix.size());
+    } else if (url.starts_with(kHttpsPrefix)) {
+        rel = url.substr(kHttpsPrefix.size());
+    } else if (url.starts_with(kAltHttpsPrefix)) {
+        rel = url.substr(kAltHttpsPrefix.size());
+    } else {
+        return GRAVITY_ERR_NOT_FOUND;
+    }
 #ifdef GRAVITY_HAVE_QUICKJS
     if (rel == "common/reftest-wait.js" || rel == "common/rendering-utils.js") {
         auto* holder = new LocalWptRespHolder();
@@ -486,6 +511,9 @@ GravityStatus local_wpt_execute(const GravityTransportRequest* req,
         return GRAVITY_ERR_NOT_FOUND;
     }
     holder->body.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (target.filename().string().find(".sub.") != std::string::npos) {
+        holder->body = substitute_wpt_sub(std::move(holder->body));
+    }
     const std::string ext = ascii_lower(target.extension().string());
     if (ext == ".svg") holder->ct = "image/svg+xml";
     else if (ext == ".png") holder->ct = "image/png";
@@ -498,11 +526,16 @@ GravityStatus local_wpt_execute(const GravityTransportRequest* req,
     else holder->ct = "application/octet-stream";
 
     holder->hdr[0] = GravityHttpHeaderView{{"Content-Type", 12U}, {holder->ct.data(), holder->ct.size()}};
+    size_t hdr_cnt = 1U;
+    if (send_acao_star) {
+        holder->hdr[1] = GravityHttpHeaderView{{"Access-Control-Allow-Origin", 27U}, {"*", 1U}};
+        hdr_cnt = 2U;
+    }
     out_resp->status_code = 200U;
     out_resp->body = reinterpret_cast<uint8_t*>(holder->body.data());
     out_resp->body_len = holder->body.size();
     out_resp->headers = holder->hdr;
-    out_resp->header_count = 1U;
+    out_resp->header_count = hdr_cnt;
     out_resp->release_ctx = holder;
     out_resp->release = [](GravityTransportResponse* r, void* rctx) {
         if (rctx != nullptr) {
@@ -525,6 +558,9 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
         out_err = "read_failed";
         return false;
     }
+    if (doc_path.filename().string().find(".sub.") != std::string::npos) {
+        raw = substitute_wpt_sub(std::move(raw));
+    }
 
     const std::string ext = ascii_lower(doc_path.extension().string());
     const bool raw_has_script = contains_ci(raw, "<script") || contains_ci(raw, "onload=") ||
@@ -540,18 +576,23 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
             "</style>");
         if (raw_has_script) {
             html.append(
-                "<script>if(document.documentElement){const _de=document.documentElement;"
-                "if(!_de.createSVGTransform){_de.createSVGTransform=function(){const s=document.querySelector('svg');"
+                "<script>try{const _ode=Object.getOwnPropertyDescriptor(document,'documentElement');"
+                "if(!_ode||_ode.configurable){Object.defineProperty(document,'documentElement',{configurable:true,"
+                "get(){return document.querySelector('svg')||(_ode&&_ode.get?_ode.get.call(this):null);}});}}catch(_e){}"
+                "if(document.documentElement||true){const _svgRoot=()=>{return document.querySelector('svg');};"
+                "const _origQ=document.querySelector.bind(document);"
+                "document.querySelector=function(s){return(s===':root')?(_origQ('svg')||_origQ(s)):_origQ(s);};"
+                "const _ensureSvgShims=function(el){if(!el)return;"
+                "if(!el.createSVGTransform){el.createSVGTransform=function(){const s=_svgRoot();"
                 "return s&&s.createSVGTransform?s.createSVGTransform():{type:1,matrix:{a:1,b:0,c:0,d:1,e:0,f:0},"
                 "setTranslate(x,y){this._raw='translate('+x+','+y+')';},setScale(x,y){this._raw='scale('+x+','+y+')';},"
                 "setRotate(a){this._raw='rotate('+a+')';}};};}"
                 "['setCurrentTime','getCurrentTime','pauseAnimations','unpauseAnimations','animationsPaused'].forEach(function(fn){"
-                "if(!_de[fn]){_de[fn]=function(){const s=document.querySelector('svg');return s&&s[fn]?s[fn].apply(s,arguments):undefined;};}});"
-                "if(!Object.getOwnPropertyDescriptor(_de,'currentScale')){"
-                "Object.defineProperty(_de,'currentScale',{configurable:true,get(){const s=document.querySelector('svg');return s?s.currentScale:1;},"
-                "set(v){const s=document.querySelector('svg');if(s)s.currentScale=v;}});}}"
-                "{const _oq=document.querySelector.bind(document);"
-                "document.querySelector=function(s){return(s===':root')?(_oq('svg')||_oq(s)):_oq(s);};}</script>");
+                "if(!el[fn]){el[fn]=function(){const s=_svgRoot();return s&&s[fn]?s[fn].apply(s,arguments):undefined;};}});"
+                "if(!Object.getOwnPropertyDescriptor(el,'currentScale')){"
+                "Object.defineProperty(el,'currentScale',{configurable:true,get(){const s=_svgRoot();return s?s.currentScale:1;},"
+                "set(v){const s=_svgRoot();if(s)s.currentScale=v;}});}};"
+                "_ensureSvgShims(document.documentElement);}</script>");
         }
         html.append("</head><body>");
         /* Ensure root <svg> fills WPT 800x600 viewport when width/height are omitted or percentage. */
@@ -585,12 +626,29 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
     }
 
     LocalWptTransportCtx tp_ctx{wpt_root};
+    gravity::BuiltinCodecs svg_font_codecs;
+    gravity::BuiltinCodecs* active_codecs = &codecs;
+    if (html.find("FreeSans.woff") != std::string::npos) {
+        static const std::vector<uint8_t> kFreeSansBytes = [&]() {
+            std::vector<uint8_t> buf;
+            const fs::path fp = wpt_root / "svg" / "import" / "woffs" / "FreeSans.woff";
+            std::ifstream ifs(fp, std::ios::binary);
+            if (ifs) {
+                buf.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+            }
+            return buf;
+        }();
+        if (!kFreeSansBytes.empty() &&
+            svg_font_codecs.load_font(std::span<const uint8_t>(kFreeSansBytes)) == GRAVITY_OK) {
+            active_codecs = &svg_font_codecs;
+        }
+    }
     GravityPageConfig cfg = gravity_page_default_config();
     cfg.viewport_width = kViewportW;
     cfg.viewport_height = kViewportH;
-    cfg.image_port = codecs.image_port();
-    cfg.glyph_port = codecs.glyph_port();
-    cfg.text_port = codecs.text_port();
+    cfg.image_port = active_codecs->image_port();
+    cfg.glyph_port = active_codecs->glyph_port();
+    cfg.text_port = active_codecs->text_port();
     cfg.transport.user_ctx = &tp_ctx;
     cfg.transport.execute = local_wpt_execute;
 
@@ -641,7 +699,9 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
     }
 #ifdef GRAVITY_HAVE_QUICKJS
     if (has_script && qjs.valid()) {
-        for (int ti = 0; ti < kScriptMaxTicks + kTestRenderedExtraTicks; ++ti) {
+        const bool has_reftest_wait = (html.find("reftest-wait") != std::string::npos);
+        const int max_ticks = has_reftest_wait ? kReftestWaitMaxTicks : (kScriptMaxTicks + kTestRenderedExtraTicks);
+        for (int ti = 0; ti < max_ticks; ++ti) {
             (void)page.tick(kScriptTickMs);
         }
         const std::string jerr(qjs.last_error());

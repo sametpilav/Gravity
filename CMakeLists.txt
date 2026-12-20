@@ -121,6 +121,7 @@ add_library(gravity_css STATIC
     src/css/css_tokenizer.cpp
     src/css/css_parser.cpp
     src/css/css_selectors.cpp
+    src/css/css_color.cpp
     src/css/css_values.cpp
     src/css/css_cascade.cpp
 )
@@ -518,7 +519,7 @@ if(GRAVITY_BUILD_TESTS)
         target_compile_definitions(gravity_test_svg_conformance PRIVATE
             GRAVITY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         gravity_apply_strict_flags(gravity_test_svg_conformance)
-        add_test(NAME conformance_svg COMMAND gravity_test_svg_conformance --jobs 28 --min-pct 90 --min-non-blank-pct 85)
+        add_test(NAME conformance_svg COMMAND gravity_test_svg_conformance --jobs 28 --min-pct 96.5 --min-non-blank-pct 93)
     endif()
     if(GRAVITY_ENABLE_QUICKJS)
         add_executable(gravity_test_wpt_webplatform_conformance

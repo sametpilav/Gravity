@@ -2244,6 +2244,175 @@ int test_user_valid_invalid_modal_fullscreen_and_interaction_states() {
     return 0;
 }
 
+int test_transform_origin_individual_compose_and_zoom() {
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div id='org' style='transform-origin:right top;transform:scale(2)'></div>"
+        "<div id='calc_org' style='transform-origin:calc(50px + 50%) calc(100% - 30px);transform:rotate(15deg)'></div>"
+        "<div id='ind' style='translate:10px 20px;scale:2 3;transform:translate(5px,0px)'></div>"
+        "<div style='zoom:2'><div id='zm' style='transform:translate(5px,7px)'></div></div>"
+        "</body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    const GravityNodeId org = gravity::CssSelector::parse("#org").query_first(doc);
+    const GravityComputedStyleExt* oext = gravity_css_style_ext_for_node(styles.handle(), org);
+    GRAVITY_TEST_CHECK(oext != nullptr && oext->has_transform_origin);
+    GRAVITY_TEST_CHECK(std::fabs(oext->transform_origin_x_px) < 1e-4F && std::fabs(oext->transform_origin_x_pct - 1.0F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(oext->transform_origin_y_px) < 1e-4F && std::fabs(oext->transform_origin_y_pct) < 1e-4F);
+
+    const GravityNodeId corg = gravity::CssSelector::parse("#calc_org").query_first(doc);
+    const GravityComputedStyleExt* cext = gravity_css_style_ext_for_node(styles.handle(), corg);
+    GRAVITY_TEST_CHECK(cext != nullptr && cext->has_transform_origin);
+    GRAVITY_TEST_CHECK(std::fabs(cext->transform_origin_x_px - 50.0F) < 1e-4F && std::fabs(cext->transform_origin_x_pct - 0.5F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(cext->transform_origin_y_px + 30.0F) < 1e-4F && std::fabs(cext->transform_origin_y_pct - 1.0F) < 1e-4F);
+
+    const GravityNodeId ind = gravity::CssSelector::parse("#ind").query_first(doc);
+    const GravityComputedStyle* ist = gravity_css_style_for_node(styles.handle(), ind);
+    GRAVITY_TEST_CHECK(ist != nullptr && ist->transform.has_transform);
+    /* T(10,20) * S(2,3) * T(5,0) => scale(2,3), translate(10 + 2*5, 20) = (20, 20) */
+    GRAVITY_TEST_CHECK(std::fabs(ist->transform.a - 2.0F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(ist->transform.d - 3.0F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(ist->transform.tx - 20.0F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(ist->transform.ty - 20.0F) < 1e-4F);
+
+    const GravityNodeId zm = gravity::CssSelector::parse("#zm").query_first(doc);
+    const GravityComputedStyle* zst = gravity_css_style_for_node(styles.handle(), zm);
+    GRAVITY_TEST_CHECK(zst != nullptr && zst->transform.has_transform);
+    GRAVITY_TEST_CHECK(std::fabs(zst->transform.tx - 10.0F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(zst->transform.ty - 14.0F) < 1e-4F);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_matrix_zoom_scale_and_no_double_translate_zoom() {
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div style='zoom:2'>"
+        "<div id='mat' style='transform:matrix(1, 0, 0, 1, 5, 7.5)'></div>"
+        "<div id='tr' style='zoom:2;transform:translate(3px, 4px)'></div>"
+        "</div>"
+        "</body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    const GravityNodeId mat = gravity::CssSelector::parse("#mat").query_first(doc);
+    const GravityComputedStyle* mst = gravity_css_style_for_node(styles.handle(), mat);
+    GRAVITY_TEST_CHECK(mst != nullptr && mst->transform.has_transform);
+    GRAVITY_TEST_CHECK(std::fabs(mst->transform.tx - 10.0F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(mst->transform.ty - 15.0F) < 1e-4F);
+
+    /* Nested zoom: 2 * 2 = 4; translate(3px, 4px) must scale once to (12, 16), never (24, 32). */
+    const GravityNodeId tr = gravity::CssSelector::parse("#tr").query_first(doc);
+    const GravityComputedStyle* tst = gravity_css_style_for_node(styles.handle(), tr);
+    GRAVITY_TEST_CHECK(tst != nullptr && tst->transform.has_transform);
+    GRAVITY_TEST_CHECK(std::fabs(tst->transform.tx - 12.0F) < 1e-4F);
+    GRAVITY_TEST_CHECK(std::fabs(tst->transform.ty - 16.0F) < 1e-4F);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_anchor_gradient_cim_and_css_color45() {
+    auto validate = [](std::string_view p, std::string_view v, std::string& out_s) -> bool {
+        char buf[512]{};
+        size_t n = 0U;
+        if (!gravity_css_validate_inline_property(
+                p.data(), p.size(), v.data(), v.size(), buf, sizeof(buf), &n)) {
+            return false;
+        }
+        out_s.assign(buf, n);
+        return true;
+    };
+    std::string canon;
+
+    /* Wave A1: CSS Anchor Positioning 1 parsing + rejection */
+    GRAVITY_TEST_CHECK(validate("width", "anchor-size(--a width, 10px)", canon));
+    GRAVITY_TEST_CHECK(canon == "anchor-size(--a width, 10px)");
+
+    GRAVITY_TEST_CHECK(validate("left", "anchor(top --a, 0)", canon));
+    GRAVITY_TEST_CHECK(canon == "anchor(--a top, 0px)");
+
+    GRAVITY_TEST_CHECK(!validate("width", "anchor-size(, 10px)", canon));
+    GRAVITY_TEST_CHECK(!validate("font-size", "anchor(--foo top)", canon));
+    GRAVITY_TEST_CHECK(!validate("font-size", "anchor-size(--foo width)", canon));
+
+    GRAVITY_TEST_CHECK(validate("margin-block-start", "anchor-size(--box block)", canon));
+    GRAVITY_TEST_CHECK(validate("position-area", "top left", canon));
+    GRAVITY_TEST_CHECK(canon == "left top");
+
+    /* Wave A2: CSS Images 4 gradient interpolation methods */
+    GRAVITY_TEST_CHECK(validate("background-image", "linear-gradient(in srgb 30deg, red, 50%, blue)", canon));
+    GRAVITY_TEST_CHECK(canon == "linear-gradient(30deg, red, 50%, blue)");
+
+    GRAVITY_TEST_CHECK(validate("background-image", "linear-gradient(in oklab 30deg, color(srgb 1 0 0), blue)", canon));
+    GRAVITY_TEST_CHECK(canon == "linear-gradient(30deg, color(srgb 1 0 0), blue)");
+
+    GRAVITY_TEST_CHECK(validate("background-image", "radial-gradient(in xyz ellipse 50% 40em, red, blue)", canon));
+    GRAVITY_TEST_CHECK(canon == "radial-gradient(50% 40em in xyz-d65, red, blue)");
+
+    GRAVITY_TEST_CHECK(validate("background-image", "conic-gradient(in oklch shorter hue from 30deg, red, blue)", canon));
+    GRAVITY_TEST_CHECK(canon == "conic-gradient(from 30deg in oklch, red, blue)");
+
+    GRAVITY_TEST_CHECK(!validate("background-image", "linear-gradient(45deg in, black, transparent)", canon));
+    GRAVITY_TEST_CHECK(!validate("background-image", "linear-gradient(in 45deg, black, transparent)", canon));
+    GRAVITY_TEST_CHECK(!validate("background-image", "linear-gradient(90deg in hsl longer, black, transparent)", canon));
+
+    /* Wave B & C: CSS Color 4/5 + position-area computed style */
+    GRAVITY_TEST_CHECK(validate("color", "color(srgb 1.5 -0.5 0.5 / 0.5)", canon));
+    GRAVITY_TEST_CHECK(canon == "color(srgb 1.5 -0.5 0.5 / 0.5)");
+
+    GRAVITY_TEST_CHECK(validate("color", "lab(20 0 10/0.5)", canon));
+    GRAVITY_TEST_CHECK(canon == "lab(20 0 10 / 0.5)");
+
+    GRAVITY_TEST_CHECK(validate("color", "color-mix(in srgb, 70% red, blue)", canon));
+    GRAVITY_TEST_CHECK(canon == "color-mix(in srgb, red 70%, blue 30%)");
+
+    GRAVITY_TEST_CHECK(!validate("color", "color(srgb 0 0 0 0)", canon));
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><body>"
+        "<div id='rc' style='color: rgb(from rebeccapurple r g b / 0.8)'></div>"
+        "<div id='mx' style='color: color-mix(in hsl, white, blue)'></div>"
+        "<div id='pa' style='position-area: inline-start block-start'></div>"
+        "<div id='pa0'></div>"
+        "</body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+
+    auto get_ser = [&](const char* sel) -> std::string {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        char buf[8192]{};
+        size_t n = 0U;
+        if (gravity_css_serialize_node_computed_style(styles.handle(), nid, buf, sizeof(buf), &n) != GRAVITY_OK) {
+            return {};
+        }
+        return std::string(buf, n);
+    };
+
+    const std::string rc = get_ser("#rc");
+    GRAVITY_TEST_CHECK(rc.find("color: color(srgb 0.4 0.2 0.6 / 0.8)") != std::string::npos);
+
+    const std::string mx = get_ser("#mx");
+    GRAVITY_TEST_CHECK(mx.find("color: color(srgb 0.625 0.625 0.875)") != std::string::npos);
+
+    const std::string pa = get_ser("#pa");
+    GRAVITY_TEST_CHECK(pa.find("position-area: start") != std::string::npos);
+
+    const std::string pa0 = get_ser("#pa0");
+    GRAVITY_TEST_CHECK(pa0.find("position-area: none") != std::string::npos);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2276,5 +2445,8 @@ int main() {
     GRAVITY_RUN_TEST(test_custom_function_random_scoping_rules);
     GRAVITY_RUN_TEST(test_random_computed_fixed_pct_and_ua_early);
     GRAVITY_RUN_TEST(test_user_valid_invalid_modal_fullscreen_and_interaction_states);
+    GRAVITY_RUN_TEST(test_transform_origin_individual_compose_and_zoom);
+    GRAVITY_RUN_TEST(test_matrix_zoom_scale_and_no_double_translate_zoom);
+    GRAVITY_RUN_TEST(test_anchor_gradient_cim_and_css_color45);
     GRAVITY_TEST_SUMMARY();
 }

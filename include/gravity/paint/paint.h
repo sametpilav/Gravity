@@ -69,6 +69,9 @@ typedef struct GravityPaintCommand {
     GravityCssFilter filter;
     GravityCssClipPath clip_path;
     GravityCssTransform3D transform_3d;
+    bool has_transform_origin;
+    float transform_origin_x;
+    float transform_origin_y;
     GravityCssTextShadow text_shadow;
     uint8_t text_decoration_line;
     bool has_mask;

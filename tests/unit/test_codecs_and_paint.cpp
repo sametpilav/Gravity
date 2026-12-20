@@ -2215,6 +2215,598 @@ int test_svg2_faz38_system_language_radial_double_fo_masks_viewref_and_transitio
     return 0;
 }
 
+int test_svg2_faz39_marker_overflow_refxy_zoom_display_and_transforms() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    GravityImageDecoderPort img = codecs.image_port();
+
+    auto decode_px = [&](std::string_view svg, uint32_t& ow, uint32_t& oh,
+                         std::vector<uint8_t>& rgba) -> bool {
+        uint8_t* raw = nullptr;
+        size_t len = 0U;
+        if (img.decode_image(reinterpret_cast<const uint8_t*>(svg.data()), svg.size(),
+                             &ow, &oh, &raw, &len, img.user_ctx) != GRAVITY_OK ||
+            raw == nullptr || len < static_cast<size_t>(ow) * oh * 4U) {
+            return false;
+        }
+        rgba.assign(raw, raw + static_cast<size_t>(ow) * oh * 4U);
+        if (img.free_image != nullptr) img.free_image(raw, len, img.user_ctx);
+        return true;
+    };
+
+    /* 1. <marker overflow="auto"> must not clip shapes extending outside viewBox. */
+    {
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        const std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>"
+            "<defs><marker id='ma' viewBox='0 0 10 10' markerWidth='10' markerHeight='10' "
+            "refX='0' refY='0' markerUnits='userSpaceOnUse' overflow='auto'>"
+            "<rect x='0' y='0' width='30' height='30' fill='#008000'/></marker></defs>"
+            "<path d='M10,10 L40,10' stroke='none' marker-start='url(#ma)'/></svg>";
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const size_t o = (25U * w + 25U) * 4U; /* Outside 10x10 viewBox, inside 30x30 rect */
+        GRAVITY_TEST_CHECK(rgba[o + 1U] == 128U && rgba[o + 3U] == 255U);
+    }
+
+    /* 2. <marker> with non-zero viewBox (20,20,10,10) maps (refX=25,refY=25) to vertex origin. */
+    {
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        const std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>"
+            "<defs><marker id='mvb' viewBox='20 20 10 10' markerWidth='2' markerHeight='2' "
+            "refX='25' refY='25' markerUnits='strokeWidth'>"
+            "<rect x='20' y='20' width='10' height='10' fill='#800080'/></marker></defs>"
+            "<path d='M30,30 L50,30' stroke='none' stroke-width='10' marker-start='url(#mvb)'/></svg>";
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        /* Expected centered 20x20 purple square covering [20..40, 20..40]. */
+        const size_t cin = (30U * w + 30U) * 4U;
+        const size_t cout = (10U * w + 10U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[cin] == 128U && rgba[cin + 1U] == 0U && rgba[cin + 2U] == 128U);
+        GRAVITY_TEST_CHECK(rgba[cout + 3U] == 0U);
+    }
+
+    /* 3. @keyframes '0%' must not substring-match '100%' selector. */
+    {
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        const std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>"
+            "<style>"
+            "@keyframes k{100%{fill:#ff0000;}0%{fill:#008000;}}"
+            "rect{animation:k 10s steps(2,end) forwards;}"
+            "</style>"
+            "<rect width='40' height='40' fill='#0000ff'/></svg>";
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        const size_t o = (20U * w + 20U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[o] == 0U && rgba[o + 1U] == 128U && rgba[o + 2U] == 0U);
+    }
+
+    /* 4. <svg display="none"> collapses box; transform-origin:0 0 scales from top-left; abspos viewBox SVG keeps ratio. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 200U;
+        cfg.viewport_height = 200U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<svg id='hid' width='0' height='0' display='none'><rect width='50' height='50' fill='red'/></svg>"
+            "<div id='box' style='width:100px;height:100px;background:#008000;"
+            "transform-origin:0 0;transform:scale(0.5);'></div>"
+            "<div style='position:relative;width:80px;height:120px;'>"
+            "<svg id='ap' viewBox='0 0 40 40' style='position:absolute;top:0;left:0;right:0;bottom:0;'>"
+            "<rect width='40' height='40' fill='#0000ff'/></svg></div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        const GravityLayoutTree* lt = gravity_page_layout(page.handle());
+        const GravityDocument* doc = page.document();
+        const GravityNodeId hid = gravity::CssSelector::parse("#hid").query_first(doc);
+        const GravityNodeId ap = gravity::CssSelector::parse("#ap").query_first(doc);
+        GRAVITY_TEST_CHECK(hid != GRAVITY_NODE_INVALID && ap != GRAVITY_NODE_INVALID);
+        GRAVITY_TEST_CHECK(gravity_layout_box_for_node(lt, hid) == GRAVITY_BOX_INVALID);
+        GravityLayoutBoxView apv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt, gravity_layout_box_for_node(lt, ap), &apv));
+        GRAVITY_TEST_CHECK(std::fabs(apv.border_box.width - 80.0F) <= 1.0F);
+        GRAVITY_TEST_CHECK(std::fabs(apv.border_box.height - 80.0F) <= 1.0F);
+
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 200U * 200U * 4U);
+        const size_t pin = (10U * 200U + 10U) * 4U;   /* inside [0..50, 0..50] scaled from 0,0 */
+        const size_t pout = (60U * 200U + 60U) * 4U;  /* outside scaled 50x50 box */
+        GRAVITY_TEST_CHECK(fb[pin] == 0U && fb[pin + 1U] == 128U && fb[pin + 2U] == 0U);
+        GRAVITY_TEST_CHECK(fb[pout] == 255U && fb[pout + 1U] == 255U && fb[pout + 2U] == 255U);
+    }
+
+    /* 5. UAX #9 Rule L2: RTL RLO run reordering vs bidi-override, <object> SVG #view, and <text> outline. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 160U;
+        cfg.viewport_height = 120U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<object data=\"data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 40'%3e"
+            "%3crect width='40' height='40' fill='green'/%3e%3cview id='v' viewBox='0 0 40 40'/%3e%3c/svg%3e#v\" "
+            "style='width:40px;height:40px;display:block;'></object>"
+            "<svg width='120' height='60'><text x='20' y='40' font-family='Ahem' font-size='20' "
+            "style='outline:2px solid #0000ff;' fill='#008000'>X</text></svg>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 160U * 120U * 4U);
+        const size_t obj_px = (20U * 160U + 20U) * 4U;
+        GRAVITY_TEST_CHECK(fb[obj_px] == 0U && fb[obj_px + 1U] == 128U && fb[obj_px + 2U] == 0U);
+        /* Text outline sits just above baseline - ascent (40 + 40 - 16 - 1 = 63). */
+        const size_t ol_px = (63U * 160U + 30U) * 4U;
+        GRAVITY_TEST_CHECK(fb[ol_px] == 0U && fb[ol_px + 1U] == 0U && fb[ol_px + 2U] == 255U);
+    }
+
+    /* 6. Axis-aligned scale(2) clamps element edge without transparent bleed. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 100U;
+        cfg.viewport_height = 100U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<div style='width:20px;height:20px;background:#0000ff;"
+            "transform-origin:0 0;transform:scale(2);'></div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 100U * 100U * 4U);
+        const size_t tl = 0U;
+        const size_t br = (39U * 100U + 39U) * 4U;
+        const size_t out_px = (40U * 100U + 39U) * 4U;
+        GRAVITY_TEST_CHECK(fb[tl] == 0U && fb[tl + 1U] == 0U && fb[tl + 2U] == 255U);
+        GRAVITY_TEST_CHECK(fb[br] == 0U && fb[br + 1U] == 0U && fb[br + 2U] == 255U);
+        GRAVITY_TEST_CHECK(fb[out_px] == 255U && fb[out_px + 1U] == 255U && fb[out_px + 2U] == 255U);
+    }
+
+    return 0;
+}
+
+int test_svg2_waves18_21_nested_context_pattern_pct_join_anim_and_upscale() {
+    gravity::BuiltinCodecs codecs;
+    const GravityImageDecoderPort img = codecs.image_port();
+
+    /* 1. SVG 2 §14.3.2: patternUnits='userSpaceOnUse' percentage width/height resolve against viewport. */
+    {
+        static constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 1000 300' preserveAspectRatio='none'>"
+            "<defs>"
+            "<pattern id='g' width='10%' height='10%' patternUnits='userSpaceOnUse'>"
+            "<rect width='8%' height='8%' fill='#008000'/>"
+            "</pattern>"
+            "<pattern id='r' width='10%' height='10%' patternUnits='userSpaceOnUse'>"
+            "<rect x='0.5%' y='0.5%' width='7%' height='7%' fill='#ff0000'/>"
+            "</pattern>"
+            "</defs>"
+            "<rect width='1000' height='300' fill='#008000'/>"
+            "<rect width='1000' height='300' fill='url(#r)'/>"
+            "<rect width='1000' height='300' fill='url(#g)'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kSvg.data()), kSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 100U && h == 100U);
+        const size_t px = (50U * w + 50U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[px] == 0U && rgba[px + 1U] == 128U && rgba[px + 2U] == 0U);
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    /* 2. SVG 2 §11.5: nested marker forwards context-fill gradient with original context_bbox. */
+    {
+        static constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>"
+            "<defs>"
+            "<linearGradient id='lg' x1='0' y1='0' x2='1' y2='0'>"
+            "<stop offset='0' stop-color='#008000'/>"
+            "<stop offset='1' stop-color='#008000'/>"
+            "</linearGradient>"
+            "<marker id='inner' viewBox='0 0 10 10' markerWidth='10' markerHeight='10' refX='5' refY='5' overflow='visible'>"
+            "<rect width='10' height='10' fill='context-fill'/>"
+            "</marker>"
+            "<marker id='outer' viewBox='0 0 10 10' markerWidth='10' markerHeight='10' refX='5' refY='5' overflow='visible'>"
+            "<path d='M 5 5 L 6 5' marker-start='url(#inner)' fill='context-fill'/>"
+            "</marker>"
+            "</defs>"
+            "<path d='M 20 30 L 40 30' stroke='none' fill='url(#lg)' marker-start='url(#outer)'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kSvg.data()), kSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 60U && h == 60U);
+        const size_t px = (30U * w + 20U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[px] == 0U && rgba[px + 1U] == 128U && rgba[px + 2U] == 0U);
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    /* 3. CSS Animations 1 §3.9: completed forwards/both finite animation applies 'to' keyframe. */
+    {
+        static constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60' data-gravity-smil-time='0.5'>"
+            "<style>"
+            "rect { fill: #008000; transform: scale(0); animation: show 0.01s linear 1 both; }"
+            "@keyframes show { to { transform: none; } }"
+            "</style>"
+            "<rect width='60' height='60'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kSvg.data()), kSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 60U && h == 60U);
+        const size_t px = (30U * w + 30U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[px] == 0U && rgba[px + 1U] == 128U && rgba[px + 2U] == 0U);
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    /* 4. Exact integer scale(2) upscale avoids bilinear bleed across hard internal color boundary. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 100U;
+        cfg.viewport_height = 100U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<div style='width:100px;height:100px;transform-origin:0 0;transform:scale(2);position:relative;'>"
+            "<div style='position:absolute;left:0;top:0;width:25px;height:50px;background:#ff0000;'></div>"
+            "<div style='position:absolute;left:25px;top:0;width:25px;height:50px;background:#008000;'></div>"
+            "</div></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 100U * 100U * 4U);
+        const size_t right_of_seam = (20U * 100U + 50U) * 4U;
+        GRAVITY_TEST_CHECK(fb[right_of_seam] == 0U && fb[right_of_seam + 1U] == 128U &&
+                           fb[right_of_seam + 2U] == 0U);
+    }
+
+    /* 5. Ancestor clip_stack saved/restored across transform push/pop + negative SVG size in <img>. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 80U;
+        cfg.viewport_height = 60U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<img width='20' height='20' style='display:block;' "
+            "src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='-5' height='10'>"
+            "<rect fill='%230000ff' x='2' y='2' width='6' height='6'/></svg>\"/>"
+            "<div style='width:20px;height:20px;overflow:hidden;'>"
+            "<div style='width:40px;height:20px;background:#008000;transform-origin:0 0;transform:scale(0.5,1);'></div>"
+            "</div></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 80U * 60U * 4U);
+        /* Negative width falls back to auto (100%), height=10 scales 20/10=2x -> rect y=[4..16]. */
+        const size_t img_in = (10U * 80U + 4U) * 4U;
+        GRAVITY_TEST_CHECK(fb[img_in] == 0U && fb[img_in + 1U] == 0U && fb[img_in + 2U] == 255U);
+        const size_t scaled_in = (30U * 80U + 15U) * 4U;
+        GRAVITY_TEST_CHECK(fb[scaled_in] == 0U && fb[scaled_in + 1U] == 128U && fb[scaled_in + 2U] == 0U);
+    }
+
+    /* 6. Wave 22: conformal <circle> SDF stroke (zero inner seam for sw >= 2*r). */
+    {
+        static constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<circle cx='100' cy='50' r='100' fill='#ff0000' stroke='#008000' stroke-width='200' "
+            "pathLength='200' stroke-dasharray='200'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kSvg.data()), kSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 100U && h == 100U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t px = (static_cast<size_t>(y) * w + x) * 4U;
+                GRAVITY_TEST_CHECK(rgba[px] == 0U && rgba[px + 1U] == 128U && rgba[px + 2U] == 0U);
+            }
+        }
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    /* 7. Wave 22: inherited effective_zoom scales inline <svg> canvas & overflow:visible <foreignObject>. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 140U;
+        cfg.viewport_height = 120U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<div style='zoom:2;'>"
+            "<svg width='40' height='40' style='display:block;'><rect x='5' y='5' width='20' height='20' fill='#008000'/></svg>"
+            "</div>"
+            "<svg style='width:30px;height:30px;overflow:visible;display:block;'>"
+            "<foreignObject width='80' height='40'>"
+            "<div style='position:absolute;left:40px;top:0;width:30px;height:30px;background:#0000ff;'></div>"
+            "</foreignObject></svg>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 140U * 120U * 4U);
+        /* Zoom 2x: rect (5,5,20,20) renders crisply at (10..50, 10..50). */
+        const size_t z_in = (10U * 140U + 10U) * 4U;
+        const size_t z_out = (9U * 140U + 10U) * 4U;
+        GRAVITY_TEST_CHECK(fb[z_in] == 0U && fb[z_in + 1U] == 128U && fb[z_in + 2U] == 0U);
+        GRAVITY_TEST_CHECK(fb[z_out] == 255U && fb[z_out + 1U] == 255U && fb[z_out + 2U] == 255U);
+        /* Overflow:visible <svg> starts at y=80; blue div at x=40 extends beyond svg width=30. */
+        const size_t fo_out = (95U * 140U + 50U) * 4U;
+        GRAVITY_TEST_CHECK(fb[fo_out] == 0U && fb[fo_out + 1U] == 0U && fb[fo_out + 2U] == 255U);
+    }
+
+    /* 8. Wave 23: square-miter <rect> SDF stroke eliminates center pinhole when sw >= min(w, h). */
+    {
+        static constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80'>"
+            "<rect x='0' y='0' width='75' height='75' fill='#ff0000' stroke='#008000' stroke-width='75'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kSvg.data()), kSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 80U && h == 80U);
+        const size_t center_px = (37U * w + 37U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[center_px] == 0U && rgba[center_px + 1U] == 128U && rgba[center_px + 2U] == 0U);
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    /* 9. Wave 23: SVG 2 §10.3 canonical <circle> arcs match equivalent <path A> stroke dashing. */
+    {
+        static constexpr std::string_view kCircleSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 240 240'>"
+            "<circle cx='120' cy='120' r='100' fill='none' stroke='#000000' stroke-width='5' "
+            "pathLength='4' stroke-dasharray='0.25'/>"
+            "</svg>";
+        static constexpr std::string_view kPathSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 240 240'>"
+            "<path d='m 220,120 a 100,100 0 0 1 -200,0 100,100 0 0 1 200,0 z' fill='none' "
+            "stroke='#000000' stroke-width='5' pathLength='4' stroke-dasharray='0.25'/>"
+            "</svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        uint8_t* r1 = nullptr; uint8_t* r2 = nullptr;
+        size_t l1 = 0U, l2 = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kCircleSvg.data()), kCircleSvg.size(), &w1, &h1, &r1, &l1, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kPathSvg.data()), kPathSvg.size(), &w2, &h2, &r2, &l2, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(w1 == w2 && h1 == h2 && l1 == l2 && std::memcmp(r1, r2, l1) == 0);
+        img.free_image(r1, l1, img.user_ctx);
+        img.free_image(r2, l2, img.user_ctx);
+    }
+
+    return 0;
+}
+
+int test_svg2_wave24_area_box_filter_baked_viewbox_and_rounded_rect_tol() {
+    gravity::BuiltinCodecs codecs;
+    const GravityImageDecoderPort img = codecs.image_port();
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.image_port = img;
+
+    /* 1. Nyquist premultiplied area box filter preserves thin vertical stripe under 0.3x minification. */
+    {
+        cfg.viewport_width = 200U;
+        cfg.viewport_height = 100U;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffd700;'>"
+            "<div style='width:100px;height:100px;transform:scale(0.3);transform-origin:0 0;'>"
+            "<div style='position:absolute;left:50px;top:0;width:2px;height:100px;background:#ffffff;'></div>"
+            "</div></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 200U * 100U * 4U);
+        /* Scaled stripe lands around x=15, y=15 and must blend white over gold (blue > 0). */
+        const size_t px = (15U * 200U + 15U) * 4U;
+        GRAVITY_TEST_CHECK(fb[px] == 255U && fb[px + 2U] > 40U);
+    }
+
+    /* 2. Baked viewBox transform + device-space rounded-rect flatness matches explicit viewBox ref. */
+    {
+        cfg.viewport_width = 200U;
+        cfg.viewport_height = 200U;
+        auto p_test = gravity::Page::create(&cfg);
+        auto p_ref = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(p_test.valid() && p_ref.valid());
+        const std::string kTestHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffd700;'>"
+            "<svg width='200' height='200' viewBox='0 0 24 24' "
+            "transform='scale(.3, .3) translate(-116, -131)' fill='none' stroke='white' stroke-width='1.5'>"
+            "<rect x='2' y='5' width='20' height='14' rx='2'/>"
+            "<path d='M2 10h20'/></svg></body></html>";
+        const std::string kRefHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffd700;'>"
+            "<svg width='200' height='200' fill='none' stroke='white' stroke-width='3.75'>"
+            "<rect x='40.2' y='43.2' width='50' height='35' rx='5'/>"
+            "<path d='M40.2 55.7h50'/></svg></body></html>";
+        GRAVITY_TEST_CHECK(p_test.load_html(kTestHtml) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(p_ref.load_html(kRefHtml) == GRAVITY_OK);
+        size_t lt = 0U, lr = 0U;
+        const uint8_t* fbt = gravity_framebuffer_pixels(p_test.framebuffer(), &lt);
+        const uint8_t* fbr = gravity_framebuffer_pixels(p_ref.framebuffer(), &lr);
+        GRAVITY_TEST_CHECK(fbt != nullptr && fbr != nullptr && lt == lr);
+        GRAVITY_TEST_CHECK(std::memcmp(fbt, fbr, lt) == 0);
+        /* Verify CSS transform property remains intact for getComputedStyle queries. */
+        const GravityDocument* doc = p_test.document();
+        const GravityStyleTree* styles = p_test.styles();
+        const size_t ncount = gravity_document_node_count(doc);
+        GravityNodeId svg_nid = 0U;
+        for (size_t i = 1U; i < ncount; ++i) {
+            const GravityNodeId nid = static_cast<GravityNodeId>(i);
+            if (gravity_dom_node_local_name(doc, nid) == GRAVITY_ATOM_SVG) {
+                svg_nid = nid;
+                break;
+            }
+        }
+        GRAVITY_TEST_CHECK(svg_nid != 0U);
+        const GravityComputedStyle* sv_cs = gravity_css_style_for_node(styles, svg_nid);
+        GRAVITY_TEST_CHECK(sv_cs != nullptr && sv_cs->transform.has_transform);
+        GRAVITY_TEST_CHECK(std::fabs(sv_cs->transform.a - 0.3F) <= 1e-4F);
+    }
+
+    /* 3. Wave 25: Direct inline SVG <image> compositing eliminates 8-bit alpha quantization. */
+    {
+        static constexpr std::string_view kImgSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<rect width='100' height='100' fill='green'/>"
+            "<image preserveAspectRatio='none' width='100' height='100' "
+            "href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
+            "stroke-width='1px' stroke='black' width='0.5' height='0.5' viewBox='0 0 0.5 0.5'%3E"
+            "%3Cpolyline vector-effect='non-scaling-stroke' points='0.5 0 0 0.5'/%3E%3C/svg%3E\"/>"
+            "</svg>";
+        static constexpr std::string_view kRefSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<rect width='100' height='100' fill='green'/>"
+            "<line x1='100' y1='0' x2='0' y2='100' stroke='black' stroke-width='1px'/>"
+            "</svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        uint8_t* r1 = nullptr; uint8_t* r2 = nullptr;
+        size_t l1 = 0U, l2 = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kImgSvg.data()), kImgSvg.size(), &w1, &h1, &r1, &l1, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kRefSvg.data()), kRefSvg.size(), &w2, &h2, &r2, &l2, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(w1 == w2 && h1 == h2 && l1 == l2 && std::memcmp(r1, r2, l1) == 0);
+        img.free_image(r1, l1, img.user_ctx);
+        img.free_image(r2, l2, img.user_ctx);
+    }
+
+    /* 4. Wave 25: SVG 2 §14.2 <image> treats referenced SVG root preserveAspectRatio as 'none'. */
+    {
+        static constexpr std::string_view kParSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='120'>"
+            "<rect x='60' y='10' width='100' height='100' fill='red'/>"
+            "<image x='10' y='10' width='200' height='100' "
+            "href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' "
+            "width='100' height='100' viewBox='0 0 200 100'%3E"
+            "%3Crect width='200' height='100' fill='rgb(0,128,0)'/%3E%3C/svg%3E\"/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kParSvg.data()), kParSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 220U && h == 120U);
+        /* Top of centered 100x100 square (y=15, x=110) must be green, not letterboxed red. */
+        const size_t px_in = (15U * w + 110U) * 4U;
+        const size_t px_out = (15U * w + 30U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[px_in] == 0U && rgba[px_in + 1U] == 128U && rgba[px_in + 2U] == 0U && rgba[px_in + 3U] == 255U);
+        GRAVITY_TEST_CHECK(rgba[px_out + 3U] == 0U);
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    return 0;
+}
+
+int test_svg2_wave26_addr_idx_preline_inline_size_and_vertical_rl() {
+    gravity::BuiltinCodecs codecs;
+    const GravityImageDecoderPort img = codecs.image_port();
+
+    /* 1. SVG 2 §11.4.2: each <tspan x="..." y="..."> restarts list indexing at 0 for its subtree. */
+    {
+        static constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80'>"
+            "<text font-size='16' fill='#000000'>"
+            "<tspan x='10' y='24'>AB</tspan>"
+            "<tspan x='10' y='54'>CD</tspan>"
+            "</text></svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kSvg.data()), kSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 120U && h == 80U);
+        /* Row 1 ink around (14, 18), blank gap at y=36, Row 2 ink around (14, 48). */
+        const size_t p_r1 = (18U * w + 14U) * 4U;
+        const size_t p_gap = (36U * w + 14U) * 4U;
+        const size_t p_r2 = (48U * w + 14U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[p_r1 + 3U] > 0U);
+        GRAVITY_TEST_CHECK(rgba[p_gap + 3U] == 0U);
+        GRAVITY_TEST_CHECK(rgba[p_r2 + 3U] > 0U);
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    /* 2. CSS Text 3 white-space: pre-line + line-height: 1.25 + vertical-rl (tb-rl) sideways columns. */
+    {
+        static constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>"
+            "<text x='140' y='20' font-size='16' fill='#000000' "
+            "style='white-space:pre-line;line-height:1.25;writing-mode:tb-rl'>MMM\nNNN</text>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        uint8_t* rgba = nullptr;
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kSvg.data()), kSvg.size(), &w, &h, &rgba, &len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(rgba != nullptr && w == 200U && h == 200U);
+        /* Column 1 baseline at x=135.2 (ink extends toward +x, i.e. x~140), Column 2 at x=115.2 (x~120). */
+        const size_t p_c1 = (30U * w + 140U) * 4U;
+        const size_t p_gap = (30U * w + 130U) * 4U;
+        const size_t p_c2 = (30U * w + 120U) * 4U;
+        GRAVITY_TEST_CHECK(rgba[p_c1 + 3U] > 0U);
+        GRAVITY_TEST_CHECK(rgba[p_gap + 3U] == 0U);
+        GRAVITY_TEST_CHECK(rgba[p_c2 + 3U] > 0U);
+        img.free_image(rgba, len, img.user_ctx);
+    }
+
+    /* 3. SVG 2 §11.7 inline-size (px & %) wraps identically to explicit <tspan> ref. */
+    {
+        static constexpr std::string_view kWrapSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' viewBox='0 0 200 100'>"
+            "<text x='10' y='30' font-size='16' fill='#000000' "
+            "style='inline-size:55%;line-height:1.25'>alpha beta gamma delta</text>"
+            "</svg>";
+        static constexpr std::string_view kRefSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100' viewBox='0 0 200 100'>"
+            "<text font-size='16' fill='#000000'>"
+            "<tspan x='10' y='30'>alpha beta</tspan>"
+            "<tspan x='10' y='50'>gamma delta</tspan>"
+            "</text></svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        uint8_t* r1 = nullptr; uint8_t* r2 = nullptr;
+        size_t l1 = 0U, l2 = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kWrapSvg.data()), kWrapSvg.size(), &w1, &h1, &r1, &l1, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(img.decode_image(
+            reinterpret_cast<const uint8_t*>(kRefSvg.data()), kRefSvg.size(), &w2, &h2, &r2, &l2, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(w1 == w2 && h1 == h2 && l1 == l2 && std::memcmp(r1, r2, l1) == 0);
+        img.free_image(r1, l1, img.user_ctx);
+        img.free_image(r2, l2, img.user_ctx);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2232,5 +2824,9 @@ int main() {
     GRAVITY_RUN_TEST(test_svg2_paths_gradients_clip_marker_calc_and_fragments);
     GRAVITY_RUN_TEST(test_svg2_faz37_template_context_mask_outline_srgb_linear_and_link_params);
     GRAVITY_RUN_TEST(test_svg2_faz38_system_language_radial_double_fo_masks_viewref_and_transitions);
+    GRAVITY_RUN_TEST(test_svg2_faz39_marker_overflow_refxy_zoom_display_and_transforms);
+    GRAVITY_RUN_TEST(test_svg2_waves18_21_nested_context_pattern_pct_join_anim_and_upscale);
+    GRAVITY_RUN_TEST(test_svg2_wave24_area_box_filter_baked_viewbox_and_rounded_rect_tol);
+    GRAVITY_RUN_TEST(test_svg2_wave26_addr_idx_preline_inline_size_and_vertical_rl);
     GRAVITY_TEST_SUMMARY();
 }

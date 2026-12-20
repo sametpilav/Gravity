@@ -772,6 +772,11 @@ typedef struct GravityComputedStyleExt {
     float rotate_y;
     float rotate_z;
     bool rotate_has_axis;
+    bool has_transform_origin;
+    float transform_origin_x_px;
+    float transform_origin_x_pct;
+    float transform_origin_y_px;
+    float transform_origin_y_pct;
     uint8_t interpolate_size;
     bool has_transition_delay;
     float transition_delay_s;

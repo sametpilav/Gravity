@@ -1,3 +1,4 @@
+#include "css_color.hpp"
 #include "css_internal.hpp"
 #include "gravity/core/spec_constants.h"
 
@@ -4483,6 +4484,18 @@ bool parse_color_with_scheme(const std::vector<Token>& tokens,
         return false;
     }
     if (t.kind == TokenKind::Function) {
+        const std::string fn_lw = ascii_lower(t.text);
+        if (fn_lw == "color-mix" || fn_lw == "color" || fn_lw == "lab" || fn_lw == "lch" ||
+            fn_lw == "oklab" || fn_lw == "oklch" || fn_lw == "hwb" ||
+            fn_lw == "rgb" || fn_lw == "rgba" || fn_lw == "hsl" || fn_lw == "hsla" ||
+            fn_lw == "light-dark") {
+            CssColorValue cv{};
+            if (parse_css_color_value(tokens, css_color_from_u8(current_color), prefers_dark, cv, calc_ctx)) {
+                out_color = css_color_to_u8(cv);
+                return true;
+            }
+            return false;
+        }
         return parse_color_function(tokens, first_idx, current_color, prefers_dark, out_color, calc_ctx);
     }
     return false;
@@ -4771,6 +4784,652 @@ bool parse_font_family_tokens(const std::vector<Token>& tokens, std::string& out
     return !out_family.empty();
 }
 
+namespace {
+
+bool is_rect_color_interpolation_space(std::string_view space) noexcept {
+    return space == "srgb" || space == "srgb-linear" || space == "display-p3" ||
+           space == "display-p3-linear" || space == "a98-rgb" || space == "prophoto-rgb" ||
+           space == "rec2020" || space == "lab" || space == "oklab" ||
+           space == "xyz" || space == "xyz-d50" || space == "xyz-d65";
+}
+
+bool is_polar_color_interpolation_space(std::string_view space) noexcept {
+    return space == "hsl" || space == "hwb" || space == "lch" || space == "oklch";
+}
+
+bool is_hue_interpolation_method_kw(std::string_view kw) noexcept {
+    return kw == "shorter" || kw == "longer" || kw == "increasing" || kw == "decreasing";
+}
+
+/* CSS Color 4 §12.1: "in <color-interpolation-method>" */
+bool parse_color_interpolation_method(const std::vector<std::vector<Token>>& words,
+                                      size_t start_idx,
+                                      size_t& out_consumed,
+                                      std::string& out_canon_space,
+                                      std::string& out_canon_full,
+                                      bool& out_srgb_linear) {
+    out_consumed = 0U;
+    out_canon_space.clear();
+    out_canon_full.clear();
+    out_srgb_linear = false;
+    if (start_idx + 1U >= words.size()) return false;
+    if (words[start_idx].size() != 1U || words[start_idx][0].kind != TokenKind::Ident ||
+        ascii_lower(words[start_idx][0].text) != "in") {
+        return false;
+    }
+    if (words[start_idx + 1U].size() != 1U ||
+        words[start_idx + 1U][0].kind != TokenKind::Ident) {
+        return false;
+    }
+    const std::string raw_space = ascii_lower(words[start_idx + 1U][0].text);
+    const bool is_rect = is_rect_color_interpolation_space(raw_space);
+    const bool is_polar = is_polar_color_interpolation_space(raw_space);
+    if (!is_rect && !is_polar) return false;
+
+    const std::string canon_space = (raw_space == "xyz") ? "xyz-d65" : raw_space;
+    out_srgb_linear = (canon_space == "srgb-linear");
+    out_canon_space = canon_space;
+    out_canon_full = canon_space;
+    out_consumed = 2U;
+
+    if (is_polar && start_idx + 2U < words.size() &&
+        words[start_idx + 2U].size() == 1U &&
+        words[start_idx + 2U][0].kind == TokenKind::Ident) {
+        const std::string next_kw = ascii_lower(words[start_idx + 2U][0].text);
+        if (is_hue_interpolation_method_kw(next_kw)) {
+            if (start_idx + 3U >= words.size() ||
+                words[start_idx + 3U].size() != 1U ||
+                words[start_idx + 3U][0].kind != TokenKind::Ident ||
+                ascii_lower(words[start_idx + 3U][0].text) != "hue") {
+                return false;
+            }
+            if (next_kw != "shorter") {
+                out_canon_full.push_back(' ');
+                out_canon_full.append(next_kw);
+                out_canon_full.append(" hue");
+            }
+            out_consumed = 4U;
+        }
+    }
+    return true;
+}
+
+bool is_non_legacy_color_tokens(const std::vector<Token>& toks) {
+    for (size_t i = 0U; i < toks.size(); ++i) {
+        if (toks[i].kind != TokenKind::Function) continue;
+        const std::string fn = ascii_lower(toks[i].text);
+        if (fn == "color" || fn == "lab" || fn == "lch" ||
+            fn == "oklab" || fn == "oklch" || fn == "hwb" ||
+            fn == "color-mix") {
+            return true;
+        }
+        if (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla") {
+            size_t p = i + 1U;
+            while (p < toks.size() && toks[p].kind == TokenKind::Whitespace) ++p;
+            if (p < toks.size() && toks[p].kind == TokenKind::Ident &&
+                ascii_lower(toks[p].text) == "from") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::string fmt_grad_num(double v) {
+    if (std::fabs(v) < 1e-6) v = 0.0;
+    const double rounded = std::round(v);
+    if (std::fabs(v - rounded) < 1e-5) {
+        return std::to_string(static_cast<long long>(rounded));
+    }
+    char buf[kCalcNumFmtBufSize];
+    std::snprintf(buf, sizeof(buf), "%.6g", v);
+    return std::string(buf);
+}
+
+bool resolve_grad_len_or_pct_str(const std::vector<Token>& wt,
+                                 const GravityCssCalcContext& ctx,
+                                 bool resolve_computed,
+                                 std::string& out_s,
+                                 bool* out_is_pct = nullptr,
+                                 float* out_pct_val = nullptr) {
+    if (out_is_pct != nullptr) *out_is_pct = false;
+    if (out_pct_val != nullptr) *out_pct_val = 0.0F;
+    if (wt.empty()) return false;
+    if (wt.size() == 1U && wt[0].kind == TokenKind::Percentage) {
+        out_s = fmt_grad_num(wt[0].number_value) + "%";
+        if (out_is_pct != nullptr) *out_is_pct = true;
+        if (out_pct_val != nullptr) *out_pct_val = static_cast<float>(wt[0].number_value);
+        return true;
+    }
+    if (wt.size() == 1U && wt[0].kind == TokenKind::Number && wt[0].number_value == 0.0) {
+        out_s = "0px";
+        return true;
+    }
+    if (wt.size() == 1U && wt[0].kind == TokenKind::Dimension) {
+        GravityCssLength len{};
+        if (!parse_length_from_tokens(wt, ctx, true, len)) return false;
+        if (resolve_computed) {
+            out_s = fmt_grad_num(static_cast<double>(len.value)) + "px";
+        } else {
+            out_s = fmt_grad_num(wt[0].number_value) + ascii_lower(wt[0].unit);
+        }
+        return true;
+    }
+    if (wt[0].kind == TokenKind::Function &&
+        is_css_math_function_name(ascii_lower(wt[0].text))) {
+        GravityCssLength len{};
+        if (!parse_length_from_tokens(wt, ctx, true, len)) return false;
+        if (resolve_computed) {
+            std::string comp_s;
+            if (format_deferred_calc_computed(wt, ctx, nullptr, comp_s)) {
+                out_s = std::move(comp_s);
+            } else if (len.unit == GRAVITY_LEN_PX) {
+                out_s = fmt_grad_num(static_cast<double>(len.value)) + "px";
+            } else if (len.unit == GRAVITY_LEN_PERCENT) {
+                out_s = fmt_grad_num(static_cast<double>(len.value)) + "%";
+                if (out_is_pct != nullptr) *out_is_pct = true;
+                if (out_pct_val != nullptr) *out_pct_val = len.value;
+            } else {
+                out_s = serialize_token_slice(wt, 0U, wt.size());
+            }
+        } else {
+            out_s = serialize_token_slice(wt, 0U, wt.size());
+        }
+        return true;
+    }
+    return false;
+}
+
+bool parse_grad_position_phrase(const std::vector<std::vector<Token>>& words,
+                                size_t& wi,
+                                const GravityCssCalcContext& ctx,
+                                bool resolve_computed,
+                                float& out_cx_pct,
+                                float& out_cy_pct,
+                                std::string& out_str) {
+    /* Consume 1..4 tokens following "at". Stop before "in". */
+    const size_t start = wi;
+    size_t end = wi;
+    while (end < words.size() && end - start < 4U) {
+        if (words[end].size() == 1U && words[end][0].kind == TokenKind::Ident &&
+            ascii_lower(words[end][0].text) == "in") {
+            break;
+        }
+        ++end;
+    }
+    const size_t count = end - start;
+    if (count == 0U) return false;
+
+    auto is_pos_kw = [](const std::vector<Token>& w, std::string& kw) -> bool {
+        if (w.size() != 1U || w[0].kind != TokenKind::Ident) return false;
+        kw = ascii_lower(w[0].text);
+        return kw == "left" || kw == "right" || kw == "top" || kw == "bottom" || kw == "center";
+    };
+    auto is_h_kw = [](const std::string& kw) { return kw == "left" || kw == "right"; };
+    auto is_v_kw = [](const std::string& kw) { return kw == "top" || kw == "bottom"; };
+
+    auto axis_pct = [](const std::string& kw) -> float {
+        if (kw == "left" || kw == "top") return 0.0F;
+        if (kw == "right" || kw == "bottom") return 100.0F;
+        return 50.0F;
+    };
+
+    std::string raw_join;
+    for (size_t k = start; k < end; ++k) {
+        if (k > start) raw_join.push_back(' ');
+        raw_join.append(serialize_token_slice(words[k], 0U, words[k].size()));
+    }
+
+    auto fmt_edge_offset = [&](const std::string& kw, const std::vector<Token>& off_tok,
+                               bool& ok_out) -> std::string {
+        ok_out = false;
+        std::string off_s;
+        bool is_pct = false;
+        float pct_v = 0.0F;
+        if (!resolve_grad_len_or_pct_str(off_tok, ctx, true, off_s, &is_pct, &pct_v)) {
+            return {};
+        }
+        ok_out = true;
+        if (kw == "left" || kw == "top") {
+            return off_s;
+        }
+        if (is_pct) {
+            return fmt_grad_num(100.0 - static_cast<double>(pct_v)) + "%";
+        }
+        return "calc(100% - " + off_s + ")";
+    };
+
+    if (count == 1U) {
+        std::string kw;
+        std::string ls;
+        bool is_pct = false;
+        float pv = 0.0F;
+        if (is_pos_kw(words[start], kw)) {
+            if (is_h_kw(kw)) {
+                out_cx_pct = axis_pct(kw);
+                out_cy_pct = 50.0F;
+                out_str = resolve_computed
+                              ? ("at " + fmt_grad_num(out_cx_pct) + "% 50%")
+                              : ("at " + raw_join);
+            } else if (is_v_kw(kw)) {
+                out_cx_pct = 50.0F;
+                out_cy_pct = axis_pct(kw);
+                out_str = resolve_computed
+                              ? ("at 50% " + fmt_grad_num(out_cy_pct) + "%")
+                              : ("at " + raw_join);
+            } else {
+                out_cx_pct = 50.0F;
+                out_cy_pct = 50.0F;
+                out_str = resolve_computed ? "at 50% 50%" : ("at " + raw_join);
+            }
+            wi = end;
+            return true;
+        }
+        if (resolve_grad_len_or_pct_str(words[start], ctx, resolve_computed, ls, &is_pct, &pv)) {
+            if (is_pct) out_cx_pct = pv;
+            out_cy_pct = 50.0F;
+            out_str = resolve_computed ? ("at " + ls + " 50%") : ("at " + raw_join);
+            wi = end;
+            return true;
+        }
+        return false;
+    }
+
+    if (count == 2U) {
+        std::string k0, k1;
+        const bool w0_kw = is_pos_kw(words[start], k0);
+        const bool w1_kw = is_pos_kw(words[start + 1U], k1);
+        std::string s0, s1;
+        bool p0 = false, p1 = false;
+        float v0 = 0.0F, v1 = 0.0F;
+        if (w0_kw && w1_kw) {
+            if ((is_h_kw(k0) && is_h_kw(k1)) || (is_v_kw(k0) && is_v_kw(k1))) return false;
+            if (is_v_kw(k0) || is_h_kw(k1)) {
+                out_cx_pct = axis_pct(k1);
+                out_cy_pct = axis_pct(k0);
+            } else {
+                out_cx_pct = axis_pct(k0);
+                out_cy_pct = axis_pct(k1);
+            }
+            out_str = resolve_computed
+                          ? ("at " + fmt_grad_num(out_cx_pct) + "% " + fmt_grad_num(out_cy_pct) + "%")
+                          : ("at " + raw_join);
+            wi = end;
+            return true;
+        }
+        if (w0_kw && resolve_grad_len_or_pct_str(words[start + 1U], ctx, resolve_computed, s1, &p1, &v1)) {
+            if (is_v_kw(k0)) return false;
+            out_cx_pct = axis_pct(k0);
+            if (p1) out_cy_pct = v1;
+            out_str = resolve_computed
+                          ? ("at " + fmt_grad_num(out_cx_pct) + "% " + s1)
+                          : ("at " + raw_join);
+            wi = end;
+            return true;
+        }
+        if (w1_kw && resolve_grad_len_or_pct_str(words[start], ctx, resolve_computed, s0, &p0, &v0)) {
+            if (is_h_kw(k1)) return false;
+            if (p0) out_cx_pct = v0;
+            out_cy_pct = axis_pct(k1);
+            out_str = resolve_computed
+                          ? ("at " + s0 + " " + fmt_grad_num(out_cy_pct) + "%")
+                          : ("at " + raw_join);
+            wi = end;
+            return true;
+        }
+        if (resolve_grad_len_or_pct_str(words[start], ctx, resolve_computed, s0, &p0, &v0) &&
+            resolve_grad_len_or_pct_str(words[start + 1U], ctx, resolve_computed, s1, &p1, &v1)) {
+            if (p0) out_cx_pct = v0;
+            if (p1) out_cy_pct = v1;
+            out_str = resolve_computed ? ("at " + s0 + " " + s1) : ("at " + raw_join);
+            wi = end;
+            return true;
+        }
+        return false;
+    }
+
+    if (count == 3U) {
+        std::string k0, k1, k2;
+        const bool w0_kw = is_pos_kw(words[start], k0);
+        const bool w1_kw = is_pos_kw(words[start + 1U], k1);
+        const bool w2_kw = is_pos_kw(words[start + 2U], k2);
+        bool ok = false;
+        if (w0_kw && (is_h_kw(k0) || is_v_kw(k0)) && !w1_kw && w2_kw) {
+            if ((is_h_kw(k0) && is_h_kw(k2)) || (is_v_kw(k0) && is_v_kw(k2))) return false;
+            const std::string a = fmt_edge_offset(k0, words[start + 1U], ok);
+            if (!ok) return false;
+            const std::string b = fmt_grad_num(axis_pct(k2)) + "%";
+            if (is_h_kw(k0)) {
+                out_cy_pct = axis_pct(k2);
+                out_str = resolve_computed ? ("at " + a + " " + b) : ("at " + raw_join);
+            } else {
+                out_cx_pct = axis_pct(k2);
+                out_str = resolve_computed ? ("at " + b + " " + a) : ("at " + raw_join);
+            }
+            wi = end;
+            return true;
+        }
+        if (w0_kw && w1_kw && (is_h_kw(k1) || is_v_kw(k1)) && !w2_kw) {
+            if ((is_h_kw(k0) && is_h_kw(k1)) || (is_v_kw(k0) && is_v_kw(k1))) return false;
+            const std::string a = fmt_grad_num(axis_pct(k0)) + "%";
+            const std::string b = fmt_edge_offset(k1, words[start + 2U], ok);
+            if (!ok) return false;
+            if (is_h_kw(k1)) {
+                out_cy_pct = axis_pct(k0);
+                out_str = resolve_computed ? ("at " + b + " " + a) : ("at " + raw_join);
+            } else {
+                out_cx_pct = axis_pct(k0);
+                out_str = resolve_computed ? ("at " + a + " " + b) : ("at " + raw_join);
+            }
+            wi = end;
+            return true;
+        }
+        return false;
+    }
+
+    /* count == 4U: <edge1> <offset1> <edge2> <offset2> */
+    std::string k0, k2;
+    if (!is_pos_kw(words[start], k0) || !is_pos_kw(words[start + 2U], k2)) return false;
+    if (k0 == "center" || k2 == "center") return false;
+    if ((is_h_kw(k0) && is_h_kw(k2)) || (is_v_kw(k0) && is_v_kw(k2))) return false;
+    bool ok1 = false, ok2 = false;
+    const std::string s1 = fmt_edge_offset(k0, words[start + 1U], ok1);
+    const std::string s2 = fmt_edge_offset(k2, words[start + 3U], ok2);
+    if (!ok1 || !ok2) return false;
+    if (is_h_kw(k0)) {
+        out_str = resolve_computed ? ("at " + s1 + " " + s2) : ("at " + raw_join);
+    } else {
+        out_str = resolve_computed ? ("at " + s2 + " " + s1) : ("at " + raw_join);
+    }
+    wi = end;
+    return true;
+}
+
+struct ParsedGradientPrelude {
+    bool is_prelude = false;
+    bool has_specifier = false;
+    bool has_cim = false;
+    bool srgb_linear = false;
+    double angle_deg = kDefaultGradientAngleDeg;
+    float cx_pct = 50.0F;
+    float cy_pct = 50.0F;
+    std::string specifier_str;
+    std::string cim_space;
+    std::string cim_full;
+};
+
+bool word_slice_is_grad_prelude_start(const std::vector<std::vector<Token>>& words,
+                                      bool is_lin,
+                                      bool is_rad,
+                                      bool is_con) {
+    if (words.empty()) return false;
+    for (const auto& w : words) {
+        if (w.size() == 1U && w[0].kind == TokenKind::Ident &&
+            ascii_lower(w[0].text) == "in") {
+            return true;
+        }
+    }
+    const auto& w0 = words[0];
+    if (w0.empty()) return false;
+    if (w0.size() == 1U && w0[0].kind == TokenKind::Ident) {
+        const std::string kw = ascii_lower(w0[0].text);
+        if (is_lin && kw == "to") return true;
+        if (is_rad && (kw == "circle" || kw == "ellipse" || kw == "closest-side" ||
+                       kw == "farthest-side" || kw == "closest-corner" ||
+                       kw == "farthest-corner" || kw == "at")) {
+            return true;
+        }
+        if (is_con && (kw == "from" || kw == "at")) return true;
+    }
+    if (is_lin) {
+        double d = 0.0;
+        if (w0.size() == 1U && parse_angle_deg(w0[0], d)) return true;
+        if (w0[0].kind == TokenKind::Function &&
+            is_css_math_function_name(ascii_lower(w0[0].text))) {
+            return true;
+        }
+    }
+    if (is_rad) {
+        if (w0.size() == 1U && (w0[0].kind == TokenKind::Dimension ||
+                                w0[0].kind == TokenKind::Percentage ||
+                                (w0[0].kind == TokenKind::Number && w0[0].number_value == 0.0))) {
+            return true;
+        }
+        if (w0[0].kind == TokenKind::Function &&
+            is_css_math_function_name(ascii_lower(w0[0].text))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool parse_gradient_prelude(const std::vector<Token>& first_arg,
+                            bool is_lin,
+                            bool is_rad,
+                            bool is_con,
+                            const GravityCssCalcContext& ctx,
+                            bool resolve_computed,
+                            ParsedGradientPrelude& out) {
+    out = ParsedGradientPrelude{};
+    out.angle_deg = is_con ? 0.0 : kDefaultGradientAngleDeg;
+    const auto words = split_tokens_by_space(first_arg);
+    if (words.empty()) return false; /* Empty first arg e.g. gradient(, red, blue) */
+    if (!word_slice_is_grad_prelude_start(words, is_lin, is_rad, is_con)) {
+        return true; /* Not a prelude; treat as first color stop */
+    }
+    out.is_prelude = true;
+
+    size_t wi = 0U;
+    /* Optional leading "in <color-interpolation-method>" */
+    if (words[wi].size() == 1U && words[wi][0].kind == TokenKind::Ident &&
+        ascii_lower(words[wi][0].text) == "in") {
+        size_t consumed = 0U;
+        if (!parse_color_interpolation_method(
+                words, wi, consumed, out.cim_space, out.cim_full, out.srgb_linear)) {
+            return false;
+        }
+        out.has_cim = true;
+        wi += consumed;
+    }
+
+    if (wi < words.size()) {
+        std::vector<std::string> spec_parts;
+        if (is_lin) {
+            double parsed_deg = 0.0;
+            if (words[wi].size() == 1U && parse_angle_deg(words[wi][0], parsed_deg)) {
+                out.angle_deg = parsed_deg;
+                if (resolve_computed) {
+                    spec_parts.push_back(fmt_grad_num(parsed_deg) + "deg");
+                } else {
+                    spec_parts.push_back(serialize_token_slice(words[wi], 0U, words[wi].size()));
+                }
+                ++wi;
+            } else if (!words[wi].empty() && words[wi][0].kind == TokenKind::Function &&
+                       is_css_math_function_name(ascii_lower(words[wi][0].text)) &&
+                       evaluate_angle_calc_deg(words[wi], 0U, words[wi].size(), ctx, parsed_deg)) {
+                out.angle_deg = parsed_deg;
+                if (resolve_computed) {
+                    spec_parts.push_back(fmt_grad_num(parsed_deg) + "deg");
+                } else {
+                    spec_parts.push_back(serialize_token_slice(words[wi], 0U, words[wi].size()));
+                }
+                ++wi;
+            } else if (words[wi].size() == 1U && words[wi][0].kind == TokenKind::Ident &&
+                       ascii_lower(words[wi][0].text) == "to") {
+                bool go_top = false, go_bottom = false, go_left = false, go_right = false;
+                size_t dir_count = 0U;
+                std::string to_str = "to";
+                ++wi;
+                while (wi < words.size() && words[wi].size() == 1U &&
+                       words[wi][0].kind == TokenKind::Ident) {
+                    const std::string dir = ascii_lower(words[wi][0].text);
+                    if (dir == "top") {
+                        if (go_top || go_bottom) return false;
+                        go_top = true;
+                    } else if (dir == "bottom") {
+                        if (go_top || go_bottom) return false;
+                        go_bottom = true;
+                    } else if (dir == "left") {
+                        if (go_left || go_right) return false;
+                        go_left = true;
+                    } else if (dir == "right") {
+                        if (go_left || go_right) return false;
+                        go_right = true;
+                    } else {
+                        break;
+                    }
+                    to_str.push_back(' ');
+                    to_str.append(dir);
+                    ++dir_count;
+                    ++wi;
+                }
+                if (dir_count == 0U || dir_count > 2U) return false;
+                if (go_right && !go_top && !go_bottom) out.angle_deg = 90.0;
+                else if (go_left && !go_top && !go_bottom) out.angle_deg = 270.0;
+                else if (go_top && !go_left && !go_right) out.angle_deg = 0.0;
+                else if (go_bottom && !go_left && !go_right) out.angle_deg = 180.0;
+                else if (go_top && go_right) out.angle_deg = 45.0;
+                else if (go_bottom && go_right) out.angle_deg = 135.0;
+                else if (go_bottom && go_left) out.angle_deg = 225.0;
+                else if (go_top && go_left) out.angle_deg = 315.0;
+                spec_parts.push_back(to_str);
+            } else {
+                return false;
+            }
+            out.has_specifier = true;
+        } else if (is_rad) {
+            bool has_shape = false;
+            std::string shape_kw;
+            std::vector<std::string> size_parts;
+            bool has_extent_kw = false;
+            bool has_pos = false;
+            std::string pos_str;
+            while (wi < words.size()) {
+                if (words[wi].size() == 1U && words[wi][0].kind == TokenKind::Ident) {
+                    const std::string lw = ascii_lower(words[wi][0].text);
+                    if (lw == "in") break;
+                    if (lw == "at") {
+                        if (has_pos) return false;
+                        ++wi;
+                        if (!parse_grad_position_phrase(
+                                words, wi, ctx, resolve_computed, out.cx_pct, out.cy_pct, pos_str)) {
+                            return false;
+                        }
+                        has_pos = true;
+                        continue;
+                    }
+                    if (lw == "circle" || lw == "ellipse") {
+                        if (has_shape) return false;
+                        has_shape = true;
+                        shape_kw = lw;
+                        ++wi;
+                        continue;
+                    }
+                    if (lw == "closest-side" || lw == "farthest-side" ||
+                        lw == "closest-corner" || lw == "farthest-corner") {
+                        if (!size_parts.empty() || has_extent_kw) return false;
+                        has_extent_kw = true;
+                        size_parts.push_back(lw);
+                        ++wi;
+                        continue;
+                    }
+                    return false;
+                }
+                if (has_extent_kw || size_parts.size() >= 2U) return false;
+                std::string ls;
+                if (!resolve_grad_len_or_pct_str(words[wi], ctx, resolve_computed, ls)) {
+                    return false;
+                }
+                size_parts.push_back(ls);
+                ++wi;
+            }
+            if (!has_shape && size_parts.empty() && !has_pos) return false;
+            if (has_shape && shape_kw == "circle") {
+                if (size_parts.size() > 1U) return false;
+                spec_parts.push_back("circle");
+            } else if (has_shape && shape_kw == "ellipse") {
+                /* CSS Images 4: omit default "ellipse" keyword when explicit radii or default size are present */
+                if (size_parts.empty() && !has_pos) {
+                    spec_parts.push_back("ellipse");
+                }
+            }
+            for (const auto& sp : size_parts) spec_parts.push_back(sp);
+            if (has_pos) spec_parts.push_back(pos_str);
+            out.has_specifier = true;
+        } else if (is_con) {
+            bool has_from = false;
+            bool has_pos = false;
+            std::string from_str;
+            std::string pos_str;
+            while (wi < words.size()) {
+                if (words[wi].size() == 1U && words[wi][0].kind == TokenKind::Ident) {
+                    const std::string lw = ascii_lower(words[wi][0].text);
+                    if (lw == "in") break;
+                    if (lw == "from") {
+                        if (has_from || wi + 1U >= words.size()) return false;
+                        double fd = 0.0;
+                        const auto& ang_w = words[wi + 1U];
+                        if (ang_w.size() == 1U && parse_angle_deg(ang_w[0], fd)) {
+                            out.angle_deg = fd;
+                            from_str = "from " + (resolve_computed
+                                                      ? (fmt_grad_num(fd) + "deg")
+                                                      : serialize_token_slice(ang_w, 0U, ang_w.size()));
+                        } else if (!ang_w.empty() && ang_w[0].kind == TokenKind::Function &&
+                                   is_css_math_function_name(ascii_lower(ang_w[0].text)) &&
+                                   evaluate_angle_calc_deg(ang_w, 0U, ang_w.size(), ctx, fd)) {
+                            out.angle_deg = fd;
+                            from_str = "from " + (resolve_computed
+                                                      ? (fmt_grad_num(fd) + "deg")
+                                                      : serialize_token_slice(ang_w, 0U, ang_w.size()));
+                        } else {
+                            return false;
+                        }
+                        has_from = true;
+                        wi += 2U;
+                        continue;
+                    }
+                    if (lw == "at") {
+                        if (has_pos) return false;
+                        ++wi;
+                        if (!parse_grad_position_phrase(
+                                words, wi, ctx, resolve_computed, out.cx_pct, out.cy_pct, pos_str)) {
+                            return false;
+                        }
+                        has_pos = true;
+                        continue;
+                    }
+                    return false;
+                }
+                return false;
+            }
+            if (!has_from && !has_pos) return false;
+            if (has_from) spec_parts.push_back(from_str);
+            if (has_pos) spec_parts.push_back(pos_str);
+            out.has_specifier = true;
+        }
+        for (size_t si = 0U; si < spec_parts.size(); ++si) {
+            if (si > 0U) out.specifier_str.push_back(' ');
+            out.specifier_str.append(spec_parts[si]);
+        }
+    }
+
+    /* Optional trailing "in <color-interpolation-method>" (only if not already parsed) */
+    if (wi < words.size()) {
+        if (out.has_cim) return false;
+        size_t consumed = 0U;
+        if (!parse_color_interpolation_method(
+                words, wi, consumed, out.cim_space, out.cim_full, out.srgb_linear)) {
+            return false;
+        }
+        out.has_cim = true;
+        wi += consumed;
+    }
+
+    return wi == words.size();
+}
+
+} // namespace
+
 bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                                    GravityCssColor current_color,
                                    GravityCssGradient& out_grad,
@@ -4812,121 +5471,21 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         out_repeating = (fn.rfind("repeating-", 0U) == 0U);
         out_kind = is_rad ? GRAVITY_GRADIENT_RADIAL
                           : (is_con ? GRAVITY_GRADIENT_CONIC : GRAVITY_GRADIENT_LINEAR);
-        double angle_deg = is_con ? 0.0 : kDefaultGradientAngleDeg;
-        bool srgb_linear = false;
-        size_t stop_start = 0U;
 
-        const auto first_words = split_tokens_by_space(args[0]);
-        if (is_lin && !first_words.empty()) {
-            double parsed_deg = 0.0;
-            size_t wi = 0U;
-            bool consumed_prelude = false;
-            if (first_words[0].size() == 1U && parse_angle_deg(first_words[0][0], parsed_deg)) {
-                angle_deg = parsed_deg;
-                wi = 1U;
-                consumed_prelude = true;
-            } else if (!args[0].empty() && args[0][0].kind == TokenKind::Function &&
-                       is_css_math_function_name(ascii_lower(args[0][0].text)) &&
-                       evaluate_angle_calc_deg(args[0], 0U, args[0].size(), stop_ctx, parsed_deg)) {
-                angle_deg = parsed_deg;
-                wi = 1U;
-                consumed_prelude = true;
-            } else if (first_words[0].size() == 1U && first_words[0][0].kind == TokenKind::Ident &&
-                       ascii_lower(first_words[0][0].text) == "to") {
-                bool go_top = false, go_bottom = false, go_left = false, go_right = false;
-                wi = 1U;
-                for (; wi < first_words.size(); ++wi) {
-                    if (first_words[wi][0].kind == TokenKind::Ident) {
-                        const std::string dir = ascii_lower(first_words[wi][0].text);
-                        if (dir == "top") go_top = true;
-                        else if (dir == "bottom") go_bottom = true;
-                        else if (dir == "left") go_left = true;
-                        else if (dir == "right") go_right = true;
-                        else break;
-                    } else {
-                        break;
-                    }
-                }
-                if (go_right && !go_top && !go_bottom) angle_deg = 90.0;
-                else if (go_left && !go_top && !go_bottom) angle_deg = 270.0;
-                else if (go_top && !go_left && !go_right) angle_deg = 0.0;
-                else if (go_top && go_right) angle_deg = 45.0;
-                else if (go_bottom && go_right) angle_deg = 135.0;
-                else if (go_bottom && go_left) angle_deg = 225.0;
-                else if (go_top && go_left) angle_deg = 315.0;
-                consumed_prelude = true;
-            }
-            /* CSS Images 4: optional <color-interpolation-method> ("in <colorspace> [hue method]"). */
-            if (wi + 1U < first_words.size() &&
-                first_words[wi].size() == 1U && first_words[wi][0].kind == TokenKind::Ident &&
-                ascii_lower(first_words[wi][0].text) == "in") {
-                consumed_prelude = true;
-                if (first_words[wi + 1U].size() == 1U &&
-                    first_words[wi + 1U][0].kind == TokenKind::Ident &&
-                    ascii_lower(first_words[wi + 1U][0].text) == "srgb-linear") {
-                    srgb_linear = true;
-                }
-            }
-            if (consumed_prelude) stop_start = 1U;
-        } else if ((is_rad || is_con) && !first_words.empty()) {
-            bool has_prelude = false;
-            for (size_t wi = 0U; wi < first_words.size(); ++wi) {
-                const auto& fw = first_words[wi];
-                if (fw.empty()) continue;
-                if (fw[0].kind == TokenKind::Ident) {
-                    const std::string lw = ascii_lower(fw[0].text);
-                    if (lw == "circle" || lw == "ellipse" || lw == "closest-side" ||
-                        lw == "farthest-side" || lw == "closest-corner" || lw == "farthest-corner") {
-                        has_prelude = true;
-                    } else if (lw == "from" && is_con && wi + 1U < first_words.size()) {
-                        double fd = 0.0;
-                        const auto& ang_w = first_words[wi + 1U];
-                        if (ang_w.size() == 1U && parse_angle_deg(ang_w[0], fd)) {
-                            angle_deg = fd;
-                            has_prelude = true;
-                        } else if (!ang_w.empty() && ang_w[0].kind == TokenKind::Function &&
-                                   is_css_math_function_name(ascii_lower(ang_w[0].text))) {
-                            if (!evaluate_angle_calc_deg(ang_w, 0U, ang_w.size(), stop_ctx, fd)) {
-                                return false;
-                            }
-                            angle_deg = fd;
-                            has_prelude = true;
-                        } else {
-                            return false;
-                        }
-                    } else if (lw == "at") {
-                        has_prelude = true;
-                        auto parse_pos_coord = [](const Token& tk, bool horiz, float& out_p) {
-                            if (tk.kind == TokenKind::Percentage) {
-                                out_p = static_cast<float>(tk.number_value);
-                            } else if (tk.kind == TokenKind::Ident) {
-                                const std::string pkw = ascii_lower(tk.text);
-                                if (horiz) {
-                                    if (pkw == "left") out_p = 0.0F;
-                                    else if (pkw == "right") out_p = 100.0F;
-                                    else if (pkw == "center") out_p = 50.0F;
-                                } else {
-                                    if (pkw == "top") out_p = 0.0F;
-                                    else if (pkw == "bottom") out_p = 100.0F;
-                                    else if (pkw == "center") out_p = 50.0F;
-                                }
-                            }
-                        };
-                        if (wi + 1U < first_words.size()) {
-                            parse_pos_coord(first_words[wi + 1U][0], true, out_cx_pct);
-                        }
-                        if (wi + 2U < first_words.size()) {
-                            parse_pos_coord(first_words[wi + 2U][0], false, out_cy_pct);
-                        }
-                    }
-                }
-            }
-            if (has_prelude) stop_start = 1U;
+        ParsedGradientPrelude prelude{};
+        if (!parse_gradient_prelude(args[0], is_lin, is_rad, is_con, stop_ctx, false, prelude)) {
+            return false;
         }
+        const double angle_deg = prelude.angle_deg;
+        const bool srgb_linear = prelude.srgb_linear;
+        out_cx_pct = prelude.cx_pct;
+        out_cy_pct = prelude.cy_pct;
+        const size_t stop_start = prelude.is_prelude ? 1U : 0U;
 
         if (args.size() - stop_start < 2U) return false;
         std::vector<GravityCssGradientStop> stops;
         bool any_length_stop = false;
+        bool prev_was_hint = true; /* First item cannot be a color hint */
         for (size_t si = stop_start;
              si < args.size() && stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS);
              ++si) {
@@ -5031,10 +5590,19 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                     color_toks.push_back(tok);
                 }
             }
+            if (color_toks.empty()) {
+                /* CSS Images 4 §3.4.3: color transition hint between two stops */
+                if (prev_was_hint || stop_positions.size() != 1U || si + 1U >= args.size()) {
+                    return false;
+                }
+                prev_was_hint = true;
+                continue;
+            }
             GravityCssColor sc{};
-            if (color_toks.empty() || !parse_color_from_tokens(color_toks, current_color, sc)) {
+            if (!parse_color_from_tokens(color_toks, current_color, sc)) {
                 return false;
             }
+            prev_was_hint = false;
             if (stop_positions.empty()) {
                 stops.push_back(GravityCssGradientStop{sc, 0.0F, false, false, 0.0F});
             } else {
@@ -5097,11 +5665,14 @@ bool parse_linear_gradient_from_tokens(const std::vector<Token>& tokens,
         tokens, current_color, out_grad, dummy_kind, dummy_rep, cx, cy);
 }
 
-bool format_gradient_computed_string(const std::vector<Token>& tokens,
-                                     GravityCssColor current_color,
-                                     bool prefers_dark,
-                                     const GravityCssCalcContext* calc_ctx,
-                                     std::string& out_str) {
+namespace {
+
+bool format_gradient_string_impl(const std::vector<Token>& tokens,
+                                 GravityCssColor current_color,
+                                 bool prefers_dark,
+                                 const GravityCssCalcContext* calc_ctx,
+                                 bool resolve_computed,
+                                 std::string& out_str) {
     GravityCssGradient dummy_g{};
     GravityCssGradientKind dummy_k{};
     bool dummy_r = false;
@@ -5125,19 +5696,38 @@ bool format_gradient_computed_string(const std::vector<Token>& tokens,
     while (fn_idx < tokens.size() && tokens[fn_idx].kind != TokenKind::Function) ++fn_idx;
     if (fn_idx >= tokens.size()) return false;
     const std::string fn = ascii_lower(tokens[fn_idx].text);
+    const bool is_lin = (fn == "linear-gradient" || fn == "repeating-linear-gradient");
+    const bool is_rad = (fn == "radial-gradient" || fn == "repeating-radial-gradient");
+    const bool is_con = (fn == "conic-gradient" || fn == "repeating-conic-gradient");
     bool closed = false;
     const auto args = split_fn_args_by_comma(tokens, fn_idx, closed);
     if (!closed || args.size() < 2U) return false;
 
-    auto fmt_num = [](double v) -> std::string {
+    ParsedGradientPrelude prelude{};
+    if (!parse_gradient_prelude(args[0], is_lin, is_rad, is_con, stop_ctx, resolve_computed, prelude)) {
+        return false;
+    }
+    const size_t stop_start = prelude.is_prelude ? 1U : 0U;
+
+    bool has_non_legacy = false;
+    for (size_t ai = stop_start; ai < args.size(); ++ai) {
+        if (is_non_legacy_color_tokens(args[ai])) {
+            has_non_legacy = true;
+            break;
+        }
+    }
+
+    auto fmt_c01 = [](double v, std::string& dst) {
+        if (!std::isfinite(v)) { dst.append("0"); return; }
         if (std::fabs(v) < 1e-6) v = 0.0;
         const double rounded = std::round(v);
         if (std::fabs(v - rounded) < 1e-5) {
-            return std::to_string(static_cast<long long>(rounded));
+            dst.append(std::to_string(static_cast<long long>(rounded)));
+        } else {
+            char buf[kCalcNumFmtBufSize];
+            std::snprintf(buf, sizeof(buf), "%.6g", v);
+            dst.append(buf);
         }
-        char buf[kCalcNumFmtBufSize];
-        std::snprintf(buf, sizeof(buf), "%.6g", v);
-        return std::string(buf);
     };
     auto fmt_col = [&](const std::vector<Token>& ctoks, std::string& out_c) -> bool {
         GravityCssColor c{};
@@ -5145,52 +5735,85 @@ bool format_gradient_computed_string(const std::vector<Token>& tokens,
                 ctoks, current_color, prefers_dark, c, &stop_ctx)) {
             return false;
         }
+        if (!ctoks.empty() && ctoks[0].kind == TokenKind::Function &&
+            ascii_lower(ctoks[0].text) == "color") {
+            std::array<double, 4> srgb01{};
+            GravityCssColor rc{};
+            if (resolve_relative_css_color(ctoks, current_color, prefers_dark, srgb01, rc)) {
+                out_c = "color(srgb ";
+                fmt_c01(srgb01[0], out_c); out_c.push_back(' ');
+                fmt_c01(srgb01[1], out_c); out_c.push_back(' ');
+                fmt_c01(srgb01[2], out_c);
+                if (srgb01[3] < 1.0 - 1e-5) {
+                    out_c.append(" / ");
+                    fmt_c01(srgb01[3], out_c);
+                }
+                out_c.push_back(')');
+                return true;
+            }
+        }
         if (c.a == GRAVITY_CSS_CHANNEL_MAX) {
             out_c = "rgb(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " +
                     std::to_string(c.b) + ")";
         } else {
             out_c = "rgba(" + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " +
                     std::to_string(c.b) + ", " +
-                    fmt_num(static_cast<double>(c.a) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)) +
+                    fmt_grad_num(static_cast<double>(c.a) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)) +
                     ")";
         }
         return true;
     };
 
     out_str = fn + "(";
-    for (size_t ai = 0U; ai < args.size(); ++ai) {
-        if (ai > 0U) out_str.append(", ");
-        const auto parts = split_tokens_by_space(args[ai]);
-        if (ai == 0U && parts.size() == 1U && !parts[0].empty() &&
-            parts[0][0].kind == TokenKind::Function &&
-            is_css_math_function_name(ascii_lower(parts[0][0].text))) {
-            double deg = 0.0;
-            if (evaluate_angle_calc_deg(parts[0], 0U, parts[0].size(), stop_ctx, deg)) {
-                out_str.append(fmt_num(deg));
-                out_str.append("deg");
-                continue;
+    bool emitted_any = false;
+    if (prelude.is_prelude) {
+        std::string pstr;
+        if (prelude.has_specifier) {
+            pstr = prelude.specifier_str;
+        }
+        if (prelude.has_cim) {
+            /* CSS Images 4 §3.4.2: omit default interpolation space (srgb for legacy, oklab for non-legacy) */
+            const bool omit_cim =
+                (!has_non_legacy && prelude.cim_full == "srgb") ||
+                (has_non_legacy && prelude.cim_full == "oklab");
+            if (!omit_cim) {
+                if (!pstr.empty()) pstr.push_back(' ');
+                pstr.append("in ");
+                pstr.append(prelude.cim_full);
             }
         }
+        if (!pstr.empty()) {
+            out_str.append(pstr);
+            emitted_any = true;
+        }
+    }
+
+    for (size_t ai = stop_start; ai < args.size(); ++ai) {
+        if (emitted_any) out_str.append(", ");
+        emitted_any = true;
+        const auto parts = split_tokens_by_space(args[ai]);
         for (size_t pi = 0U; pi < parts.size(); ++pi) {
             if (pi > 0U) out_str.push_back(' ');
             const auto& p = parts[pi];
-            std::string col_s;
-            if (fmt_col(p, col_s)) {
-                out_str.append(col_s);
-                continue;
-            }
-            if (!p.empty() && p[0].kind == TokenKind::Function &&
-                is_css_math_function_name(ascii_lower(p[0].text))) {
-                double deg_s = 0.0;
-                std::string comp_s;
-                if (format_deferred_calc_computed(p, stop_ctx, nullptr, comp_s)) {
-                    out_str.append(comp_s);
+            if (resolve_computed) {
+                std::string col_s;
+                if (fmt_col(p, col_s)) {
+                    out_str.append(col_s);
                     continue;
                 }
-                if (evaluate_angle_calc_deg(p, 0U, p.size(), stop_ctx, deg_s)) {
-                    out_str.append(fmt_num(deg_s));
-                    out_str.append("deg");
-                    continue;
+                if (!p.empty() && p[0].kind == TokenKind::Function &&
+                    is_css_math_function_name(ascii_lower(p[0].text))) {
+                    double deg_s = 0.0;
+                    std::string comp_s;
+                    if (format_deferred_calc_computed(p, stop_ctx, nullptr, comp_s)) {
+                        out_str.append(comp_s);
+                        continue;
+                    }
+                    if (evaluate_angle_calc_deg(p, 0U, p.size(), stop_ctx, deg_s)) {
+                        out_str.append(fmt_grad_num(deg_s));
+                        out_str.append("deg");
+                        continue;
+                    }
                 }
             }
             out_str.append(serialize_token_slice(p, 0U, p.size()));
@@ -5198,6 +5821,22 @@ bool format_gradient_computed_string(const std::vector<Token>& tokens,
     }
     out_str.push_back(')');
     return true;
+}
+
+} // namespace
+
+bool format_gradient_specified_string(const std::vector<Token>& tokens,
+                                      GravityCssColor current_color,
+                                      std::string& out_str) {
+    return format_gradient_string_impl(tokens, current_color, false, nullptr, false, out_str);
+}
+
+bool format_gradient_computed_string(const std::vector<Token>& tokens,
+                                     GravityCssColor current_color,
+                                     bool prefers_dark,
+                                     const GravityCssCalcContext* calc_ctx,
+                                     std::string& out_str) {
+    return format_gradient_string_impl(tokens, current_color, prefers_dark, calc_ctx, true, out_str);
 }
 
 bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
@@ -5431,6 +6070,10 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
             bool ok = true;
             for (size_t k = 0U; k < 6U; ++k) if (!read_num(args[k], m[k])) ok = false;
             if (!ok) return false;
+            /* CSS Viewport §2: translation components of matrix() scale with effective zoom. */
+            const float zs = (tctx.zoom_scale > 0.0F) ? tctx.zoom_scale : 1.0F;
+            m[4] *= zs;
+            m[5] *= zs;
             op.a = m[0]; op.b = m[1]; op.c = m[2]; op.d = m[3]; op.tx = m[4]; op.ty = m[5];
             op4[0] = m[0]; op4[4] = m[1]; op4[1] = m[2]; op4[5] = m[3]; op4[3] = m[4]; op4[7] = m[5];
             any_fn = true;
@@ -5442,6 +6085,11 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
                 }
             }
             if (!ok) return false;
+            /* CSS Viewport §2: translation components of matrix3d() scale with effective zoom. */
+            const float zs = (tctx.zoom_scale > 0.0F) ? tctx.zoom_scale : 1.0F;
+            op4[3] *= zs;
+            op4[7] *= zs;
+            op4[11] *= zs;
             op.a = op4[0]; op.b = op4[4]; op.c = op4[1]; op.d = op4[5]; op.tx = op4[3]; op.ty = op4[7];
             step_3d = true;
             any_fn = true;

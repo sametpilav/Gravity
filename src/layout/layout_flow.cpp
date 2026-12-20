@@ -2644,11 +2644,23 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
         const float intr_h = after_measure.content_box.height + v_chrome;
         const IntrinsicSizes oof_intr_h_sz{intr_h, intr_h};
 
+        /* CSS 2.1 §10.6.5 / CSS Sizing 3 §5.1: abspos replaced element with intrinsic aspect-ratio-only
+         * and auto height resolves height from its resolved width and aspect ratio. */
+        const bool oof_h_auto = (after_measure.style.height.unit == GRAVITY_LEN_AUTO ||
+                                 after_measure.style.height.unit == GRAVITY_LEN_NONE);
+        const GravityCssLength oof_eff_h =
+            (after_measure.has_intrinsic_ratio_only && oof_h_auto && cw > 0.0F &&
+             after_measure.intrinsic_hint_w > 0.0F && after_measure.intrinsic_hint_h > 0.0F)
+                ? GravityCssLength{GRAVITY_LEN_PX,
+                                   is_bb ? ((cw * (after_measure.intrinsic_hint_h / after_measure.intrinsic_hint_w)) + v_chrome)
+                                         : (cw * (after_measure.intrinsic_hint_h / after_measure.intrinsic_hint_w)),
+                                   0.0F}
+                : after_measure.style.height;
         float mt = 0.0F, mb = 0.0F, ch = 0.0F;
         float ny = solve_oof_axis(
             tree, child, false, "top", "bottom", "height", "margin-top", "margin-bottom",
             cb.y, cb.height, after_measure.style.inset.top, after_measure.style.inset.bottom,
-            after_measure.style.height, after_measure.style.min_height, after_measure.style.max_height,
+            oof_eff_h, after_measure.style.min_height, after_measure.style.max_height,
             after_measure.style.margin.top, after_measure.style.margin.bottom, is_bb,
             after_measure.padding.top + after_measure.padding.bottom,
             after_measure.border.top + after_measure.border.bottom, intr_h, intr_h,

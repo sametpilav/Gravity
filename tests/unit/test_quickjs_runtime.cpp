@@ -553,6 +553,51 @@ int test_interaction_states_focus_visible_modality_and_top_layer() {
     return 0;
 }
 
+int test_svg_wave_remove_rule_iframe_location_and_anim_current_time() {
+    GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
+    gravity::QuickJsRuntime qjs(&qcfg);
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig pcfg = gravity_page_default_config();
+    pcfg.viewport_width = 200U;
+    pcfg.viewport_height = 200U;
+    pcfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&pcfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style id='s'>#a { color: red; }</style></head><body>"
+        "<div id='a'></div>"
+        "<iframe id='fr' srcdoc='<p>init</p>'></iframe>"
+        "<svg width='40' height='40'><rect id='r' width='40' height='40'/>"
+        "<text id='tx' x='0' y='16' font-size='16'>ABCDE</text></svg>"
+        "<script>"
+        "const sh = document.styleSheets[0];"
+        "const before = sh.cssRules.length;"
+        "sh.removeRule(0);"
+        "const after = sh.cssRules.length;"
+        "const fr = document.getElementById('fr');"
+        "fr.contentWindow.location.href = 'https://other.test/page.html';"
+        "const no_sd = !fr.hasAttribute('srcdoc');"
+        "const src_ok = fr.getAttribute('src') === 'https://other.test/page.html';"
+        "const r = document.getElementById('r');"
+        "const anim = r.animate([{ strokeDashoffset: '0px' }, { strokeDashoffset: '20px' }], { duration: 100 });"
+        "anim.currentTime = 50;"
+        "const dash_ok = r.style.strokeDashoffset === '10px';"
+        "const t = document.getElementById('tx');"
+        "const bh = t.getBBox();"
+        "t.style.writingMode = 'vertical-rl';"
+        "const bv = t.getBBox();"
+        "const bbox_ok = (bh.width > bh.height) && (bv.height > bv.width);"
+        "console.log([before === 1, after === 0, no_sd, src_ok, dash_ok, bbox_ok].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/svg_wave.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(qjs.console_log().find("true|true|true|true|true|true") != std::string::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -567,5 +612,6 @@ int main() {
     GRAVITY_RUN_TEST(test_quickjs_at_rule_descriptor_filtering);
     GRAVITY_RUN_TEST(test_quickjs_web_animations_object_keyframes_and_font_weight_clamp);
     GRAVITY_RUN_TEST(test_interaction_states_focus_visible_modality_and_top_layer);
+    GRAVITY_RUN_TEST(test_svg_wave_remove_rule_iframe_location_and_anim_current_time);
     GRAVITY_TEST_SUMMARY();
 }
