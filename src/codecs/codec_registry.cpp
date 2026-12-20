@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -147,16 +148,69 @@ bool build_fixed_trees(HuffTable& lit_tree, HuffTable& dist_tree) {
            dist_tree.build(dist_lens.data(), dist_lens.size());
 }
 
-bool decode_huff_block(DeflateBitReader& br,
-                       const HuffTable& lit_tree,
-                       const HuffTable& dist_tree,
-                       std::vector<uint8_t>& out) {
+/* RFC 1951 §3.2.2: 32 KiB sliding LZ77 window + batched emit buffer for O(1)-heap streaming. */
+constexpr size_t kDeflateWindowSize = 32768U;
+constexpr size_t kDeflateWindowMask = kDeflateWindowSize - 1U;
+constexpr size_t kDeflateEmitBatchSize = 4096U;
+
+struct StreamingInflateSink {
+    std::array<uint8_t, kDeflateWindowSize> window{};
+    std::array<uint8_t, kDeflateEmitBatchSize> batch{};
+    size_t win_pos = 0U;
+    size_t batch_len = 0U;
+    size_t total_out = 0U;
+    size_t max_out = 0U;
+    InflateEmitFn emit = nullptr;
+    void* user_ctx = nullptr;
+
+    bool flush() {
+        if (batch_len == 0U) return true;
+        const bool ok = (emit == nullptr) || emit(batch.data(), batch_len, user_ctx);
+        batch_len = 0U;
+        return ok;
+    }
+
+    bool push_byte(uint8_t b) {
+        if (total_out >= max_out) return false;
+        window[win_pos & kDeflateWindowMask] = b;
+        ++win_pos;
+        ++total_out;
+        batch[batch_len++] = b;
+        if (batch_len == kDeflateEmitBatchSize) return flush();
+        return true;
+    }
+
+    bool push_bytes(const uint8_t* src, size_t n) {
+        if (n > max_out - total_out) return false;
+        for (size_t i = 0U; i < n; ++i) {
+            if (!push_byte(src[i])) return false;
+        }
+        return true;
+    }
+
+    bool copy_match(size_t dist, size_t match_len) {
+        if (dist == 0U || dist > kDeflateWindowSize || dist > total_out ||
+            match_len > max_out - total_out) {
+            return false;
+        }
+        for (size_t k = 0U; k < match_len; ++k) {
+            const uint8_t b = window[(win_pos - dist) & kDeflateWindowMask];
+            if (!push_byte(b)) return false;
+        }
+        return true;
+    }
+};
+
+template <typename Sink>
+bool decode_huff_block_sink(DeflateBitReader& br,
+                            const HuffTable& lit_tree,
+                            const HuffTable& dist_tree,
+                            Sink& sink) {
     while (true) {
         uint16_t sym = 0U;
         if (!lit_tree.decode(br, sym)) return false;
         if (sym < 256U) {
-            if (out.size() >= static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) return false;
-            out.push_back(static_cast<uint8_t>(sym));
+            if (!sink.push_byte(static_cast<uint8_t>(sym))) return false;
         } else if (sym == 256U) {
             return true;
         } else {
@@ -171,30 +225,38 @@ bool decode_huff_block(DeflateBitReader& br,
             uint32_t dextra = 0U;
             if (!br.read_bits(kDistExtra[dsym], dextra)) return false;
             const size_t dist = static_cast<size_t>(kDistBase[dsym]) + dextra;
-            if (dist == 0U || dist > out.size() ||
-                out.size() + match_len > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
-                return false;
-            }
-            for (size_t k = 0U; k < match_len; ++k) {
-                out.push_back(out[out.size() - dist]);
-            }
+            if (!sink.copy_match(dist, match_len)) return false;
         }
     }
 }
 
-void default_free_frame(GravityImageFrame* frame, const GravityAllocator* alloc, void*) {
-    if (frame != nullptr && frame->rgba != nullptr) {
-        const GravityAllocator* a = alloc != nullptr ? alloc : gravity_default_allocator();
-        gravity_free_aligned(a, frame->rgba, frame->rgba_len, alignof(uint8_t));
-        frame->rgba = nullptr;
-        frame->rgba_len = 0U;
+struct VecInflateSink {
+    std::vector<uint8_t>& out;
+    size_t max_out = static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES);
+
+    bool push_byte(uint8_t b) {
+        if (out.size() >= max_out) return false;
+        out.push_back(b);
+        return true;
     }
-}
 
-} /* namespace */
+    bool push_bytes(const uint8_t* src, size_t n) {
+        if (n > max_out - out.size()) return false;
+        out.insert(out.end(), src, src + n);
+        return true;
+    }
 
-GravityStatus inflate_deflate_raw(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
-    out.clear();
+    bool copy_match(size_t dist, size_t match_len) {
+        if (dist == 0U || dist > out.size() || match_len > max_out - out.size()) return false;
+        for (size_t k = 0U; k < match_len; ++k) {
+            out.push_back(out[out.size() - dist]);
+        }
+        return true;
+    }
+};
+
+template <typename Sink>
+GravityStatus inflate_deflate_raw_sink(const uint8_t* src, size_t len, Sink& sink) {
     if (src == nullptr || len == 0U) return GRAVITY_ERR_SYNTAX;
     DeflateBitReader br{src, len, 0U, 0U, 0};
 
@@ -207,15 +269,14 @@ GravityStatus inflate_deflate_raw(const uint8_t* src, size_t len, std::vector<ui
             if (!br.read_aligned_u16_le(raw_len) || !br.read_aligned_u16_le(raw_nlen) ||
                 static_cast<uint16_t>(raw_len ^ 0xFFFFU) != raw_nlen ||
                 br.byte_pos + raw_len > br.len ||
-                out.size() + raw_len > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
+                !sink.push_bytes(br.data + br.byte_pos, raw_len)) {
                 return GRAVITY_ERR_SYNTAX;
             }
-            out.insert(out.end(), br.data + br.byte_pos, br.data + br.byte_pos + raw_len);
             br.byte_pos += raw_len;
         } else if (btype == 1U) {
             HuffTable lit_tree, dist_tree;
             if (!build_fixed_trees(lit_tree, dist_tree) ||
-                !decode_huff_block(br, lit_tree, dist_tree, out)) {
+                !decode_huff_block_sink(br, lit_tree, dist_tree, sink)) {
                 return GRAVITY_ERR_SYNTAX;
             }
         } else if (btype == 2U) {
@@ -268,7 +329,7 @@ GravityStatus inflate_deflate_raw(const uint8_t* src, size_t len, std::vector<ui
             HuffTable lit_tree, dist_tree;
             if (!lit_tree.build(combined.data(), hlit) ||
                 !dist_tree.build(combined.data() + hlit, hdist) ||
-                !decode_huff_block(br, lit_tree, dist_tree, out)) {
+                !decode_huff_block_sink(br, lit_tree, dist_tree, sink)) {
                 return GRAVITY_ERR_SYNTAX;
             }
         } else {
@@ -276,6 +337,41 @@ GravityStatus inflate_deflate_raw(const uint8_t* src, size_t len, std::vector<ui
         }
     } while (bfinal == 0U);
     return GRAVITY_OK;
+}
+
+void default_free_frame(GravityImageFrame* frame, const GravityAllocator* alloc, void*) {
+    if (frame != nullptr && frame->rgba != nullptr) {
+        const GravityAllocator* a = alloc != nullptr ? alloc : gravity_default_allocator();
+        gravity_free_aligned(a, frame->rgba, frame->rgba_len, alignof(uint8_t));
+        frame->rgba = nullptr;
+        frame->rgba_len = 0U;
+    }
+}
+
+} /* namespace */
+
+GravityStatus inflate_deflate_raw(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
+    out.clear();
+    VecInflateSink sink{out, static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)};
+    return inflate_deflate_raw_sink(src, len, sink);
+}
+
+GravityStatus inflate_deflate_raw_cb(const uint8_t* src,
+                                     size_t len,
+                                     size_t max_output_bytes,
+                                     InflateEmitFn emit,
+                                     void* user_ctx) {
+    if (src == nullptr || len == 0U || emit == nullptr || max_output_bytes == 0U) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    std::unique_ptr<StreamingInflateSink> sink(new (std::nothrow) StreamingInflateSink());
+    if (!sink) return GRAVITY_ERR_OOM;
+    sink->max_out = max_output_bytes;
+    sink->emit = emit;
+    sink->user_ctx = user_ctx;
+    const GravityStatus st = inflate_deflate_raw_sink(src, len, *sink);
+    if (st != GRAVITY_OK) return st;
+    return sink->flush() ? GRAVITY_OK : GRAVITY_ERR_BUDGET_EXCEEDED;
 }
 
 GravityStatus inflate_zlib_stream(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
@@ -293,6 +389,28 @@ GravityStatus inflate_zlib_stream(const uint8_t* src, size_t len, std::vector<ui
     }
     if (len < start + 4U) return GRAVITY_ERR_SYNTAX;
     return inflate_deflate_raw(src + start, len - start - 4U, out);
+}
+
+GravityStatus inflate_zlib_stream_cb(const uint8_t* src,
+                                     size_t len,
+                                     size_t max_output_bytes,
+                                     InflateEmitFn emit,
+                                     void* user_ctx) {
+    if (src == nullptr || len < 6U || emit == nullptr || max_output_bytes == 0U) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    const uint8_t cmf = src[0];
+    const uint8_t flg = src[1];
+    if ((cmf & 0x0FU) != 8U || (((static_cast<uint16_t>(cmf) << 8U) | flg) % 31U) != 0U) {
+        return GRAVITY_ERR_SYNTAX;
+    }
+    size_t start = 2U;
+    if ((flg & 0x20U) != 0U) {
+        if (len < 10U) return GRAVITY_ERR_SYNTAX;
+        start += 4U;
+    }
+    if (len < start + 4U) return GRAVITY_ERR_SYNTAX;
+    return inflate_deflate_raw_cb(src + start, len - start - 4U, max_output_bytes, emit, user_ctx);
 }
 
 GravityStatus copy_rgba_to_frame(const DecodedImageFrame& src,

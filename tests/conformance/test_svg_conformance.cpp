@@ -47,6 +47,37 @@ constexpr std::string_view kReftestWaitShimJs =
     "function takeScreenshot(){ if(document&&document.documentElement)document.documentElement.classList.remove('reftest-wait'); }\n"
     "function takeScreenshotDelayed(ms){ setTimeout(takeScreenshot, ms||0); }\n"
     "function waitForAtLeastOneFrame(){ return new Promise(function(r){ requestAnimationFrame(function(){ requestAnimationFrame(function(){ r(); }); }); }); }\n";
+constexpr std::string_view kTestDriverVendorShimJs =
+    "function _GravityActions() { this._ops = []; }\n"
+    "_GravityActions.prototype.pointerMove = function(x, y, opts) {\n"
+    "  let ox = 0, oy = 0;\n"
+    "  if (opts && opts.origin && typeof opts.origin === 'object' && opts.origin.getBoundingClientRect) {\n"
+    "    const r = opts.origin.getBoundingClientRect(); ox = r.left || 0; oy = r.top || 0;\n"
+    "  }\n"
+    "  this._ops.push(['pointerMove', (x || 0) + ox, (y || 0) + oy]);\n"
+    "  return this;\n"
+    "};\n"
+    "_GravityActions.prototype.pointerDown = function() { this._ops.push(['pointerDown', 0, 0]); return this; };\n"
+    "_GravityActions.prototype.pointerUp = function() { this._ops.push(['pointerUp', 0, 0]); return this; };\n"
+    "_GravityActions.prototype.send = function() {\n"
+    "  for (const op of this._ops) console.log('__GRAVITY_ACTION__:' + op[0] + ':' + op[1] + ':' + op[2]);\n"
+    "  return Promise.resolve();\n"
+    "};\n"
+    "window.test_driver = window.test_driver || { Actions: _GravityActions };\n"
+    "window.test_driver_internal = Object.assign(window.test_driver_internal || {}, {\n"
+    "  action_sequence: function(actions) {\n"
+    "    const a = new _GravityActions();\n"
+    "    for (const src of (actions || [])) {\n"
+    "      if (!src || !src.actions) continue;\n"
+    "      for (const op of src.actions) {\n"
+    "        if (op.type === 'pointerMove') a.pointerMove(op.x, op.y, op);\n"
+    "        else if (op.type === 'pointerDown') a.pointerDown();\n"
+    "        else if (op.type === 'pointerUp') a.pointerUp();\n"
+    "      }\n"
+    "    }\n"
+    "    return a.send();\n"
+    "  }\n"
+    "});\n";
 #endif
 
 struct RunnerOptions {
@@ -58,6 +89,7 @@ struct RunnerOptions {
     double min_non_blank_pct = 0.0;
     bool strict = false;
     bool summary_fails = false;
+    bool summary_blanks = false;
     bool exclude_animations = false;
 };
 
@@ -479,9 +511,12 @@ GravityStatus local_wpt_execute(const GravityTransportRequest* req,
         return GRAVITY_ERR_NOT_FOUND;
     }
 #ifdef GRAVITY_HAVE_QUICKJS
-    if (rel == "common/reftest-wait.js" || rel == "common/rendering-utils.js") {
+    if (rel == "common/reftest-wait.js" || rel == "common/rendering-utils.js" ||
+        rel == "resources/testdriver.js" || rel == "resources/testdriver-actions.js" ||
+        rel == "resources/testdriver-vendor.js") {
         auto* holder = new LocalWptRespHolder();
-        holder->body.assign(kReftestWaitShimJs);
+        const bool is_td = rel.starts_with("resources/testdriver");
+        holder->body.assign(is_td ? kTestDriverVendorShimJs : kReftestWaitShimJs);
         holder->ct = "application/javascript";
         holder->hdr[0] = GravityHttpHeaderView{{"Content-Type", 12U}, {holder->ct.data(), holder->ct.size()}};
         out_resp->status_code = 200U;
@@ -661,6 +696,7 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
     GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
     qcfg.memory_limit_bytes = kQuickJsMemBytes;
     qcfg.eval_timeout_ms = kQuickJsTimeoutMs;
+    qcfg.enable_console_capture = true;
     gravity::QuickJsRuntime qjs(&qcfg);
     if (has_script && qjs.valid()) {
         cfg.script_port = qjs.port();
@@ -701,8 +737,58 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
     if (has_script && qjs.valid()) {
         const bool has_reftest_wait = (html.find("reftest-wait") != std::string::npos);
         const int max_ticks = has_reftest_wait ? kReftestWaitMaxTicks : (kScriptMaxTicks + kTestRenderedExtraTicks);
+        size_t dispatched_actions = 0U;
+        float last_x = 0.0F, last_y = 0.0F;
+        bool pointer_down = false;
         for (int ti = 0; ti < max_ticks; ++ti) {
             (void)page.tick(kScriptTickMs);
+            const std::string_view clog = qjs.console_log();
+            size_t scan = 0U;
+            size_t seen = 0U;
+            bool any_new = false;
+            while ((scan = clog.find("__GRAVITY_ACTION__:", scan)) != std::string_view::npos) {
+                const size_t ls = scan + 19U;
+                const size_t le = clog.find('\n', ls);
+                const std::string_view line = (le == std::string_view::npos)
+                                                  ? clog.substr(ls)
+                                                  : clog.substr(ls, le - ls);
+                scan = (le == std::string_view::npos) ? clog.size() : le + 1U;
+                if (seen++ < dispatched_actions) continue;
+                const size_t c1 = line.find(':');
+                const size_t c2 = (c1 != std::string_view::npos) ? line.find(':', c1 + 1U) : std::string_view::npos;
+                if (c1 == std::string_view::npos || c2 == std::string_view::npos) continue;
+                const std::string_view kind = line.substr(0U, c1);
+                const float ax = std::strtof(std::string(line.substr(c1 + 1U, c2 - c1 - 1U)).c_str(), nullptr);
+                const float ay = std::strtof(std::string(line.substr(c2 + 1U)).c_str(), nullptr);
+                GravityPointerEvent pev{};
+                if (kind == "pointerMove") {
+                    last_x = ax; last_y = ay;
+                    pev.kind = GRAVITY_POINTER_MOVE;
+                    pev.x_px = last_x; pev.y_px = last_y;
+                    (void)gravity_page_dispatch_pointer_event(page.handle(), &pev);
+                    any_new = true;
+                } else if (kind == "pointerDown") {
+                    pointer_down = true;
+                    pev.kind = GRAVITY_POINTER_DOWN;
+                    pev.x_px = last_x; pev.y_px = last_y;
+                    (void)gravity_page_dispatch_pointer_event(page.handle(), &pev);
+                    any_new = true;
+                } else if (kind == "pointerUp") {
+                    pev.kind = GRAVITY_POINTER_UP;
+                    pev.x_px = last_x; pev.y_px = last_y;
+                    (void)gravity_page_dispatch_pointer_event(page.handle(), &pev);
+                    if (pointer_down) {
+                        pev.kind = GRAVITY_POINTER_CLICK;
+                        (void)gravity_page_dispatch_pointer_event(page.handle(), &pev);
+                        pointer_down = false;
+                    }
+                    any_new = true;
+                }
+            }
+            dispatched_actions = seen;
+            if (any_new) {
+                (void)page.tick(kScriptTickMs);
+            }
         }
         const std::string jerr(qjs.last_error());
         if (!jerr.empty()) {
@@ -821,6 +907,8 @@ int main(int argc, char** argv) {
             opts.strict = true;
         } else if (arg == "--summary-fails") {
             opts.summary_fails = true;
+        } else if (arg == "--summary-blanks") {
+            opts.summary_blanks = true;
         } else if (arg == "--exclude-animations") {
             opts.exclude_animations = true;
         }
@@ -906,6 +994,17 @@ int main(int argc, char** argv) {
                             cases[i].rel_path.c_str(), outcomes[i].diff_pixels,
                             outcomes[i].max_ch_diff, cases[i].is_mismatch ? 1 : 0,
                             outcomes[i].note.c_str());
+                ++shown;
+            }
+        }
+    }
+
+    if (opts.summary_blanks) {
+        size_t shown = 0U;
+        for (size_t i = 0U; i < cases.size() && shown < 60U; ++i) {
+            if (outcomes[i].passed && !outcomes[i].test_has_ink && !outcomes[i].ref_has_ink) {
+                std::printf("  [BLANK] %-48s mm=%d\n",
+                            cases[i].rel_path.c_str(), cases[i].is_mismatch ? 1 : 0);
                 ++shown;
             }
         }

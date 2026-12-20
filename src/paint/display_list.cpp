@@ -68,8 +68,32 @@ bool is_filter_active(const GravityCssFilter& f) noexcept {
 
 bool has_layer_fx(const GravityComputedStyleExt* ext) noexcept {
     if (ext == nullptr) return false;
-    return ext->mix_blend_mode != GRAVITY_BLEND_NORMAL || ext->has_mask_gradient ||
-           ext->mask_image_url[0] != '\0' || is_filter_active(ext->filter);
+    return ext->mix_blend_mode != GRAVITY_BLEND_NORMAL || ext->isolate ||
+           ext->has_mask_gradient || ext->mask_image_url[0] != '\0' ||
+           is_filter_active(ext->filter);
+}
+
+bool subtree_has_mix_blend_mode(const GravityLayoutTree* layout, GravityBoxId root) noexcept {
+    if (layout == nullptr || root == GRAVITY_BOX_INVALID) return false;
+    std::vector<GravityBoxId> st;
+    st.push_back(root);
+    while (!st.empty()) {
+        const GravityBoxId cur = st.back();
+        st.pop_back();
+        if (const GravityComputedStyleExt* ext = gravity_layout_box_style_ext(layout, cur);
+            ext != nullptr && ext->mix_blend_mode != GRAVITY_BLEND_NORMAL) {
+            return true;
+        }
+        GravityLayoutBoxView cv{};
+        if (!gravity_layout_get_box(layout, cur, &cv)) continue;
+        for (GravityBoxId ch = cv.first_child; ch != GRAVITY_BOX_INVALID;) {
+            st.push_back(ch);
+            GravityLayoutBoxView chv{};
+            if (!gravity_layout_get_box(layout, ch, &chv)) break;
+            ch = chv.next_sibling;
+        }
+    }
+    return false;
 }
 
 bool is_stacking_context(const GravityLayoutTree* layout,
@@ -1346,10 +1370,12 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
             fx.kind = GRAVITY_PAINT_PUSH_LAYER_FX;
             fx.rect = v.border_box;
             fx.radii = v.style.border_radius;
-            fx.blend_mode = ctx_ext->mix_blend_mode;
-            fx.filter = ctx_ext->filter;
-            fx.has_mask = ctx_ext->has_mask_gradient;
-            fx.mask_gradient = ctx_ext->mask_gradient;
+            fx.blend_mode = (ctx_ext != nullptr) ? ctx_ext->mix_blend_mode : GRAVITY_BLEND_NORMAL;
+            if (ctx_ext != nullptr) {
+                fx.filter = ctx_ext->filter;
+                fx.has_mask = ctx_ext->has_mask_gradient;
+                fx.mask_gradient = ctx_ext->mask_gradient;
+            }
             if (const StoredNodeImage* mimg = find_node_image(
                     list, v.dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_MASK))) {
                 fx.has_mask = true;
@@ -1397,6 +1423,28 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
             out_cmds.push_back(bf);
         }
         emit_box_self_paint(layout, task.box, self_v, ctx_ext, list, out_cmds);
+
+        /* CSS Compositing 1 §3.1.1: isolate root stacking context when descendants use mix-blend-mode
+           so non-root blends operate on a transparent group backdrop before compositing over white. */
+        const bool pushed_root_isolation =
+            (!pushed_layer_fx && v.parent == GRAVITY_BOX_INVALID &&
+             subtree_has_mix_blend_mode(layout, task.box));
+        if (pushed_root_isolation) {
+            GravityPaintCommand iso{};
+            iso.kind = GRAVITY_PAINT_PUSH_LAYER_FX;
+            float vw = 0.0F, vh = 0.0F;
+            if (gravity_layout_viewport_size(layout, &vw, &vh) && vw > 0.0F && vh > 0.0F) {
+                iso.rect = GravityRect{0.0F, 0.0F, vw, vh};
+            } else {
+                iso.rect = v.border_box;
+            }
+            iso.blend_mode = GRAVITY_BLEND_NORMAL;
+            iso.filter.brightness = 1.0F;
+            iso.filter.contrast = 1.0F;
+            iso.filter.opacity = 1.0F;
+            iso.dom_node = v.dom_node;
+            out_cmds.push_back(iso);
+        }
 
         const bool want_clip =
             (v.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
@@ -1678,6 +1726,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
         if (pushed_layer_fx) push_single(work_stack, PaintTask::POP_LAYER_FX);
         if (pushed_opacity) push_single(work_stack, PaintTask::POP_OPACITY);
         if (pushed_clip_path) push_single(work_stack, PaintTask::POP_CLIP_PATH);
+        if (pushed_root_isolation) push_single(work_stack, PaintTask::POP_LAYER_FX);
         if (pushed_clip) {
             PaintTask sb_task{};
             sb_task.kind = PaintTask::EMIT_CMDS;

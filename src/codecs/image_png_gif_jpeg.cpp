@@ -485,6 +485,185 @@ uint32_t png_frame_count(const uint8_t* bytes, size_t len) noexcept {
     return num_frames;
 }
 
+/* Hard limits for streaming oversized non-interlaced PNG downsampling (keeps heap O(out_w * out_h)). */
+constexpr uint32_t kPngOversizedHardMaxDim = 65536U;
+constexpr uint32_t kPngOversizedTargetDim = 1024U;
+constexpr size_t kPngOversizedMaxStreamBytes = 512U * 1024U * 1024U;
+
+GravityStatus decode_png_oversized_downsampled(uint32_t src_w,
+                                               uint32_t src_h,
+                                               uint8_t color_type,
+                                               uint8_t bit_depth,
+                                               const std::vector<uint8_t>& plte,
+                                               const std::vector<uint8_t>& trns,
+                                               const std::vector<uint8_t>& zdata,
+                                               uint32_t& out_w,
+                                               uint32_t& out_h,
+                                               std::vector<uint8_t>& out_rgba) {
+    if (src_w == 0U || src_h == 0U || zdata.empty() ||
+        src_w > kPngOversizedHardMaxDim || src_h > kPngOversizedHardMaxDim) {
+        return GRAVITY_ERR_BUDGET_EXCEEDED;
+    }
+    uint32_t channels = 1U;
+    if (color_type == 2U) channels = 3U;
+    else if (color_type == 4U) channels = 2U;
+    else if (color_type == 6U) channels = 4U;
+    const size_t bpp = static_cast<size_t>(channels) * bit_depth;
+    const size_t row_bytes = (static_cast<size_t>(src_w) * bpp + 7U) / 8U;
+    const size_t filter_bpp = std::max<size_t>(1U, bpp / 8U);
+    size_t scan_bytes = 0U, expected_raw = 0U;
+    if (!gravity_checked_add_size(1U, row_bytes, &scan_bytes) ||
+        !gravity_checked_mul_size(scan_bytes, src_h, &expected_raw) ||
+        expected_raw > kPngOversizedMaxStreamBytes) {
+        return GRAVITY_ERR_BUDGET_EXCEEDED;
+    }
+
+    const uint32_t max_src = std::max(src_w, src_h);
+    const double scale = static_cast<double>(kPngOversizedTargetDim) / static_cast<double>(max_src);
+    out_w = std::max<uint32_t>(1U, static_cast<uint32_t>(std::lround(static_cast<double>(src_w) * scale)));
+    out_h = std::max<uint32_t>(1U, static_cast<uint32_t>(std::lround(static_cast<double>(src_h) * scale)));
+    if (out_w > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM)) out_w = static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM);
+    if (out_h > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM)) out_h = static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM);
+
+    size_t out_px = 0U, out_bytes = 0U;
+    if (!gravity_checked_mul_size(out_w, out_h, &out_px) ||
+        out_px > static_cast<size_t>(GRAVITY_MAX_IMAGE_PIXELS) ||
+        !gravity_checked_mul_size(out_px, kRgbaStride, &out_bytes)) {
+        return GRAVITY_ERR_BUDGET_EXCEEDED;
+    }
+
+    struct StreamCtx {
+        uint32_t src_w = 0U, src_h = 0U;
+        uint32_t out_w = 0U, out_h = 0U;
+        uint8_t color_type = 0U, bit_depth = 0U;
+        const std::vector<uint8_t>* plte = nullptr;
+        const std::vector<uint8_t>* trns = nullptr;
+        size_t row_bytes = 0U;
+        size_t filter_bpp = 1U;
+        uint32_t cur_y = 0U;
+        uint32_t cur_dy = 0U;
+        size_t row_fill = 0U;
+        uint8_t cur_filter = 0U;
+        bool have_filter = false;
+        bool bad_filter = false;
+        std::vector<uint8_t> prev_row;
+        std::vector<uint8_t> cur_row;
+        std::vector<uint32_t> x_to_dx;
+        std::vector<uint64_t> acc_rgba;
+        std::vector<uint64_t> acc_cnt;
+        std::vector<uint8_t>* out_rgba = nullptr;
+
+        void flush_out_row(uint32_t dy) noexcept {
+            for (uint32_t dx = 0U; dx < out_w; ++dx) {
+                const uint64_t cnt = acc_cnt[dx];
+                uint8_t* dst = &(*out_rgba)[(static_cast<size_t>(dy) * out_w + dx) * kRgbaStride];
+                if (cnt > 0U) {
+                    const size_t ai = static_cast<size_t>(dx) * kRgbaStride;
+                    dst[0] = static_cast<uint8_t>((acc_rgba[ai + 0U] + cnt / 2U) / cnt);
+                    dst[1] = static_cast<uint8_t>((acc_rgba[ai + 1U] + cnt / 2U) / cnt);
+                    dst[2] = static_cast<uint8_t>((acc_rgba[ai + 2U] + cnt / 2U) / cnt);
+                    dst[3] = static_cast<uint8_t>((acc_rgba[ai + 3U] + cnt / 2U) / cnt);
+                }
+            }
+            std::fill(acc_rgba.begin(), acc_rgba.end(), 0ULL);
+            std::fill(acc_cnt.begin(), acc_cnt.end(), 0ULL);
+        }
+
+        bool finish_scanline() noexcept {
+            if (cur_y >= src_h) return false;
+            const uint8_t* prev_ptr = (cur_y > 0U) ? prev_row.data() : nullptr;
+            for (size_t x = 0U; x < row_bytes; ++x) {
+                const uint8_t raw_b = cur_row[x];
+                const int a = (x >= filter_bpp) ? cur_row[x - filter_bpp] : 0;
+                const int b = (prev_ptr != nullptr) ? prev_ptr[x] : 0;
+                const int c = (prev_ptr != nullptr && x >= filter_bpp) ? prev_ptr[x - filter_bpp] : 0;
+                switch (cur_filter) {
+                    case 0U: cur_row[x] = raw_b; break;
+                    case 1U: cur_row[x] = static_cast<uint8_t>((raw_b + a) & 0xFF); break;
+                    case 2U: cur_row[x] = static_cast<uint8_t>((raw_b + b) & 0xFF); break;
+                    case 3U: cur_row[x] = static_cast<uint8_t>((raw_b + ((a + b) >> 1)) & 0xFF); break;
+                    case 4U: cur_row[x] = static_cast<uint8_t>((raw_b + paeth_predictor(a, b, c)) & 0xFF); break;
+                    default: bad_filter = true; return false;
+                }
+            }
+            const uint32_t dy = static_cast<uint32_t>(
+                (static_cast<uint64_t>(cur_y) * out_h) / src_h);
+            if (dy != cur_dy) {
+                flush_out_row(cur_dy);
+                cur_dy = dy;
+            }
+            uint8_t px_rgba[4]{};
+            for (uint32_t x = 0U; x < src_w; ++x) {
+                write_png_pixel_rgba(cur_row.data(), x, color_type, bit_depth, *plte, *trns, px_rgba);
+                const uint32_t dx = x_to_dx[x];
+                const size_t ai = static_cast<size_t>(dx) * kRgbaStride;
+                acc_rgba[ai + 0U] += px_rgba[0];
+                acc_rgba[ai + 1U] += px_rgba[1];
+                acc_rgba[ai + 2U] += px_rgba[2];
+                acc_rgba[ai + 3U] += px_rgba[3];
+                acc_cnt[dx] += 1ULL;
+            }
+            prev_row.swap(cur_row);
+            ++cur_y;
+            row_fill = 0U;
+            have_filter = false;
+            return true;
+        }
+    };
+
+    out_rgba.assign(out_bytes, 0U);
+    StreamCtx sctx;
+    sctx.src_w = src_w;
+    sctx.src_h = src_h;
+    sctx.out_w = out_w;
+    sctx.out_h = out_h;
+    sctx.color_type = color_type;
+    sctx.bit_depth = bit_depth;
+    sctx.plte = &plte;
+    sctx.trns = &trns;
+    sctx.row_bytes = row_bytes;
+    sctx.filter_bpp = filter_bpp;
+    sctx.prev_row.assign(row_bytes, 0U);
+    sctx.cur_row.assign(row_bytes, 0U);
+    sctx.x_to_dx.resize(src_w);
+    for (uint32_t x = 0U; x < src_w; ++x) {
+        sctx.x_to_dx[x] = static_cast<uint32_t>((static_cast<uint64_t>(x) * out_w) / src_w);
+    }
+    sctx.acc_rgba.assign(static_cast<size_t>(out_w) * kRgbaStride, 0ULL);
+    sctx.acc_cnt.assign(out_w, 0ULL);
+    sctx.out_rgba = &out_rgba;
+
+    auto emit_cb = [](const uint8_t* data, size_t n, void* vctx) -> bool {
+        StreamCtx* sc = static_cast<StreamCtx*>(vctx);
+        size_t i = 0U;
+        while (i < n) {
+            if (!sc->have_filter) {
+                sc->cur_filter = data[i++];
+                sc->have_filter = true;
+                if (sc->cur_filter > 4U) { sc->bad_filter = true; return false; }
+                continue;
+            }
+            const size_t take = std::min(n - i, sc->row_bytes - sc->row_fill);
+            std::memcpy(sc->cur_row.data() + sc->row_fill, data + i, take);
+            sc->row_fill += take;
+            i += take;
+            if (sc->row_fill == sc->row_bytes) {
+                if (!sc->finish_scanline()) return false;
+            }
+        }
+        return true;
+    };
+
+    const GravityStatus zst =
+        inflate_zlib_stream_cb(zdata.data(), zdata.size(), expected_raw, emit_cb, &sctx);
+    if (zst != GRAVITY_OK || sctx.bad_filter || sctx.cur_y != src_h) {
+        out_rgba.clear();
+        return GRAVITY_ERR_SYNTAX;
+    }
+    if (sctx.cur_dy < out_h) sctx.flush_out_row(sctx.cur_dy);
+    return GRAVITY_OK;
+}
+
 GravityStatus decode_png_frame(const uint8_t* bytes,
                                size_t len,
                                uint32_t frame_index,
@@ -494,6 +673,7 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
     bool seen_ihdr = false;
     bool seen_iend = false;
     bool is_apng = false;
+    bool is_oversized = false;
     uint32_t canvas_w = 0U, canvas_h = 0U;
     uint8_t bit_depth = 0U, color_type = 0U, interlace = 0U;
     std::vector<uint8_t> plte;
@@ -525,11 +705,17 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
             color_type = cdata[9];
             interlace = cdata[12];
             if (canvas_w == 0U || canvas_h == 0U ||
-                canvas_w > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
-                canvas_h > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
+                canvas_w > kPngOversizedHardMaxDim ||
+                canvas_h > kPngOversizedHardMaxDim ||
                 cdata[10] != 0U || cdata[11] != 0U || interlace > 1U) {
                 return GRAVITY_ERR_SYNTAX;
             }
+            size_t total_px = 0U;
+            is_oversized = (canvas_w > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
+                            canvas_h > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
+                            !gravity_checked_mul_size(canvas_w, canvas_h, &total_px) ||
+                            total_px > static_cast<size_t>(GRAVITY_MAX_IMAGE_PIXELS));
+            if (is_oversized && interlace != 0U) return GRAVITY_ERR_BUDGET_EXCEEDED;
             seen_ihdr = true;
         } else if (std::memcmp(ctype, "PLTE", 4U) == 0) {
             plte.assign(cdata, cdata + clen);
@@ -575,6 +761,15 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
     }
 
     if (!seen_ihdr || !seen_iend) return GRAVITY_ERR_SYNTAX;
+    if (is_oversized) {
+        if (is_apng || frame_index != 0U || idat_bytes.empty()) {
+            return GRAVITY_ERR_BUDGET_EXCEEDED;
+        }
+        out_frame.delay_ms = 0U;
+        return decode_png_oversized_downsampled(
+            canvas_w, canvas_h, color_type, bit_depth, plte, trns, idat_bytes,
+            out_frame.width, out_frame.height, out_frame.rgba);
+    }
     if (!is_apng || frames.empty()) {
         if (frame_index != 0U || idat_bytes.empty()) {
             return frame_index != 0U ? GRAVITY_ERR_INVALID_ARG : GRAVITY_ERR_SYNTAX;

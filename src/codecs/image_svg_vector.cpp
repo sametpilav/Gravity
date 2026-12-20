@@ -121,44 +121,47 @@ struct RectF {
 };
 
 struct Mat2D {
-    float a = 1.0F;
-    float b = 0.0F;
-    float c = 0.0F;
-    float d = 1.0F;
-    float e = 0.0F;
-    float f = 0.0F;
+    double a = 1.0;
+    double b = 0.0;
+    double c = 0.0;
+    double d = 1.0;
+    double e = 0.0;
+    double f = 0.0;
 
     static Mat2D identity() noexcept { return Mat2D{}; }
-    static Mat2D translate(float tx, float ty) noexcept { return Mat2D{1.0F, 0.0F, 0.0F, 1.0F, tx, ty}; }
-    static Mat2D scale(float sx, float sy) noexcept { return Mat2D{sx, 0.0F, 0.0F, sy, 0.0F, 0.0F}; }
+    static Mat2D translate(double tx, double ty) noexcept { return Mat2D{1.0, 0.0, 0.0, 1.0, tx, ty}; }
+    static Mat2D scale(double sx, double sy) noexcept { return Mat2D{sx, 0.0, 0.0, sy, 0.0, 0.0}; }
     static Mat2D rotate_rad(double rad) noexcept {
-        float cs = static_cast<float>(std::cos(rad));
-        float sn = static_cast<float>(std::sin(rad));
-        static constexpr float kOrthoSnapEps = 1e-6F;
+        double cs = std::cos(rad);
+        double sn = std::sin(rad);
+        static constexpr double kOrthoSnapEps = 1e-12;
         if (std::fabs(cs) <= kOrthoSnapEps) {
-            cs = 0.0F;
-            sn = (sn >= 0.0F) ? 1.0F : -1.0F;
+            cs = 0.0;
+            sn = (sn >= 0.0) ? 1.0 : -1.0;
         } else if (std::fabs(sn) <= kOrthoSnapEps) {
-            sn = 0.0F;
-            cs = (cs >= 0.0F) ? 1.0F : -1.0F;
+            sn = 0.0;
+            cs = (cs >= 0.0) ? 1.0 : -1.0;
         }
-        return Mat2D{cs, sn, -sn, cs, 0.0F, 0.0F};
+        return Mat2D{cs, sn, -sn, cs, 0.0, 0.0};
     }
-    static Mat2D skew_x_rad(double rad) noexcept { return Mat2D{1.0F, 0.0F, static_cast<float>(std::tan(rad)), 1.0F, 0.0F, 0.0F}; }
-    static Mat2D skew_y_rad(double rad) noexcept { return Mat2D{1.0F, static_cast<float>(std::tan(rad)), 0.0F, 1.0F, 0.0F, 0.0F}; }
+    static Mat2D skew_x_rad(double rad) noexcept { return Mat2D{1.0, 0.0, std::tan(rad), 1.0, 0.0, 0.0}; }
+    static Mat2D skew_y_rad(double rad) noexcept { return Mat2D{1.0, std::tan(rad), 0.0, 1.0, 0.0, 0.0}; }
 
-    Pt apply(Pt p) const noexcept { return Pt{a * p.x + c * p.y + e, b * p.x + d * p.y + f}; }
+    Pt apply(Pt p) const noexcept {
+        return Pt{static_cast<float>(a * static_cast<double>(p.x) + c * static_cast<double>(p.y) + e),
+                  static_cast<float>(b * static_cast<double>(p.x) + d * static_cast<double>(p.y) + f)};
+    }
 
     float avg_scale() const noexcept {
-        const float sx = std::hypot(a, b);
-        const float sy = std::hypot(c, d);
-        return (sx + sy) * kHalf;
+        const double sx = std::hypot(a, b);
+        const double sy = std::hypot(c, d);
+        return static_cast<float>((sx + sy) * 0.5);
     }
 
     bool invert(Mat2D& out) const noexcept {
-        const float det = a * d - b * c;
-        if (std::fabs(det) <= 1e-12F || !std::isfinite(det)) return false;
-        const float inv = 1.0F / det;
+        const double det = a * d - b * c;
+        if (std::fabs(det) <= 1e-18 || !std::isfinite(det)) return false;
+        const double inv = 1.0 / det;
         out.a = d * inv;
         out.b = -b * inv;
         out.c = -c * inv;
@@ -675,9 +678,9 @@ Mat2D compute_viewbox_matrix(float dst_x,
     const double sx = static_cast<double>(dst_w) / static_cast<double>(vb_w);
     const double sy = static_cast<double>(dst_h) / static_cast<double>(vb_h);
     if (eq_ci(align, "none")) {
-        return Mat2D{static_cast<float>(sx), 0.0F, 0.0F, static_cast<float>(sy),
-                     static_cast<float>(static_cast<double>(dst_x) - sx * static_cast<double>(vb_x)),
-                     static_cast<float>(static_cast<double>(dst_y) - sy * static_cast<double>(vb_y))};
+        return Mat2D{sx, 0.0, 0.0, sy,
+                     static_cast<double>(dst_x) - sx * static_cast<double>(vb_x),
+                     static_cast<double>(dst_y) - sy * static_cast<double>(vb_y)};
     }
     const double s = slice ? std::max(sx, sy) : std::min(sx, sy);
     double fx = 0.5;
@@ -694,9 +697,9 @@ Mat2D compute_viewbox_matrix(float dst_x,
     }
     const double tx = static_cast<double>(dst_x) + (static_cast<double>(dst_w) - static_cast<double>(vb_w) * s) * fx;
     const double ty = static_cast<double>(dst_y) + (static_cast<double>(dst_h) - static_cast<double>(vb_h) * s) * fy;
-    return Mat2D{static_cast<float>(s), 0.0F, 0.0F, static_cast<float>(s),
-                 static_cast<float>(tx - s * static_cast<double>(vb_x)),
-                 static_cast<float>(ty - s * static_cast<double>(vb_y))};
+    return Mat2D{s, 0.0, 0.0, s,
+                 tx - s * static_cast<double>(vb_x),
+                 ty - s * static_cast<double>(vb_y)};
 }
 
 std::string extract_url_id(std::string_view v) {
@@ -5003,9 +5006,9 @@ struct RenderContext {
                         };
                         const float cr = len_c("r", LenAxis::Diag, 0.0F);
                         if (cr > 0.0F) exact_len = kTwoPi * cr;
-                        const float col0_sq = ctm.a * ctm.a + ctm.b * ctm.b;
-                        const float col1_sq = ctm.c * ctm.c + ctm.d * ctm.d;
-                        const float dot01 = ctm.a * ctm.c + ctm.b * ctm.d;
+                        const float col0_sq = static_cast<float>(ctm.a * ctm.a + ctm.b * ctm.b);
+                        const float col1_sq = static_cast<float>(ctm.c * ctm.c + ctm.d * ctm.d);
+                        const float dot01 = static_cast<float>(ctm.a * ctm.c + ctm.b * ctm.d);
                         const bool conformal =
                             col0_sq > kEps && std::fabs(col0_sq - col1_sq) <= col0_sq * 1e-4F &&
                             std::fabs(dot01) <= col0_sq * 1e-4F;
@@ -5036,13 +5039,13 @@ struct RenderContext {
                         st.line_join == LineJoin::Miter &&
                         (st.stroke_dasharray.empty() || path_len_attr == 0.0F) &&
                         std::fabs(ctm.b) <= kEps && std::fabs(ctm.c) <= kEps &&
-                        std::fabs(std::fabs(ctm.a) - std::fabs(ctm.d)) <= std::max(kEps, std::fabs(ctm.a) * 1e-4F) &&
+                        std::fabs(std::fabs(ctm.a) - std::fabs(ctm.d)) <= std::max(static_cast<double>(kEps), std::fabs(ctm.a) * 1e-4) &&
                         subs.size() == 1U && subs[0].closed && subs[0].pts.size() == 4U) {
                         const Pt p0 = ctm.apply(subs[0].pts[0]);
                         const Pt p2 = ctm.apply(subs[0].pts[2]);
                         const float sw_dev = st.non_scaling_stroke
                                                  ? (st.stroke_width * st.zoom)
-                                                 : (st.stroke_width * std::fabs(ctm.a));
+                                                 : (st.stroke_width * static_cast<float>(std::fabs(ctm.a)));
                         /* Use exact square-corner SDF when stroke spans/closes the interior (prevents center pinhole). */
                         const float rw_dev = std::fabs(p2.x - p0.x);
                         const float rh_dev = std::fabs(p2.y - p0.y);
@@ -6213,6 +6216,17 @@ struct RenderContext {
                     const size_t ws = gi;
                     float word_w = 0.0F;
                     while (gi < glyphs.size() && !glyphs[gi].hard_break && glyphs[gi].cp != ' ') {
+#ifdef GRAVITY_HAVE_CODEC_FONT
+                        if (svg_font != nullptr && gi > ws) {
+                            const GlyphItem& prev_g = glyphs[gi - 1U];
+                            float kem = 0.0F;
+                            if (!prev_g.is_ahem && !glyphs[gi].is_ahem &&
+                                std::fabs(prev_g.em - glyphs[gi].em) <= kEps &&
+                                font_engine_glyph_kern_em(svg_font, prev_g.cp, glyphs[gi].cp, kem)) {
+                                word_w += prev_g.em * kem;
+                            }
+                        }
+#endif
                         word_w += glyphs[gi].nat_adv;
                         ++gi;
                     }
@@ -6267,9 +6281,10 @@ struct RenderContext {
                 if (anc == TextAnchor::Start) anc = TextAnchor::End;
                 else if (anc == TextAnchor::End) anc = TextAnchor::Start;
             }
+            constexpr double kVerticalSidewaysDescRatioD = 0.3;
             double base_y = static_cast<double>(anchor_y);
             double base_x = is_vert_sideways
-                                ? (static_cast<double>(anchor_x) - static_cast<double>(em0) * static_cast<double>(kVerticalSidewaysDescRatio))
+                                ? (static_cast<double>(anchor_x) - static_cast<double>(em0) * kVerticalSidewaysDescRatioD)
                                 : static_cast<double>(anchor_x);
             for (size_t li = 0U; li < lines.size(); ++li) {
                 const WrappedLine& ln = lines[li];
@@ -6330,8 +6345,10 @@ struct RenderContext {
                         if (sample_path_at(gp, tp_dist + adv * kHalf, pt, ang)) {
                             g.on_path = true;
                             g.path_angle_rad = ang;
-                            g.pos_x = pt.x - std::cos(ang) * (adv * kHalf);
-                            g.pos_y = pt.y - std::sin(ang) * (adv * kHalf);
+                            g.pos_x_d = static_cast<double>(pt.x) - std::cos(static_cast<double>(ang)) * (adv_d * 0.5);
+                            g.pos_y_d = static_cast<double>(pt.y) - std::sin(static_cast<double>(ang)) * (adv_d * 0.5);
+                            g.pos_x = static_cast<float>(g.pos_x_d);
+                            g.pos_y = static_cast<float>(g.pos_y_d);
                         } else {
                             g.hidden_by_path = true;
                         }
@@ -6515,10 +6532,19 @@ struct RenderContext {
             append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing && !g.sideways_rot, gsubs);
             if (gsubs.empty()) continue;
             const float bshift = (g.st.vertical_writing || g.sideways_rot) ? 0.0F : dominant_baseline_shift(g.st.dominant_baseline, g.em);
-            Mat2D gxf = g.sideways_rot
-                            ? mul(mul(ctm, Mat2D::rotate_rad(kHalfPi)),
-                                  Mat2D::translate(g.pos_y, -g.pos_x))
-                            : mul(ctm, Mat2D::translate(g.pos_x, g.pos_y + bshift));
+            Mat2D gxf{};
+            if (g.sideways_rot) {
+                constexpr double kHalfPiD = 1.57079632679489661923;
+                const Mat2D rc = mul(ctm, Mat2D::rotate_rad(kHalfPiD));
+                gxf = rc;
+                gxf.e = rc.a * g.pos_y_d - rc.c * g.pos_x_d + rc.e;
+                gxf.f = rc.b * g.pos_y_d - rc.d * g.pos_x_d + rc.f;
+            } else {
+                const double py_d = g.pos_y_d + static_cast<double>(bshift);
+                gxf = ctm;
+                gxf.e = ctm.a * g.pos_x_d + ctm.c * py_d + ctm.e;
+                gxf.f = ctm.b * g.pos_x_d + ctm.d * py_d + ctm.f;
+            }
             if (g.on_path) gxf = mul(gxf, Mat2D::rotate_rad(g.path_angle_rad));
             if (!g.sideways_rot && std::fabs(g.rot_deg) > kEps) gxf = mul(gxf, Mat2D::rotate_rad(g.rot_deg * kDegToRad));
             if (std::fabs(glyph_scale - 1.0F) > kEps) {

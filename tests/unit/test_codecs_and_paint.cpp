@@ -2807,6 +2807,166 @@ int test_svg2_wave26_addr_idx_preline_inline_size_and_vertical_rl() {
     return 0;
 }
 
+std::vector<uint8_t> build_oversized_rgb_png(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t interlace) {
+    constexpr size_t kMaxStoredBlock = 65535U;
+    std::vector<uint8_t> raw;
+    const size_t row_bytes = 1U + static_cast<size_t>(w) * 3U;
+    raw.reserve(row_bytes * h);
+    for (uint32_t y = 0U; y < h; ++y) {
+        raw.push_back(0U); /* Filter None */
+        for (uint32_t x = 0U; x < w; ++x) {
+            raw.push_back(r);
+            raw.push_back(g);
+            raw.push_back(b);
+        }
+    }
+    std::vector<uint8_t> zlib;
+    zlib.push_back(0x78U);
+    zlib.push_back(0x01U);
+    size_t off = 0U;
+    while (off < raw.size()) {
+        const size_t chunk = std::min(kMaxStoredBlock, raw.size() - off);
+        const bool last = (off + chunk == raw.size());
+        zlib.push_back(last ? 0x01U : 0x00U);
+        push_le16(zlib, static_cast<uint16_t>(chunk));
+        push_le16(zlib, static_cast<uint16_t>(static_cast<uint16_t>(chunk) ^ 0xFFFFU));
+        zlib.insert(zlib.end(), raw.begin() + static_cast<ptrdiff_t>(off),
+                    raw.begin() + static_cast<ptrdiff_t>(off + chunk));
+        off += chunk;
+    }
+    push_be32(zlib, adler32_bytes(raw.data(), raw.size()));
+
+    std::vector<uint8_t> png = {0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU};
+    auto add_chunk = [&](const char tag[4], const std::vector<uint8_t>& payload) {
+        push_be32(png, static_cast<uint32_t>(payload.size()));
+        const size_t crc_start = png.size();
+        png.insert(png.end(), tag, tag + 4);
+        png.insert(png.end(), payload.begin(), payload.end());
+        push_be32(png, crc32_bytes(png.data() + crc_start, png.size() - crc_start));
+    };
+    std::vector<uint8_t> ihdr;
+    push_be32(ihdr, w);
+    push_be32(ihdr, h);
+    ihdr.push_back(8U); /* bit depth */
+    ihdr.push_back(2U); /* RGB */
+    ihdr.push_back(0U);
+    ihdr.push_back(0U);
+    ihdr.push_back(interlace);
+    add_chunk("IHDR", ihdr);
+    add_chunk("IDAT", zlib);
+    add_chunk("IEND", {});
+    return png;
+}
+
+int test_svg2_streaming_png_isolation_fo_and_use_hover() {
+    gravity::BuiltinCodecs codecs;
+    const GravityImageDecoderPort img = codecs.image_port();
+
+    /* 1. Streaming oversized non-interlaced PNG downsamples safely within memory cap. */
+    {
+        constexpr uint32_t kOverW = 9000U;
+        constexpr uint32_t kOverH = 20U;
+        constexpr uint8_t kR = 12U, kG = 180U, kB = 96U;
+        const std::vector<uint8_t> big_png = build_oversized_rgb_png(kOverW, kOverH, kR, kG, kB, 0U);
+        uint32_t ow = 0U, oh = 0U;
+        uint8_t* rgba = nullptr;
+        size_t rgba_len = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            big_png.data(), big_png.size(), &ow, &oh, &rgba, &rgba_len, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(ow == 1024U && oh >= 1U && oh <= 4U);
+        GRAVITY_TEST_CHECK(rgba != nullptr && rgba_len == static_cast<size_t>(ow) * oh * 4U);
+        GRAVITY_TEST_CHECK(rgba[0] == kR && rgba[1] == kG && rgba[2] == kB && rgba[3] == 255U);
+        img.free_image(rgba, rgba_len, img.user_ctx);
+
+        /* Interlaced oversized PNG must remain rejected under budget policy. */
+        const std::vector<uint8_t> big_interlaced = build_oversized_rgb_png(kOverW, kOverH, kR, kG, kB, 1U);
+        uint32_t iw = 0U, ih = 0U;
+        uint8_t* irgba = nullptr;
+        size_t ilen = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+            big_interlaced.data(), big_interlaced.size(), &iw, &ih, &irgba, &ilen, img.user_ctx) ==
+            GRAVITY_ERR_BUDGET_EXCEEDED);
+    }
+
+    /* 2. CSS Compositing 1 §3.1.1: root stacking context isolates non-root mix-blend-mode. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 64U;
+        cfg.viewport_height = 64U;
+        cfg.image_port = img;
+        cfg.glyph_port = codecs.glyph_port();
+        cfg.text_port = codecs.text_port();
+        auto page = gravity::Page::create(&cfg);
+        static constexpr std::string_view kBlendHtml =
+            "<!doctype html><html><body style='margin:0;padding:0;'>"
+            "<div style='width:32px;height:32px;background:rgb(0,128,0);mix-blend-mode:multiply;'></div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kBlendHtml) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        const size_t px = (static_cast<size_t>(16U) * 64U + 16U) * 4U;
+        GRAVITY_TEST_CHECK(fb != nullptr && fb[px] == 0U && fb[px + 1U] == 128U && fb[px + 2U] == 0U);
+    }
+
+    /* 3. <img> data:image/svg+xml containing <foreignObject> preserves sub-page render across relayout. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 64U;
+        cfg.viewport_height = 64U;
+        cfg.image_port = img;
+        cfg.glyph_port = codecs.glyph_port();
+        cfg.text_port = codecs.text_port();
+        auto page = gravity::Page::create(&cfg);
+        static constexpr std::string_view kFoImgHtml =
+            "<!doctype html><html><body style='margin:0;padding:0;'>"
+            "<img width='40' height='40' src=\"data:image/svg+xml,"
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80' width='40' height='40'>"
+            "<rect width='80' height='80' fill='red'/>"
+            "<foreignObject width='80' height='80'>"
+            "<div xmlns='http://www.w3.org/1999/xhtml' style='width:80px;height:80px;background:rgb(0,128,0);'></div>"
+            "</foreignObject></svg>\"></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kFoImgHtml) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        const size_t px = (static_cast<size_t>(20U) * 64U + 20U) * 4U;
+        GRAVITY_TEST_CHECK(fb != nullptr && fb[px] == 0U && fb[px + 1U] == 128U && fb[px + 2U] == 0U);
+    }
+
+    /* 4. SVG 2 §5.6: pointer hover over <use> propagates :hover cascade to referenced target. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 120U;
+        cfg.viewport_height = 120U;
+        cfg.image_port = img;
+        cfg.glyph_port = codecs.glyph_port();
+        cfg.text_port = codecs.text_port();
+        auto page = gravity::Page::create(&cfg);
+        static constexpr std::string_view kUseHoverHtml =
+            "<!doctype html><html><head><style>"
+            "body{margin:0;padding:0;}"
+            "rect{fill:rgb(255,0,0);width:100px;height:100px;}"
+            "rect:hover{fill:rgb(0,128,0);}"
+            "</style></head><body>"
+            "<svg width='100' height='100'><defs><rect id='r'/></defs><use href='#r'/></svg>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kUseHoverHtml) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb0 = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        const size_t px = (static_cast<size_t>(50U) * 120U + 50U) * 4U;
+        GRAVITY_TEST_CHECK(fb0 != nullptr && fb0[px] == 255U && fb0[px + 1U] == 0U);
+
+        GravityPointerEvent pev{};
+        pev.kind = GRAVITY_POINTER_MOVE;
+        pev.x_px = 50.0F;
+        pev.y_px = 50.0F;
+        GRAVITY_TEST_CHECK(gravity_page_dispatch_pointer_event(page.handle(), &pev) == GRAVITY_OK);
+        const uint8_t* fb1 = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb1 != nullptr && fb1[px] == 0U && fb1[px + 1U] == 128U && fb1[px + 2U] == 0U);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2828,5 +2988,6 @@ int main() {
     GRAVITY_RUN_TEST(test_svg2_waves18_21_nested_context_pattern_pct_join_anim_and_upscale);
     GRAVITY_RUN_TEST(test_svg2_wave24_area_box_filter_baked_viewbox_and_rounded_rect_tol);
     GRAVITY_RUN_TEST(test_svg2_wave26_addr_idx_preline_inline_size_and_vertical_rl);
+    GRAVITY_RUN_TEST(test_svg2_streaming_png_isolation_fo_and_use_hover);
     GRAVITY_TEST_SUMMARY();
 }

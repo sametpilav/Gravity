@@ -17,12 +17,24 @@ struct DecodedImageFrame {
 };
 
 /* Shared RFC 1950/1951 DEFLATE/zlib inflater (used by PNG/APNG and WOFF1) */
+using InflateEmitFn = bool (*)(const uint8_t* data, size_t len, void* user_ctx);
+
 GravityStatus inflate_zlib_stream(const uint8_t* src,
                                   size_t len,
                                   std::vector<uint8_t>& out);
+GravityStatus inflate_zlib_stream_cb(const uint8_t* src,
+                                     size_t len,
+                                     size_t max_output_bytes,
+                                     InflateEmitFn emit,
+                                     void* user_ctx);
 GravityStatus inflate_deflate_raw(const uint8_t* src,
                                   size_t len,
                                   std::vector<uint8_t>& out);
+GravityStatus inflate_deflate_raw_cb(const uint8_t* src,
+                                     size_t len,
+                                     size_t max_output_bytes,
+                                     InflateEmitFn emit,
+                                     void* user_ctx);
 
 /* Shared C11 allocator transfer helper for GravityImageCodecPort */
 GravityStatus copy_rgba_to_frame(const DecodedImageFrame& src,
