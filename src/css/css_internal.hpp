@@ -473,6 +473,9 @@ bool evaluate_calc_token_range(const std::vector<Token>& tokens,
 bool parse_color_from_tokens(const std::vector<Token>& tokens,
                              GravityCssColor current_color,
                              GravityCssColor& out_color);
+bool resolve_css_system_color(std::string_view lower_name,
+                              bool prefers_dark,
+                              GravityCssColor& out_color) noexcept;
 bool parse_color_with_scheme(const std::vector<Token>& tokens,
                              GravityCssColor current_color,
                              bool prefers_dark,
@@ -500,6 +503,11 @@ struct CssPositionValue {
 bool parse_css_position_tokens(const std::vector<Token>& toks,
                                CssPositionValue& out_pos,
                                std::string* out_canonical_specified);
+bool canonicalize_css_white_space_tokens(const std::vector<Token>& toks,
+                                         std::string& out_canonical);
+bool canonicalize_palette_mix_tokens(const std::vector<Token>& toks,
+                                     const GravityCssCalcContext* calc_ctx,
+                                     std::string& out_canonical);
 std::string format_css_position_computed(const CssPositionValue& pos,
                                          GravityCssWritingMode writing_mode,
                                          GravityCssDirection direction);
@@ -767,6 +775,9 @@ struct GravityStyleTree {
     std::unordered_map<GravityNodeId, GravityComputedStyle> details_content_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyle> backdrop_styles;
     std::unordered_map<GravityNodeId, GravityComputedStyleExt> backdrop_ext_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyleExt> marker_ext_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyleExt> first_line_ext_styles;
+    std::unordered_map<GravityNodeId, GravityComputedStyleExt> first_letter_ext_styles;
     std::unordered_map<GravityNodeId, std::unordered_map<std::string, std::string>> backdrop_vars;
     std::unordered_map<GravityNodeId, GravityComputedStyle> pre_anim_styles;
     std::unordered_map<GravityNodeId, std::string> content_values;
@@ -804,6 +815,9 @@ struct GravityStyleTree {
         std::unordered_map<std::string, std::string> extra_inh_props;
     };
     std::unordered_map<GravityNodeId, ExtraCssValues> extra_css_values;
+    std::unordered_map<GravityNodeId, ExtraCssValues> marker_extra_values;
+    std::unordered_map<GravityNodeId, ExtraCssValues> first_line_extra_values;
+    std::unordered_map<GravityNodeId, ExtraCssValues> first_letter_extra_values;
 
     struct NodeGridAxisNamedLines {
         std::vector<std::string> owned_names;

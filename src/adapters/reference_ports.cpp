@@ -141,6 +141,21 @@ size_t count_utf8_codepoints(const char* utf8, size_t len) noexcept {
     return count;
 }
 
+bool is_east_asian_wide_cp(uint32_t cp) noexcept {
+    /* UAX #11 East Asian Wide/Fullwidth ranges (halfwidth FF67..FF70 intentionally excluded). */
+    return (cp >= 0x1100U && cp <= 0x115FU) ||
+           (cp >= 0x2E80U && cp <= 0x303EU) ||
+           (cp >= 0x3040U && cp <= 0xA4CFU) ||
+           (cp >= 0xAC00U && cp <= 0xD7A3U) ||
+           (cp >= 0xF900U && cp <= 0xFAFFU) ||
+           (cp >= 0xFE10U && cp <= 0xFE19U) ||
+           (cp >= 0xFE30U && cp <= 0xFE6FU) ||
+           (cp >= 0xFF01U && cp <= 0xFF60U) ||
+           (cp >= 0xFFE0U && cp <= 0xFFE6U) ||
+           (cp >= 0x20000U && cp <= 0x2FFFDU) ||
+           (cp >= 0x30000U && cp <= 0x3FFFDU);
+}
+
 GravityTextMetrics fixed_measure_text(const char* utf8,
                                       size_t len,
                                       float font_size_px,
@@ -151,9 +166,37 @@ GravityTextMetrics fixed_measure_text(const char* utf8,
     const float adv_r = s != nullptr ? s->advance_em_ratio : kDefaultAdvanceRatio;
     const float asc_r = s != nullptr ? s->ascent_em_ratio : kDefaultAscentRatio;
     const float desc_r = s != nullptr ? s->descent_em_ratio : kDefaultDescentRatio;
-    const size_t cps = count_utf8_codepoints(utf8, len);
+    float em_total = 0.0F;
+    if (utf8 != nullptr && len > 0U) {
+        size_t i = 0U;
+        while (i < len) {
+            const uint8_t b = static_cast<uint8_t>(utf8[i]);
+            uint32_t cp = b;
+            size_t step = 1U;
+            if (b < 0x80U) {
+                step = 1U;
+            } else if ((b & 0xE0U) == 0xC0U && i + 1U < len) {
+                cp = (static_cast<uint32_t>(b & 0x1FU) << 6U) |
+                     static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 1U]) & 0x3FU);
+                step = 2U;
+            } else if ((b & 0xF0U) == 0xE0U && i + 2U < len) {
+                cp = (static_cast<uint32_t>(b & 0x0FU) << 12U) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 1U]) & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 2U]) & 0x3FU);
+                step = 3U;
+            } else if ((b & 0xF8U) == 0xF0U && i + 3U < len) {
+                cp = (static_cast<uint32_t>(b & 0x07U) << 18U) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 1U]) & 0x3FU) << 12U) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 2U]) & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(static_cast<uint8_t>(utf8[i + 3U]) & 0x3FU);
+                step = 4U;
+            }
+            em_total += is_east_asian_wide_cp(cp) ? 1.0F : adv_r;
+            i += step;
+        }
+    }
     return GravityTextMetrics{
-        static_cast<float>(cps) * font_size_px * adv_r,
+        em_total * font_size_px,
         font_size_px * asc_r,
         font_size_px * desc_r,
     };

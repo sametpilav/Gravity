@@ -583,7 +583,8 @@ GravityStatus clone_node_subtree(GravityDocument* doc,
                                  bool deep,
                                  GravityNodeId* out_clone) {
     auto clone_single = [&](GravityNodeId src) -> GravityNodeId {
-        const DomNodeRecord& r = doc->nodes[src];
+        /* Copy by value: subsequent gravity_dom_create_* calls may reallocate doc->nodes. */
+        const DomNodeRecord r = doc->nodes[src];
         switch (r.kind) {
             case GRAVITY_NODE_ELEMENT: {
                 const GravityNodeId dst = gravity_dom_create_element(doc, r.ns, r.local_name);

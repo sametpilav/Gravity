@@ -948,6 +948,11 @@ GravityStatus gravity_css_calc_eval(const char* expr,
 
 const GravityComputedStyleExt* gravity_css_style_ext_for_node(const GravityStyleTree* tree,
                                                                 GravityNodeId node);
+bool gravity_css_line_break_strict_for_node(const GravityStyleTree* tree,
+                                            GravityNodeId node);
+/* Returns 0=auto/normal, 1=strict, 2=loose, 3=anywhere (CSS Text 3 §5.3). */
+uint8_t gravity_css_line_break_mode_for_node(const GravityStyleTree* tree,
+                                             GravityNodeId node);
 const GravityComputedStyleExt* gravity_css_before_style_ext_for_node(const GravityStyleTree* tree,
                                                                        GravityNodeId node);
 const GravityComputedStyleExt* gravity_css_after_style_ext_for_node(const GravityStyleTree* tree,

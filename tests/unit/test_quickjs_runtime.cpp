@@ -598,6 +598,248 @@ int test_svg_wave_remove_rule_iframe_location_and_anim_current_time() {
     return 0;
 }
 
+int test_wave11_12_clone_template_uaf_and_transform_math() {
+    GravityQuickJsConfig cfg = gravity_script_quickjs_default_config();
+    gravity::QuickJsRuntime qjs(&cfg);
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig pcfg = gravity_page_default_config();
+    pcfg.viewport_width = 400U;
+    pcfg.viewport_height = 300U;
+    pcfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&pcfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "@keyframes k_rot_zero { from { rotate: 1 0 0 0deg; } to { rotate: 0 1 0 10deg; } }"
+        "@keyframes k_tr_none { from { translate: none; } to { translate: 8px 80% 800px; } }"
+        "@keyframes k_tr_mix { from { translate: 480px 400px 320px; } to { translate: 240% 160%; } }"
+        "@keyframes k_sc { from { scale: 1; } to { scale: 3 5 3; } }"
+        "@keyframes k_m2d { from { transform: matrix(1, 0, 0, 7, 0, 0); } to { transform: matrix(7, 0, 1, 1, 0, 0); } }"
+        "@keyframes k_persp { from { transform: perspective(400px); } to { transform: perspective(500px); } }"
+        "@keyframes k_rot_comp { from { transform: rotateX(40deg); } to { transform: rotateX(60deg); } }"
+        "</style></head><body>"
+        "<div id='wrap'><template id='tpl'><div class='inner'><span>x</span></div></template></div>"
+        "<div id='rz'></div><div id='tn'></div><div id='tm'></div><div id='sc'></div>"
+        "<div id='m2'></div><div id='ps'></div><div id='rc' style='transform:rotateX(20deg)'></div>"
+        "<script>"
+        "const w = document.getElementById('wrap');"
+        "let cloneOk = true;"
+        "for (let i = 0; i < 40; i++) {"
+        "  const c = w.cloneNode(true);"
+        "  if (!c || !c.querySelector('template')) { cloneOk = false; break; }"
+        "  document.body.appendChild(c);"
+        "}"
+        "const mkA = (id, name, delay) => {"
+        "  const e = document.getElementById(id);"
+        "  e.style.animationName = name;"
+        "  e.style.animationDuration = '100s';"
+        "  e.style.animationDelay = delay;"
+        "  e.style.animationTimingFunction = 'linear';"
+        "  return e;"
+        "};"
+        "const rzOk = getComputedStyle(mkA('rz', 'k_rot_zero', '-50s')).rotate === '0 1 0 5deg';"
+        "const tn0 = getComputedStyle(mkA('tn', 'k_tr_none', '0s')).translate;"
+        "const tn0Ok = tn0 === '0px 0%';"
+        "const tm1 = getComputedStyle(mkA('tm', 'k_tr_mix', '-100s')).translate;"
+        "const tm1Ok = tm1 === '240% 160%';"
+        "const scOk = getComputedStyle(mkA('sc', 'k_sc', '-50s')).scale === '2 3 2';"
+        "const m2 = document.getElementById('m2');"
+        "m2.style.animationName = 'k_m2d';"
+        "m2.style.animationDuration = '100s';"
+        "m2.style.animationDelay = '-50s';"
+        "m2.style.animationTimingFunction = 'cubic-bezier(0, -1.5, 1, -1.5)';"
+        "const m2Ok = getComputedStyle(m2).transform === 'matrix(-5, 0, -13, 13, 0, 0)';"
+        "const ps = getComputedStyle(mkA('ps', 'k_persp', '-50s')).transform;"
+        "const psMatch = ps.match(/^matrix3d\\(([^)]+)\\)$/);"
+        "const psOk = !!psMatch && Math.abs(Number(psMatch[1].split(',')[11]) + 0.00225) < 1e-6;"
+        "const rc = mkA('rc', 'k_rot_comp', '-50s');"
+        "rc.style.animationComposition = 'add';"
+        "const rcStr = getComputedStyle(rc).transform;"
+        "const rcMatch = rcStr.match(/^matrix3d\\(([^)]+)\\)$/);"
+        "const rcOk = !!rcMatch && Math.abs(Number(rcMatch[1].split(',')[5]) - Math.cos(70 * Math.PI / 180)) < 1e-5;"
+        "console.log([cloneOk, rzOk, tn0Ok, tm1Ok, scOk, m2Ok, psOk, rcOk].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/tf_wave12.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(qjs.console_log().find("true|true|true|true|true|true|true|true") != std::string::npos);
+    return 0;
+}
+
+int test_wave17_18_shadow_mask_position_fsa_and_aspect_ratio() {
+    GravityQuickJsConfig cfg = gravity_script_quickjs_default_config();
+    gravity::QuickJsRuntime qjs(&cfg);
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    GravityPageConfig pcfg = gravity_page_default_config();
+    pcfg.viewport_width = 400U;
+    pcfg.viewport_height = 300U;
+    pcfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&pcfg);
+    GRAVITY_TEST_CHECK(page.valid());
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        ".box { width: 100px; height: 100px; background-position: top 20% left 40%; "
+        "box-shadow: rgb(10, 20, 30) 1px 2px 3px 4px, rgb(20, 40, 60) 2px 4px 6px 8px; }"
+        ".ar { aspect-ratio: 0.5; }"
+        "</style></head><body>"
+        "<div id='b' class='box'></div>"
+        "<div id='m'></div>"
+        "<div id='s'></div>"
+        "<div id='f'></div>"
+        "<div id='p'></div>"
+        "<div id='a' class='ar'></div>"
+        "<div id='ms'></div>"
+        "<script>"
+        "const b = document.getElementById('b');"
+        "const bsCs = getComputedStyle(b).boxShadow;"
+        "const bsCsOk = bsCs === 'rgb(10, 20, 30) 1px 2px 3px 4px, rgb(20, 40, 60) 2px 4px 6px 8px';"
+        "const bpCs = getComputedStyle(b).backgroundPosition;"
+        "const bpCsOk = bpCs === '40% 20%';"
+        "const bsAnim = b.animate([{ boxShadow: 'rgb(100, 100, 100) 10px 20px 30px 40px', composite: 'add' }, "
+        "{ boxShadow: 'rgb(200, 200, 200) 20px 40px 60px 80px', composite: 'replace' }], 1000);"
+        "bsAnim.pause(); bsAnim.currentTime = 500;"
+        "const bsAnimOk = getComputedStyle(b).boxShadow === 'rgb(105, 110, 115) 10.5px 21px 31.5px 42px, rgba(20, 40, 60, 0.5) 1px 2px 3px 4px, rgba(100, 100, 100, 0.5) 5px 10px 15px 20px';"
+        "const m = document.getElementById('m');"
+        "m.style.mask = 'url(\"https://example.com/\") repeat-y 50% 50%';"
+        "const maskOk = m.style.maskRepeat === 'repeat-y' && m.style.maskPosition === '50% 50%' && CSS.supports('mask', 'url(\"https://example.com/\") repeat-y 50% 50%');"
+        "const s = document.getElementById('s');"
+        "s.style.maskBorderSlice = '1 2 3 4';"
+        "const mbsA = s.animate([{ maskBorderSlice: '1 2 3 4', composite: 'add' }, { maskBorderSlice: '101 102 103 104', composite: 'add' }], 1000);"
+        "mbsA.pause(); mbsA.currentTime = 500;"
+        "const mbsOk = getComputedStyle(s).maskBorderSlice === '52 54 56 58';"
+        "const f = document.getElementById('f');"
+        "f.style.fontSizeAdjust = '0.5';"
+        "const fA = f.animate([{ fontSizeAdjust: 'none', composite: 'replace' }, { fontSizeAdjust: '2.0', composite: 'add' }], 1000);"
+        "fA.pause(); fA.currentTime = 500;"
+        "const fsaOk = getComputedStyle(f).fontSizeAdjust === '2.5';"
+        "const p = document.getElementById('p');"
+        "p.style.backgroundPosition = '0px 0px, 80px 0px';"
+        "const pA = p.animate([{ backgroundPosition: '0px 0px, 80px 0px' }, { backgroundPosition: '40px 40px, 80px 80px, 0px 80px' }], 1000);"
+        "pA.pause(); pA.currentTime = 500;"
+        "const bpLcmOk = getComputedStyle(p).backgroundPosition === '20px 20px, 80px 40px, 0px 40px, 60px 20px, 40px 40px, 40px 40px';"
+        "const a = document.getElementById('a');"
+        "const aA = a.animate([{ aspectRatio: '0.5' }, { aspectRatio: '2' }], 1000);"
+        "aA.pause(); aA.currentTime = 500;"
+        "const arOk = getComputedStyle(a).aspectRatio === '1 / 1';"
+        "const ms = document.getElementById('ms');"
+        "ms.style.padding = '10px 20px 30px 40px';"
+        "const padOk = getComputedStyle(ms).paddingTop === '10px' && getComputedStyle(ms).paddingLeft === '40px';"
+        "ms.style.color = 'color(srgb calc(0.5 + 1) calc(0.5 - 1) calc(0.5) / calc(-0.5 + 1))';"
+        "const cfnOk = ms.style.color === 'color(srgb calc(1.5) calc(-0.5) calc(0.5) / calc(0.5))';"
+        "ms.style.color = 'lab(200 calc(50%) 0.5)';"
+        "const labOk = ms.style.color === 'lab(100 calc(50%) 0.5)';"
+        "ms.style.boxShadow = 'inset 1px 2px red';"
+        "const bsCanOk = ms.style.boxShadow === 'red 1px 2px inset';"
+        "const bsInv = document.createElement('div'); bsInv.style.boxShadow = 'auto';"
+        "const bsInvOk = bsInv.style.boxShadow === '';"
+        "ms.style.display = 'run-in';"
+        "const dspOk = getComputedStyle(ms).display === 'run-in';"
+        "const tc = document.createElement('div'); document.body.appendChild(tc); tc.style.translate = '100px 200px 300px';"
+        "const tcA = tc.animate([{ translate: '-50px 50%', composite: 'add' }, { translate: '100%', composite: 'add' }], 1000);"
+        "tcA.pause(); tcA.currentTime = 500;"
+        "const tcOk = getComputedStyle(tc).translate === 'calc(50% + 75px) calc(25% + 200px) 300px' || getComputedStyle(tc).translate === 'calc(75px + 50%) calc(200px + 25%) 300px';"
+        "const bz = document.createElement('div'); document.body.appendChild(bz); bz.style.backgroundSize = '40px 40px';"
+        "const bzA = bz.animate([{ backgroundSize: '60px 60px, 260px 260px', composite: 'add' }, { backgroundSize: '160px 160px', composite: 'add' }], 1000);"
+        "bzA.pause(); bzA.currentTime = 500;"
+        "const bzOk = getComputedStyle(bz).backgroundSize === '150px 150px, 250px 250px';"
+        "const mx = document.createElement('div'); document.body.appendChild(mx); mx.style.transform = 'matrix(0, 1, -1, 0, 100, 0)';"
+        "const mxA = mx.animate([{ transform: 'matrix(1, 0, 0, 1, 100, 0)', composite: 'accumulate' }, { transform: 'matrix(1, 0, 0, 1, 200, 0)', composite: 'accumulate' }], 1000);"
+        "mxA.pause(); mxA.currentTime = 500;"
+        "const mxOk = getComputedStyle(mx).transform === 'matrix(0, 1, -1, 0, 250, 0)';"
+        "const mni = document.createElement('div'); document.body.appendChild(mni); mni.style.transform = 'matrix(1, 1, 0, 0, 0, 100)';"
+        "const mniA = mni.animate([{ transform: 'matrix(1, 0, 0, 1, 100, 0)', composite: 'add' }, { transform: 'matrix(1, 0, 0, 1, 200, 0)', composite: 'add' }], 1000);"
+        "mniA.pause(); mniA.currentTime = 0;"
+        "const mniOk = getComputedStyle(mni).transform === 'matrix(1, 1, 0, 0, 100, 200)';"
+        /* Wave 25 checks */
+        "const pst = document.createElement('style'); document.head.appendChild(pst);"
+        "const pi1 = pst.sheet.insertRule('@position-try --foo  { top: 1px; }', 0);"
+        "const pi2 = pst.sheet.insertRule('@position-try --bar { font-size: 1px; }', 1);"
+        "const ptOk = pst.sheet.cssRules[pi1].cssText === '@position-try --foo { top: 1px; }' && pst.sheet.cssRules[pi2].cssText === '@position-try --bar { }';"
+        "const okc = document.createElement('div'); document.body.appendChild(okc);"
+        "const okcA = okc.animate([{ color: 'rgb(0 0 0)' }, { color: 'color(srgb 1 1 1)' }], { duration: 1000, fill: 'both' });"
+        "okcA.pause(); okcA.currentTime = 300;"
+        "const okcOk = getComputedStyle(okc).color === 'oklab(0.3 0 0)';"
+        "const hlc = document.createElement('div'); document.body.appendChild(hlc);"
+        "const hlcA = hlc.animate([{ hyphenateLimitChars: '5 1 2' }, { hyphenateLimitChars: '17 5 10' }], { duration: 1000, fill: 'both' });"
+        "hlcA.pause(); hlcA.currentTime = 250;"
+        "const hlcOk = getComputedStyle(hlc).hyphenateLimitChars === '8 2 4';"
+        "const bpx = document.createElement('div'); document.body.appendChild(bpx);"
+        "const bpxA = bpx.animate([{ backgroundPositionX: 'initial' }, { backgroundPositionX: 'right' }], { duration: 1000, fill: 'both' });"
+        "bpxA.pause(); bpxA.currentTime = 250;"
+        "const bpxOk = getComputedStyle(bpx).backgroundPositionX === '25%';"
+        "const crw = document.createElement('div'); document.body.appendChild(crw);"
+        "const crwA = crw.animate([{ columnRuleWidth: '15px' }, { columnRuleWidth: 'thick' }], { duration: 1000, fill: 'both' });"
+        "crwA.pause(); crwA.currentTime = 500;"
+        "const crwOk = getComputedStyle(crw).columnRuleWidth === '10px';"
+        "const to3 = document.createElement('div'); to3.style.width = '200px'; to3.style.height = '200px'; to3.style.transformOrigin = '40px 60px'; document.body.appendChild(to3);"
+        "const to3A = to3.animate([{ transformOrigin: '60px 40px', composite: 'add' }, { transformOrigin: '160px 140px 40px', composite: 'add' }], { duration: 1000, fill: 'both' });"
+        "to3A.pause(); to3A.currentTime = 500;"
+        "const to3Ok = getComputedStyle(to3).transformOrigin === '150px 150px 20px';"
+        /* Wave 27 checks */
+        "const arN = document.createElement('div'); arN.style.aspectRatio = '0.5'; document.body.appendChild(arN);"
+        "const arNA = arN.animate([{ aspectRatio: '' }, { aspectRatio: '2 / 1' }], { duration: 1000, fill: 'both' });"
+        "arNA.pause(); arNA.currentTime = 500;"
+        "const arNOk = getComputedStyle(arN).aspectRatio === '1 / 1';"
+        "const tiH = document.createElement('div'); document.body.appendChild(tiH);"
+        "const tiHA = tiH.animate([{ textIndent: '0px hanging' }, { textIndent: '50px hanging' }], { duration: 1000, fill: 'both' });"
+        "tiHA.pause(); tiHA.currentTime = 500;"
+        "const tiHOk = getComputedStyle(tiH).textIndent === '25px hanging';"
+        /* Wave 29 checks */
+        "const bgs = document.createElement('div'); document.body.appendChild(bgs);"
+        "bgs.style.background = 'purple url(\"https://example.com/\") repeat-x top left';"
+        "const bgsOk = bgs.style.getPropertyValue('background-attachment') === 'scroll' && bgs.style.getPropertyValue('background-position') === 'left top' && bgs.style.getPropertyValue('background-size') === 'auto' && bgs.style.getPropertyValue('background-origin') === 'padding-box' && bgs.style.getPropertyValue('background-clip') === 'border-box' && bgs.style.getPropertyValue('background-color') === 'purple';"
+        "const cpG = document.createElement('div'); document.body.appendChild(cpG);"
+        "const cpGA = cpG.animate([{ clipPath: 'circle(10px) margin-box' }, { clipPath: 'circle(30px) margin-box' }], { duration: 1000, fill: 'both' });"
+        "cpGA.pause(); cpGA.currentTime = 500;"
+        "const cpGOk = getComputedStyle(cpG).clipPath === 'circle(20px) margin-box';"
+        "const bgr = document.createElement('div'); bgr.style.cssText = 'background: red; color: blue;';"
+        "const bgrOk = bgr.style.cssText === 'background: red; color: blue;' && bgr.style.background === 'red';"
+        "const fsk = document.createElement('span'); fsk.style.textTransform = 'full-size-kana'; fsk.textContent = '\\u3041'; document.body.appendChild(fsk);"
+        "window.getSelection().setBaseAndExtent(fsk.firstChild, 0, fsk.firstChild, 1);"
+        "const fskOk = window.getSelection().toString() === '\\u3042';"
+        /* Wave 33 checks: scale multiply composition + logical computed property mapping */
+        "const scC = document.createElement('div'); scC.style.scale = '2 1'; document.body.appendChild(scC);"
+        "const scCA = scC.animate([{ scale: '3 1', composite: 'add' }, { scale: '4 1', composite: 'add' }], { duration: 1000, fill: 'both' });"
+        "scCA.pause(); scCA.currentTime = 500;"
+        "const scCOk = getComputedStyle(scC).scale === '7 1';"
+        "const lgC = document.createElement('div'); lgC.style.borderTopColor = 'rgb(0, 128, 0)'; lgC.style.borderTopStyle = 'solid'; document.body.appendChild(lgC);"
+        "const lgCOk = ('border-block-start-color' in getComputedStyle(lgC)) && getComputedStyle(lgC).getPropertyValue('border-block-start-color') === 'rgb(0, 128, 0)';"
+        /* Wave 34 checks: font-size keyword composition + @font-face descriptor validation */
+        "const fsC = document.createElement('div'); fsC.style.fontSize = '100px'; document.body.appendChild(fsC);"
+        "const fsCA = fsC.animate([{ fontSize: '10px', composite: 'add' }, { fontSize: 'large', composite: 'add' }], { duration: 1000, fill: 'both' });"
+        "fsCA.pause(); fsCA.currentTime = 500;"
+        "const fsCOk = getComputedStyle(fsC).fontSize === '114px';"
+        "const ffd = document.createElement('style'); document.head.appendChild(ffd);"
+        "ffd.sheet.insertRule('@font-face { font-family: T; }', 0);"
+        "const ffr = ffd.sheet.cssRules[0]; ffr.style.fontWeight = 'lighter'; const ffBad = ffr.style.fontWeight === '';"
+        "ffr.style.fontWeight = '500 500'; const ffEq = ffr.style.fontWeight === '500';"
+        "const ffdOk = ffBad && ffEq;"
+        "const cpD = document.createElement('div'); document.body.appendChild(cpD);"
+        "const cpDA = cpD.animate([{ clipPath: 'circle(10px) border-box' }, { clipPath: 'circle(30px) content-box' }], { duration: 1000, fill: 'both' });"
+        "cpDA.pause(); cpDA.currentTime = 400; const cpD0 = getComputedStyle(cpD).clipPath;"
+        "cpDA.currentTime = 500; const cpD1 = getComputedStyle(cpD).clipPath;"
+        "const cpDOk = cpD0 === 'circle(10px)' && cpD1 === 'circle(30px) content-box';"
+        "const ffs = document.createElement('style'); document.head.appendChild(ffs);"
+        "let ffErr = false; try { ffs.sheet.insertRule('@font-feature-value {;}', 0); } catch (e) { ffErr = e.name === 'SyntaxError'; }"
+        "const ffi = ffs.sheet.insertRule('@font-feature-values bongo { @blah @styleset { abc: 1 2 3; } }', 0);"
+        "const ffOk = ffErr && ffs.sheet.cssRules[ffi].type === 14 && ffs.sheet.cssRules[ffi].cssText === '@font-feature-values bongo { }';"
+        "console.log([bsCsOk, bpCsOk, bsAnimOk, maskOk, mbsOk, fsaOk, bpLcmOk, arOk, padOk, cfnOk, labOk, bsCanOk, bsInvOk, dspOk, tcOk, bzOk, mxOk, mniOk, ptOk, okcOk, hlcOk, bpxOk, crwOk, to3Ok, arNOk, tiHOk, bgsOk, cpGOk, bgrOk, fskOk, scCOk, lgCOk, fsCOk, ffdOk, cpDOk, ffOk].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/wave18.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string_view w18_log = qjs.console_log();
+    constexpr std::string_view kExpected = "true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true";
+    if (w18_log.find(kExpected) == std::string_view::npos) {
+        std::fprintf(stderr, "wave18 console: %.*s\n", static_cast<int>(w18_log.size()), w18_log.data());
+    }
+    GRAVITY_TEST_CHECK(w18_log.find(kExpected) != std::string_view::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -613,5 +855,7 @@ int main() {
     GRAVITY_RUN_TEST(test_quickjs_web_animations_object_keyframes_and_font_weight_clamp);
     GRAVITY_RUN_TEST(test_interaction_states_focus_visible_modality_and_top_layer);
     GRAVITY_RUN_TEST(test_svg_wave_remove_rule_iframe_location_and_anim_current_time);
+    GRAVITY_RUN_TEST(test_wave11_12_clone_template_uaf_and_transform_math);
+    GRAVITY_RUN_TEST(test_wave17_18_shadow_mask_position_fsa_and_aspect_ratio);
     GRAVITY_TEST_SUMMARY();
 }

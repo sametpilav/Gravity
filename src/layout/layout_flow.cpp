@@ -22,6 +22,118 @@ constexpr uint32_t kCjkBreakStart = 0x2E80U;
 constexpr uint32_t kCjkBreakEnd = 0xFAFFU;
 constexpr uint32_t kZeroWidthSpace = 0x200BU;
 
+/* CSS Text Level 3 §5.3: line-break character classes. */
+constexpr uint8_t kLineBreakNormal = 0U;
+constexpr uint8_t kLineBreakStrict = 1U;
+constexpr uint8_t kLineBreakLoose = 2U;
+constexpr uint8_t kLineBreakAnywhere = 3U;
+
+bool is_conditional_japanese_starter(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x3041U: case 0x3043U: case 0x3045U: case 0x3047U: case 0x3049U:
+        case 0x3063U: case 0x3083U: case 0x3085U: case 0x3087U: case 0x308EU:
+        case 0x3095U: case 0x3096U:
+        case 0x30A1U: case 0x30A3U: case 0x30A5U: case 0x30A7U: case 0x30A9U:
+        case 0x30C3U: case 0x30E3U: case 0x30E5U: case 0x30E7U: case 0x30EEU:
+        case 0x30F5U: case 0x30F6U: case 0x30FCU:
+            return true;
+        default:
+            return (cp >= 0x31F0U && cp <= 0x31FFU) || (cp >= 0xFF67U && cp <= 0xFF70U);
+    }
+}
+
+bool is_centered_punct_cpm(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x30FBU: case 0xFF1AU: case 0xFF1BU: case 0xFF65U: case 0x203CU:
+        case 0x2047U: case 0x2048U: case 0x2049U: case 0xFF01U: case 0xFF1FU:
+            return true;
+        default: return false;
+    }
+}
+
+bool is_cjk_hyphen(uint32_t cp) noexcept {
+    return cp == 0x301CU || cp == 0x30A0U;
+}
+
+bool is_cjk_inseparable(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x2024U: case 0x2025U: case 0x2026U: case 0x22EFU: case 0xFE19U:
+            return true;
+        default: return false;
+    }
+}
+
+bool is_cjk_iteration(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x3005U: case 0x303BU: case 0x309DU: case 0x309EU: case 0x30FDU: case 0x30FEU:
+            return true;
+        default: return false;
+    }
+}
+
+bool is_cjk_postfix_po(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x00B0U: case 0x2030U: case 0x2032U: case 0x2033U: case 0x2035U:
+        case 0x2103U: case 0x2109U: case 0xFE6AU: case 0xFF05U: case 0xFFE0U:
+            return true;
+        default: return false;
+    }
+}
+
+bool is_cjk_prefix_pr(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x00B1U: case 0x20ACU: case 0x2116U: case 0xFE69U:
+        case 0xFF04U: case 0xFFE1U: case 0xFFE5U: case 0xFFE6U:
+            return true;
+        default: return false;
+    }
+}
+
+bool is_cjk_line_break_class_char(uint32_t cp) noexcept {
+    return is_conditional_japanese_starter(cp) || is_centered_punct_cpm(cp) ||
+           is_cjk_hyphen(cp) || is_cjk_inseparable(cp) || is_cjk_iteration(cp) ||
+           is_cjk_postfix_po(cp) || is_cjk_prefix_pr(cp);
+}
+
+bool is_break_before_forbidden(uint32_t cp, uint8_t lb_mode, bool is_ja_or_zh) noexcept {
+    if (lb_mode == kLineBreakAnywhere) return false;
+    if (is_conditional_japanese_starter(cp)) return lb_mode == kLineBreakStrict;
+    if (is_centered_punct_cpm(cp)) return !is_ja_or_zh || lb_mode != kLineBreakLoose;
+    if (is_cjk_hyphen(cp)) return !is_ja_or_zh || lb_mode == kLineBreakStrict;
+    if (is_cjk_inseparable(cp)) return lb_mode != kLineBreakLoose;
+    if (is_cjk_iteration(cp)) return lb_mode != kLineBreakLoose;
+    if (is_cjk_postfix_po(cp)) return !is_ja_or_zh || lb_mode != kLineBreakLoose;
+    if (is_cjk_prefix_pr(cp)) return is_ja_or_zh && lb_mode != kLineBreakLoose;
+    return false;
+}
+
+bool is_lang_ja_or_zh(const GravityDocument* doc, GravityNodeId node) noexcept {
+    if (doc == nullptr) return false;
+    for (GravityNodeId cur = node; cur != GRAVITY_NODE_INVALID;
+         cur = gravity_dom_node_parent(doc, cur)) {
+        if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) continue;
+        const size_t ac = gravity_dom_element_attr_count(doc, cur);
+        for (size_t ai = 0U; ai < ac; ++ai) {
+            GravityAttrView av{};
+            if (!gravity_dom_element_attr_at(doc, cur, ai, &av)) continue;
+            if (av.name_str.length == 4U && av.name_str.data != nullptr) {
+                const char* nm = av.name_str.data;
+                const auto lo = [](char c) noexcept -> char {
+                    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+                };
+                if (lo(nm[0]) == 'l' && lo(nm[1]) == 'a' && lo(nm[2]) == 'n' && lo(nm[3]) == 'g') {
+                    if (av.value.data == nullptr || av.value.length < 2U) return false;
+                    const char c0 = lo(av.value.data[0]);
+                    const char c1 = lo(av.value.data[1]);
+                    const bool ok_sep = (av.value.length == 2U || av.value.data[2] == '-');
+                    return ok_sep && ((c0 == 'j' && c1 == 'a') || (c0 == 'z' && c1 == 'h'));
+                }
+            }
+        }
+    }
+    return false;
+}
+
 size_t utf8_decode_one(std::string_view s, size_t i, uint32_t& out_cp) noexcept {
     const uint8_t b = static_cast<uint8_t>(s[i]);
     if (b < 0x80U) {
@@ -634,6 +746,22 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
             return;
         }
 
+        uint8_t lb_mode = kLineBreakNormal;
+        bool is_ja_or_zh = false;
+        if (styles != nullptr) {
+            GravityBoxId cur_lb = box;
+            while (cur_lb != GRAVITY_BOX_INVALID && cur_lb < tree->boxes.size()) {
+                const GravityNodeId dn = tree->boxes[cur_lb].dom_node;
+                if (dn != GRAVITY_NODE_INVALID) {
+                    if (gravity_dom_node_kind(tree->document, dn) == GRAVITY_NODE_ELEMENT) {
+                        lb_mode = gravity_css_line_break_mode_for_node(styles, dn);
+                        is_ja_or_zh = is_lang_ja_or_zh(tree->document, dn);
+                        break;
+                    }
+                }
+                cur_lb = tree->boxes[cur_lb].parent;
+            }
+        }
         size_t i = 0U;
         while (i < txt.size()) {
             if (txt[i] == '\n') {
@@ -654,7 +782,7 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                 continue;
             }
 
-            /* UAX #14 break chunk: stops before whitespace, ZWSP, after '-', or per CJK ideograph */
+            /* UAX #14 + CSS Text 3 §5.3 break chunk with kinsoku shori rules */
             while (i < txt.size() && txt[i] != ' ' && txt[i] != '\t' && txt[i] != '\n') {
                 uint32_t cp = 0U;
                 const size_t step = utf8_decode_one(txt, i, cp);
@@ -662,9 +790,23 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                     if (i == s) i += step;
                     break;
                 }
-                if (cp >= kCjkBreakStart && cp <= kCjkBreakEnd) {
-                    if (i > s) break;
+                const bool is_lb_cls = is_cjk_line_break_class_char(cp);
+                const bool is_cjk = (cp >= kCjkBreakStart && cp <= kCjkBreakEnd) || is_lb_cls;
+                if (is_cjk) {
+                    if (i > s) {
+                        if (is_break_before_forbidden(cp, lb_mode, is_ja_or_zh)) {
+                            i += step;
+                            continue;
+                        }
+                        break;
+                    }
                     i += step;
+                    while (i < txt.size() && txt[i] != ' ' && txt[i] != '\t' && txt[i] != '\n') {
+                        uint32_t ncp = 0U;
+                        const size_t nstep = utf8_decode_one(txt, i, ncp);
+                        if (!is_break_before_forbidden(ncp, lb_mode, is_ja_or_zh)) break;
+                        i += nstep;
+                    }
                     break;
                 }
                 if (cp == '-') {

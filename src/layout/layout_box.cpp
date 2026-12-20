@@ -2304,19 +2304,49 @@ GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
     GravityTextMetrics tm{};
     bool use_default_for_non_ahem = false;
     if (override_advance_em > 0.0F) {
-        size_t cp_cnt = 0U;
+        auto is_eaw = [](uint32_t cp) noexcept -> bool {
+            return (cp >= 0x1100U && cp <= 0x115FU) ||
+                   (cp >= 0x2E80U && cp <= 0x303EU) ||
+                   (cp >= 0x3040U && cp <= 0xA4CFU) ||
+                   (cp >= 0xAC00U && cp <= 0xD7A3U) ||
+                   (cp >= 0xF900U && cp <= 0xFAFFU) ||
+                   (cp >= 0xFE10U && cp <= 0xFE19U) ||
+                   (cp >= 0xFE30U && cp <= 0xFE6FU) ||
+                   (cp >= 0xFF01U && cp <= 0xFF60U) ||
+                   (cp >= 0xFFE0U && cp <= 0xFFE6U) ||
+                   (cp >= 0x20000U && cp <= 0x2FFFDU) ||
+                   (cp >= 0x30000U && cp <= 0x3FFFDU);
+        };
+        float em_total = 0.0F;
         for (size_t i = 0U; i < text.size();) {
             const uint8_t b = static_cast<uint8_t>(text[i]);
-            ++cp_cnt;
-            if ((b & 0x80U) == 0U) i += 1U;
-            else if ((b & 0xE0U) == 0xC0U) i += 2U;
-            else if ((b & 0xF0U) == 0xE0U) i += 3U;
-            else i += 4U;
+            uint32_t cp = b;
+            size_t step = 1U;
+            if ((b & 0x80U) == 0U) {
+                step = 1U;
+            } else if ((b & 0xE0U) == 0xC0U && i + 1U < text.size()) {
+                cp = (static_cast<uint32_t>(b & 0x1FU) << 6U) |
+                     static_cast<uint32_t>(static_cast<uint8_t>(text[i + 1U]) & 0x3FU);
+                step = 2U;
+            } else if ((b & 0xF0U) == 0xE0U && i + 2U < text.size()) {
+                cp = (static_cast<uint32_t>(b & 0x0FU) << 12U) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(text[i + 1U]) & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(static_cast<uint8_t>(text[i + 2U]) & 0x3FU);
+                step = 3U;
+            } else if ((b & 0xF8U) == 0xF0U && i + 3U < text.size()) {
+                cp = (static_cast<uint32_t>(b & 0x07U) << 18U) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(text[i + 1U]) & 0x3FU) << 12U) |
+                     (static_cast<uint32_t>(static_cast<uint8_t>(text[i + 2U]) & 0x3FU) << 6U) |
+                     static_cast<uint32_t>(static_cast<uint8_t>(text[i + 3U]) & 0x3FU);
+                step = 4U;
+            }
+            em_total += is_eaw(cp) ? 1.0F : override_advance_em;
+            i += step;
         }
         const float bold_scale = (font_weight >= static_cast<uint16_t>(kMinWeightBold))
                                      ? (kBoldScaleNum / kBoldScaleDen)
                                      : 1.0F;
-        tm.width_px = static_cast<float>(cp_cnt) * font_size_px * override_advance_em * bold_scale;
+        tm.width_px = em_total * font_size_px * bold_scale;
         tm.ascent_px = font_size_px * static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
                        static_cast<float>(GRAVITY_AHEM_ASCENT_DEN);
         tm.descent_px = font_size_px - tm.ascent_px;

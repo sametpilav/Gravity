@@ -2413,6 +2413,360 @@ int test_anchor_gradient_cim_and_css_color45() {
     return 0;
 }
 
+int test_wave5_color_powerless_fonts_masking_and_shorthands() {
+    /* 1. CSS Color 4 §4.4/§4.5: powerless hue preservation + no scientific notation */
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "#c1 { color: hsl(from hwb(180 100% 25%) h s l); }"
+        "#c2 { color: hsl(from hwb(180 49.999% 50%) h s l); }"
+        "#c3 { color: hsl(from lch(20 0.0015 180) h s l); }"
+        "#c4 { color: color(srgb -0.0266189 0.00845442 0.00006795); }"
+        "#c5 { color: hsl(from oklch(0.2 0.0000041 180) h s l); }"
+        "#c6 { color: hsl(from hwb(180 none none) h s l); }"
+        "#f1 { font: caption; }"
+        "#f2 { font: normal normal normal bold 16px/1.2 serif; }"
+        "#f3 { font: italic ultra-condensed 20px/normal sans-serif; }"
+        "#m1 { clip-path: inset(10px 20px); mask-border-width: 10px; }"
+        "#a1 { anchor-name: --foo; position-try-order: most-width; }"
+        "</style></head><body>"
+        "<div id='c1'></div><div id='c2'></div><div id='c3'></div>"
+        "<div id='c4'></div><div id='c5'></div><div id='c6'></div>"
+        "<div id='f1'></div><div id='f2'></div><div id='f3'></div>"
+        "<div id='m1'></div><div id='a1'></div></body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+    auto get_ser = [&](const char* sel) -> std::string {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        char buf[8192]{};
+        size_t n = 0U;
+        if (gravity_css_serialize_node_computed_style(styles.handle(), nid, buf, sizeof(buf), &n) != GRAVITY_OK) {
+            return {};
+        }
+        return std::string(buf, n);
+    };
+    GRAVITY_TEST_CHECK(get_ser("#c1").find("color: hsl(none 0% 80%)") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#c2").find("color: hsl(none 0% 49.999") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#c3").find("color: hsl(none 0% 18.937") != std::string::npos);
+    const std::string c4_ser = get_ser("#c4");
+    const size_t c4_pos = c4_ser.find("color: ");
+    GRAVITY_TEST_CHECK(c4_pos != std::string::npos);
+    const size_t c4_end = c4_ser.find(';', c4_pos);
+    const std::string c4_val = c4_ser.substr(c4_pos, c4_end - c4_pos);
+    GRAVITY_TEST_CHECK(c4_val.find("0.00006795") != std::string::npos);
+    GRAVITY_TEST_CHECK(c4_val.find("e-") == std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#c5").find("color: color(srgb ") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#c6").find("color: hsl(180 none none)") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#f1").find("font: 16px sans-serif") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#f2").find("font: 700 16px / 1.2 serif") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#f3").find("font: italic ultra-condensed 20px sans-serif") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#m1").find("clip-path: inset(10px 20px)") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#m1").find("mask-border-width: 10px") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#a1").find("anchor-name: --foo") != std::string::npos);
+    GRAVITY_TEST_CHECK(get_ser("#a1").find("position-try-order: most-width") != std::string::npos);
+
+    /* 2. CSS Fonts 4 §2.1 & CSS Masking 1 validation */
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("font-family", 11U, "arial, sans-serif", 17U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("font-family", 11U, "0simple", 7U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("font-family", 11U, "'times' new roman", 17U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("font", 4U, "16px arial, 'times' new roman", 29U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("font", 4U, "caption", 7U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("font", 4U, "italic ultra-condensed 16px/1.2 serif", 37U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("clip-path", 9U, "inset(10px 20px round 5px / 10px)", 33U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("clip-path", 9U, "polygon(round 1%, 1px 2px)", 26U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("clip-path", 9U, "auto", 4U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("clip", 4U, "none", 4U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("mask-composite", 14U, "auto", 4U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("mask-type", 9U, "auto", 4U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("mask-type", 9U, "alpha", 5U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("perspective", 11U, "20px", 4U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("content-visibility", 18U, "hidden", 6U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("color", 5U, "color-layers(red, blue)", 23U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("color", 5U, "color-layers(multiply, red, blue)", 33U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("color", 5U, "color-layers(bogus, red)", 24U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("color", 5U, "color-layers(normal)", 20U));
+    /* Wave 13-14: single-color color-mix, white-space shorthand, display-3, multicol/image/perspective-origin */
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("color", 5U, "color-mix(in hsl, hsl(none none none))", 38U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("white-space", 11U, "preserve nowrap", 15U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("white-space", 11U, "discard-after discard-before", 28U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("white-space", 11U, "normal discard-before", 21U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("white-space", 11U, "discard-before discard-before", 29U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("display", 7U, "run-in flow-root list-item", 26U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("display", 7U, "inline flow-root", 16U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("display", 7U, "flex list-item", 14U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("column-span", 11U, "all", 3U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("column-wrap", 11U, "wrap", 4U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("perspective-origin", 18U, "20px 30px", 9U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("image-orientation", 17U, "from-image", 10U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("image-rendering", 15U, "pixelated", 9U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("max-width", 9U, "stretch(100px)", 14U));
+    GRAVITY_TEST_CHECK(gravity_css_supports_property_value("text-transform", 14U, "math-auto", 9U));
+    GRAVITY_TEST_CHECK(!gravity_css_supports_property_value("text-transform", 14U, "bogus-case", 10U));
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
+int test_wave18_shadow_clip_bg_pos_and_discrete_props() {
+    auto supports = [](std::string_view p, std::string_view v) {
+        return gravity_css_supports_property_value(p.data(), p.size(), v.data(), v.size());
+    };
+    GRAVITY_TEST_CHECK(supports("clip", "rect(10px 20px 30px 40px)"));
+    GRAVITY_TEST_CHECK(supports("clip", "rect(-60px -40px -20px 0px)"));
+    GRAVITY_TEST_CHECK(supports("clip", "rect(50px, auto, auto, 50px)"));
+    GRAVITY_TEST_CHECK(supports("mask", "url(\"https://example.com/\") repeat-y 50% 50%"));
+    GRAVITY_TEST_CHECK(supports("background-attachment", "fixed"));
+    GRAVITY_TEST_CHECK(supports("background-blend-mode", "overlay"));
+    GRAVITY_TEST_CHECK(supports("background-clip", "content-box"));
+    GRAVITY_TEST_CHECK(supports("background-origin", "border-box"));
+    GRAVITY_TEST_CHECK(supports("border-image-repeat", "round"));
+
+    const std::string html =
+        "<!doctype html><html><head><style>"
+        "#sh { box-shadow: rgb(10, 20, 30) 1px 2px 3px 4px inset, rgb(20, 40, 60) 5px 6px 7px 8px; "
+        "text-shadow: rgb(1, 2, 3) 4px 5px 6px; "
+        "background-position: top 20% left 40%; "
+        "background-repeat: round; }"
+        "#init { background-position: initial; }"
+        "</style></head><body><div id='sh'></div><div id='init'></div></body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    auto styles = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(styles.valid());
+    auto get_ser = [&](const char* sel) -> std::string {
+        const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc);
+        char buf[8192]{};
+        size_t n = 0U;
+        if (gravity_css_serialize_node_computed_style(styles.handle(), nid, buf, sizeof(buf), &n) != GRAVITY_OK) {
+            return {};
+        }
+        return std::string(buf, n);
+    };
+    const std::string sh_ser = get_ser("#sh");
+    GRAVITY_TEST_CHECK(sh_ser.find("box-shadow: rgb(10, 20, 30) 1px 2px 3px 4px inset, rgb(20, 40, 60) 5px 6px 7px 8px;") != std::string::npos);
+    GRAVITY_TEST_CHECK(sh_ser.find("text-shadow: rgb(1, 2, 3) 4px 5px 6px;") != std::string::npos);
+    GRAVITY_TEST_CHECK(sh_ser.find("background-position: 40% 20%;") != std::string::npos);
+    GRAVITY_TEST_CHECK(sh_ser.find("background-repeat: round;") != std::string::npos);
+    const std::string init_ser = get_ser("#init");
+    GRAVITY_TEST_CHECK(init_ser.find("background-position: 0% 0%;") != std::string::npos);
+
+    /* Wave 20: specified-value color() / lab() calc syntax acceptance. */
+    GRAVITY_TEST_CHECK(supports("color", "color(srgb calc(0.5 + 1) calc(0.5 - 1) calc(0.5) / calc(-0.5 + 1))"));
+    GRAVITY_TEST_CHECK(supports("color", "lab(calc(150) calc(-0.5) calc(1.5) / calc(0.5))"));
+    GRAVITY_TEST_CHECK(supports("color", "lab(200 calc(50%) 0.5)"));
+    /* Wave 21: strict box-shadow grammar + computed display preservation. */
+    GRAVITY_TEST_CHECK(!supports("box-shadow", "auto"));
+    GRAVITY_TEST_CHECK(!supports("box-shadow", "1px 2px -3px"));
+    GRAVITY_TEST_CHECK(!supports("box-shadow", "-4px 4px red 8px -8px"));
+    GRAVITY_TEST_CHECK(!supports("box-shadow", "inset 4px -4px inset"));
+    GRAVITY_TEST_CHECK(supports("box-shadow", "inset 1px 2px red"));
+    /* Wave 22: CSS Images 4 §3.4 gradient color-stop list validation + single stop. */
+    GRAVITY_TEST_CHECK(supports("background-image", "linear-gradient(black)"));
+    GRAVITY_TEST_CHECK(supports("background-image", "linear-gradient(black 0%, 25%, white 100%)"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "linear-gradient()"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "linear-gradient(black, 25%)"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "linear-gradient(black, 25%, 50%, white)"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "linear-gradient(black, 25% 50%, white)"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "linear-gradient(black 10% 25% 50%, white)"));
+    /* Wave 23: radial-gradient bare percentage rejected + image-set string form accepted. */
+    GRAVITY_TEST_CHECK(!supports("background-image", "radial-gradient(0%, black, white)"));
+    GRAVITY_TEST_CHECK(supports("background-image", "radial-gradient(50% 50%, black, white)"));
+    GRAVITY_TEST_CHECK(supports("background-image", "image-set(\"example.jpg\" 1x)"));
+    /* Wave 25: font-size-adjust grammar, image-set on non-bg properties, blockification, system colors, column-rule/transform-origin. */
+    GRAVITY_TEST_CHECK(!supports("font-size-adjust", "auto"));
+    GRAVITY_TEST_CHECK(!supports("font-size-adjust", "-10"));
+    GRAVITY_TEST_CHECK(!supports("font-size-adjust", "0.5 ex-height"));
+    GRAVITY_TEST_CHECK(!supports("font-size-adjust", "ch 0.5"));
+    GRAVITY_TEST_CHECK(!supports("font-size-adjust", "ex-height"));
+    GRAVITY_TEST_CHECK(supports("font-size-adjust", "cap-height 0.5"));
+    GRAVITY_TEST_CHECK(supports("font-size-adjust", "from-font"));
+    {
+        char cbuf[256]{};
+        size_t clen = 0U;
+        const std::string_view v1 = "-webkit-image-set(url(\"example.png\") 1x)";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("content", 7U, v1.data(), v1.size(), cbuf, sizeof(cbuf), &clen));
+        GRAVITY_TEST_CHECK(std::string_view(cbuf, clen) == "image-set(url(\"example.png\") 1x)");
+        clen = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("cursor", 6U, v1.data(), v1.size(), cbuf, sizeof(cbuf), &clen));
+        GRAVITY_TEST_CHECK(std::string_view(cbuf, clen) == "image-set(url(\"example.png\") 1x)");
+        clen = 0U;
+        const std::string_view fsa = "ex-height 0.5";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("font-size-adjust", 16U, fsa.data(), fsa.size(), cbuf, sizeof(cbuf), &clen));
+        GRAVITY_TEST_CHECK(std::string_view(cbuf, clen) == "0.5");
+    }
+    {
+        const std::string html25 =
+            "<!doctype html><html><head><style>"
+            "#tba { display: table-row-group; position: absolute; }"
+            "#tbf { display: table-row-group; float: left; }"
+            "#cr { column-rule-width: initial; color: rgb(70, 170, 70); column-rule-color: initial; }"
+            "#sc { color: CanvasText; background-color: LinkText; border-top-style: solid; border-top-color: Mark; }"
+            "#to { width: 50px; height: 50px; transform-origin: 10px 30px; }"
+            "</style></head><body><div id='tba'></div><div id='tbf'></div><div id='cr'></div><div id='sc'></div><div id='to'></div></body></html>";
+        GravityDocument* doc25 = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html25.data(), html25.size(), nullptr, &doc25) == GRAVITY_OK);
+        auto st25 = gravity::StyleTree::resolve_document(doc25);
+        auto ser25 = [&](const char* sel) -> std::string {
+            const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc25);
+            char buf[8192]{};
+            size_t n = 0U;
+            if (gravity_css_serialize_node_computed_style(st25.handle(), nid, buf, sizeof(buf), &n) != GRAVITY_OK) return {};
+            return std::string(buf, n);
+        };
+        GRAVITY_TEST_CHECK(ser25("#tba").find("display: block;") != std::string::npos);
+        GRAVITY_TEST_CHECK(ser25("#tbf").find("display: block;") != std::string::npos);
+        const std::string cr_ser = ser25("#cr");
+        GRAVITY_TEST_CHECK(cr_ser.find("column-rule-width: 3px;") != std::string::npos);
+        GRAVITY_TEST_CHECK(cr_ser.find("column-rule-color: rgb(70, 170, 70);") != std::string::npos);
+        const std::string sc_ser = ser25("#sc");
+        GRAVITY_TEST_CHECK(sc_ser.find("color: rgb(0, 0, 0);") != std::string::npos);
+        GRAVITY_TEST_CHECK(sc_ser.find("background-color: rgb(0, 0, 238);") != std::string::npos);
+        GRAVITY_TEST_CHECK(sc_ser.find("border-top-color: rgb(255, 255, 0);") != std::string::npos);
+        GRAVITY_TEST_CHECK(ser25("#to").find("transform-origin: 10px 30px;") != std::string::npos);
+        gravity_document_destroy(doc25);
+    }
+    {
+        const std::string html27 =
+            "<!doctype html><html><head><style>"
+            "#ar { aspect-ratio: auto 1 / 2; }"
+            "#ti { text-indent: 50px hanging each-line; }"
+            "#cw { column-rule-width: calc(10px - 20px); }"
+            "#fl::first-line { background-attachment: fixed; font-size-adjust: 0.5; }"
+            "</style></head><body><div id='ar'></div><div id='ti'></div><div id='cw'></div><div id='fl'>hello</div></body></html>";
+        GravityDocument* doc27 = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html27.data(), html27.size(), nullptr, &doc27) == GRAVITY_OK);
+        auto st27 = gravity::StyleTree::resolve_document(doc27);
+        auto ser27 = [&](const char* sel) -> std::string {
+            const GravityNodeId nid = gravity::CssSelector::parse(sel).query_first(doc27);
+            char buf[8192]{};
+            size_t n = 0U;
+            if (gravity_css_serialize_node_computed_style(st27.handle(), nid, buf, sizeof(buf), &n) != GRAVITY_OK) return {};
+            return std::string(buf, n);
+        };
+        GRAVITY_TEST_CHECK(ser27("#ar").find("aspect-ratio: auto 1 / 2;") != std::string::npos);
+        GRAVITY_TEST_CHECK(ser27("#ti").find("text-indent: 50px hanging each-line;") != std::string::npos);
+        GRAVITY_TEST_CHECK(ser27("#cw").find("column-rule-width: 0px;") != std::string::npos);
+        const GravityNodeId fl_id = gravity::CssSelector::parse("#fl").query_first(doc27);
+        char pbuf[8192]{};
+        size_t pn = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_serialize_pseudo_computed_style(st27.handle(), fl_id, "first-line", 10U, pbuf, sizeof(pbuf), &pn) == GRAVITY_OK);
+        const std::string fl_ser(pbuf, pn);
+        GRAVITY_TEST_CHECK(fl_ser.find("background-attachment: fixed;") != std::string::npos);
+        GRAVITY_TEST_CHECK(fl_ser.find("font-size-adjust: 0.5;") != std::string::npos);
+        gravity_document_destroy(doc27);
+    }
+    /* Wave 28: CSSOM §6.7.2 font-family string escaping + CSS Fonts 4 §2.1 font shorthand CSS-wide rejection. */
+    GRAVITY_TEST_CHECK(!supports("font", "16px default"));
+    GRAVITY_TEST_CHECK(!supports("font", "16px initial"));
+    GRAVITY_TEST_CHECK(!supports("font", "16px inherit"));
+    GRAVITY_TEST_CHECK(!supports("font", "16px unset"));
+    {
+        char fbuf[256]{};
+        size_t flen = 0U;
+        const std::string_view fv = "16px arial,  helvetica,  '\\\"times new roman',  sans-serif";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("font", 4U, fv.data(), fv.size(), fbuf, sizeof(fbuf), &flen));
+        GRAVITY_TEST_CHECK(std::string_view(fbuf, flen) == "16px arial, helvetica, \"\\\"times new roman\", sans-serif");
+    }
+    /* Wave 29: image-set() validation, ::first-line property allowlist & text-decoration shorthand, clip-path border-box elision. */
+    GRAVITY_TEST_CHECK(!supports("background-image", "image-set(url(\"a.png\") 1invalidResUnit)"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "image-set(url(\"a.png\") -1x)"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "image-set(url(\"a.png\") 1x 2x)"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "image-set(url(\"a.png\") type(image/png))"));
+    GRAVITY_TEST_CHECK(!supports("background-image", "image-set(image-set(url(\"a.png\")) 2x)"));
+    GRAVITY_TEST_CHECK(!supports("cursor", "image-set(linear-gradient(black, white) 1x)"));
+    GRAVITY_TEST_CHECK(supports("background-image", "image-set(url(\"a.png\") 1x type(\"image/png\"))"));
+    {
+        const std::string html29 =
+            "<!doctype html><html><head><style>"
+            "#cp { clip-path: circle(10px) border-box; }"
+            "#fl2::first-line { text-decoration: overline wavy rgb(10, 20, 30); text-underline-position: under; margin: 10px; position: absolute; }"
+            "#mk::marker { unicode-bidi: plaintext; text-combine-upright: all; position: absolute; }"
+            "</style></head><body><div id='cp'></div><div id='fl2'>hi</div><ul><li id='mk'>item</li></ul></body></html>";
+        GravityDocument* doc29 = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html29.data(), html29.size(), nullptr, &doc29) == GRAVITY_OK);
+        auto st29 = gravity::StyleTree::resolve_document(doc29);
+        const GravityNodeId cp_id = gravity::CssSelector::parse("#cp").query_first(doc29);
+        const GravityNodeId fl2_id = gravity::CssSelector::parse("#fl2").query_first(doc29);
+        const GravityNodeId mk_id = gravity::CssSelector::parse("#mk").query_first(doc29);
+        char buf29[8192]{};
+        size_t n29 = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(st29.handle(), cp_id, buf29, sizeof(buf29), &n29) == GRAVITY_OK);
+        const std::string cp_ser(buf29, n29);
+        GRAVITY_TEST_CHECK(cp_ser.find("clip-path: circle(10px);") != std::string::npos);
+        GRAVITY_TEST_CHECK(gravity_css_serialize_pseudo_computed_style(st29.handle(), fl2_id, "first-line", 10U, buf29, sizeof(buf29), &n29) == GRAVITY_OK);
+        const std::string fl2_ser(buf29, n29);
+        GRAVITY_TEST_CHECK(fl2_ser.find("text-decoration: overline wavy rgb(10, 20, 30);") != std::string::npos);
+        GRAVITY_TEST_CHECK(fl2_ser.find("text-underline-position: under;") != std::string::npos);
+        GRAVITY_TEST_CHECK(fl2_ser.find("position: static;") != std::string::npos);
+        GRAVITY_TEST_CHECK(gravity_css_serialize_pseudo_computed_style(st29.handle(), mk_id, "marker", 6U, buf29, sizeof(buf29), &n29) == GRAVITY_OK);
+        const std::string mk_ser(buf29, n29);
+        GRAVITY_TEST_CHECK(mk_ser.find("unicode-bidi: plaintext;") != std::string::npos);
+        GRAVITY_TEST_CHECK(mk_ser.find("text-combine-upright: all;") != std::string::npos);
+        GRAVITY_TEST_CHECK(mk_ser.find("position: static;") != std::string::npos);
+        gravity_document_destroy(doc29);
+    }
+    /* Wave 30: border-image-source image-set(), text-combine-upright, quotes, animation-range. */
+    GRAVITY_TEST_CHECK(supports("border-image-source", "image-set(url(\"a.png\") 1x)"));
+    GRAVITY_TEST_CHECK(supports("text-combine-upright", "all"));
+    GRAVITY_TEST_CHECK(!supports("text-combine-upright", "auto"));
+    GRAVITY_TEST_CHECK(supports("quotes", "\"«\" \"»\""));
+    GRAVITY_TEST_CHECK(supports("animation-range", "contain 10px cover 20px"));
+    /* Wave 31: image-set type() quote escaping + line-break mode C ABI. */
+    {
+        char ibuf[128]{};
+        size_t ilen = 0U;
+        const std::string_view iv = "image-set(url(\"x\") 1x type(\"a\\\"\"))";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("background-image", 16U, iv.data(), iv.size(), ibuf, sizeof(ibuf), &ilen));
+        GRAVITY_TEST_CHECK(std::string_view(ibuf, ilen) == "image-set(url(\"x\") 1x type(\"a\\\"\"))");
+        const std::string html31 =
+            "<!doctype html><html><head><style>"
+            "#l1 { line-break: strict; } #l2 { line-break: loose; } #l3 { line-break: anywhere; }"
+            "</style></head><body><div id='l1'></div><div id='l2'></div><div id='l3'></div></body></html>";
+        GravityDocument* doc31 = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html31.data(), html31.size(), nullptr, &doc31) == GRAVITY_OK);
+        auto st31 = gravity::StyleTree::resolve_document(doc31);
+        GRAVITY_TEST_CHECK(gravity_css_line_break_mode_for_node(st31.handle(), gravity::CssSelector::parse("#l1").query_first(doc31)) == 1U);
+        GRAVITY_TEST_CHECK(gravity_css_line_break_mode_for_node(st31.handle(), gravity::CssSelector::parse("#l2").query_first(doc31)) == 2U);
+        GRAVITY_TEST_CHECK(gravity_css_line_break_mode_for_node(st31.handle(), gravity::CssSelector::parse("#l3").query_first(doc31)) == 3U);
+        gravity_document_destroy(doc31);
+    }
+    /* Wave 32: CSS Fonts 4 §4.3.2 palette-mix() normalization. */
+    {
+        char pmbuf[256]{};
+        size_t pmlen = 0U;
+        const std::string_view pm1 = "palette-mix(in oklab, 30% light, dark)";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("font-palette", 12U, pm1.data(), pm1.size(), pmbuf, sizeof(pmbuf), &pmlen));
+        GRAVITY_TEST_CHECK(std::string_view(pmbuf, pmlen) == "palette-mix(light 30%, dark 70%)");
+        const std::string_view pm2 = "palette-mix(in srgb, dark 50%, light, --foo)";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("font-palette", 12U, pm2.data(), pm2.size(), pmbuf, sizeof(pmbuf), &pmlen));
+        GRAVITY_TEST_CHECK(std::string_view(pmbuf, pmlen) == "palette-mix(in srgb, dark 50%, light 25%, --foo 25%)");
+        GRAVITY_TEST_CHECK(supports("font-palette", "--"));
+    }
+    /* Wave 34: font-stretch single value validation outside @font-face. */
+    GRAVITY_TEST_CHECK(!supports("font-stretch", "100% 110%"));
+    GRAVITY_TEST_CHECK(!supports("font-stretch", "calc(1 + 10%)"));
+    GRAVITY_TEST_CHECK(supports("font-stretch", "125%"));
+    GRAVITY_TEST_CHECK(supports("font-stretch", "expanded"));
+    /* Wave 35: CSS Fonts 4 §2.5 font-size absolute/relative keywords. */
+    {
+        const std::string html35 =
+            "<!doctype html><html><head><style>"
+            "#p35 { font-size: 20px; } #s35 { font-size: small; } #l35 { font-size: larger; }"
+            "</style></head><body><div id='p35'><div id='s35'></div><div id='l35'></div></div></body></html>";
+        GravityDocument* doc35 = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html35.data(), html35.size(), nullptr, &doc35) == GRAVITY_OK);
+        auto st35 = gravity::StyleTree::resolve_document(doc35);
+        const auto* ss = gravity_css_style_for_node(st35.handle(), gravity::CssSelector::parse("#s35").query_first(doc35));
+        const auto* ls = gravity_css_style_for_node(st35.handle(), gravity::CssSelector::parse("#l35").query_first(doc35));
+        GRAVITY_TEST_CHECK(ss != nullptr && ss->font_size_px == 13.0F);
+        GRAVITY_TEST_CHECK(ls != nullptr && ls->font_size_px == 24.0F);
+        gravity_document_destroy(doc35);
+    }
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2448,5 +2802,7 @@ int main() {
     GRAVITY_RUN_TEST(test_transform_origin_individual_compose_and_zoom);
     GRAVITY_RUN_TEST(test_matrix_zoom_scale_and_no_double_translate_zoom);
     GRAVITY_RUN_TEST(test_anchor_gradient_cim_and_css_color45);
+    GRAVITY_RUN_TEST(test_wave5_color_powerless_fonts_masking_and_shorthands);
+    GRAVITY_RUN_TEST(test_wave18_shadow_clip_bg_pos_and_discrete_props);
     GRAVITY_TEST_SUMMARY();
 }

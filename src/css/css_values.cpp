@@ -4472,6 +4472,9 @@ bool parse_color_with_scheme(const std::vector<Token>& tokens,
             out_color = current_color;
             return true;
         }
+        if (resolve_css_system_color(name, prefers_dark, out_color)) {
+            return true;
+        }
         auto it = std::lower_bound(
             kNamedColors.begin(), kNamedColors.end(), name,
             [](const NamedColorEntry& entry, const std::string& key) {
@@ -4745,12 +4748,13 @@ bool parse_aspect_ratio_tokens(const std::vector<Token>& tokens, float& out_rati
     }
     if (idx < clean.size() && clean[idx].kind == TokenKind::Number) {
         const double num = clean[idx].number_value;
-        if (num <= 0.0) return false;
+        /* CSS Values 4 §10.4: <ratio> permits non-negative numbers including degenerate 0. */
+        if (!std::isfinite(num) || num < 0.0) return false;
         if (idx + 2U < clean.size() && clean[idx + 1U].kind == TokenKind::Delim &&
             clean[idx + 1U].delim == '/' && clean[idx + 2U].kind == TokenKind::Number) {
             const double den = clean[idx + 2U].number_value;
-            if (den <= 0.0) return false;
-            out_ratio = static_cast<float>(num / den);
+            if (!std::isfinite(den) || den < 0.0) return false;
+            out_ratio = (num > 0.0 && den > 0.0) ? static_cast<float>(num / den) : 0.0F;
             return true;
         }
         if (idx + 1U == clean.size()) {
@@ -5344,6 +5348,10 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
                 ++wi;
             }
             if (!has_shape && size_parts.empty() && !has_pos) return false;
+            if (!has_shape && !has_extent_kw && size_parts.size() == 1U &&
+                size_parts[0].find('%') != std::string::npos) {
+                return false;
+            }
             if (has_shape && shape_kw == "circle") {
                 if (size_parts.size() > 1U) return false;
                 spec_parts.push_back("circle");
@@ -5466,7 +5474,7 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
 
         bool closed = false;
         const auto args = split_fn_args_by_comma(tokens, i, closed);
-        if (!closed || args.size() < 2U) return false;
+        if (!closed || args.empty()) return false;
 
         out_repeating = (fn.rfind("repeating-", 0U) == 0U);
         out_kind = is_rad ? GRAVITY_GRADIENT_RADIAL
@@ -5482,7 +5490,7 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         out_cy_pct = prelude.cy_pct;
         const size_t stop_start = prelude.is_prelude ? 1U : 0U;
 
-        if (args.size() - stop_start < 2U) return false;
+        if (args.size() <= stop_start) return false;
         std::vector<GravityCssGradientStop> stops;
         bool any_length_stop = false;
         bool prev_was_hint = true; /* First item cannot be a color hint */
@@ -5616,7 +5624,7 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                 }
             }
         }
-        if (stops.size() < 2U) return false;
+        if (stops.empty()) return false;
         if (!stops.front().has_position) {
             stops.front().position = 0.0F;
             stops.front().is_length_px = false;
@@ -5701,13 +5709,67 @@ bool format_gradient_string_impl(const std::vector<Token>& tokens,
     const bool is_con = (fn == "conic-gradient" || fn == "repeating-conic-gradient");
     bool closed = false;
     const auto args = split_fn_args_by_comma(tokens, fn_idx, closed);
-    if (!closed || args.size() < 2U) return false;
+    if (!closed || args.empty()) return false;
 
     ParsedGradientPrelude prelude{};
     if (!parse_gradient_prelude(args[0], is_lin, is_rad, is_con, stop_ctx, resolve_computed, prelude)) {
         return false;
     }
     const size_t stop_start = prelude.is_prelude ? 1U : 0U;
+    if (stop_start >= args.size()) return false;
+
+    /* CSS Images 4 §3.4: validate color stop list & interpolation hints. */
+    auto is_stop_pos = [&](const std::vector<Token>& pt) -> bool {
+        if (pt.empty()) return false;
+        if (pt.size() == 1U) {
+            const Token& tk = pt[0];
+            if (tk.kind == TokenKind::Percentage) return true;
+            if (tk.kind == TokenKind::Number && tk.number_value == 0.0) return true;
+            if (tk.kind == TokenKind::Dimension) {
+                double dummy_deg = 0.0;
+                if (is_con) return parse_angle_deg(tk, dummy_deg);
+                return !parse_angle_deg(tk, dummy_deg);
+            }
+            return false;
+        }
+        if (pt[0].kind == TokenKind::Function && is_css_math_function_name(ascii_lower(pt[0].text))) {
+            return true;
+        }
+        return false;
+    };
+    constexpr size_t kMaxColorStopPositions = 2U;
+    bool prev_was_hint = false;
+    for (size_t ai = stop_start; ai < args.size(); ++ai) {
+        const auto parts = split_tokens_by_space(args[ai]);
+        if (parts.empty()) return false;
+        bool saw_color = false;
+        size_t pos_count = 0U;
+        for (const auto& p : parts) {
+            if (p.empty()) return false;
+            if (is_stop_pos(p)) {
+                ++pos_count;
+                if (pos_count > kMaxColorStopPositions) return false;
+                continue;
+            }
+            GravityCssColor dummy_c{};
+            if (!saw_color && gravity::css_internal::parse_color_with_scheme(
+                                  p, current_color, prefers_dark, dummy_c, &stop_ctx)) {
+                if (pos_count > 0U) return false;
+                saw_color = true;
+                continue;
+            }
+            return false;
+        }
+        if (!saw_color) {
+            /* Interpolation hint: must have exactly 1 position, cannot be first/last/consecutive. */
+            if (pos_count != 1U || ai == stop_start || ai + 1U == args.size() || prev_was_hint) {
+                return false;
+            }
+            prev_was_hint = true;
+        } else {
+            prev_was_hint = false;
+        }
+    }
 
     bool has_non_legacy = false;
     for (size_t ai = stop_start; ai < args.size(); ++ai) {
