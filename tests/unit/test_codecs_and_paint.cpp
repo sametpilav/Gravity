@@ -2070,6 +2070,151 @@ int test_svg2_faz37_template_context_mask_outline_srgb_linear_and_link_params() 
     return 0;
 }
 
+int test_svg2_faz38_system_language_radial_double_fo_masks_viewref_and_transitions() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    const GravityImageDecoderPort img = codecs.image_port();
+    auto decode_px = [&](std::string_view svg, uint32_t& out_w, uint32_t& out_h,
+                         std::vector<uint8_t>& out_rgba) -> bool {
+        uint8_t* raw = nullptr;
+        size_t len = 0U;
+        if (img.decode_image(reinterpret_cast<const uint8_t*>(svg.data()), svg.size(),
+                             &out_w, &out_h, &raw, &len, img.user_ctx) != GRAVITY_OK ||
+            raw == nullptr || len < static_cast<size_t>(out_w) * out_h * 4U) {
+            return false;
+        }
+        out_rgba.assign(raw, raw + static_cast<size_t>(out_w) * out_h * 4U);
+        img.free_image(raw, len, img.user_ctx);
+        return true;
+    };
+    auto px_at = [](const std::vector<uint8_t>& rgba, uint32_t w, uint32_t x, uint32_t y) {
+        const size_t o = (static_cast<size_t>(y) * w + x) * 4U;
+        return std::array<uint8_t, 4>{rgba[o], rgba[o + 1U], rgba[o + 2U], rgba[o + 3U]};
+    };
+
+    /* 1. SVG 2 §5.11.4 BCP-47 systemLanguage token matching (never substring-match "x-nonexistent"). */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='20'>"
+            "<rect x='0' y='0' width='20' height='20' fill='#008000'/>"
+            "<rect x='0' y='0' width='20' height='20' fill='#ff0000' systemLanguage='x-nonexistent'/>"
+            "<rect x='20' y='0' width='20' height='20' fill='#008000' systemLanguage='fr, en-US'/>"
+            "<rect x='40' y='0' width='20' height='20' fill='#008000' systemLanguage='en'/>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        for (const uint32_t x : {10U, 30U, 50U}) {
+            const auto p = px_at(rgba, w, x, 10U);
+            GRAVITY_TEST_CHECK(p[0] == 0U && p[1] == 128U && p[2] == 0U && p[3] == 255U);
+        }
+    }
+
+    /* 2. Double-precision concentric radialGradient fr=50 equals fr=0 offset-shifted stops. */
+    {
+        constexpr std::string_view kA =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>"
+            "<defs><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='100' cy='100' fx='100' fy='100' r='100' fr='50'>"
+            "<stop offset='0%' stop-color='#0000ff'/><stop offset='50%' stop-color='#00ffff'/>"
+            "<stop offset='100%' stop-color='#ffff00'/></radialGradient></defs>"
+            "<rect width='200' height='200' fill='url(#g)'/></svg>";
+        constexpr std::string_view kB =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>"
+            "<defs><radialGradient id='g' gradientUnits='userSpaceOnUse' cx='100' cy='100' fx='100' fy='100' r='100'>"
+            "<stop offset='50%' stop-color='#0000ff'/><stop offset='75%' stop-color='#00ffff'/>"
+            "<stop offset='100%' stop-color='#ffff00'/></radialGradient></defs>"
+            "<rect width='200' height='200' fill='url(#g)'/></svg>";
+        uint32_t wa = 0U, ha = 0U, wb = 0U, hb = 0U;
+        std::vector<uint8_t> ra, rb;
+        GRAVITY_TEST_CHECK(decode_px(kA, wa, ha, ra) && decode_px(kB, wb, hb, rb));
+        GRAVITY_TEST_CHECK(wa == wb && ha == hb && ra == rb);
+    }
+
+    /* 3. Negative radial fr clamps to 0; :link pseudo-class applies to <a href>. */
+    {
+        constexpr std::string_view kSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='40'>"
+            "<style>a:link rect { fill: #008000; }</style>"
+            "<defs><radialGradient id='rg' cx='0.5' cy='0.5' r='0.5' fr='-1'>"
+            "<stop offset='0' stop-color='#008000'/><stop offset='1' stop-color='#008000'/>"
+            "</radialGradient></defs>"
+            "<rect x='0' y='0' width='40' height='40' fill='url(#rg)'/>"
+            "<a href='#ok'><rect x='40' y='0' width='40' height='40' fill='#ff0000'/></a>"
+            "</svg>";
+        uint32_t w = 0U, h = 0U;
+        std::vector<uint8_t> rgba;
+        GRAVITY_TEST_CHECK(decode_px(kSvg, w, h, rgba));
+        for (const uint32_t x : {20U, 60U}) {
+            const auto p = px_at(rgba, w, x, 20U);
+            GRAVITY_TEST_CHECK(p[0] == 0U && p[1] == 128U && p[2] == 0U && p[3] == 255U);
+        }
+    }
+
+    /* 4. <image href="data:image/svg+xml,...#view"> preserves #view fragment through Page pipeline. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 100U;
+        cfg.viewport_height = 100U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='100' height='100'>"
+            "<rect width='100' height='100' fill='#ff0000'/>"
+            "<image preserveAspectRatio='none' width='100' height='100' "
+            "xlink:href=\"data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'%3e"
+            "%3cview id='v' preserveAspectRatio='none' viewBox='0 0 100 100'/%3e"
+            "%3crect width='100' height='100' fill='green'/%3e%3c/svg%3e#v\"/>"
+            "</svg></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 100U * 100U * 4U);
+        const size_t o = (50U * 100U + 50U) * 4U;
+        GRAVITY_TEST_CHECK(fb[o] == 0U && fb[o + 1U] == 128U && fb[o + 2U] == 0U);
+    }
+
+    /* 5. <foreignObject> CSS mask: url('#id') — missing=transparent, display:none=disabled, active=SVG mask. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 180U;
+        cfg.viewport_height = 60U;
+        cfg.image_port = img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        const std::string html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#fff;'>"
+            "<svg style='display:none'><defs><mask id='nm'><rect width='60' height='60' fill='#4d4d4d'/></mask></defs></svg>"
+            "<svg width='60' height='60' style='display:inline-block'><defs>"
+            "<mask id='am'><rect x='0' y='0' width='30' height='60' fill='#fff'/></mask></defs>"
+            "<foreignObject width='60' height='60'>"
+            "<div style='width:60px;height:60px;background:#ff0000;mask:url(#missing);'></div>"
+            "</foreignObject></svg>"
+            "<svg width='60' height='60' style='display:inline-block'><foreignObject width='60' height='60'>"
+            "<div style='width:60px;height:60px;background:#008000;mask:url(#nm);'></div>"
+            "</foreignObject></svg>"
+            "<svg width='60' height='60' style='display:inline-block'><foreignObject width='60' height='60'>"
+            "<div style='width:60px;height:60px;background:#008000;mask:url(#am);'></div>"
+            "</foreignObject></svg>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* fb = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(fb != nullptr && fb_len >= 180U * 60U * 4U);
+        const size_t miss_o = (30U * 180U + 30U) * 4U;
+        const size_t dis_o = (30U * 180U + 90U) * 4U;
+        const size_t act_in = (30U * 180U + 135U) * 4U;
+        const size_t act_out = (30U * 180U + 165U) * 4U;
+        GRAVITY_TEST_CHECK(fb[miss_o] == 255U && fb[miss_o + 1U] == 255U && fb[miss_o + 2U] == 255U);
+        GRAVITY_TEST_CHECK(fb[dis_o] == 0U && fb[dis_o + 1U] == 128U && fb[dis_o + 2U] == 0U);
+        GRAVITY_TEST_CHECK(fb[act_in] == 0U && fb[act_in + 1U] == 128U && fb[act_in + 2U] == 0U);
+        GRAVITY_TEST_CHECK(fb[act_out] == 255U && fb[act_out + 1U] == 255U && fb[act_out + 2U] == 255U);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2086,5 +2231,6 @@ int main() {
     GRAVITY_RUN_TEST(test_faz35_select_mask_details_importmap_and_subresource);
     GRAVITY_RUN_TEST(test_svg2_paths_gradients_clip_marker_calc_and_fragments);
     GRAVITY_RUN_TEST(test_svg2_faz37_template_context_mask_outline_srgb_linear_and_link_params);
+    GRAVITY_RUN_TEST(test_svg2_faz38_system_language_radial_double_fo_masks_viewref_and_transitions);
     GRAVITY_TEST_SUMMARY();
 }

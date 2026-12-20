@@ -456,6 +456,13 @@ bool detect_builtin_intrinsic_size_ctx(const GravityDocument* doc,
             std::string_view dv;
             if (!get_dom_attr_ci(doc, dom_node, "data", dv) || dv.empty()) return false;
         }
+        if (tag == "embed") {
+            std::string_view src;
+            if (get_dom_attr_ci(doc, dom_node, "src", src) &&
+                parse_svg_data_uri(src, out_w, out_h, out_has_ratio, out_ratio_only)) {
+                return true;
+            }
+        }
         out_w = static_cast<float>(GRAVITY_IFRAME_DEFAULT_WIDTH_PX);
         out_h = static_cast<float>(GRAVITY_IFRAME_DEFAULT_HEIGHT_PX);
         return true;

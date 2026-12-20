@@ -190,6 +190,19 @@ struct GravityPage {
 
     /* Phase 19: Event loop, interaction, scroll, canvas & media state */
     uint64_t virtual_clock_ms = 0ULL;
+    bool has_smil_svg = false;
+    bool transparent_fb = false;
+    struct SvgFillTransition {
+        GravityCssColor from_col{};
+        GravityCssColor to_col{};
+        uint64_t start_ms = 0ULL;
+        float duration_s = 0.0F;
+        uint32_t steps_n = 1U;
+        bool jump_start = false;
+    };
+    bool has_svg_fill_snapshot = false;
+    std::unordered_map<GravityNodeId, GravityCssColor> prev_svg_fills;
+    std::unordered_map<GravityNodeId, SvgFillTransition> active_svg_fill_transitions;
     uint64_t load_clock_ms = 0ULL;
     float animation_time_sec = 0.0F;
     bool load_event_fired = false;
@@ -743,6 +756,183 @@ std::string encode_base64_str(const uint8_t* data, size_t len) {
     return out;
 }
 
+bool serialize_svg_element_xml(const GravityDocument* doc,
+                               const GravityStyleTree* styles,
+                               GravityNodeId svg_node,
+                               std::vector<uint8_t>& out_bytes,
+                               std::string_view extra_css,
+                               GravityPage* host_page,
+                               size_t fo_depth);
+
+std::string rewrite_fo_svg_masks(const GravityDocument* doc,
+                                 const GravityStyleTree* styles,
+                                 GravityPage* host_page,
+                                 const std::string& inner_html,
+                                 uint32_t iw,
+                                 uint32_t ih,
+                                 size_t fo_depth) {
+    if (doc == nullptr || inner_html.find("url(") == std::string::npos) return inner_html;
+    if (inner_html.find("mask") == std::string::npos && inner_html.find("MASK") == std::string::npos) {
+        return inner_html;
+    }
+    auto find_host_svg_id = [&](std::string_view tid) -> GravityNodeId {
+        std::vector<GravityNodeId> dscan{gravity_document_root(doc)};
+        while (!dscan.empty()) {
+            const GravityNodeId cn = dscan.back();
+            dscan.pop_back();
+            if (cn == GRAVITY_NODE_INVALID) continue;
+            const GravityNodeKind ck = gravity_dom_node_kind(doc, cn);
+            if (ck != GRAVITY_NODE_ELEMENT && ck != GRAVITY_NODE_DOCUMENT) continue;
+            const size_t ac = (ck == GRAVITY_NODE_ELEMENT) ? gravity_dom_element_attr_count(doc, cn) : 0U;
+            for (size_t ai = 0U; ai < ac; ++ai) {
+                GravityAttrView av{};
+                if (gravity_dom_element_attr_at(doc, cn, ai, &av) &&
+                    gravity_str_eq_ascii_ci(av.name_str, {"id", 2U}) &&
+                    av.value.data != nullptr &&
+                    std::string_view(av.value.data, av.value.length) == tid) {
+                    return cn;
+                }
+            }
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, cn);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                dscan.push_back(ch);
+            }
+        }
+        return GRAVITY_NODE_INVALID;
+    };
+    auto has_display_none_ancestor = [&](GravityNodeId nid) -> bool {
+        for (GravityNodeId ma = nid; ma != GRAVITY_NODE_INVALID; ma = gravity_dom_node_parent(doc, ma)) {
+            if (styles != nullptr) {
+                const GravityComputedStyle* mst = gravity_css_style_for_node(styles, ma);
+                if (mst != nullptr && mst->display == GRAVITY_DISPLAY_NONE) return true;
+            }
+            const size_t ana = gravity_dom_element_attr_count(doc, ma);
+            for (size_t aai = 0U; aai < ana; ++aai) {
+                GravityAttrView aav{};
+                if (!gravity_dom_element_attr_at(doc, ma, aai, &aav) || aav.value.data == nullptr) continue;
+                const std::string_view vsv(aav.value.data, aav.value.length);
+                if (gravity_str_eq_ascii_ci(aav.name_str, {"style", 5U})) {
+                    std::string lv(vsv);
+                    for (char& ch : lv) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+                    if (lv.find("display:none") != std::string::npos ||
+                        lv.find("display: none") != std::string::npos) {
+                        return true;
+                    }
+                } else if (gravity_str_eq_ascii_ci(aav.name_str, {"display", 7U}) &&
+                           gravity_str_eq_ascii_ci(aav.value, {"none", 4U})) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    (void)host_page;
+    constexpr uint8_t kZeroPx[4] = {0U, 0U, 0U, 0U};
+    std::string out;
+    out.reserve(inner_html.size());
+    size_t i = 0U;
+    while (i < inner_html.size()) {
+        auto match_prop = [&](std::string_view prop) -> bool {
+            if (i + prop.size() > inner_html.size()) return false;
+            if (i > 0U) {
+                const char prev = inner_html[i - 1U];
+                if ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+                    (prev >= '0' && prev <= '9') || prev == '-') {
+                    return false;
+                }
+            }
+            for (size_t k = 0U; k < prop.size(); ++k) {
+                char c = inner_html[i + k];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+                if (c != prop[k]) return false;
+            }
+            return true;
+        };
+        const bool is_mask_img = match_prop("mask-image:");
+        const bool is_mask = !is_mask_img && match_prop("mask:");
+        if (is_mask_img || is_mask) {
+            const size_t prop_len = is_mask_img ? 11U : 5U;
+            size_t end = inner_html.find_first_of(";\"", i + prop_len);
+            if (end == std::string::npos) end = inner_html.size();
+            const std::string_view val(inner_html.data() + i + prop_len, end - (i + prop_len));
+            const size_t up = val.find("url(");
+            const size_t cp = (up != std::string_view::npos) ? val.find(')', up + 4U) : std::string_view::npos;
+            if (up != std::string_view::npos && cp != std::string_view::npos) {
+                std::string_view ref = val.substr(up + 4U, cp - (up + 4U));
+                while (!ref.empty() && (ref.front() == ' ' || ref.front() == '\t' || ref.front() == '\'' || ref.front() == '"')) {
+                    ref.remove_prefix(1U);
+                }
+                while (!ref.empty() && (ref.back() == ' ' || ref.back() == '\t' || ref.back() == '\'' || ref.back() == '"')) {
+                    ref.remove_suffix(1U);
+                }
+                if (ref.starts_with("#") && ref.size() > 1U) {
+                    const std::string_view tid = ref.substr(1U);
+                    const GravityNodeId found = find_host_svg_id(tid);
+                    if (found == GRAVITY_NODE_INVALID ||
+                        !gravity_str_eq_ascii_ci(gravity_dom_node_tag_name(doc, found), {"mask", 4U})) {
+                        /* CSS Masking 1 §7.1: missing/invalid mask image renders transparent black. */
+                        const std::vector<uint8_t> png = encode_rgba_stored_png(kZeroPx, 1U, 1U);
+                        out.append("mask-image:url(data:image/png;base64,");
+                        out.append(encode_base64_str(png.data(), png.size()));
+                        out.push_back(')');
+                        i = end;
+                        continue;
+                    }
+                    if (has_display_none_ancestor(found)) {
+                        /* FXTF css-masking-1 #245: display:none on <mask> (or ancestor) disables masking. */
+                        out.append("mask-image:none");
+                        i = end;
+                        continue;
+                    }
+                    if (iw > 0U && ih > 0U) {
+                        std::vector<uint8_t> sub_bytes;
+                        if (serialize_svg_element_xml(doc, nullptr, found, sub_bytes, {}, nullptr, fo_depth + 1U) &&
+                            !sub_bytes.empty()) {
+                            std::string mxml(reinterpret_cast<const char*>(sub_bytes.data()), sub_bytes.size());
+                            const size_t open_end = mxml.find('>');
+                            if (open_end != std::string::npos) {
+                                /* Ensure mask element keeps id="__gfm" for self-contained SVG data URI (< GRAVITY_CSS_URL_MAX). */
+                                std::string open_tag = mxml.substr(0U, open_end + 1U);
+                                const size_t id_pos = open_tag.find("id=");
+                                if (id_pos != std::string::npos) {
+                                    const size_t q0 = open_tag.find_first_of("\"'", id_pos + 3U);
+                                    const size_t q1 = (q0 != std::string::npos) ? open_tag.find(open_tag[q0], q0 + 1U) : std::string::npos;
+                                    if (q0 != std::string::npos && q1 != std::string::npos) {
+                                        open_tag.replace(q0 + 1U, q1 - q0 - 1U, "__gfm");
+                                    }
+                                } else {
+                                    const bool sc = (open_tag.size() >= 2U && open_tag[open_tag.size() - 2U] == '/');
+                                    open_tag.insert(sc ? open_tag.size() - 2U : open_tag.size() - 1U, " id=\"__gfm\"");
+                                }
+                                char hdr[192]{};
+                                std::snprintf(hdr, sizeof(hdr),
+                                              "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%u\" height=\"%u\"><defs>",
+                                              iw, ih);
+                                std::string wrap_svg = hdr;
+                                wrap_svg.append(open_tag);
+                                wrap_svg.append(mxml.data() + open_end + 1U, mxml.size() - (open_end + 1U));
+                                wrap_svg.append("</defs><rect width=\"100%\" height=\"100%\" fill=\"#fff\" mask=\"url(#__gfm)\"/></svg>");
+                                const std::string b64 = encode_base64_str(
+                                    reinterpret_cast<const uint8_t*>(wrap_svg.data()), wrap_svg.size());
+                                if (b64.size() + 32U < static_cast<size_t>(GRAVITY_CSS_URL_MAX)) {
+                                    out.append("mask-image:url(data:image/svg+xml;base64,");
+                                    out.append(b64);
+                                    out.push_back(')');
+                                    i = end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_back(inner_html[i++]);
+    }
+    return out;
+}
+
 std::string serialize_dom_children_html(const GravityDocument* doc, GravityNodeId parent) {
     struct Fr { GravityNodeId n; bool closing; };
     std::string html;
@@ -807,6 +997,14 @@ std::string serialize_dom_children_html(const GravityDocument* doc, GravityNodeI
     return html;
 }
 
+std::string rewrite_fo_svg_masks(const GravityDocument* doc,
+                                 const GravityStyleTree* styles,
+                                 GravityPage* host_page,
+                                 const std::string& inner_html,
+                                 uint32_t iw,
+                                 uint32_t ih,
+                                 size_t fo_depth);
+
 bool serialize_svg_element_xml(const GravityDocument* doc,
                                const GravityStyleTree* styles,
                                GravityNodeId svg_node,
@@ -848,8 +1046,8 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
             scan.pop_back();
             if (cn == GRAVITY_NODE_INVALID || gravity_dom_node_kind(doc, cn) != GRAVITY_NODE_ELEMENT) continue;
             const GravityStrSpan nt = gravity_dom_node_tag_name(doc, cn);
+            const size_t ac = gravity_dom_element_attr_count(doc, cn);
             if (nt.data != nullptr && gravity_str_eq_ascii_ci(nt, {"use", 3U})) {
-                const size_t ac = gravity_dom_element_attr_count(doc, cn);
                 for (size_t ai = 0U; ai < ac; ++ai) {
                     GravityAttrView av{};
                     if (!gravity_dom_element_attr_at(doc, cn, ai, &av)) continue;
@@ -860,6 +1058,27 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
                     const size_t hash = hv.find('#');
                     if (hash != std::string_view::npos && hash + 1U < hv.size()) {
                         use_target_ids.emplace(std::string(hv.substr(hash + 1U)), true);
+                    }
+                }
+            }
+            for (size_t ai = 0U; ai < ac; ++ai) {
+                GravityAttrView av{};
+                if (!gravity_dom_element_attr_at(doc, cn, ai, &av) ||
+                    av.value.data == nullptr || av.value.length == 0U) continue;
+                if (gravity_str_eq_ascii_ci(av.name_str, {"mask", 4U}) ||
+                    gravity_str_eq_ascii_ci(av.name_str, {"style", 5U})) {
+                    const std::string_view mv(av.value.data, av.value.length);
+                    const size_t up = mv.find("url(");
+                    if (up != std::string_view::npos) {
+                        const size_t hp = mv.find('#', up);
+                        if (hp != std::string_view::npos && hp + 1U < mv.size()) {
+                            size_t he = hp + 1U;
+                            while (he < mv.size() && mv[he] != ')' && mv[he] != '\'' && mv[he] != '"' &&
+                                   mv[he] != ' ' && mv[he] != '\t' && mv[he] != ';') ++he;
+                            if (he > hp + 1U) {
+                                use_target_ids.emplace(std::string(mv.substr(hp + 1U, he - hp - 1U)), true);
+                            }
+                        }
                     }
                 }
             }
@@ -937,10 +1156,36 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
                 const float ren_h = ov_visible ? std::max(fh, root_fo_h - fy) : fh;
                 const uint32_t iw = std::clamp<uint32_t>(static_cast<uint32_t>(std::ceil(ren_w)), 1U, kMaxForeignObjectDim);
                 const uint32_t ih = std::clamp<uint32_t>(static_cast<uint32_t>(std::ceil(ren_h)), 1U, kMaxForeignObjectDim);
-                const std::string inner_html = serialize_dom_children_html(doc, fr.node);
+                std::string inner_html = serialize_dom_children_html(doc, fr.node);
+                inner_html = rewrite_fo_svg_masks(doc, styles, host_page, inner_html, iw, ih, fo_depth);
                 std::string fo_doc = "<!DOCTYPE html><html><head><style>";
                 fo_doc.append(extra_css);
                 fo_doc.append("html,body{margin:0!important;padding:0!important;width:100%!important;height:100%!important;background:transparent!important;}");
+                /* SVG 2 §3.6 / CSS Display: inherit visibility:hidden into foreignObject so visible children paint. */
+                bool fo_hidden = false;
+                for (GravityNodeId anc = fr.node; anc != GRAVITY_NODE_INVALID;
+                     anc = gravity_dom_node_parent(doc, anc)) {
+                    if (styles != nullptr) {
+                        const GravityComputedStyle* ast = gravity_css_style_for_node(styles, anc);
+                        if (ast != nullptr && ast->visibility == GRAVITY_VISIBILITY_HIDDEN) {
+                            fo_hidden = true;
+                            break;
+                        }
+                    }
+                    const size_t ana = gravity_dom_element_attr_count(doc, anc);
+                    for (size_t aai = 0U; aai < ana; ++aai) {
+                        GravityAttrView aav{};
+                        if (gravity_dom_element_attr_at(doc, anc, aai, &aav) &&
+                            gravity_str_eq_ascii_ci(aav.name_str, {"visibility", 10U}) &&
+                            aav.value.data != nullptr &&
+                            fo_low(std::string_view(aav.value.data, aav.value.length)) == "hidden") {
+                            fo_hidden = true;
+                            break;
+                        }
+                    }
+                    if (fo_hidden || anc == svg_node) break;
+                }
+                if (fo_hidden) fo_doc.append("body{visibility:hidden;}");
                 fo_doc.append("</style></head><body>");
                 fo_doc.append(inner_html);
                 fo_doc.append("</body></html>");
@@ -953,6 +1198,8 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
                 fcfg.transport = host_page->config.transport;
                 GravityPage* fp = gravity_page_create(&fcfg);
                 if (fp != nullptr) {
+                    /* SVG 2 §3.6: foreignObject renders over a transparent backdrop. */
+                    fp->transparent_fb = true;
                     if (gravity_page_load_html(fp, reinterpret_cast<const uint8_t*>(fo_doc.data()),
                                                fo_doc.size(), "about:blank", 11U) == GRAVITY_OK) {
                         size_t fb_len = 0U;
@@ -1000,6 +1247,40 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
         bool has_fill_attr = false;
         bool has_w_attr = false;
         bool has_h_attr = false;
+        float deferred_pct_w = 0.0F;
+        float deferred_pct_h = 0.0F;
+        bool has_active_fill_tr = false;
+        GravityCssColor active_fill_col{};
+        if (host_page != nullptr && !host_page->active_svg_fill_transitions.empty()) {
+            const auto tit = host_page->active_svg_fill_transitions.find(fr.node);
+            if (tit != host_page->active_svg_fill_transitions.end()) {
+                const auto& tr = tit->second;
+                const float dur = tr.duration_s;
+                const float elapsed = (host_page->virtual_clock_ms >= tr.start_ms)
+                                          ? static_cast<float>(host_page->virtual_clock_ms - tr.start_ms) * 0.001F
+                                          : 0.0F;
+                if (dur > 0.0F && elapsed < dur) {
+                    const float lin = std::clamp(elapsed / dur, 0.0F, 1.0F);
+                    float prog = lin;
+                    if (tr.steps_n > 0U) {
+                        const float n_f = static_cast<float>(tr.steps_n);
+                        prog = tr.jump_start ? std::min(1.0F, (std::floor(lin * n_f) + 1.0F) / n_f)
+                                             : std::min(1.0F, std::floor(lin * n_f) / n_f);
+                    }
+                    auto lerp_u8 = [prog](uint8_t a, uint8_t b) -> uint8_t {
+                        return static_cast<uint8_t>(std::clamp(
+                            std::lround(static_cast<float>(a) + (static_cast<float>(b) - static_cast<float>(a)) * prog),
+                            0L, 255L));
+                    };
+                    active_fill_col.r = lerp_u8(tr.from_col.r, tr.to_col.r);
+                    active_fill_col.g = lerp_u8(tr.from_col.g, tr.to_col.g);
+                    active_fill_col.b = lerp_u8(tr.from_col.b, tr.to_col.b);
+                    active_fill_col.a = lerp_u8(tr.from_col.a, tr.to_col.a);
+                    has_active_fill_tr = true;
+                }
+            }
+        }
+        bool emitted_style_attr = false;
         const size_t nattrs = gravity_dom_element_attr_count(doc, fr.node);
         for (size_t ai = 0U; ai < nattrs; ++ai) {
             GravityAttrView av{};
@@ -1012,6 +1293,37 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
                     continue;
                 }
                 if (gravity_str_eq_ascii_ci(av.name_str, {"fill", 4U})) has_fill_attr = true;
+                if (has_active_fill_tr && gravity_str_eq_ascii_ci(av.name_str, {"style", 5U})) {
+                    emitted_style_attr = true;
+                    xml.append(" style=\"");
+                    if (av.value.data != nullptr && av.value.length > 0U) {
+                        append_xml_escaped(xml, std::string_view(av.value.data, av.value.length));
+                        xml.push_back(';');
+                    }
+                    char tbuf[48]{};
+                    std::snprintf(tbuf, sizeof(tbuf), "fill:#%02x%02x%02x\"",
+                                  static_cast<unsigned>(active_fill_col.r),
+                                  static_cast<unsigned>(active_fill_col.g),
+                                  static_cast<unsigned>(active_fill_col.b));
+                    xml.append(tbuf);
+                    continue;
+                }
+                const bool is_pct_root_dim =
+                    (fr.node == svg_node && av.value.data != nullptr &&
+                     std::string_view(av.value.data, av.value.length).find('%') != std::string_view::npos &&
+                     (gravity_str_eq_ascii_ci(av.name_str, {"width", 5U}) ||
+                      gravity_str_eq_ascii_ci(av.name_str, {"height", 6U})));
+                if (is_pct_root_dim && styles != nullptr) {
+                    const std::string pstr(av.value.data, av.value.length);
+                    char* pep = nullptr;
+                    const float pv = std::strtof(pstr.c_str(), &pep);
+                    if (pep != pstr.c_str() && pv > 0.0F) {
+                        if (gravity_str_eq_ascii_ci(av.name_str, {"width", 5U})) deferred_pct_w = pv;
+                        else deferred_pct_h = pv;
+                    }
+                    /* Defer percentage root <svg> width/height so resolved CSS px size is emitted below. */
+                    continue;
+                }
                 if (gravity_str_eq_ascii_ci(av.name_str, {"width", 5U})) has_w_attr = true;
                 if (gravity_str_eq_ascii_ci(av.name_str, {"height", 6U})) has_h_attr = true;
                 xml.push_back(' ');
@@ -1023,18 +1335,94 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
                 xml.push_back('"');
             }
         }
-        if (fr.node == svg_node && styles != nullptr && (!has_w_attr || !has_h_attr)) {
+        if (fr.node == svg_node && styles != nullptr) {
             const GravityComputedStyle* cst = gravity_css_style_for_node(styles, fr.node);
             if (cst != nullptr) {
+                const float vp_w = static_cast<float>(host_page != nullptr ? host_page->config.viewport_width : 0U);
+                const float vp_h = static_cast<float>(host_page != nullptr ? host_page->config.viewport_height : 0U);
+                float cb_w = vp_w;
+                float cb_h = vp_h;
+                for (GravityNodeId anc = gravity_dom_node_parent(doc, fr.node);
+                     anc != GRAVITY_NODE_INVALID;
+                     anc = gravity_dom_node_parent(doc, anc)) {
+                    const GravityComputedStyle* acst = gravity_css_style_for_node(styles, anc);
+                    if (acst == nullptr) continue;
+                    if (acst->width.unit == GRAVITY_LEN_PX && acst->width.value > 0.0F) {
+                        cb_w = acst->width.value;
+                        break;
+                    }
+                    /* CSS Sizing 4 §4.1: derive containing-block width from definite height and aspect-ratio. */
+                    if (const GravityComputedStyleExt* aext = gravity_css_style_ext_for_node(styles, anc);
+                        aext != nullptr && aext->has_aspect_ratio && aext->aspect_ratio > 0.0F &&
+                        acst->height.unit == GRAVITY_LEN_PX && acst->height.value > 0.0F) {
+                        cb_w = acst->height.value * aext->aspect_ratio;
+                        break;
+                    }
+                }
+                for (GravityNodeId anc = gravity_dom_node_parent(doc, fr.node);
+                     anc != GRAVITY_NODE_INVALID;
+                     anc = gravity_dom_node_parent(doc, anc)) {
+                    const GravityComputedStyle* acst = gravity_css_style_for_node(styles, anc);
+                    if (acst == nullptr) continue;
+                    if (acst->height.unit == GRAVITY_LEN_PX && acst->height.value > 0.0F) {
+                        cb_h = acst->height.value;
+                        break;
+                    }
+                    /* CSS Sizing 4 §4.1: derive containing-block height from definite width and aspect-ratio. */
+                    if (const GravityComputedStyleExt* aext = gravity_css_style_ext_for_node(styles, anc);
+                        aext != nullptr && aext->has_aspect_ratio && aext->aspect_ratio > 0.0F &&
+                        acst->width.unit == GRAVITY_LEN_PX && acst->width.value > 0.0F) {
+                        cb_h = acst->width.value / aext->aspect_ratio;
+                        break;
+                    }
+                }
+                auto resolve_root_len = [vp_w, vp_h](const GravityCssLength& l, float cb) -> float {
+                    if (l.unit == GRAVITY_LEN_PX && l.value > 0.0F) return l.value;
+                    if (l.unit == GRAVITY_LEN_PERCENT && l.value > 0.0F && cb > 0.0F) {
+                        return cb * (l.value * 0.01F);
+                    }
+                    if (l.unit == GRAVITY_LEN_VW && l.value > 0.0F && vp_w > 0.0F) {
+                        return vp_w * (l.value * 0.01F);
+                    }
+                    if (l.unit == GRAVITY_LEN_VH && l.value > 0.0F && vp_h > 0.0F) {
+                        return vp_h * (l.value * 0.01F);
+                    }
+                    if (l.unit == GRAVITY_LEN_VMIN && l.value > 0.0F && vp_w > 0.0F && vp_h > 0.0F) {
+                        return std::min(vp_w, vp_h) * (l.value * 0.01F);
+                    }
+                    if (l.unit == GRAVITY_LEN_VMAX && l.value > 0.0F && vp_w > 0.0F && vp_h > 0.0F) {
+                        return std::max(vp_w, vp_h) * (l.value * 0.01F);
+                    }
+                    return 0.0F;
+                };
+                float rw_px = resolve_root_len(cst->width, cb_w);
+                float rh_px = resolve_root_len(cst->height, cb_h);
+                if (rw_px <= 0.0F && deferred_pct_w > 0.0F && cb_w > 0.0F) {
+                    rw_px = cb_w * (deferred_pct_w * 0.01F);
+                }
+                if (rh_px <= 0.0F && deferred_pct_h > 0.0F && cb_h > 0.0F) {
+                    rh_px = cb_h * (deferred_pct_h * 0.01F);
+                }
                 char sbuf[48]{};
-                if (!has_w_attr && cst->width.unit == GRAVITY_LEN_PX && cst->width.value > 0.0F) {
-                    std::snprintf(sbuf, sizeof(sbuf), " width=\"%g\"", cst->width.value);
+                if (!has_w_attr && rw_px > 0.0F) {
+                    std::snprintf(sbuf, sizeof(sbuf), " width=\"%g\"", rw_px);
                     xml.append(sbuf);
                 }
-                if (!has_h_attr && cst->height.unit == GRAVITY_LEN_PX && cst->height.value > 0.0F) {
-                    std::snprintf(sbuf, sizeof(sbuf), " height=\"%g\"", cst->height.value);
+                if (!has_h_attr && rh_px > 0.0F) {
+                    std::snprintf(sbuf, sizeof(sbuf), " height=\"%g\"", rh_px);
                     xml.append(sbuf);
                 }
+            }
+        }
+        if (has_active_fill_tr) {
+            has_fill_attr = true;
+            if (!emitted_style_attr) {
+                char tbuf[48]{};
+                std::snprintf(tbuf, sizeof(tbuf), " style=\"fill:#%02x%02x%02x\"",
+                              static_cast<unsigned>(active_fill_col.r),
+                              static_cast<unsigned>(active_fill_col.g),
+                              static_cast<unsigned>(active_fill_col.b));
+                xml.append(tbuf);
             }
         }
         if (!has_fill_attr && styles != nullptr) {
@@ -1069,11 +1457,132 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
         if (fr.node == svg_node && !extra_css.empty()) {
             xml.append(" data-gravity-outer=\"1\"");
         }
+        if (fr.node == svg_node && host_page != nullptr && host_page->virtual_clock_ms > 0U) {
+            bool has_st = false;
+            for (size_t ai = 0U; ai < nattrs; ++ai) {
+                GravityAttrView av{};
+                if (gravity_dom_element_attr_at(doc, fr.node, ai, &av) &&
+                    gravity_str_eq_ascii_ci(av.name_str, {"data-gravity-smil-time", 22U})) {
+                    has_st = true;
+                    break;
+                }
+            }
+            if (!has_st) {
+                char tbuf[64]{};
+                std::snprintf(tbuf, sizeof(tbuf), " data-gravity-smil-time=\"%.4f\"",
+                              static_cast<double>(host_page->virtual_clock_ms) * 0.001);
+                xml.append(tbuf);
+            }
+        }
         xml.push_back('>');
         if (fr.node == svg_node && !extra_css.empty()) {
             xml.append("<style>");
             xml.append(extra_css);
             xml.append("</style>");
+        }
+        if (fr.node == svg_node && !use_target_ids.empty()) {
+            /* Collect ids already defined inside this <svg> subtree. */
+            std::unordered_map<std::string, bool> local_ids;
+            std::vector<GravityNodeId> iscan{svg_node};
+            while (!iscan.empty()) {
+                const GravityNodeId cn = iscan.back();
+                iscan.pop_back();
+                if (cn == GRAVITY_NODE_INVALID || gravity_dom_node_kind(doc, cn) != GRAVITY_NODE_ELEMENT) continue;
+                const size_t ac = gravity_dom_element_attr_count(doc, cn);
+                for (size_t ai = 0U; ai < ac; ++ai) {
+                    GravityAttrView av{};
+                    if (gravity_dom_element_attr_at(doc, cn, ai, &av) &&
+                        gravity_str_eq_ascii_ci(av.name_str, {"id", 2U}) &&
+                        av.value.data != nullptr && av.value.length > 0U) {
+                        local_ids.emplace(std::string(av.value.data, av.value.length), true);
+                        break;
+                    }
+                }
+                for (GravityNodeId ch = gravity_dom_node_first_child(doc, cn);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_next_sibling(doc, ch)) {
+                    iscan.push_back(ch);
+                }
+            }
+            bool opened_defs = false;
+            for (const auto& [tid, _] : use_target_ids) {
+                if (local_ids.find(tid) != local_ids.end()) continue;
+                /* Search host document for element with id == tid (supports cross-SVG <use> & <mask>). */
+                GravityNodeId found = GRAVITY_NODE_INVALID;
+                std::vector<GravityNodeId> dscan{gravity_document_root(doc)};
+                while (!dscan.empty() && found == GRAVITY_NODE_INVALID) {
+                    const GravityNodeId cn = dscan.back();
+                    dscan.pop_back();
+                    const GravityNodeKind ck = gravity_dom_node_kind(doc, cn);
+                    if (cn == GRAVITY_NODE_INVALID ||
+                        (ck != GRAVITY_NODE_ELEMENT && ck != GRAVITY_NODE_DOCUMENT)) continue;
+                    const size_t ac = (ck == GRAVITY_NODE_ELEMENT) ? gravity_dom_element_attr_count(doc, cn) : 0U;
+                    for (size_t ai = 0U; ai < ac; ++ai) {
+                        GravityAttrView av{};
+                        if (gravity_dom_element_attr_at(doc, cn, ai, &av) &&
+                            gravity_str_eq_ascii_ci(av.name_str, {"id", 2U}) &&
+                            av.value.data != nullptr &&
+                            std::string_view(av.value.data, av.value.length) == tid) {
+                            /* SVG 2 §5.6: <use> may only reference elements within an SVG tree. */
+                            bool in_svg_tree = false;
+                            for (GravityNodeId anc = gravity_dom_node_parent(doc, cn);
+                                 anc != GRAVITY_NODE_INVALID;
+                                 anc = gravity_dom_node_parent(doc, anc)) {
+                                if (gravity_dom_node_local_name(doc, anc) == GRAVITY_ATOM_SVG) {
+                                    in_svg_tree = true;
+                                    break;
+                                }
+                            }
+                            if (in_svg_tree) {
+                                found = cn;
+                                break;
+                            }
+                        }
+                    }
+                    if (found == GRAVITY_NODE_INVALID) {
+                        for (GravityNodeId ch = gravity_dom_node_first_child(doc, cn);
+                             ch != GRAVITY_NODE_INVALID;
+                             ch = gravity_dom_node_next_sibling(doc, ch)) {
+                            dscan.push_back(ch);
+                        }
+                    }
+                }
+                if (found == GRAVITY_NODE_INVALID) continue;
+                std::vector<uint8_t> sub_bytes;
+                if (!serialize_svg_element_xml(doc, nullptr, found, sub_bytes, {}, nullptr, fo_depth + 1U) ||
+                    sub_bytes.empty()) {
+                    continue;
+                }
+                /* FXTF css-masking-1 #245: preserve display:none when referenced <mask> lives in a display:none ancestor. */
+                if (gravity_str_eq_ascii_ci(gravity_dom_node_tag_name(doc, found), {"mask", 4U})) {
+                    bool anc_none = false;
+                    for (GravityNodeId ma = gravity_dom_node_parent(doc, found);
+                         ma != GRAVITY_NODE_INVALID;
+                         ma = gravity_dom_node_parent(doc, ma)) {
+                        if (styles != nullptr) {
+                            const GravityComputedStyle* mst = gravity_css_style_for_node(styles, ma);
+                            if (mst != nullptr && mst->display == GRAVITY_DISPLAY_NONE) {
+                                anc_none = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (anc_none) {
+                        std::string mxml(reinterpret_cast<const char*>(sub_bytes.data()), sub_bytes.size());
+                        const size_t gt = mxml.find('>');
+                        if (gt != std::string::npos && mxml.find("display=") == std::string::npos) {
+                            mxml.insert((gt > 0U && mxml[gt - 1U] == '/') ? (gt - 1U) : gt, " display=\"none\"");
+                            sub_bytes.assign(mxml.begin(), mxml.end());
+                        }
+                    }
+                }
+                if (!opened_defs) {
+                    xml.append("<defs>");
+                    opened_defs = true;
+                }
+                xml.append(reinterpret_cast<const char*>(sub_bytes.data()), sub_bytes.size());
+            }
+            if (opened_defs) xml.append("</defs>");
         }
         stk.push_back(Frame{fr.node, true});
         std::vector<GravityNodeId> rev;
@@ -1087,6 +1596,10 @@ bool serialize_svg_element_xml(const GravityDocument* doc,
         }
     }
     out_bytes.assign(xml.begin(), xml.end());
+    if (host_page != nullptr &&
+        (xml.find("<animate") != std::string::npos || xml.find("<set") != std::string::npos)) {
+        host_page->has_smil_svg = true;
+    }
     return !out_bytes.empty();
 }
 
@@ -1173,6 +1686,9 @@ void clear_pipeline_artifacts(GravityPage* page, bool keep_document_and_url) {
         page->sheet_cache_epoch += 1U;
         page->attempted_import_urls.clear();
         page->import_map.clear();
+        page->has_svg_fill_snapshot = false;
+        page->prev_svg_fills.clear();
+        page->active_svg_fill_transitions.clear();
         page->adopted_sheets.clear();
         page->decoded_images.clear();
         page->subresource_cache.clear();
@@ -1468,6 +1984,8 @@ void collect_page_image_bindings(const GravityPage* page,
     }
 }
 
+bool apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url);
+
 void sync_and_render_subframes(GravityPage* page) {
     GravityDocument* doc =
         (page != nullptr && page->active_parsing_doc != nullptr)
@@ -1627,7 +2145,44 @@ void sync_and_render_subframes(GravityPage* page) {
                     if (gravity_url_parse(cur_src.data(), cur_src.size(), page->url,
                                           page->allocator, &resolved) == GRAVITY_OK) {
                         const GravityStrSpan href = gravity_url_href(resolved);
-                        (void)gravity_page_navigate(binding->child_page, href.data, href.length);
+                        const std::string_view href_sv(href.data != nullptr ? href.data : "", href.length);
+                        const size_t hash_p = href_sv.find('#');
+                        const std::string_view path_part = (hash_p == std::string_view::npos) ? href_sv : href_sv.substr(0U, hash_p);
+                        std::string path_low(path_part);
+                        for (char& ch : path_low) {
+                            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+                        }
+                        const bool is_svg_frag_iframe =
+                            hash_p != std::string_view::npos &&
+                            path_low.size() >= 4U &&
+                            path_low.find(".svg") != std::string::npos;
+                        bool loaded_svg_frag = false;
+                        if (is_svg_frag_iframe) {
+                            GravityTransportRequest req{};
+                            req.method = GRAVITY_HTTP_GET;
+                            req.url = resolved;
+                            GravityTransportResponse resp{};
+                            if (page->config.transport.execute(&req, &resp, page->config.transport.user_ctx) == GRAVITY_OK &&
+                                resp.status_code >= 200U && resp.status_code < 300U &&
+                                resp.body != nullptr && resp.body_len > 0U) {
+                                std::vector<uint8_t> sbytes(resp.body, resp.body + resp.body_len);
+                                apply_svg_fragment_to_bytes(sbytes, href_sv);
+                                std::string wrap =
+                                    "<!DOCTYPE html><html><head><style>"
+                                    "html,body{margin:0;padding:0;overflow:hidden;width:100%;height:100%;}"
+                                    "svg{display:block;width:100%;height:100%;}</style></head><body>";
+                                wrap.append(reinterpret_cast<const char*>(sbytes.data()), sbytes.size());
+                                wrap.append("</body></html>");
+                                loaded_svg_frag = (gravity_page_load_html(
+                                                       binding->child_page,
+                                                       reinterpret_cast<const uint8_t*>(wrap.data()), wrap.size(),
+                                                       href.data, href.length) == GRAVITY_OK);
+                            }
+                            if (resp.release != nullptr) resp.release(&resp, resp.release_ctx);
+                        }
+                        if (!loaded_svg_frag) {
+                            (void)gravity_page_navigate(binding->child_page, href.data, href.length);
+                        }
                         gravity_url_destroy(resolved);
                     }
                 }
@@ -2644,7 +3199,7 @@ void namespace_svg_fragment_ids(std::string& frag, std::string_view prefix) {
 }
 
 std::string svg_frag_get_attr(std::string_view tag, std::string_view name_lower);
-void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url);
+bool apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url);
 bool svg_frag_parse_strict_num(std::string_view s, float& out_v) noexcept;
 std::string svg_frag_get_attr(std::string_view tag_hdr, std::string_view name_lc);
 std::string svg_frag_set_or_replace_attr(std::string open_tag, std::string_view attr_name, std::string_view attr_val);
@@ -2661,9 +3216,10 @@ void inline_external_svg_refs(GravityPage* page,
     }
     std::string xml(reinterpret_cast<const char*>(enc.data()), enc.size());
     const bool has_hash = (xml.find('#') != std::string::npos);
+    const bool has_use_tag = (xml.find("<use") != std::string::npos);
     const bool has_img_tag = (xml.find("<image") != std::string::npos || xml.find("<feImage") != std::string::npos ||
                               xml.find("<feimage") != std::string::npos);
-    if (!has_hash && !has_img_tag) return;
+    if (!has_hash && !has_use_tag && !has_img_tag) return;
     if (xml.find("href=") == std::string::npos && xml.find("url(") == std::string::npos) return;
 
     auto fetch_ext = [&](std::string_view ext_url, std::vector<uint8_t>& out_b, std::string& out_resolved) -> bool {
@@ -2749,8 +3305,10 @@ void inline_external_svg_refs(GravityPage* page,
             if (gt == std::string::npos) return {};
             const std::string prefix = "__gext" + std::to_string(++ref_counter) + "_";
             const std::string root_id = prefix + "root";
-            bundle.insert(bundle[gt - 1U] == '/' ? (gt - 1U) : gt, " id=\"" + root_id + "\"");
             namespace_svg_fragment_ids(bundle, prefix);
+            const size_t gt2 = bundle.find('>');
+            if (gt2 == std::string::npos) return {};
+            bundle.insert(bundle[gt2 - 1U] == '/' ? (gt2 - 1U) : gt2, " id=\"" + root_id + "\"");
             if (xml.size() + appended_defs.size() + bundle.size() > kMaxExternalSvgInlineBytes) return {};
             appended_defs.append(bundle);
             ++inlined_count;
@@ -2893,7 +3451,7 @@ void inline_external_svg_refs(GravityPage* page,
                             repl = "data:" + mime + ";base64," + encode_base64_str(ib.data(), ib.size());
                             ++inlined_count;
                         }
-                    } else {
+                    } else if (!((is_img_elem || is_feimg_elem) && val.starts_with("data:"))) {
                         repl = resolve_ref(val, is_use_elem);
                     }
                     out.push_back(qc);
@@ -2936,7 +3494,7 @@ void inline_external_svg_refs(GravityPage* page,
     }
 }
 
-void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url);
+bool apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url);
 bool svg_frag_parse_strict_num(std::string_view s, float& out_v) noexcept;
 std::string svg_frag_get_attr(std::string_view tag_hdr, std::string_view name_lc);
 std::string svg_frag_set_or_replace_attr(std::string open_tag, std::string_view attr_name, std::string_view attr_val);
@@ -2957,6 +3515,7 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
     std::vector<const GravityCssStylesheet*> ordered_sheets;
     std::vector<GravityNodeId> ordered_scopes;
     GravityCssResolveOptions copts{};
+    bool svg_pixels_changed = false;
     if (!reuse_existing_styles || page->styles == nullptr) {
         const GravityStatus st = resolve_page_styles_only(
             page, owned_style_sheets, ordered_sheets, ordered_scopes, copts);
@@ -2966,6 +3525,69 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             }
             gravity_layout_destroy(prev_layout);
             return st;
+        }
+        /* CSS Transitions 1 §3 / CSS Easing 1 §2.3.1: track transitions on SVG fill property. */
+        if (page->styles != nullptr && page->document != nullptr) {
+            const size_t n_nodes = gravity_document_node_count(page->document);
+            auto parse_steps_fn = [](std::string_view raw, uint32_t& out_n, bool& out_jump_start) -> bool {
+                const std::string low = svg_frag_lower(svg_frag_trim(raw));
+                if (!low.starts_with("steps(") || low.back() != ')') return false;
+                const std::string_view inner = std::string_view(low).substr(6U, low.size() - 7U);
+                const size_t comma = inner.find(',');
+                const std::string_view n_sv = svg_frag_trim(comma == std::string_view::npos ? inner : inner.substr(0U, comma));
+                char* ep = nullptr;
+                const unsigned long nv = std::strtoul(std::string(n_sv).c_str(), &ep, 10);
+                if (ep == nullptr || *ep != '\0' || nv == 0UL || nv > 1024UL) return false;
+                out_n = static_cast<uint32_t>(nv);
+                out_jump_start = false;
+                if (comma != std::string_view::npos) {
+                    const std::string_view pos_sv = svg_frag_trim(inner.substr(comma + 1U));
+                    if (pos_sv == "start" || pos_sv == "jump-start" || pos_sv == "jump-both") {
+                        out_jump_start = true;
+                    }
+                }
+                return true;
+            };
+            auto prop_matches_fill = [](std::string_view prop_list) -> bool {
+                const std::string low = svg_frag_lower(svg_frag_trim(prop_list));
+                if (low.empty() || low == "all") return true;
+                if (low == "none") return false;
+                size_t cur = 0U;
+                while (cur <= low.size()) {
+                    const size_t cm = low.find(',', cur);
+                    const std::string_view p = svg_frag_trim(
+                        std::string_view(low).substr(cur, cm == std::string_view::npos ? (low.size() - cur) : (cm - cur)));
+                    if (p == "fill" || p == "all") return true;
+                    if (cm == std::string_view::npos) break;
+                    cur = cm + 1U;
+                }
+                return false;
+            };
+            for (size_t id = 1U; id <= n_nodes; ++id) {
+                const GravityNodeId nid = static_cast<GravityNodeId>(id);
+                if (gravity_dom_node_kind(page->document, nid) != GRAVITY_NODE_ELEMENT) continue;
+                const GravityComputedStyleExt* ex = gravity_css_style_ext_for_node(page->styles, nid);
+                if (ex == nullptr || !ex->has_svg_fill) continue;
+                if (page->has_svg_fill_snapshot) {
+                    const auto pit = page->prev_svg_fills.find(nid);
+                    if (pit != page->prev_svg_fills.end()) {
+                        const GravityCssColor& prev_c = pit->second;
+                        const GravityCssColor& cur_c = ex->svg_fill;
+                        const bool changed = (prev_c.r != cur_c.r || prev_c.g != cur_c.g ||
+                                              prev_c.b != cur_c.b || prev_c.a != cur_c.a);
+                        if (changed && ex->has_transition_duration && ex->transition_duration_s > 0.0F &&
+                            prop_matches_fill(ex->transition_property)) {
+                            uint32_t sn = 0U;
+                            bool js = false;
+                            (void)parse_steps_fn(ex->transition_timing_fn, sn, js);
+                            page->active_svg_fill_transitions[nid] = GravityPage::SvgFillTransition{
+                                prev_c, cur_c, page->virtual_clock_ms, ex->transition_duration_s, sn, js};
+                        }
+                    }
+                }
+                page->prev_svg_fills[nid] = ex->svg_fill;
+            }
+            page->has_svg_fill_snapshot = true;
         }
         if (page->styles != nullptr && page->config.font_loader_port.load_font != nullptr &&
             gravity_css_style_tree_font_face_count(page->styles) > 0U) {
@@ -3113,6 +3735,22 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             std::vector<std::pair<std::string, std::string>> lparams;
             resolve_element_link_params(doc, page->styles, tgt.nid, doc_css_for_params, tgt.url, lparams);
             std::string cache_key = tgt.url;
+            float img_box_w = 0.0F, img_box_h = 0.0F;
+            if (tgt.role == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT) &&
+                gravity_dom_node_local_name(doc, tgt.nid) == GRAVITY_ATOM_IMG) {
+                const GravityComputedStyle* icst_k = gravity_css_style_for_node(page->styles, tgt.nid);
+                if (icst_k != nullptr && icst_k->width.unit == GRAVITY_LEN_PX && icst_k->width.value > 0.0F) {
+                    img_box_w = icst_k->width.value;
+                }
+                if (icst_k != nullptr && icst_k->height.unit == GRAVITY_LEN_PX && icst_k->height.value > 0.0F) {
+                    img_box_h = icst_k->height.value;
+                }
+                if (img_box_w > 0.0F && img_box_h > 0.0F) {
+                    char szbuf[48]{};
+                    std::snprintf(szbuf, sizeof(szbuf), "\x1e%gx%g", img_box_w, img_box_h);
+                    cache_key.append(szbuf);
+                }
+            }
             if (!lparams.empty()) {
                 cache_key.push_back('\x1f');
                 for (const auto& [pk, pv] : lparams) {
@@ -3150,7 +3788,37 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             }
             std::vector<uint8_t> enc;
             if (!fetch_styled_or_img_bytes(tgt.url, enc) || enc.empty()) continue;
-            apply_svg_fragment_to_bytes(enc, tgt.url);
+            const bool frag_applied = apply_svg_fragment_to_bytes(enc, tgt.url);
+            if (frag_applied && tgt.url.find("svgView(") != std::string::npos &&
+                tgt.role == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT) &&
+                gravity_dom_node_local_name(doc, tgt.nid) == GRAVITY_ATOM_IMG &&
+                enc.size() >= 4U) {
+                float iw_attr = 0.0F, ih_attr = 0.0F;
+                const size_t ic_na = gravity_dom_element_attr_count(doc, tgt.nid);
+                for (size_t ai = 0U; ai < ic_na; ++ai) {
+                    GravityAttrView av{};
+                    if (!gravity_dom_element_attr_at(doc, tgt.nid, ai, &av) ||
+                        av.name_str.data == nullptr || av.value.data == nullptr || av.value.length == 0U) continue;
+                    const std::string_view vs(av.value.data, av.value.length);
+                    if (gravity_str_eq_ascii_ci(av.name_str, {"width", 5U})) svg_frag_parse_strict_num(vs, iw_attr);
+                    else if (gravity_str_eq_ascii_ci(av.name_str, {"height", 6U})) svg_frag_parse_strict_num(vs, ih_attr);
+                }
+                if (iw_attr > 0.0F && ih_attr > 0.0F) {
+                    std::string sxml(reinterpret_cast<const char*>(enc.data()), enc.size());
+                    const size_t sp = sxml.find("<svg");
+                    const size_t sg = (sp != std::string::npos) ? sxml.find('>', sp) : std::string::npos;
+                    if (sp != std::string::npos && sg != std::string::npos) {
+                        std::string ot = sxml.substr(sp, sg - sp + 1U);
+                        char wb[48]{}, hb[48]{};
+                        std::snprintf(wb, sizeof(wb), "%g", iw_attr);
+                        std::snprintf(hb, sizeof(hb), "%g", ih_attr);
+                        ot = svg_frag_set_or_replace_attr(std::move(ot), "width", wb);
+                        ot = svg_frag_set_or_replace_attr(std::move(ot), "height", hb);
+                        sxml.replace(sp, sg - sp + 1U, ot);
+                        enc.assign(sxml.begin(), sxml.end());
+                    }
+                }
+            }
             if (tgt.role == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT) &&
                 gravity_dom_node_local_name(doc, tgt.nid) == GRAVITY_ATOM_IMG &&
                 enc.size() >= 4U) {
@@ -3214,6 +3882,16 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                                 sxml.replace(sp, sg - sp + 1U, ot);
                                 enc.assign(sxml.begin(), sxml.end());
                             }
+                        } else if (svg_frag_get_attr(ot, "width").empty() && svg_frag_get_attr(ot, "height").empty() &&
+                                   sxml.find("non-scaling-stroke") == std::string::npos) {
+                            /* viewBox-only SVG inside <img>: size viewport to <img> CSS box so preserveAspectRatio (xMidYMid meet) centers it. */
+                            char wb[48]{}, hb[48]{};
+                            std::snprintf(wb, sizeof(wb), "%g", iw_box);
+                            std::snprintf(hb, sizeof(hb), "%g", ih_box);
+                            ot = svg_frag_set_or_replace_attr(std::move(ot), "width", wb);
+                            ot = svg_frag_set_or_replace_attr(std::move(ot), "height", hb);
+                            sxml.replace(sp, sg - sp + 1U, ot);
+                            enc.assign(sxml.begin(), sxml.end());
                         }
                     }
                 }
@@ -3278,9 +3956,14 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                     page->config.image_port.user_ctx) == GRAVITY_OK &&
                 rgba != nullptr && iw > 0U && ih > 0U &&
                 rgba_len >= static_cast<size_t>(iw) * ih * kRgbaStride) {
+                const size_t px_bytes = static_cast<size_t>(iw) * ih * kRgbaStride;
+                if (pdi.width != iw || pdi.height != ih || pdi.rgba.size() != px_bytes ||
+                    std::memcmp(pdi.rgba.data(), rgba, px_bytes) != 0) {
+                    svg_pixels_changed = true;
+                }
                 pdi.width = iw;
                 pdi.height = ih;
-                pdi.rgba.assign(rgba, rgba + static_cast<size_t>(iw) * ih * kRgbaStride);
+                pdi.rgba.assign(rgba, rgba + px_bytes);
             }
             if (rgba != nullptr && page->config.image_port.free_image != nullptr) {
                 page->config.image_port.free_image(rgba, rgba_len, page->config.image_port.user_ctx);
@@ -3378,7 +4061,8 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
     }
 
     page->last_damage = gravity_paint_compute_damage(
-        prev_layout, page->layout, page->config.viewport_width, page->config.viewport_height);
+        svg_pixels_changed ? nullptr : prev_layout, page->layout,
+        page->config.viewport_width, page->config.viewport_height);
     gravity_layout_destroy(prev_layout);
     page->style_needs_layout = false;
 
@@ -3795,21 +4479,21 @@ bool svg_frag_parse_4nums(std::string_view s, float out[4]) noexcept {
     return i == s.size();
 }
 
-void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url) {
+bool apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url) {
     const size_t hash_pos = url.find('#');
-    if (hash_pos == std::string_view::npos || hash_pos + 1U >= url.size() || enc.size() < 4U) return;
+    if (hash_pos == std::string_view::npos || hash_pos + 1U >= url.size() || enc.size() < 4U) return false;
     std::string xml(reinterpret_cast<const char*>(enc.data()), enc.size());
     const size_t svg_pos = xml.find("<svg");
-    if (svg_pos == std::string::npos) return;
+    if (svg_pos == std::string::npos) return false;
     const size_t svg_gt = xml.find('>', svg_pos);
-    if (svg_gt == std::string::npos) return;
+    if (svg_gt == std::string::npos) return false;
 
     const std::string frag = svg_frag_pct_decode(url.substr(hash_pos + 1U));
     std::string_view fsv = frag;
     if (const size_t fdir = fsv.find(":~:"); fdir != std::string_view::npos) {
         fsv = fsv.substr(0U, fdir);
     }
-    if (fsv.empty()) return;
+    if (fsv.empty()) return false;
 
     /* Permit optional trailing &t=... time segment after svgView(...). */
     if (fsv.starts_with("svgView(")) {
@@ -3828,12 +4512,13 @@ void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url
     std::string par_override;
     bool has_xf_override = false;
     std::string xf_override;
+    bool has_time_override = false;
 
     if (fsv.starts_with("svgView(") && fsv.back() == ')') {
         const std::string_view inner = fsv.substr(8U, fsv.size() - 9U);
         /* SVG 2 §16.2: spaces are not allowed immediately inside svgView() or around ';'. */
         if (inner.empty() || svg_frag_is_ws(inner.front()) || svg_frag_is_ws(inner.back())) {
-            return;
+            return false;
         }
         bool syntax_ok = true;
         size_t i = 0U;
@@ -3885,7 +4570,7 @@ void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url
         while (cur <= fsv.size()) {
             const size_t amp = fsv.find('&', cur);
             const std::string_view seg =
-                svg_frag_trim(fsv.substr(cur, (amp == std::string_view::npos) ? (fsv.size() - cur) : (amp - cur)));
+                fsv.substr(cur, (amp == std::string_view::npos) ? (fsv.size() - cur) : (amp - cur));
             if (!seg.empty()) {
                 if (seg.starts_with("xywh=")) {
                     float tx = 0.0F, ty = 0.0F, tw = 0.0F, th = 0.0F;
@@ -3896,7 +4581,18 @@ void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url
                         qx = tx; qy = ty; qw = tw; qh = th;
                     }
                 } else if (seg.starts_with("t=")) {
-                    /* Time segment permitted alongside spatial fragment; static renderer ignores time. */
+                    /* W3C Media Fragments 1.0 §4.2.1: pass npt start time to SMIL static evaluator. */
+                    std::string_view tv = seg.substr(2U);
+                    if (tv.starts_with("npt:")) tv.remove_prefix(4U);
+                    const size_t comma = tv.find(',');
+                    if (comma != std::string_view::npos) tv = tv.substr(0U, comma);
+                    float ts = 0.0F;
+                    if (!tv.empty() && svg_frag_parse_strict_num(tv, ts) && ts >= 0.0F) {
+                        char tbuf[48]{};
+                        std::snprintf(tbuf, sizeof(tbuf), "%g", ts);
+                        open_tag = svg_frag_set_or_replace_attr(std::move(open_tag), "data-gravity-smil-time", tbuf);
+                        has_time_override = true;
+                    }
                 } else {
                     saw_invalid_mix = true;
                     break;
@@ -3921,6 +4617,12 @@ void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url
                     has_nat = true;
                 }
             }
+            if (!has_nat) {
+                /* CSS Sizing 3 §5.3 / SVG 2: default concrete object size when SVG has no viewBox/width/height. */
+                nat_w = 300.0F;
+                nat_h = 150.0F;
+                has_nat = true;
+            }
             if (has_nat) {
                 float fx = qx, fy = qy, fw = qw, fh = qh;
                 if (xywh_pct) {
@@ -3941,11 +4643,8 @@ void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url
                     std::snprintf(buf, sizeof(buf), "%g %g %g %g", cx0, cy0, cx1 - cx0, cy1 - cy0);
                     vb_override = buf;
                     has_vb_override = true;
-                    char wbuf[64]{}, hbuf[64]{};
-                    std::snprintf(wbuf, sizeof(wbuf), "%g", cx1 - cx0);
-                    std::snprintf(hbuf, sizeof(hbuf), "%g", cy1 - cy0);
-                    open_tag = svg_frag_set_or_replace_attr(std::move(open_tag), "width", wbuf);
-                    open_tag = svg_frag_set_or_replace_attr(std::move(open_tag), "height", hbuf);
+                    par_override = "none";
+                    has_par_override = true;
                 }
             }
         }
@@ -3984,7 +4683,7 @@ void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url
             has_target_rewrite = true;
         }
     }
-    if (!has_vb_override && !has_par_override && !has_xf_override && !has_target_rewrite) return;
+    if (!has_vb_override && !has_par_override && !has_xf_override && !has_target_rewrite && !has_time_override) return false;
     if (has_vb_override) open_tag = svg_frag_set_or_replace_attr(std::move(open_tag), "viewBox", vb_override);
     if (has_par_override) open_tag = svg_frag_set_or_replace_attr(std::move(open_tag), "preserveAspectRatio", par_override);
 
@@ -4001,6 +4700,7 @@ void apply_svg_fragment_to_bytes(std::vector<uint8_t>& enc, std::string_view url
         }
     }
     enc.assign(xml.begin(), xml.end());
+    return true;
 }
 
 void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNodeId>& img_nodes) {
@@ -4129,7 +4829,36 @@ void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNo
         if (encoded.empty()) continue;
         std::string store_cache_key = url_override_str;
         if (!url_override_str.empty()) {
-            apply_svg_fragment_to_bytes(encoded, url_override_str);
+            const bool frag_applied_img = apply_svg_fragment_to_bytes(encoded, url_override_str);
+            if (frag_applied_img && url_override_str.find("svgView(") != std::string::npos &&
+                gravity_dom_node_local_name(page->document, node) == GRAVITY_ATOM_IMG &&
+                encoded.size() >= 4U) {
+                float iw_attr = 0.0F, ih_attr = 0.0F;
+                const size_t na = gravity_dom_element_attr_count(page->document, node);
+                for (size_t ai = 0U; ai < na; ++ai) {
+                    GravityAttrView av{};
+                    if (!gravity_dom_element_attr_at(page->document, node, ai, &av) ||
+                        av.name_str.data == nullptr || av.value.data == nullptr || av.value.length == 0U) continue;
+                    const std::string_view vs(av.value.data, av.value.length);
+                    if (gravity_str_eq_ascii_ci(av.name_str, {"width", 5U})) svg_frag_parse_strict_num(vs, iw_attr);
+                    else if (gravity_str_eq_ascii_ci(av.name_str, {"height", 6U})) svg_frag_parse_strict_num(vs, ih_attr);
+                }
+                if (iw_attr > 0.0F && ih_attr > 0.0F) {
+                    std::string sxml(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+                    const size_t sp = sxml.find("<svg");
+                    const size_t sg = (sp != std::string::npos) ? sxml.find('>', sp) : std::string::npos;
+                    if (sp != std::string::npos && sg != std::string::npos) {
+                        std::string ot = sxml.substr(sp, sg - sp + 1U);
+                        char wb[48]{}, hb[48]{};
+                        std::snprintf(wb, sizeof(wb), "%g", iw_attr);
+                        std::snprintf(hb, sizeof(hb), "%g", ih_attr);
+                        ot = svg_frag_set_or_replace_attr(std::move(ot), "width", wb);
+                        ot = svg_frag_set_or_replace_attr(std::move(ot), "height", hb);
+                        sxml.replace(sp, sg - sp + 1U, ot);
+                        encoded.assign(sxml.begin(), sxml.end());
+                    }
+                }
+            }
             if (gravity_dom_node_local_name(page->document, node) != GRAVITY_ATOM_SVG) {
                 const std::string doc_css = collect_doc_style_text(page->document);
                 std::vector<std::pair<std::string, std::string>> img_lparams;
@@ -7265,12 +7994,10 @@ GravityStatus gravity_page_render(GravityPage* page) {
     if (page->display_list == nullptr) {
         return GRAVITY_ERR_INVALID_STATE;
     }
+    const uint8_t clr_ch = page->transparent_fb ? 0U : static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
     gravity_framebuffer_clear(
         page->framebuffer,
-        GravityCssColor{static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX),
-                        static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX),
-                        static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX),
-                        static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)});
+        GravityCssColor{clr_ch, clr_ch, clr_ch, clr_ch});
     GravityRasterizeOptions ropts{};
     ropts.glyph_port = page->config.glyph_port;
     if (ropts.glyph_port.rasterize_codepoint == nullptr && !page->loaded_fonts.empty()) {
@@ -7794,6 +8521,21 @@ GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms) {
                             }
                         }
                         if (has_href) img_nodes.push_back(n);
+                    } else if (tn.data != nullptr && tn.length == 3U &&
+                               gravity_str_eq_ascii_ci(tn, {"svg", 3U})) {
+                        const size_t na = gravity_dom_element_attr_count(page->document, n);
+                        for (size_t ai = 0U; ai < na; ++ai) {
+                            GravityAttrView av{};
+                            if (gravity_dom_element_attr_at(page->document, n, ai, &av) &&
+                                av.name_str.data != nullptr && av.value.data != nullptr &&
+                                av.value.length > 0U &&
+                                gravity_str_eq_ascii_ci(av.name_str, {"onload", 6U})) {
+                                (void)gravity_script_execute_typed(
+                                    page->scripts, av.value.data, av.value.length,
+                                    "svg:onload", false, false, false);
+                                break;
+                            }
+                        }
                     }
                 }
                 for (GravityNodeId ch = gravity_dom_node_first_child(page->document, n);
@@ -7934,8 +8676,11 @@ GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms) {
 
     if (page->document != nullptr) {
         const GravityNodeId root = gravity_document_root(page->document);
-        if (visual_dirty || child_visual_changed) gravity_dom_mark_dirty(page->document, root, GRAVITY_DIRTY_STYLE);
-        if (gravity_dom_node_dirty_flags(page->document, root) != GRAVITY_DIRTY_NONE) {
+        if (visual_dirty || child_visual_changed || (page->has_smil_svg && advance_ms > 0U)) {
+            gravity_dom_mark_dirty(page->document, root, GRAVITY_DIRTY_STYLE);
+        }
+        if (gravity_dom_node_dirty_flags(page->document, root) != GRAVITY_DIRTY_NONE ||
+            page->style_needs_layout || page->layout_needs_paint) {
             return gravity_page_invalidate_and_relayout(page);
         }
     }

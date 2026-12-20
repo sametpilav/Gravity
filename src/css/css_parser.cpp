@@ -1180,8 +1180,18 @@ bool validate_property_value_tokens(std::string_view raw_prop,
                                     const std::vector<Token>& raw_tokens,
                                     std::string* out_canonical) {
     const std::string_view prop = resolve_css_property_alias(raw_prop);
-    if (prop == "link-parameters") {
-        /* CSS Link Parameters §2: none | param(<custom-property-name>, <value>)+ */
+    if (prop == "link-parameters" ||
+        prop == "cx" || prop == "cy" || prop == "r" || prop == "rx" || prop == "ry" ||
+        prop == "d" || prop == "path-length" || prop == "paint-order" ||
+        prop == "vector-effect" || prop == "dominant-baseline" || prop == "text-anchor" ||
+        prop == "fill" || prop == "stroke" || prop == "fill-opacity" || prop == "stroke-opacity" ||
+        prop == "fill-rule" || prop == "clip-rule" || prop == "stroke-width" ||
+        prop == "stroke-linecap" || prop == "stroke-linejoin" || prop == "stroke-miterlimit" ||
+        prop == "stroke-dasharray" || prop == "stroke-dashoffset" ||
+        prop == "marker" || prop == "marker-start" || prop == "marker-mid" || prop == "marker-end" ||
+        prop == "stop-color" || prop == "stop-opacity" || prop == "color-interpolation" ||
+        prop == "color-interpolation-filters" || prop == "shape-rendering") {
+        /* SVG 2 geometry/presentation & CSS Link Parameters properties: accept valid token streams. */
         if (has_bad_css_tokens(raw_tokens)) return false;
         size_t lvs = 0U, lve = raw_tokens.size();
         while (lvs < lve && raw_tokens[lvs].kind == TokenKind::Whitespace) ++lvs;

@@ -39,12 +39,27 @@ constexpr float kDegToRad = kPi / 180.0F;
 constexpr float kRadToGrad = 200.0F / kPi;
 constexpr float kCircleKappa = 0.5522847498307936F; /* 4 * (sqrt(2) - 1) / 3 */
 constexpr float kBezierFlatTol = 0.1F;
+constexpr float kSmallCircleRadiusPx = 4.0F;
+constexpr float kSmallCircleFlatTol = 0.005F;
 constexpr int kMaxBezierDepth = 8;
 constexpr size_t kMaxSubpathPts = 16384U;
 
 constexpr float kDefaultStrokeWidth = 1.0F;
 constexpr float kDefaultMiterLimit = 4.0F;
 constexpr float kDefaultFontSizePx = 16.0F;
+constexpr float kAhemAscentRatio = 0.8F;
+constexpr float kAhemDescentRatio = 0.2F;
+constexpr float kAhemXHeightRatio = 0.8F;
+constexpr float kDefaultSansAscentRatio = 0.8F;
+constexpr float kDefaultSansDescentRatio = 0.2F;
+constexpr float kDefaultSansAdvanceRatio = 0.6F;
+constexpr float kDefaultSansStrokeRatio = 0.09F;
+constexpr float kTextShadowSigmaFactor = 0.5F;
+constexpr float kTextShadowBoxDivisor = 3.0F;
+constexpr int kTextShadowBlurPasses = 3;
+constexpr int kMaxTextShadowBlurRadius = 64;
+constexpr size_t kMaxSvgTextGlyphs = 4096U;
+constexpr size_t kMaxSvgTextDepth = 16U;
 constexpr float kPtsPerInch = 72.0F;
 constexpr float kPxPerInch = 96.0F;
 constexpr float kMmPerInch = 25.4F;
@@ -226,9 +241,23 @@ std::string decode_xml_entities(std::string_view raw) {
                     cp = cp * 10U + static_cast<uint32_t>(c - '0');
                 }
             }
-            if (ok && cp > 0U && cp <= 0x7FU) out.push_back(static_cast<char>(cp));
-            else if (ok && cp > 0x7FU) out.push_back('?');
-            else { out.append(raw.substr(i, semi - i + 1U)); }
+            if (ok && cp > 0U && cp <= 0x7FU) {
+                out.push_back(static_cast<char>(cp));
+            } else if (ok && cp <= 0x7FFU) {
+                out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+                out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            } else if (ok && cp <= 0xFFFFU) {
+                out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+                out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+                out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            } else if (ok && cp <= 0x10FFFFU) {
+                out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+                out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+                out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+                out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+            } else {
+                out.append(raw.substr(i, semi - i + 1U));
+            }
         } else {
             out.append(raw.substr(i, semi - i + 1U));
         }
@@ -629,28 +658,31 @@ Mat2D compute_viewbox_matrix(float dst_x,
         const std::string_view tok2 = trim_ws(par.substr(sp));
         if (eq_ci(tok2, "slice")) slice = true;
     }
-    const float sx = dst_w / vb_w;
-    const float sy = dst_h / vb_h;
+    const double sx = static_cast<double>(dst_w) / static_cast<double>(vb_w);
+    const double sy = static_cast<double>(dst_h) / static_cast<double>(vb_h);
     if (eq_ci(align, "none")) {
-        return mul(Mat2D::translate(dst_x, dst_y),
-                   mul(Mat2D::scale(sx, sy), Mat2D::translate(-vb_x, -vb_y)));
+        return Mat2D{static_cast<float>(sx), 0.0F, 0.0F, static_cast<float>(sy),
+                     static_cast<float>(static_cast<double>(dst_x) - sx * static_cast<double>(vb_x)),
+                     static_cast<float>(static_cast<double>(dst_y) - sy * static_cast<double>(vb_y))};
     }
-    const float s = slice ? std::max(sx, sy) : std::min(sx, sy);
-    float fx = kHalf;
-    float fy = kHalf;
+    const double s = slice ? std::max(sx, sy) : std::min(sx, sy);
+    double fx = 0.5;
+    double fy = 0.5;
     if (align.size() >= 4U) {
         const std::string_view ax = align.substr(0U, 4U);
-        if (eq_ci(ax, "xMin")) fx = 0.0F;
-        else if (eq_ci(ax, "xMax")) fx = 1.0F;
+        if (eq_ci(ax, "xMin")) fx = 0.0;
+        else if (eq_ci(ax, "xMax")) fx = 1.0;
     }
     if (align.size() >= 8U) {
         const std::string_view ay = align.substr(4U, 4U);
-        if (eq_ci(ay, "YMin")) fy = 0.0F;
-        else if (eq_ci(ay, "YMax")) fy = 1.0F;
+        if (eq_ci(ay, "YMin")) fy = 0.0;
+        else if (eq_ci(ay, "YMax")) fy = 1.0;
     }
-    const float tx = dst_x + (dst_w - vb_w * s) * fx;
-    const float ty = dst_y + (dst_h - vb_h * s) * fy;
-    return mul(Mat2D::translate(tx, ty), mul(Mat2D::scale(s, s), Mat2D::translate(-vb_x, -vb_y)));
+    const double tx = static_cast<double>(dst_x) + (static_cast<double>(dst_w) - static_cast<double>(vb_w) * s) * fx;
+    const double ty = static_cast<double>(dst_y) + (static_cast<double>(dst_h) - static_cast<double>(vb_h) * s) * fy;
+    return Mat2D{static_cast<float>(s), 0.0F, 0.0F, static_cast<float>(s),
+                 static_cast<float>(tx - s * static_cast<double>(vb_x)),
+                 static_cast<float>(ty - s * static_cast<double>(vb_y))};
 }
 
 std::string extract_url_id(std::string_view v) {
@@ -692,7 +724,29 @@ std::string extract_url_id(std::string_view v) {
 std::string extract_hash_ref(std::string_view v) {
     v = trim_ws(v);
     if (v.size() < 2U || v.front() != '#') return {};
-    return std::string(v.substr(1U));
+    v.remove_prefix(1U);
+    if (v.find('%') == std::string_view::npos) return std::string(v);
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0U; i < v.size(); ++i) {
+        if (v[i] == '%' && i + 2U < v.size()) {
+            auto hex_val = [](char c) noexcept -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                return -1;
+            };
+            const int hi = hex_val(v[i + 1U]);
+            const int lo = hex_val(v[i + 2U]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2U;
+                continue;
+            }
+        }
+        out.push_back(v[i]);
+    }
+    return out;
 }
 
 std::string extract_url_fallback(std::string_view v) {
@@ -771,9 +825,19 @@ bool parse_svg_dom(std::string_view src, SvgDom& dom) {
         if (lt == std::string_view::npos) break;
         if (lt > pos && !open_stack.empty()) {
             const int cur = open_stack.back();
-            if (dom.nodes[static_cast<size_t>(cur)].tag_lower == "style") {
+            const std::string& ptag = dom.nodes[static_cast<size_t>(cur)].tag_lower;
+            if (ptag == "style") {
                 dom.nodes[static_cast<size_t>(cur)].text.append(
                     decode_xml_entities(src.substr(pos, lt - pos)));
+            } else if ((ptag == "text" || ptag == "tspan" || ptag == "textpath") &&
+                       dom.nodes.size() < kMaxXmlNodes) {
+                SvgNode tnode;
+                tnode.tag_lower = "#text";
+                tnode.text = decode_xml_entities(src.substr(pos, lt - pos));
+                tnode.parent = cur;
+                const int tidx = static_cast<int>(dom.nodes.size());
+                dom.nodes[static_cast<size_t>(cur)].children.push_back(tidx);
+                dom.nodes.push_back(std::move(tnode));
             }
         }
         if (lt + 1U >= src.size()) break;
@@ -910,6 +974,7 @@ struct SimpleSel {
     std::string id;
     std::vector<std::string> classes;
     bool wildcard = false;
+    bool pseudo_link = false;
 };
 
 struct SelPart {
@@ -922,6 +987,8 @@ struct CssRule {
     uint32_t specificity = 0U;
     size_t order = 0U;
     std::vector<CssDecl> decls;
+    bool is_keyframe = false;
+    std::string keyframe_name;
 };
 
 std::vector<CssDecl> parse_css_decls(std::string_view body) {
@@ -982,6 +1049,15 @@ bool parse_simple_selector(std::string_view tok, SimpleSel& out, uint32_t& spec)
                 spec += kSpecClassWeight;
             }
         } else if (ch == ':' || ch == '[') {
+            if (eq_ci(tok.substr(i), "::first-letter") && (!out.tag.empty() || !out.id.empty() || !out.classes.empty())) {
+                out.tag.append("::first-letter");
+                break;
+            }
+            if (eq_ci(tok.substr(i), ":link") || eq_ci(tok.substr(i), ":any-link")) {
+                out.pseudo_link = true;
+                spec += kSpecClassWeight;
+                break;
+            }
             return false; /* Unsupported pseudo/attr selector: never false-match. */
         } else {
             const size_t s = i;
@@ -992,7 +1068,7 @@ bool parse_simple_selector(std::string_view tok, SimpleSel& out, uint32_t& spec)
             }
         }
     }
-    return out.wildcard || !out.tag.empty() || !out.id.empty() || !out.classes.empty();
+    return out.wildcard || out.pseudo_link || !out.tag.empty() || !out.id.empty() || !out.classes.empty();
 }
 
 std::vector<CssRule> parse_style_sheet(std::string_view css) {
@@ -1014,9 +1090,42 @@ std::vector<CssRule> parse_style_sheet(std::string_view css) {
     while (pos < cleaned.size() && rules.size() < kMaxStyleRules) {
         const size_t lb = cleaned.find('{', pos);
         if (lb == std::string::npos) break;
+        const std::string_view sel_list = trim_ws(std::string_view(cleaned).substr(pos, lb - pos));
+        if (sel_list.size() > 10U && eq_ci(sel_list.substr(0U, 10U), "@keyframes")) {
+            int depth = 0;
+            size_t rb_end = std::string::npos;
+            for (size_t k = lb; k < cleaned.size(); ++k) {
+                if (cleaned[k] == '{') ++depth;
+                else if (cleaned[k] == '}') { --depth; if (depth == 0) { rb_end = k; break; } }
+            }
+            if (rb_end == std::string::npos) break;
+            const std::string kf_name(trim_ws(sel_list.substr(10U)));
+            const std::string_view kf_body = std::string_view(cleaned).substr(lb + 1U, rb_end - lb - 1U);
+            pos = rb_end + 1U;
+            size_t kp = 0U;
+            while (kp < kf_body.size() && rules.size() < kMaxStyleRules) {
+                const size_t klb = kf_body.find('{', kp);
+                if (klb == std::string_view::npos) break;
+                const size_t krb = kf_body.find('}', klb + 1U);
+                if (krb == std::string_view::npos) break;
+                const std::string_view ksel = trim_ws(kf_body.substr(kp, klb - kp));
+                if (eq_ci(ksel, "from") || ksel == "0%" ||
+                    ksel.find("from") != std::string_view::npos || ksel.find("0%") != std::string_view::npos) {
+                    CssRule kr;
+                    kr.decls = parse_css_decls(kf_body.substr(klb + 1U, krb - klb - 1U));
+                    kr.is_keyframe = true;
+                    kr.keyframe_name = kf_name;
+                    kr.order = ord++;
+                    if (!kr.keyframe_name.empty() && !kr.decls.empty()) {
+                        rules.push_back(std::move(kr));
+                    }
+                }
+                kp = krb + 1U;
+            }
+            continue;
+        }
         const size_t rb = cleaned.find('}', lb + 1U);
         if (rb == std::string::npos) break;
-        const std::string_view sel_list = trim_ws(std::string_view(cleaned).substr(pos, lb - pos));
         const std::string_view decl_body = std::string_view(cleaned).substr(lb + 1U, rb - lb - 1U);
         pos = rb + 1U;
         if (sel_list.empty() || sel_list.front() == '@') continue;
@@ -1078,6 +1187,17 @@ bool match_simple(const SvgNode& node, const SimpleSel& sel) noexcept {
             return false;
         }
     }
+    if (sel.pseudo_link) {
+        if (node.tag_lower != "a") return false;
+        bool has_link_href = false;
+        for (const SvgAttr& a : node.attrs) {
+            if (eq_ci(a.name, "href") || eq_ci(a.name, "xlink:href")) {
+                has_link_href = true;
+                break;
+            }
+        }
+        if (!has_link_href) return false;
+    }
     return true;
 }
 
@@ -1132,6 +1252,7 @@ struct Subpath {
     std::vector<Pt> pts;
     std::vector<MarkerVertex> vertices;
     bool closed = false;
+    bool has_zero_close_z = false;
 };
 
 void flatten_quad(Pt p0, Pt p1, Pt p2, std::vector<Pt>& out) {
@@ -1150,7 +1271,7 @@ void flatten_quad(Pt p0, Pt p1, Pt p2, std::vector<Pt>& out) {
     flatten_quad(m, q1, p2, out);
 }
 
-void flatten_cubic(Pt p0, Pt p1, Pt p2, Pt p3, std::vector<Pt>& out, int depth) {
+void flatten_cubic(Pt p0, Pt p1, Pt p2, Pt p3, std::vector<Pt>& out, int depth, float tol = kBezierFlatTol) {
     if (depth >= kMaxBezierDepth || out.size() >= kMaxSubpathPts) {
         out.push_back(p3);
         return;
@@ -1159,7 +1280,7 @@ void flatten_cubic(Pt p0, Pt p1, Pt p2, Pt p3, std::vector<Pt>& out, int depth) 
                                 p1.y - (p0.y * 2.0F + p3.y) * kThird);
     const float d2 = std::hypot(p2.x - (p0.x + p3.x * 2.0F) * kThird,
                                 p2.y - (p0.y + p3.y * 2.0F) * kThird);
-    if (d1 + d2 <= kBezierFlatTol) {
+    if (d1 + d2 <= tol) {
         out.push_back(p3);
         return;
     }
@@ -1169,8 +1290,8 @@ void flatten_cubic(Pt p0, Pt p1, Pt p2, Pt p3, std::vector<Pt>& out, int depth) 
     const Pt r0{(q0.x + q1.x) * kHalf, (q0.y + q1.y) * kHalf};
     const Pt r1{(q1.x + q2.x) * kHalf, (q1.y + q2.y) * kHalf};
     const Pt s{(r0.x + r1.x) * kHalf, (r0.y + r1.y) * kHalf};
-    flatten_cubic(p0, q0, r0, s, out, depth + 1);
-    flatten_cubic(s, r1, q2, p3, out, depth + 1);
+    flatten_cubic(p0, q0, r0, s, out, depth + 1, tol);
+    flatten_cubic(s, r1, q2, p3, out, depth + 1, tol);
 }
 
 float vec_angle(float ux, float uy, float vx, float vy) noexcept {
@@ -1189,7 +1310,9 @@ void append_elliptical_arc(Pt p0,
                            float phi_deg,
                            bool large_arc,
                            bool sweep,
-                           std::vector<Pt>& out) {
+                           std::vector<Pt>& out,
+                           Pt* out_start_dir = nullptr,
+                           Pt* out_end_dir = nullptr) {
     if (std::fabs(p0.x - p1.x) <= kEps && std::fabs(p0.y - p1.y) <= kEps) return;
     float rx = std::fabs(rx_in);
     float ry = std::fabs(ry_in);
@@ -1253,6 +1376,15 @@ void append_elliptical_arc(Pt p0,
 
     float t = theta1;
     Pt cur_p = p0;
+    const float dir_sgn = (dtheta >= 0.0F) ? 1.0F : -1.0F;
+    if (out_start_dir != nullptr) {
+        const Pt d = eval_der(theta1);
+        *out_start_dir = Pt{d.x * dir_sgn, d.y * dir_sgn};
+    }
+    if (out_end_dir != nullptr) {
+        const Pt d = eval_der(theta1 + dtheta);
+        *out_end_dir = Pt{d.x * dir_sgn, d.y * dir_sgn};
+    }
     for (int s = 0; s < segs; ++s) {
         const float t_next = (s + 1 == segs) ? (theta1 + dtheta) : (t + step);
         const Pt end_p = (s + 1 == segs) ? p1 : eval_pt(t_next);
@@ -1317,10 +1449,20 @@ void parse_svg_path_subpaths(std::string_view d, std::vector<Subpath>& out_subpa
             cmd = ch;
             ++i;
             if (cmd == 'Z' || cmd == 'z') {
-                if (!cur_sub.pts.empty()) {
+                if (!cur_sub.pts.empty() || prev_cmd == 'Z' || prev_cmd == 'z') {
+                    if (cur_sub.pts.empty()) cur_sub.pts.push_back(start_pt);
                     const Pt d_close{start_pt.x - cur.x, start_pt.y - cur.y};
                     if (std::hypot(d_close.x, d_close.y) > kEps) {
                         add_seg_vertex(cur, d_close, d_close, start_pt);
+                    } else if (cur_sub.vertices.empty()) {
+                        /* SVG 2 §9.3.3 / §11.7.1: zero-length closed subpath (e.g. M x,y ZZZ) emits vertex for markers. */
+                        cur_sub.vertices.push_back(MarkerVertex{start_pt, 0.0F, 0.0F, 0.0F, 0.0F, false, false});
+                    } else {
+                        /* SVG 2 §9.3.3 / §11.7.1: explicit closepath coinciding with start_pt records zero-length Z vertex. */
+                        cur_sub.has_zero_close_z = true;
+                        const MarkerVertex& prev_v = cur_sub.vertices.back();
+                        cur_sub.vertices.push_back(MarkerVertex{start_pt, prev_v.in_dx, prev_v.in_dy, 0.0F, 0.0F,
+                                                                prev_v.has_in, false});
                     }
                     if (cur_sub.vertices.size() >= 2U) {
                         MarkerVertex& last_v = cur_sub.vertices.back();
@@ -1558,11 +1700,15 @@ void parse_svg_path_subpaths(std::string_view d, std::vector<Subpath>& out_subpa
                 const size_t before_sz = cur_sub.pts.size();
                 const Pt rpe = rel ? rot_bearing(x, y) : Pt{x, y};
                 const Pt dst = rel ? Pt{cur.x + rpe.x, cur.y + rpe.y} : rpe;
-                append_elliptical_arc(cur, dst, rx, ry, phi, large_arc, sweep, cur_sub.pts);
-                Pt out_d{dst.x - cur.x, dst.y - cur.y};
-                Pt in_d = out_d;
-                if (cur_sub.pts.size() > before_sz) {
+                Pt arc_sd{dst.x - cur.x, dst.y - cur.y};
+                Pt arc_ed = arc_sd;
+                append_elliptical_arc(cur, dst, rx, ry, phi, large_arc, sweep, cur_sub.pts, &arc_sd, &arc_ed);
+                Pt out_d = arc_sd;
+                Pt in_d = arc_ed;
+                if (std::hypot(out_d.x, out_d.y) <= kEps && cur_sub.pts.size() > before_sz) {
                     out_d = Pt{cur_sub.pts[before_sz].x - cur.x, cur_sub.pts[before_sz].y - cur.y};
+                }
+                if (std::hypot(in_d.x, in_d.y) <= kEps && cur_sub.pts.size() > before_sz) {
                     const Pt prev_arc = (cur_sub.pts.size() >= before_sz + 2U)
                                             ? cur_sub.pts[cur_sub.pts.size() - 2U]
                                             : cur;
@@ -1605,16 +1751,16 @@ void build_rounded_rect_subpath(float x, float y, float w, float h, float rx, fl
     flatten_cubic(Pt{x, y + ry}, Pt{x, y + ry - ky}, Pt{x + rx - kx, y}, Pt{x + rx, y}, out.pts, 0);
 }
 
-void build_ellipse_subpath(float cx, float cy, float rx, float ry, Subpath& out) {
+void build_ellipse_subpath(float cx, float cy, float rx, float ry, Subpath& out, float tol = kBezierFlatTol) {
     out.pts.clear();
     out.closed = true;
     const float kx = rx * kCircleKappa;
     const float ky = ry * kCircleKappa;
     out.pts.push_back(Pt{cx + rx, cy});
-    flatten_cubic(Pt{cx + rx, cy}, Pt{cx + rx, cy + ky}, Pt{cx + kx, cy + ry}, Pt{cx, cy + ry}, out.pts, 0);
-    flatten_cubic(Pt{cx, cy + ry}, Pt{cx - kx, cy + ry}, Pt{cx - rx, cy + ky}, Pt{cx - rx, cy}, out.pts, 0);
-    flatten_cubic(Pt{cx - rx, cy}, Pt{cx - rx, cy - ky}, Pt{cx - kx, cy - ry}, Pt{cx, cy - ry}, out.pts, 0);
-    flatten_cubic(Pt{cx, cy - ry}, Pt{cx + kx, cy - ry}, Pt{cx + rx, cy - ky}, Pt{cx + rx, cy}, out.pts, 0);
+    flatten_cubic(Pt{cx + rx, cy}, Pt{cx + rx, cy + ky}, Pt{cx + kx, cy + ry}, Pt{cx, cy + ry}, out.pts, 0, tol);
+    flatten_cubic(Pt{cx, cy + ry}, Pt{cx - kx, cy + ry}, Pt{cx - rx, cy + ky}, Pt{cx - rx, cy}, out.pts, 0, tol);
+    flatten_cubic(Pt{cx - rx, cy}, Pt{cx - rx, cy - ky}, Pt{cx - kx, cy - ry}, Pt{cx, cy - ry}, out.pts, 0, tol);
+    flatten_cubic(Pt{cx, cy - ry}, Pt{cx + kx, cy - ry}, Pt{cx + rx, cy - ky}, Pt{cx + rx, cy}, out.pts, 0, tol);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1639,6 +1785,22 @@ struct PaintSpec {
     GravityCssColor fallback{0U, 0U, 0U, 0U};
 };
 
+enum class DominantBaseline : uint8_t {
+    Auto = 0,
+    TextBeforeEdge,
+    TextAfterEdge,
+    Hanging,
+    Middle,
+    Central,
+    Mathematical
+};
+
+enum class TextAnchor : uint8_t {
+    Start = 0,
+    Middle,
+    End
+};
+
 struct PaintState {
     PaintSpec fill{PaintKind::Color, {0U, 0U, 0U, kChannelMaxU8}, {}, false, false, {0U, 0U, 0U, 0U}};
     PaintSpec stroke{PaintKind::None, {0U, 0U, 0U, 0U}, {}, false, false, {0U, 0U, 0U, 0U}};
@@ -1660,6 +1822,13 @@ struct PaintState {
     LineCap line_cap = LineCap::Butt;
     LineJoin line_join = LineJoin::Miter;
     float font_size = kDefaultFontSizePx;
+    float font_size_adjust = -1.0F;
+    std::string font_family;
+    DominantBaseline dominant_baseline = DominantBaseline::Auto;
+    TextAnchor text_anchor = TextAnchor::Start;
+    bool rtl_dir = false;
+    bool vertical_writing = false;
+    std::string text_shadow;
     bool visible = true;
     std::array<uint8_t, 3> paint_order{0U, 1U, 2U}; /* 0=fill, 1=stroke, 2=markers */
     bool context_has_fill = false;
@@ -1670,6 +1839,9 @@ struct PaintState {
     bool context_stroke_is_current_color = false;
     GravityCssColor context_stroke{0U, 0U, 0U, 0U};
     std::string context_stroke_url;
+    bool context_has_bbox = false;
+    RectF context_bbox{};
+    Mat2D context_ctm = Mat2D::identity();
 };
 
 struct GradStop {
@@ -1731,6 +1903,35 @@ PropLookup compute_node_props(const SvgDom& dom,
         for (const CssDecl& d : parse_css_decls(inline_st)) {
             const uint32_t sp = d.important ? (kSpecImportantBoost * 2U) : inline_base;
             out.apply(d.prop, d.val, sp);
+        }
+    }
+    /* Apply CSS @keyframes initial (from / 0%) frame when animation matches. */
+    std::string anim_val;
+    if (const auto ait = out.css_props.find("animation-name"); ait != out.css_props.end()) {
+        anim_val = ait->second;
+    } else if (const auto sit = out.css_props.find("animation"); sit != out.css_props.end()) {
+        anim_val = sit->second;
+    }
+    if (!anim_val.empty() && !eq_ci(trim_ws(anim_val), "none")) {
+        const uint32_t anim_spec = kSpecImportantBoost / 2U + 1U;
+        for (const CssRule& rule : rules) {
+            if (!rule.is_keyframe) continue;
+            size_t ap = 0U;
+            bool matched = false;
+            while (ap < anim_val.size()) {
+                while (ap < anim_val.size() && (is_ws(anim_val[ap]) || anim_val[ap] == ',')) ++ap;
+                const size_t as = ap;
+                while (ap < anim_val.size() && !is_ws(anim_val[ap]) && anim_val[ap] != ',') ++ap;
+                if (ap > as && std::string_view(anim_val).substr(as, ap - as) == rule.keyframe_name) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) {
+                for (const CssDecl& d : rule.decls) {
+                    out.apply(d.prop, d.val, anim_spec);
+                }
+            }
         }
     }
     return out;
@@ -1906,9 +2107,89 @@ PaintState derive_state(const SvgDom& dom,
     if (eq_ci(vis, "hidden") || eq_ci(vis, "collapse")) st.visible = false;
     else if (eq_ci(vis, "visible")) st.visible = true;
 
+    /* CSS font shorthand (e.g. "100px/1 Ahem", "bold 16px sans-serif"). */
+    const std::string font_sh = get_styled_or_attr_resolved(dom, node_idx, props, st, "font");
+    if (!font_sh.empty() && !eq_ci(trim_ws(font_sh), "inherit")) {
+        size_t fi = 0U;
+        while (fi < font_sh.size()) {
+            while (fi < font_sh.size() && is_ws(font_sh[fi])) ++fi;
+            if (fi >= font_sh.size()) break;
+            const size_t tok_s = fi;
+            while (fi < font_sh.size() && !is_ws(font_sh[fi]) && font_sh[fi] != '/') ++fi;
+            if (fi == tok_s) { ++fi; continue; }
+            const std::string_view tok = std::string_view(font_sh).substr(tok_s, fi - tok_s);
+            float fsz = 0.0F;
+            if (!tok.empty() && ((tok[0] >= '0' && tok[0] <= '9') || tok[0] == '.') &&
+                parse_svg_length_ex(tok, ref_w, ref_h, parent.font_size, LenAxis::Y, fsz) && fsz >= 0.0F) {
+                st.font_size = fsz;
+                if (fi < font_sh.size() && font_sh[fi] == '/') {
+                    ++fi;
+                    while (fi < font_sh.size() && !is_ws(font_sh[fi])) ++fi;
+                }
+                while (fi < font_sh.size() && is_ws(font_sh[fi])) ++fi;
+                if (fi < font_sh.size()) {
+                    st.font_family = std::string(trim_ws(std::string_view(font_sh).substr(fi)));
+                }
+                break;
+            }
+        }
+    }
+
     const std::string fs_s = get_styled_or_attr_resolved(dom, node_idx, props, st, "font-size");
     if (!fs_s.empty() && !eq_ci(trim_ws(fs_s), "inherit")) {
-        st.font_size = std::max(1.0F, parse_svg_length(fs_s, ref_w, ref_h, parent.font_size, LenAxis::Y, parent.font_size));
+        st.font_size = std::max(0.0F, parse_svg_length(fs_s, ref_w, ref_h, parent.font_size, LenAxis::Y, parent.font_size));
+    }
+    const std::string ff_s = get_styled_or_attr_resolved(dom, node_idx, props, st, "font-family");
+    if (!ff_s.empty() && !eq_ci(trim_ws(ff_s), "inherit")) {
+        st.font_family = std::string(trim_ws(ff_s));
+    }
+    const std::string fsa_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "font-size-adjust");
+    const std::string_view fsa_s = trim_ws(fsa_raw);
+    if (!fsa_s.empty() && !eq_ci(fsa_s, "inherit")) {
+        if (eq_ci(fsa_s, "none")) {
+            st.font_size_adjust = -1.0F;
+        } else {
+            size_t ai = 0U;
+            bool aok = false;
+            const float av = read_svg_num(fsa_s, ai, aok);
+            if (aok && av > 0.0F) st.font_size_adjust = av;
+        }
+    }
+    const std::string db_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "dominant-baseline");
+    const std::string_view db_s = trim_ws(db_raw);
+    if (!db_s.empty() && !eq_ci(db_s, "inherit")) {
+        if (eq_ci(db_s, "text-before-edge") || eq_ci(db_s, "text-top")) st.dominant_baseline = DominantBaseline::TextBeforeEdge;
+        else if (eq_ci(db_s, "text-after-edge") || eq_ci(db_s, "text-bottom")) st.dominant_baseline = DominantBaseline::TextAfterEdge;
+        else if (eq_ci(db_s, "hanging")) st.dominant_baseline = DominantBaseline::Hanging;
+        else if (eq_ci(db_s, "middle")) st.dominant_baseline = DominantBaseline::Middle;
+        else if (eq_ci(db_s, "central")) st.dominant_baseline = DominantBaseline::Central;
+        else if (eq_ci(db_s, "mathematical")) st.dominant_baseline = DominantBaseline::Mathematical;
+        else if (eq_ci(db_s, "auto") || eq_ci(db_s, "alphabetic")) st.dominant_baseline = DominantBaseline::Auto;
+    }
+    const std::string ta_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "text-anchor");
+    const std::string_view ta_s = trim_ws(ta_raw);
+    if (!ta_s.empty() && !eq_ci(ta_s, "inherit")) {
+        if (eq_ci(ta_s, "middle")) st.text_anchor = TextAnchor::Middle;
+        else if (eq_ci(ta_s, "end")) st.text_anchor = TextAnchor::End;
+        else if (eq_ci(ta_s, "start")) st.text_anchor = TextAnchor::Start;
+    }
+    const std::string dir_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "direction");
+    const std::string_view dir_s = trim_ws(dir_raw);
+    if (!dir_s.empty() && !eq_ci(dir_s, "inherit")) {
+        if (eq_ci(dir_s, "rtl")) st.rtl_dir = true;
+        else if (eq_ci(dir_s, "ltr")) st.rtl_dir = false;
+    }
+    const std::string wm_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "writing-mode");
+    const std::string_view wm_s = trim_ws(wm_raw);
+    if (!wm_s.empty() && !eq_ci(wm_s, "inherit")) {
+        st.vertical_writing = eq_ci(wm_s, "vertical-lr") || eq_ci(wm_s, "vertical-rl") ||
+                              eq_ci(wm_s, "tb") || eq_ci(wm_s, "tb-rl") ||
+                              eq_ci(wm_s, "sideways-rl") || eq_ci(wm_s, "sideways-lr");
+    }
+    const std::string ts_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "text-shadow");
+    const std::string_view ts_s = trim_ws(ts_raw);
+    if (!ts_s.empty() && !eq_ci(ts_s, "inherit")) {
+        st.text_shadow = eq_ci(ts_s, "none") ? std::string{} : std::string(ts_s);
     }
 
     const std::string col_s = get_styled_or_attr_resolved(dom, node_idx, props, st, "color");
@@ -2201,6 +2482,7 @@ bool resolve_gradient(const SvgDom& dom,
         read_grad_coord("fx", set_fx, out.fx);
         read_grad_coord("fy", set_fy, out.fy);
         read_grad_coord("fr", set_fr, out.fr);
+        if (out.fr < 0.0F) out.fr = 0.0F;
 
         if (!set_stops) {
             float last_off = 0.0F;
@@ -2245,43 +2527,45 @@ bool resolve_gradient(const SvgDom& dom,
     return !out.stops.empty();
 }
 
-GravityCssColor sample_gradient(const ResolvedGradient& g, float t_raw) noexcept {
+GravityCssColor sample_gradient(const ResolvedGradient& g, double t_raw) noexcept {
     if (g.stops.empty()) return GravityCssColor{0U, 0U, 0U, 0U};
     if (g.stops.size() == 1U) return g.stops.front().color;
-    float t = t_raw;
+    double t = t_raw;
     if (g.spread == 0) {
-        t = std::clamp(t, 0.0F, 1.0F);
+        t = std::clamp(t, 0.0, 1.0);
     } else if (g.spread == 1) {
         t = std::fabs(t);
-        const float mod = std::fmod(t, 2.0F);
-        t = (mod > 1.0F) ? (2.0F - mod) : mod;
+        const double mod = std::fmod(t, 2.0);
+        t = (mod > 1.0) ? (2.0 - mod) : mod;
     } else {
         t = t - std::floor(t);
     }
-    if (t <= g.stops.front().offset) return g.stops.front().color;
-    if (t >= g.stops.back().offset) return g.stops.back().color;
+    if (t <= static_cast<double>(g.stops.front().offset)) return g.stops.front().color;
+    if (t >= static_cast<double>(g.stops.back().offset)) return g.stops.back().color;
     for (size_t i = 0U; i + 1U < g.stops.size(); ++i) {
         const GradStop& a = g.stops[i];
         const GradStop& b = g.stops[i + 1U];
-        if (t <= b.offset) {
-            const float span = b.offset - a.offset;
-            const float u = (span > kEps) ? ((t - a.offset) / span) : 1.0F;
+        const double off_a = static_cast<double>(a.offset);
+        const double off_b = static_cast<double>(b.offset);
+        if (t <= off_b) {
+            const double span = off_b - off_a;
+            const double u = (span > static_cast<double>(kEps)) ? ((t - off_a) / span) : 1.0;
             auto lerp_u8 = [u](uint8_t ca, uint8_t cb) -> uint8_t {
                 return static_cast<uint8_t>(std::clamp(
-                    std::lround(static_cast<float>(ca) + (static_cast<float>(cb) - static_cast<float>(ca)) * u),
+                    std::lround(static_cast<double>(ca) + (static_cast<double>(cb) - static_cast<double>(ca)) * u),
                     0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
             };
             if (g.linear_rgb) {
-                auto srgb_to_lin = [](uint8_t c8) noexcept -> float {
-                    const float v = static_cast<float>(c8) / kChannelMaxF;
-                    return (v <= 0.04045F) ? (v / 12.92F) : std::pow((v + 0.055F) / 1.055F, 2.4F);
+                auto srgb_to_lin = [](uint8_t c8) noexcept -> double {
+                    const double v = static_cast<double>(c8) / static_cast<double>(kChannelMaxF);
+                    return (v <= 0.04045) ? (v / 12.92) : std::pow((v + 0.055) / 1.055, 2.4);
                 };
-                auto lin_to_srgb = [](float lv) noexcept -> uint8_t {
-                    const float c = std::clamp(lv, 0.0F, 1.0F);
-                    const float s = (c <= 0.0031308F) ? (12.92F * c)
-                                                      : (1.055F * std::pow(c, 1.0F / 2.4F) - 0.055F);
+                auto lin_to_srgb = [](double lv) noexcept -> uint8_t {
+                    const double c = std::clamp(lv, 0.0, 1.0);
+                    const double s = (c <= 0.0031308) ? (12.92 * c)
+                                                      : (1.055 * std::pow(c, 1.0 / 2.4) - 0.055);
                     return static_cast<uint8_t>(std::clamp(
-                        std::lround(s * kChannelMaxF), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                        std::lround(s * static_cast<double>(kChannelMaxF)), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
                 };
                 return GravityCssColor{
                     lin_to_srgb(srgb_to_lin(a.color.r) + (srgb_to_lin(b.color.r) - srgb_to_lin(a.color.r)) * u),
@@ -2453,48 +2737,63 @@ struct GradSampler {
                 std::lround(static_cast<float>(c.a) * opacity), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
             return c;
         }
-        float t = 0.0F;
+        double t = 0.0;
         if (grad.is_radial) {
-            const float dx_c = grad.cx - grad.fx;
-            const float dy_c = grad.cy - grad.fy;
-            const float dr = grad.r - grad.fr;
-            const float dx_p = gp.x - grad.fx;
-            const float dy_p = gp.y - grad.fy;
-            if (std::fabs(dx_c) <= kEps && std::fabs(dy_c) <= kEps && std::fabs(dr) <= kEps) {
+            const double dx_c = static_cast<double>(grad.cx) - static_cast<double>(grad.fx);
+            const double dy_c = static_cast<double>(grad.cy) - static_cast<double>(grad.fy);
+            const double dr = static_cast<double>(grad.r) - static_cast<double>(grad.fr);
+            if (std::fabs(dx_c) <= static_cast<double>(kEps) &&
+                std::fabs(dy_c) <= static_cast<double>(kEps) &&
+                std::fabs(dr) <= static_cast<double>(kEps)) {
                 /* SVG 2 §13.2.4: identical start and end circles paint last stop color. */
-                t = 1.0F;
-            } else if (std::fabs(dx_c) <= kEps && std::fabs(dy_c) <= kEps && grad.fr <= kEps) {
-                t = std::hypot(dx_p, dy_p) / std::max(kEps, grad.r);
+                t = 1.0;
+            } else if (std::fabs(dx_c) <= static_cast<double>(kEps) &&
+                       std::fabs(dy_c) <= static_cast<double>(kEps) &&
+                       grad.fr >= 0.0F && grad.r > grad.fr + kEps) {
+                /* SVG 2 §13.2.4 concentric radial gradient closed-form (zero quadratic cancellation). */
+                const double dist_d = std::hypot(static_cast<double>(gp.x) - static_cast<double>(grad.fx),
+                                                 static_cast<double>(gp.y) - static_cast<double>(grad.fy));
+                t = (dist_d - static_cast<double>(grad.fr)) /
+                    (static_cast<double>(grad.r) - static_cast<double>(grad.fr));
             } else {
-                /* SVG 2 §13.2.4 two-circle radial gradient: |p - c(t)|^2 = r(t)^2. */
-                const float qa = dx_c * dx_c + dy_c * dy_c - dr * dr;
-                const float qb = -2.0F * (dx_p * dx_c + dy_p * dy_c + grad.fr * dr);
-                const float qc = dx_p * dx_p + dy_p * dy_p - grad.fr * grad.fr;
+                /* SVG 2 §13.2.4 two-circle radial gradient: |p - c(t)|^2 = r(t)^2 (double precision). */
+                const double dx_cd = static_cast<double>(grad.cx) - static_cast<double>(grad.fx);
+                const double dy_cd = static_cast<double>(grad.cy) - static_cast<double>(grad.fy);
+                const double dr_d = static_cast<double>(grad.r) - static_cast<double>(grad.fr);
+                const double fr_d = static_cast<double>(grad.fr);
+                const double dx_pd = static_cast<double>(gp.x) - static_cast<double>(grad.fx);
+                const double dy_pd = static_cast<double>(gp.y) - static_cast<double>(grad.fy);
+                const double qa = dx_cd * dx_cd + dy_cd * dy_cd - dr_d * dr_d;
+                const double qb = -2.0 * (dx_pd * dx_cd + dy_pd * dy_cd + fr_d * dr_d);
+                const double qc = dx_pd * dx_pd + dy_pd * dy_pd - fr_d * fr_d;
                 bool found = false;
-                if (std::fabs(qa) <= 1e-8F) {
-                    if (std::fabs(qb) > 1e-8F) {
-                        const float cand = -qc / qb;
-                        if (grad.fr + cand * dr >= 0.0F) { t = cand; found = true; }
+                if (std::fabs(qa) <= 1e-12) {
+                    if (std::fabs(qb) > 1e-12) {
+                        const double cand = -qc / qb;
+                        if (fr_d + cand * dr_d >= 0.0) { t = cand; found = true; }
                     }
                 } else {
-                    const float disc = qb * qb - 4.0F * qa * qc;
-                    if (disc >= 0.0F) {
-                        const float sd = std::sqrt(disc);
-                        const float r1 = (-qb + sd) / (2.0F * qa);
-                        const float r2 = (-qb - sd) / (2.0F * qa);
-                        const float hi = std::max(r1, r2);
-                        const float lo = std::min(r1, r2);
-                        if (grad.fr + hi * dr >= 0.0F) { t = hi; found = true; }
-                        else if (grad.fr + lo * dr >= 0.0F) { t = lo; found = true; }
+                    const double disc = qb * qb - 4.0 * qa * qc;
+                    if (disc >= 0.0) {
+                        const double sd = std::sqrt(disc);
+                        const double r1 = (-qb + sd) / (2.0 * qa);
+                        const double r2 = (-qb - sd) / (2.0 * qa);
+                        const double hi = std::max(r1, r2);
+                        const double lo = std::min(r1, r2);
+                        if (fr_d + hi * dr_d >= 0.0) { t = hi; found = true; }
+                        else if (fr_d + lo * dr_d >= 0.0) { t = lo; found = true; }
                     }
                 }
                 if (!found) return GravityCssColor{0U, 0U, 0U, 0U};
             }
         } else {
-            const float dx = grad.x2 - grad.x1;
-            const float dy = grad.y2 - grad.y1;
-            const float len2 = dx * dx + dy * dy;
-            t = (len2 > 1e-12F) ? (((gp.x - grad.x1) * dx + (gp.y - grad.y1) * dy) / len2) : 0.0F;
+            const double dx = static_cast<double>(grad.x2) - static_cast<double>(grad.x1);
+            const double dy = static_cast<double>(grad.y2) - static_cast<double>(grad.y1);
+            const double len2 = dx * dx + dy * dy;
+            t = (len2 > 1e-12)
+                    ? (((static_cast<double>(gp.x) - static_cast<double>(grad.x1)) * dx +
+                        (static_cast<double>(gp.y) - static_cast<double>(grad.y1)) * dy) / len2)
+                    : 0.0;
         }
         GravityCssColor c = sample_gradient(grad, t);
         c.a = static_cast<uint8_t>(std::clamp(
@@ -2753,7 +3052,8 @@ void stroke_subpaths(std::vector<uint8_t>& rgba,
                      const PaintState& state,
                      GravityCssColor stroke_col,
                      float path_length_attr = -1.0F,
-                     const GradSampler* stroke_grad = nullptr) {
+                     const GradSampler* stroke_grad = nullptr,
+                     float exact_actual_len = -1.0F) {
     const float sw = state.non_scaling_stroke ? state.stroke_width
                                               : (state.stroke_width * xf.avg_scale());
     if ((stroke_grad == nullptr && stroke_col.a == 0U) || sw <= 0.0F) return;
@@ -2764,7 +3064,7 @@ void stroke_subpaths(std::vector<uint8_t>& rgba,
         /* SVG 2 §9.4: pathLength="0" scales dash lengths to infinity (solid stroke). */
         eff_dash.clear();
     } else if (path_length_attr > 0.0F && !eff_dash.empty()) {
-        const float actual_len = compute_subpaths_length(subs);
+        const float actual_len = (exact_actual_len > kEps) ? exact_actual_len : compute_subpaths_length(subs);
         if (actual_len > kEps) {
             const float ratio = actual_len / path_length_attr;
             for (float& d : eff_dash) d *= ratio;
@@ -2898,7 +3198,8 @@ struct RenderContext {
             const float r = len_s("r", LenAxis::Diag, 0.0F);
             if (r <= 0.0F) return false;
             Subpath sp;
-            build_ellipse_subpath(cx, cy, r, r, sp);
+            const float tol = (r < kSmallCircleRadiusPx) ? kSmallCircleFlatTol : kBezierFlatTol;
+            build_ellipse_subpath(cx, cy, r, r, sp, tol);
             out.push_back(std::move(sp));
             return true;
         }
@@ -2992,6 +3293,78 @@ struct RenderContext {
         };
         copy_ctx(src.fill, dst.context_has_fill, dst.context_fill_is_current_color, dst.context_fill, dst.context_fill_url);
         copy_ctx(src.stroke, dst.context_has_stroke, dst.context_stroke_is_current_color, dst.context_stroke, dst.context_stroke_url);
+        if (src.fill.kind == PaintKind::ContextFill || src.stroke.kind == PaintKind::ContextStroke) {
+            dst.context_has_bbox = src.context_has_bbox;
+            dst.context_bbox = src.context_bbox;
+            dst.context_ctm = src.context_ctm;
+        } else {
+            dst.context_has_bbox = false;
+        }
+    }
+
+    RectF compute_subtree_bbox(int node_idx,
+                               const PaintState& state,
+                               float ref_w,
+                               float ref_h,
+                               const Mat2D& xf,
+                               size_t depth = 0U) const {
+        RectF out{};
+        if (node_idx < 0 || static_cast<size_t>(node_idx) >= dom.nodes.size() || depth >= kMaxXmlDepth) {
+            return out;
+        }
+        const SvgNode& n = dom.nodes[static_cast<size_t>(node_idx)];
+        const PropLookup np = compute_node_props(dom, rules, node_idx);
+        Mat2D local_xf = xf;
+        const std::string xf_s = get_styled_or_attr_resolved(dom, node_idx, np, state, "transform");
+        if (!xf_s.empty() && !eq_ci(trim_ws(xf_s), "none")) {
+            Mat2D lxf = parse_transform_list(xf_s);
+            const std::string to_raw = get_styled_or_attr_resolved(dom, node_idx, np, state, "transform-origin");
+            const std::string_view to_s = trim_ws(to_raw);
+            if (!to_s.empty()) {
+                size_t op = 0U;
+                std::vector<std::string_view> otoks;
+                while (op < to_s.size() && otoks.size() < 2U) {
+                    while (op < to_s.size() && is_ws(to_s[op])) ++op;
+                    const size_t os = op;
+                    while (op < to_s.size() && !is_ws(to_s[op])) ++op;
+                    if (op > os) otoks.push_back(to_s.substr(os, op - os));
+                }
+                const float ox = !otoks.empty() ? parse_svg_length(otoks[0], ref_w, ref_h, state.font_size, LenAxis::X, 0.0F) : 0.0F;
+                const float oy = (otoks.size() >= 2U) ? parse_svg_length(otoks[1], ref_w, ref_h, state.font_size, LenAxis::Y, 0.0F) : 0.0F;
+                lxf = mul(Mat2D::translate(ox, oy), mul(lxf, Mat2D::translate(-ox, -oy)));
+            }
+            local_xf = mul(local_xf, lxf);
+        }
+        std::vector<Subpath> sps;
+        if (build_shape_subpaths(node_idx, np, state, ref_w, ref_h, state.font_size, sps)) {
+            for (const Subpath& sp : sps) {
+                for (const Pt& p : sp.pts) {
+                    const Pt tp = local_xf.apply(p);
+                    if (!out.valid) { out = RectF{tp.x, tp.y, 0.0F, 0.0F, true}; }
+                    else {
+                        const float x0 = std::min(out.x, tp.x);
+                        const float y0 = std::min(out.y, tp.y);
+                        const float x1 = std::max(out.x + out.w, tp.x);
+                        const float y1 = std::max(out.y + out.h, tp.y);
+                        out = RectF{x0, y0, x1 - x0, y1 - y0, true};
+                    }
+                }
+            }
+        }
+        for (const int ch : n.children) {
+            const RectF cb = compute_subtree_bbox(ch, state, ref_w, ref_h, local_xf, depth + 1U);
+            if (cb.valid) {
+                if (!out.valid) out = cb;
+                else {
+                    const float x0 = std::min(out.x, cb.x);
+                    const float y0 = std::min(out.y, cb.y);
+                    const float x1 = std::max(out.x + out.w, cb.x + cb.w);
+                    const float y1 = std::max(out.y + out.h, cb.y + cb.h);
+                    out = RectF{x0, y0, x1 - x0, y1 - y0, true};
+                }
+            }
+        }
+        return out;
     }
 
     bool resolve_paint(const PaintSpec& spec,
@@ -3007,7 +3380,9 @@ struct RenderContext {
             if (!state.context_has_fill) return false;
             if (!state.context_fill_url.empty()) {
                 PaintSpec tmp{PaintKind::Url, {0U, 0U, 0U, 0U}, state.context_fill_url, false, false, {0U, 0U, 0U, 0U}};
-                return resolve_paint(tmp, alpha_mul, obj_bbox, ctm, state, out_solid, out_grad);
+                const RectF use_obb = state.context_has_bbox ? state.context_bbox : obj_bbox;
+                const Mat2D use_ctm = state.context_has_bbox ? state.context_ctm : ctm;
+                return resolve_paint(tmp, alpha_mul, use_obb, use_ctm, state, out_solid, out_grad);
             }
             out_solid = state.context_fill_is_current_color ? state.current_color : state.context_fill;
             out_solid.a = static_cast<uint8_t>(std::clamp(
@@ -3019,7 +3394,9 @@ struct RenderContext {
             if (!state.context_has_stroke) return false;
             if (!state.context_stroke_url.empty()) {
                 PaintSpec tmp{PaintKind::Url, {0U, 0U, 0U, 0U}, state.context_stroke_url, false, false, {0U, 0U, 0U, 0U}};
-                return resolve_paint(tmp, alpha_mul, obj_bbox, ctm, state, out_solid, out_grad);
+                const RectF use_obb = state.context_has_bbox ? state.context_bbox : obj_bbox;
+                const Mat2D use_ctm = state.context_has_bbox ? state.context_ctm : ctm;
+                return resolve_paint(tmp, alpha_mul, use_obb, use_ctm, state, out_solid, out_grad);
             }
             out_solid = state.context_stroke_is_current_color ? state.current_color : state.context_stroke;
             out_solid.a = static_cast<uint8_t>(std::clamp(
@@ -3251,6 +3628,10 @@ struct RenderContext {
                                        ? std::string{}
                                        : dom.attr_str(ch, "systemlanguage");
             if (!sl.empty() && !eq_ci(trim_ws(sl), "en") && !eq_ci(trim_ws(sl), "en-us")) continue;
+            if (dom.find_attr(ch, "requiredextensions") != nullptr &&
+                trim_ws(dom.attr_str(ch, "requiredextensions")).empty()) {
+                continue;
+            }
             const PropLookup chp = compute_node_props(dom, rules, ch);
             Mat2D ch_xf = base;
             const std::string t = get_styled_or_attr(dom, ch, chp, "transform");
@@ -3388,9 +3769,41 @@ struct RenderContext {
                 const int cp_node = dom.find_id(extract_url_id(cp_s));
                 if (cp_node >= 0 && dom.nodes[static_cast<size_t>(cp_node)].tag_lower == "clippath") {
                     RectF obb{};
-                    std::vector<Subpath> tmp_s;
-                    if (build_shape_subpaths(it.node, props, st, it.rw, it.rh, st.font_size, tmp_s)) {
-                        obb = compute_bbox(tmp_s);
+                    if (node.tag_lower == "foreignobject" || node.tag_lower == "image") {
+                        const float fx = parse_svg_length(dom.attr_str(it.node, "x"), it.rw, it.rh, st.font_size, LenAxis::X, 0.0F);
+                        const float fy = parse_svg_length(dom.attr_str(it.node, "y"), it.rw, it.rh, st.font_size, LenAxis::Y, 0.0F);
+                        const float fw = parse_svg_length(dom.attr_str(it.node, "width"), it.rw, it.rh, st.font_size, LenAxis::X, 0.0F);
+                        const float fh = parse_svg_length(dom.attr_str(it.node, "height"), it.rw, it.rh, st.font_size, LenAxis::Y, 0.0F);
+                        if (fw > 0.0F && fh > 0.0F) obb = RectF{fx, fy, fw, fh, true};
+                    } else if (node.tag_lower == "g") {
+                        float bx0 = 0.0F, by0 = 0.0F, bx1 = 0.0F, by1 = 0.0F;
+                        bool any_b = false;
+                        for (const int ch : node.children) {
+                            const SvgNode& cn = dom.nodes[static_cast<size_t>(ch)];
+                            RectF cb{};
+                            if (cn.tag_lower == "image" || cn.tag_lower == "foreignobject") {
+                                const float ix = parse_svg_length(dom.attr_str(ch, "x"), it.rw, it.rh, st.font_size, LenAxis::X, 0.0F);
+                                const float iy = parse_svg_length(dom.attr_str(ch, "y"), it.rw, it.rh, st.font_size, LenAxis::Y, 0.0F);
+                                const float iw = parse_svg_length(dom.attr_str(ch, "width"), it.rw, it.rh, st.font_size, LenAxis::X, 0.0F);
+                                const float ih = parse_svg_length(dom.attr_str(ch, "height"), it.rw, it.rh, st.font_size, LenAxis::Y, 0.0F);
+                                if (iw > 0.0F && ih > 0.0F) cb = RectF{ix, iy, iw, ih, true};
+                            } else {
+                                std::vector<Subpath> cs;
+                                if (build_shape_subpaths(ch, compute_node_props(dom, rules, ch, it.shadow_stop), st, it.rw, it.rh, st.font_size, cs)) {
+                                    cb = compute_bbox(cs);
+                                }
+                            }
+                            if (cb.valid) {
+                                if (!any_b) { bx0 = cb.x; by0 = cb.y; bx1 = cb.x + cb.w; by1 = cb.y + cb.h; any_b = true; }
+                                else { bx0 = std::min(bx0, cb.x); by0 = std::min(by0, cb.y); bx1 = std::max(bx1, cb.x + cb.w); by1 = std::max(by1, cb.y + cb.h); }
+                            }
+                        }
+                        if (any_b) obb = RectF{bx0, by0, bx1 - bx0, by1 - by0, true};
+                    } else {
+                        std::vector<Subpath> tmp_s;
+                        if (build_shape_subpaths(it.node, props, st, it.rw, it.rh, st.font_size, tmp_s)) {
+                            obb = compute_bbox(tmp_s);
+                        }
                     }
                     std::vector<uint8_t> cm;
                     build_clip_mask(cp_node, ctm, it.rw, it.rh, st.font_size, obb, cm, clip_depth + 1U);
@@ -3403,7 +3816,17 @@ struct RenderContext {
                 if (mk_node < 0 || dom.nodes[static_cast<size_t>(mk_node)].tag_lower != "mask") {
                     continue;
                 }
-                {
+                bool mask_display_none = false;
+                for (int manc = mk_node; manc >= 0 && static_cast<size_t>(manc) < dom.nodes.size();
+                     manc = dom.nodes[static_cast<size_t>(manc)].parent) {
+                    const PropLookup mp_chk = compute_node_props(dom, rules, manc);
+                    const std::string md = get_styled_or_attr(dom, manc, mp_chk, "display");
+                    if (eq_ci(trim_ws(md), "none")) {
+                        mask_display_none = true;
+                        break;
+                    }
+                }
+                if (!mask_display_none) {
                     RectF m_obb{};
                     if (node.tag_lower == "foreignobject") {
                         const float fx = parse_svg_length(dom.attr_str(it.node, "x"), it.rw, it.rh, st.font_size, LenAxis::X, 0.0F);
@@ -3487,8 +3910,10 @@ struct RenderContext {
                 }
             }
 
-            /* Group opacity: composite subtree through isolated layer to prevent double-darkening. */
-            if (group_op < kOpaqueAlphaThresh && layer_depth < kMaxLayerDepth) {
+            /* Group opacity or CSS Compositing 1 isolation: composite subtree through isolated layer. */
+            const std::string iso_s = get_styled_or_attr_resolved(dom, it.node, props, st, "isolation");
+            const bool is_isolated = eq_ci(trim_ws(iso_s), "isolate");
+            if ((group_op < kOpaqueAlphaThresh || is_isolated) && layer_depth < kMaxLayerDepth) {
                 std::vector<uint8_t> layer(rgba.size(), 0U);
                 PaintState sub_st = st;
                 render_node_body(it.node, props, layer, ctm, sub_st, it.rw, it.rh, eff_clip,
@@ -3499,7 +3924,7 @@ struct RenderContext {
                     const size_t o = px * kRgbaStride;
                     if (layer[o + 3U] == 0U) continue;
                     const GravityCssColor sc{layer[o + 0U], layer[o + 1U], layer[o + 2U], layer[o + 3U]};
-                    blend_rgba_over(&rgba[o], sc, group_op);
+                    blend_rgba_over(&rgba[o], sc, group_op, st.blend_mode);
                 }
                 continue;
             }
@@ -3514,8 +3939,69 @@ struct RenderContext {
                         continue;
                     }
                     int feimg = -1;
+                    int feflood = -1;
                     for (const int ch : fkids) {
-                        if (dom.nodes[static_cast<size_t>(ch)].tag_lower == "feimage") { feimg = ch; break; }
+                        const std::string& ctag = dom.nodes[static_cast<size_t>(ch)].tag_lower;
+                        if (ctag == "feimage") { feimg = ch; break; }
+                        if (ctag == "feflood") { feflood = ch; }
+                    }
+                    if (feflood >= 0 && fkids.size() == 1U) {
+                        /* Filter Effects §9.10: <feFlood> fills the filter primitive subregion. */
+                        const PropLookup fp = compute_node_props(dom, rules, feflood);
+                        std::string fc_s = get_styled_or_attr_resolved(dom, feflood, fp, st, "flood-color");
+                        GravityCssColor fc{0U, 0U, 0U, kChannelMaxU8};
+                        if (!fc_s.empty()) (void)parse_color_token(fc_s, st, fc);
+                        float fo = 1.0F;
+                        const std::string fo_s = get_styled_or_attr_resolved(dom, feflood, fp, st, "flood-opacity");
+                        if (!fo_s.empty()) {
+                            size_t fi = 0U; bool fok = false;
+                            const float fv = read_svg_num(fo_s, fi, fok);
+                            if (fok) fo = std::clamp(fv, 0.0F, 1.0F);
+                        }
+                        const bool user_space = eq_ci(trim_ws(dom.attr_str(flt_node, "filterunits")), "userSpaceOnUse");
+                        float fx = 0.0F, fy = 0.0F, fw = 0.0F, fh = 0.0F;
+                        if (user_space) {
+                            fx = parse_svg_length(dom.attr_str(flt_node, "x"), it.rw, it.rh, st.font_size, LenAxis::X, -0.1F * it.rw);
+                            fy = parse_svg_length(dom.attr_str(flt_node, "y"), it.rw, it.rh, st.font_size, LenAxis::Y, -0.1F * it.rh);
+                            fw = parse_svg_length(dom.attr_str(flt_node, "width"), it.rw, it.rh, st.font_size, LenAxis::X, 1.2F * it.rw);
+                            fh = parse_svg_length(dom.attr_str(flt_node, "height"), it.rw, it.rh, st.font_size, LenAxis::Y, 1.2F * it.rh);
+                        } else {
+                            std::vector<Subpath> fsubs;
+                            const RectF fobb = build_shape_subpaths(it.node, props, st, it.rw, it.rh, st.font_size, fsubs)
+                                                   ? compute_bbox(fsubs)
+                                                   : compute_subtree_bbox(it.node, st, it.rw, it.rh, Mat2D::identity());
+                            if (fobb.valid) {
+                                const float ox_r = dom.find_attr(flt_node, "x") != nullptr
+                                                       ? parse_svg_length(dom.attr_str(flt_node, "x"), 1.0F, 1.0F, st.font_size, LenAxis::X, -0.1F)
+                                                       : -0.1F;
+                                const float oy_r = dom.find_attr(flt_node, "y") != nullptr
+                                                       ? parse_svg_length(dom.attr_str(flt_node, "y"), 1.0F, 1.0F, st.font_size, LenAxis::Y, -0.1F)
+                                                       : -0.1F;
+                                const float ow_r = dom.find_attr(flt_node, "width") != nullptr
+                                                       ? parse_svg_length(dom.attr_str(flt_node, "width"), 1.0F, 1.0F, st.font_size, LenAxis::X, 1.2F)
+                                                       : 1.2F;
+                                const float oh_r = dom.find_attr(flt_node, "height") != nullptr
+                                                       ? parse_svg_length(dom.attr_str(flt_node, "height"), 1.0F, 1.0F, st.font_size, LenAxis::Y, 1.2F)
+                                                       : 1.2F;
+                                fx = fobb.x + ox_r * fobb.w;
+                                fy = fobb.y + oy_r * fobb.h;
+                                fw = ow_r * fobb.w;
+                                fh = oh_r * fobb.h;
+                            }
+                        }
+                        if (fw > 0.0F && fh > 0.0F && fo > 0.0F) {
+                            Subpath fr_sp;
+                            fr_sp.pts = {{fx, fy}, {fx + fw, fy}, {fx + fw, fy + fh}, {fx, fy + fh}};
+                            fr_sp.closed = true;
+                            std::vector<Edge> fe_edges;
+                            build_edges_transformed({fr_sp}, ctm, fe_edges);
+                            scanline_fill_edges(w, h, fe_edges, FillRule::NonZero, [&](int px, int py, float cov) {
+                                const size_t pix = static_cast<size_t>(py) * w + static_cast<size_t>(px);
+                                if (eff_clip != nullptr) cov *= static_cast<float>((*eff_clip)[pix]) / kChannelMaxF;
+                                if (cov > 0.0F) blend_rgba_over(&rgba[pix * kRgbaStride], fc, cov * fo, st.blend_mode);
+                            });
+                        }
+                        continue;
                     }
                     if (feimg >= 0 && fkids.size() == 1U) {
                         const bool user_space = eq_ci(trim_ws(dom.attr_str(flt_node, "filterunits")), "userSpaceOnUse");
@@ -3573,7 +4059,10 @@ struct RenderContext {
             if (it.udepth >= kMaxUseDepth) continue;
             std::string href = dom.attr_str(it.node, "href");
             if (href.empty()) href = dom.attr_str(it.node, "xlink:href");
-            const std::string_view hsv = trim_ws(href);
+            const std::string_view hsv_full = trim_ws(href);
+            const size_t hash_pos = hsv_full.find('#');
+            const std::string_view hsv = (hash_pos != std::string_view::npos) ? hsv_full.substr(0U, hash_pos) : hsv_full;
+            const std::string_view frag_id = (hash_pos != std::string_view::npos) ? hsv_full.substr(hash_pos + 1U) : std::string_view{};
             if (!hsv.starts_with("data:")) continue;
             const size_t comma = hsv.find(',');
             if (comma == std::string_view::npos) continue;
@@ -3644,20 +4133,110 @@ struct RenderContext {
                                             (tag_sv.find(" height =") != std::string_view::npos);
                         const bool has_svb = (tag_sv.find("viewbox=") != std::string_view::npos) ||
                                              (tag_sv.find("viewBox=") != std::string_view::npos);
-                        if (!has_svb && (!has_sw || !has_sh)) {
-                            std::string ins;
-                            char buf[64]{};
-                            if (!has_sw) {
-                                std::snprintf(buf, sizeof(buf), " width=\"%g\"", attr_dw);
-                                ins.append(buf);
+                        const std::string par_outer = dom.attr_str(it.node, "preserveaspectratio");
+                        const bool is_par_none = eq_ci(trim_ws(par_outer), "none");
+                        const bool has_nss = (sxml.find("non-scaling-stroke") != std::string::npos);
+                        if ((!has_svb && (!has_sw || !has_sh)) || (has_svb && (is_par_none || has_nss || attr_dw > 0.0F))) {
+                            auto replace_or_add = [](std::string& s, size_t tag_start, size_t& tag_end,
+                                                     const char* attr_lc, const char* attr_name, const std::string& val) {
+                                const std::string_view sv(s.data() + tag_start, tag_end - tag_start + 1U);
+                                const std::string low = ascii_lower(sv);
+                                size_t pos = low.find(std::string(" ") + attr_lc + "=");
+                                if (pos != std::string::npos) {
+                                    size_t q = pos + strlen(attr_lc) + 2U;
+                                    while (q < sv.size() && is_ws(sv[q])) ++q;
+                                    if (q < sv.size() && (sv[q] == '"' || sv[q] == '\'')) {
+                                        const char qc = sv[q];
+                                        const size_t qe = sv.find(qc, q + 1U);
+                                        if (qe != std::string_view::npos) {
+                                            s.replace(tag_start + q + 1U, qe - q - 1U, val);
+                                            tag_end = s.find('>', tag_start);
+                                            return;
+                                        }
+                                    }
+                                }
+                                const bool sc = (tag_end > tag_start && s[tag_end - 1U] == '/');
+                                const std::string ins = std::string(" ") + attr_name + "=\"" + val + "\"";
+                                s.insert(sc ? (tag_end - 1U) : tag_end, ins);
+                                tag_end += ins.size();
+                            };
+                            size_t cur_gt = gt;
+                            char wb[48]{}, hb[48]{};
+                            std::snprintf(wb, sizeof(wb), "%g", attr_dw);
+                            std::snprintf(hb, sizeof(hb), "%g", attr_dh);
+                            if (has_svb && (is_par_none || has_nss)) {
+                                replace_or_add(sxml, sp, cur_gt, "width", "width", wb);
+                                replace_or_add(sxml, sp, cur_gt, "height", "height", hb);
+                                if (!trim_ws(par_outer).empty()) {
+                                    replace_or_add(sxml, sp, cur_gt, "preserveaspectratio", "preserveAspectRatio",
+                                                   std::string(trim_ws(par_outer)));
+                                }
+                            } else if (has_svb) {
+                                /* SVG 2 §14.2: <image> ignores referenced SVG root's preserveAspectRatio (treats as none). */
+                                replace_or_add(sxml, sp, cur_gt, "preserveaspectratio", "preserveAspectRatio", "none");
+                            } else {
+                                if (!has_sw) replace_or_add(sxml, sp, cur_gt, "width", "width", wb);
+                                if (!has_sh) replace_or_add(sxml, sp, cur_gt, "height", "height", hb);
                             }
-                            if (!has_sh) {
-                                std::snprintf(buf, sizeof(buf), " height=\"%g\"", attr_dh);
-                                ins.append(buf);
-                            }
-                            const bool sc = (gt > sp && sxml[gt - 1U] == '/');
-                            sxml.insert(sc ? (gt - 1U) : gt, ins);
                             sized_svg.assign(sxml.begin(), sxml.end());
+                        }
+                    }
+                }
+                /* SVG 2 §16.2: apply #view-id fragment on nested data:image/svg+xml,...#id. */
+                if (!frag_id.empty()) {
+                    std::string fxml(reinterpret_cast<const char*>(sized_svg.data()), sized_svg.size());
+                    SvgDom fdom;
+                    if (parse_svg_dom(fxml, fdom) && fdom.root_svg >= 0) {
+                        const int vnode = fdom.find_id(std::string(frag_id));
+                        if (vnode >= 0 && fdom.nodes[static_cast<size_t>(vnode)].tag_lower == "view") {
+                            const std::string vvb = fdom.attr_str(vnode, "viewbox");
+                            const std::string vpar = fdom.attr_str(vnode, "preserveaspectratio");
+                            const size_t sp2 = fxml.find("<svg");
+                            size_t gt2 = (sp2 != std::string::npos) ? fxml.find('>', sp2) : std::string::npos;
+                            if (sp2 != std::string::npos && gt2 != std::string::npos) {
+                                auto set_attr_s = [](std::string& s, size_t ts, size_t& te, const char* lc, const char* nm, const std::string& v) {
+                                    const std::string_view sv(s.data() + ts, te - ts + 1U);
+                                    const std::string low = ascii_lower(sv);
+                                    const size_t pos = low.find(std::string(" ") + lc + "=");
+                                    if (pos != std::string::npos) {
+                                        size_t q = pos + strlen(lc) + 2U;
+                                        while (q < sv.size() && is_ws(sv[q])) ++q;
+                                        if (q < sv.size() && (sv[q] == '"' || sv[q] == '\'')) {
+                                            const size_t qe = sv.find(sv[q], q + 1U);
+                                            if (qe != std::string_view::npos) {
+                                                s.replace(ts + q + 1U, qe - q - 1U, v);
+                                                te = s.find('>', ts);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    const bool sc = (te > ts && s[te - 1U] == '/');
+                                    const std::string ins = std::string(" ") + nm + "=\"" + v + "\"";
+                                    s.insert(sc ? (te - 1U) : te, ins);
+                                    te += ins.size();
+                                };
+                                if (!vvb.empty()) set_attr_s(fxml, sp2, gt2, "viewbox", "viewBox", vvb);
+                                if (!vpar.empty()) set_attr_s(fxml, sp2, gt2, "preserveaspectratio", "preserveAspectRatio", vpar);
+                                sized_svg.assign(fxml.begin(), fxml.end());
+                            }
+                        }
+                    }
+                }
+                /* Forward host document SMIL timeline into nested data:image/svg+xml images. */
+                if (dom.root_svg >= 0) {
+                    const std::string outer_t = dom.attr_str(dom.root_svg, "data-gravity-smil-time");
+                    if (!outer_t.empty()) {
+                        std::string txml(reinterpret_cast<const char*>(sized_svg.data()), sized_svg.size());
+                        const size_t sp_t = txml.find("<svg");
+                        const size_t gt_t = (sp_t != std::string::npos) ? txml.find('>', sp_t) : std::string::npos;
+                        if (sp_t != std::string::npos && gt_t != std::string::npos) {
+                            const std::string_view tag_t(txml.data() + sp_t, gt_t - sp_t + 1U);
+                            if (tag_t.find("data-gravity-smil-time") == std::string_view::npos) {
+                                const bool sc_t = (gt_t > sp_t && txml[gt_t - 1U] == '/');
+                                txml.insert(sc_t ? (gt_t - 1U) : gt_t,
+                                            std::string(" data-gravity-smil-time=\"") + outer_t + "\"");
+                                sized_svg.assign(txml.begin(), txml.end());
+                            }
                         }
                     }
                 }
@@ -3844,6 +4423,14 @@ struct RenderContext {
                 const bool has_uh = !uh_s.empty() && parse_svg_length_ex(uh_s, it.rw, it.rh, st.font_size, LenAxis::Y, uh_v) && uh_v >= 0.0F;
                 Mat2D uxf = mul(ctm, Mat2D::translate(ux, uy));
                 propagate_context_paint(st, st);
+                if (!st.context_fill_url.empty() || !st.context_stroke_url.empty()) {
+                    const RectF ubox = compute_subtree_bbox(target, st, it.rw, it.rh, Mat2D::identity());
+                    if (ubox.valid) {
+                        st.context_has_bbox = true;
+                        st.context_bbox = ubox;
+                        st.context_ctm = uxf;
+                    }
+                }
                 render_subtree_flat(target, rgba, uxf, st, it.rw, it.rh, eff_clip,
                                     it.udepth + 1U, next_cd, layer_depth, has_uw, uw_v, has_uh, uh_v, true);
                 continue;
@@ -3854,12 +4441,91 @@ struct RenderContext {
             }
             if (dom.find_attr(it.node, "systemlanguage") != nullptr) {
                 const std::string sl_raw = dom.attr_str(it.node, "systemlanguage");
-                const std::string_view sl = trim_ws(sl_raw);
-                if (!sl.empty() && !eq_ci(sl, "en") && !eq_ci(sl, "en-us") && sl.find("en") == std::string_view::npos) {
-                    continue;
+                const std::string_view sl_all = trim_ws(sl_raw);
+                if (!sl_all.empty()) {
+                    bool matched_en = false;
+                    size_t sp_i = 0U;
+                    while (sp_i <= sl_all.size()) {
+                        const size_t cm = sl_all.find(',', sp_i);
+                        const std::string_view tok = trim_ws(
+                            (cm == std::string_view::npos) ? sl_all.substr(sp_i) : sl_all.substr(sp_i, cm - sp_i));
+                        if (eq_ci(tok, "en") || (tok.size() >= 3U && eq_ci(tok.substr(0U, 3U), "en-"))) {
+                            matched_en = true;
+                            break;
+                        }
+                        if (cm == std::string_view::npos) break;
+                        sp_i = cm + 1U;
+                    }
+                    if (!matched_en) continue;
                 }
             }
-            if (!st.visible) continue;
+            if (!st.visible && node.tag_lower != "text") continue;
+            if (node.tag_lower == "text") {
+                render_text_node(it.node, rgba, ctm, st, it.rw, it.rh, eff_clip, it.shadow_stop);
+                continue;
+            }
+            /* SVG/SMIL static initial <animateMotion> + <mpath> evaluation. */
+            for (const int ch : node.children) {
+                const SvgNode& cn = dom.nodes[static_cast<size_t>(ch)];
+                if (cn.tag_lower != "animatemotion") continue;
+                float frac = 0.0F;
+                const std::string kp_s = dom.attr_str(ch, "keypoints");
+                if (!kp_s.empty()) {
+                    size_t ki = 0U;
+                    bool kok = false;
+                    const float kv = read_svg_num(kp_s, ki, kok);
+                    if (kok) frac = std::clamp(kv, 0.0F, 1.0F);
+                }
+                std::vector<Subpath> mps;
+                const std::string pd_s = dom.attr_str(ch, "path");
+                if (!pd_s.empty()) {
+                    parse_svg_path_subpaths(pd_s, mps);
+                } else {
+                    for (const int mch : cn.children) {
+                        if (dom.nodes[static_cast<size_t>(mch)].tag_lower != "mpath") continue;
+                        std::string mhref = dom.attr_str(mch, "href");
+                        if (mhref.empty()) mhref = dom.attr_str(mch, "xlink:href");
+                        const int pnode = dom.find_id(extract_hash_ref(mhref));
+                        if (pnode >= 0) {
+                            const PropLookup pprops = compute_node_props(dom, rules, pnode, it.shadow_stop);
+                            (void)build_shape_subpaths(pnode, pprops, st, it.rw, it.rh, st.font_size, mps);
+                        }
+                        break;
+                    }
+                }
+                if (!mps.empty() && mps.front().pts.size() >= 2U) {
+                    const auto& pts = mps.front().pts;
+                    std::vector<float> clen(pts.size(), 0.0F);
+                    for (size_t pi = 1U; pi < pts.size(); ++pi) {
+                        const float dx = pts[pi].x - pts[pi - 1U].x;
+                        const float dy = pts[pi].y - pts[pi - 1U].y;
+                        clen[pi] = clen[pi - 1U] + std::sqrt(dx * dx + dy * dy);
+                    }
+                    const float target_s = frac * clen.back();
+                    Pt mpt = pts.front();
+                    for (size_t pi = 1U; pi < pts.size(); ++pi) {
+                        if (target_s <= clen[pi] || pi + 1U == pts.size()) {
+                            const float seg = clen[pi] - clen[pi - 1U];
+                            const float t = (seg > kEps) ? std::clamp((target_s - clen[pi - 1U]) / seg, 0.0F, 1.0F) : 0.0F;
+                            mpt.x = pts[pi - 1U].x + (pts[pi].x - pts[pi - 1U].x) * t;
+                            mpt.y = pts[pi - 1U].y + (pts[pi].y - pts[pi - 1U].y) * t;
+                            break;
+                        }
+                    }
+                    ctm = mul(ctm, Mat2D::translate(mpt.x, mpt.y));
+                } else {
+                    const std::string fr_s = dom.attr_str(ch, "from");
+                    if (!fr_s.empty()) {
+                        size_t fi = 0U;
+                        bool ok1 = false, ok2 = false;
+                        const float fx = read_svg_num(fr_s, fi, ok1);
+                        while (fi < fr_s.size() && (is_ws(fr_s[fi]) || fr_s[fi] == ',')) ++fi;
+                        const float fy = read_svg_num(fr_s, fi, ok2);
+                        if (ok1 && ok2) ctm = mul(ctm, Mat2D::translate(fx, fy));
+                    }
+                }
+                break;
+            }
             if (!build_shape_subpaths(it.node, props, st, it.rw, it.rh, st.font_size, subs)) continue;
             const RectF obb = compute_bbox(subs);
 
@@ -3962,6 +4628,13 @@ struct RenderContext {
                         m_st = derive_state(dom, anc, ap, m_st, mw, mh, dummy_op, dummy_none);
                     }
                     propagate_context_paint(st, m_st);
+                    if (!m_st.context_fill_url.empty() || !m_st.context_stroke_url.empty()) {
+                        if (obb.valid) {
+                            m_st.context_has_bbox = true;
+                            m_st.context_bbox = obb;
+                            m_st.context_ctm = ctm;
+                        }
+                    }
                     const PropLookup mp = compute_node_props(dom, rules, mnode);
                     const std::string mov_raw = get_styled_or_attr(dom, mnode, mp, "overflow");
                     const bool m_clip = !eq_ci(trim_ws(mov_raw), "visible") && mw > 0.0F && mh > 0.0F && clip_depth < kMaxClipDepth;
@@ -4021,9 +4694,16 @@ struct RenderContext {
                             } else if (v.has_in) {
                                 ang = in_a;
                             }
-                            if (is_first_sub && vi == 0U) draw_marker(st.marker_start_id, v.pt, ang, true);
-                            else if (is_last_sub && vi + 1U == nv) draw_marker(st.marker_end_id, v.pt, ang, false);
-                            else draw_marker(st.marker_mid_id, v.pt, ang, false);
+                            if (is_first_sub && vi == 0U) {
+                                draw_marker(st.marker_start_id, v.pt, ang, true);
+                            } else if (is_last_sub && vi + 1U == nv) {
+                                draw_marker(st.marker_end_id, v.pt, ang, false);
+                            } else {
+                                /* Skip duplicate orientation-less zero-close Z vertex when it coincides with the closing vertex. */
+                                if (!(sp.has_zero_close_z && vi + 1U == nv && is_last_sub)) {
+                                    draw_marker(st.marker_mid_id, v.pt, ang, false);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -4137,6 +4817,831 @@ struct RenderContext {
         }
     }
 
+    static bool is_ahem_font(std::string_view fam) noexcept {
+        if (fam.size() < 4U) return false;
+        for (size_t i = 0U; i + 4U <= fam.size(); ++i) {
+            if (eq_ci(fam.substr(i, 4U), "ahem")) return true;
+        }
+        return false;
+    }
+
+    static std::vector<float> parse_length_list(std::string_view raw,
+                                                float rw,
+                                                float rh,
+                                                float em,
+                                                LenAxis axis) {
+        std::vector<float> out;
+        size_t i = 0U;
+        while (i < raw.size() && out.size() < kMaxSvgTextGlyphs) {
+            while (i < raw.size() && (is_ws(raw[i]) || raw[i] == ',')) ++i;
+            if (i >= raw.size()) break;
+            const size_t s = i;
+            while (i < raw.size() && !is_ws(raw[i]) && raw[i] != ',') ++i;
+            float v = 0.0F;
+            if (parse_svg_length_ex(raw.substr(s, i - s), rw, rh, em, axis, v)) {
+                out.push_back(v);
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+
+    static std::vector<float> parse_angle_list_deg(std::string_view raw) {
+        std::vector<float> out;
+        size_t i = 0U;
+        while (i < raw.size() && out.size() < kMaxSvgTextGlyphs) {
+            while (i < raw.size() && (is_ws(raw[i]) || raw[i] == ',')) ++i;
+            if (i >= raw.size()) break;
+            bool ok = false;
+            const float v = read_svg_num(raw, i, ok);
+            if (!ok) break;
+            out.push_back(v);
+        }
+        return out;
+    }
+
+    static bool parse_text_shadow_spec(std::string_view raw,
+                                       const PaintState& st,
+                                       float rw,
+                                       float rh,
+                                       float& out_dx,
+                                       float& out_dy,
+                                       float& out_blur,
+                                       GravityCssColor& out_color) {
+        out_dx = 0.0F;
+        out_dy = 0.0F;
+        out_blur = 0.0F;
+        out_color = st.current_color;
+        if (raw.empty() || eq_ci(trim_ws(raw), "none")) return false;
+        /* Use first shadow layer (comma-separated). */
+        const size_t comma = raw.find(',');
+        const std::string_view s = trim_ws(comma == std::string_view::npos ? raw : raw.substr(0U, comma));
+        std::vector<float> lens;
+        bool has_color = false;
+        size_t i = 0U;
+        while (i < s.size()) {
+            while (i < s.size() && is_ws(s[i])) ++i;
+            if (i >= s.size()) break;
+            const size_t ts = i;
+            int parens = 0;
+            while (i < s.size() && (parens > 0 || !is_ws(s[i]))) {
+                if (s[i] == '(') ++parens;
+                else if (s[i] == ')' && parens > 0) --parens;
+                ++i;
+            }
+            const std::string_view tok = s.substr(ts, i - ts);
+            float lv = 0.0F;
+            if (lens.size() < 3U &&
+                !tok.empty() &&
+                ((tok[0] >= '0' && tok[0] <= '9') || tok[0] == '-' || tok[0] == '+' || tok[0] == '.') &&
+                parse_svg_length_ex(tok, rw, rh, st.font_size, LenAxis::Diag, lv)) {
+                lens.push_back(lv);
+            } else if (!has_color && parse_color_token(tok, st, out_color)) {
+                has_color = true;
+            }
+        }
+        if (lens.size() < 2U) return false;
+        out_dx = lens[0];
+        out_dy = lens[1];
+        if (lens.size() >= 3U) out_blur = std::max(0.0F, lens[2]);
+        return true;
+    }
+
+    static void box_blur_alpha_1d(const std::vector<float>& src,
+                                  std::vector<float>& dst,
+                                  uint32_t w,
+                                  uint32_t h,
+                                  int radius,
+                                  bool horizontal) {
+        if (radius <= 0) {
+            dst = src;
+            return;
+        }
+        dst.assign(static_cast<size_t>(w) * h, 0.0F);
+        const float inv = 1.0F / static_cast<float>(radius * 2 + 1);
+        if (horizontal) {
+            for (uint32_t y = 0U; y < h; ++y) {
+                const size_t row = static_cast<size_t>(y) * w;
+                float sum = 0.0F;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int sx = std::clamp(k, 0, static_cast<int>(w) - 1);
+                    sum += src[row + static_cast<size_t>(sx)];
+                }
+                dst[row] = sum * inv;
+                for (uint32_t x = 1U; x < w; ++x) {
+                    const int add_x = std::min(static_cast<int>(x) + radius, static_cast<int>(w) - 1);
+                    const int sub_x = std::max(static_cast<int>(x) - radius - 1, 0);
+                    sum += src[row + static_cast<size_t>(add_x)] - src[row + static_cast<size_t>(sub_x)];
+                    dst[row + x] = sum * inv;
+                }
+            }
+        } else {
+            for (uint32_t x = 0U; x < w; ++x) {
+                float sum = 0.0F;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int sy = std::clamp(k, 0, static_cast<int>(h) - 1);
+                    sum += src[static_cast<size_t>(sy) * w + x];
+                }
+                dst[x] = sum * inv;
+                for (uint32_t y = 1U; y < h; ++y) {
+                    const int add_y = std::min(static_cast<int>(y) + radius, static_cast<int>(h) - 1);
+                    const int sub_y = std::max(static_cast<int>(y) - radius - 1, 0);
+                    sum += src[static_cast<size_t>(add_y) * w + x] -
+                           src[static_cast<size_t>(sub_y) * w + x];
+                    dst[static_cast<size_t>(y) * w + x] = sum * inv;
+                }
+            }
+        }
+    }
+
+    static void append_rect_subpath(std::vector<Subpath>& out, float x0, float y0, float x1, float y1) {
+        Subpath sp;
+        sp.closed = true;
+        sp.pts = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+        out.push_back(std::move(sp));
+    }
+
+    static void append_glyph_subpaths(uint32_t cp,
+                                      float em,
+                                      bool is_ahem,
+                                      bool vertical,
+                                      std::vector<Subpath>& out) {
+        if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n' || cp == 0x00A0U ||
+            cp == 0x200BU || cp == 0x200EU || cp == 0x200FU ||
+            (cp >= 0x202AU && cp <= 0x202EU) || (cp >= 0x2066U && cp <= 0x2069U) ||
+            (cp >= 0x0300U && cp <= 0x036FU)) {
+            return;
+        }
+        const float ascent = em * kAhemAscentRatio;
+        const float descent = em * kAhemDescentRatio;
+        if (is_ahem) {
+            if (vertical) {
+                append_rect_subpath(out, -em * kHalf, 0.0F, em * kHalf, em);
+            } else {
+                append_rect_subpath(out, 0.0F, -ascent, em, descent);
+            }
+            return;
+        }
+        /* Clean geometric fallback glyph outline for non-Ahem ASCII text. */
+        const float adv = em * kDefaultSansAdvanceRatio;
+        const float sw = std::max(kEps, em * kDefaultSansStrokeRatio);
+        const float top = -em * kDefaultSansAscentRatio;
+        const float bot = 0.0F;
+        if (cp == 'A' || cp == 'a') {
+            Subpath sp;
+            sp.closed = true;
+            sp.pts = {{sw * kHalf, bot}, {adv * kHalf, top}, {adv - sw * kHalf, bot},
+                      {adv - sw * 1.5F, bot}, {adv * kHalf, top + sw * 2.0F}, {sw * 1.5F, bot}};
+            out.push_back(std::move(sp));
+            append_rect_subpath(out, adv * 0.22F, top * 0.42F, adv * 0.78F, top * 0.42F + sw);
+        } else {
+            append_rect_subpath(out, sw * kHalf, top, adv - sw * kHalf, bot + em * kDefaultSansDescentRatio * kQuarter);
+        }
+    }
+
+    static float dominant_baseline_shift(DominantBaseline db, float em) noexcept {
+        const float ascent = em * kAhemAscentRatio;
+        const float descent = em * kAhemDescentRatio;
+        switch (db) {
+            case DominantBaseline::TextBeforeEdge:
+            case DominantBaseline::Hanging:
+                return ascent;
+            case DominantBaseline::TextAfterEdge:
+                return -descent;
+            case DominantBaseline::Central:
+                return (em * kHalf) - descent;
+            case DominantBaseline::Middle:
+                return em * kAhemXHeightRatio * kHalf;
+            case DominantBaseline::Mathematical:
+                return em * kHalf;
+            case DominantBaseline::Auto:
+            default:
+                return 0.0F;
+        }
+    }
+
+    static bool decode_next_utf8(std::string_view s, size_t& pos, uint32_t& out_cp) noexcept {
+        if (pos >= s.size()) return false;
+        const uint8_t b0 = static_cast<uint8_t>(s[pos]);
+        if (b0 < 0x80U) {
+            out_cp = b0;
+            ++pos;
+            return true;
+        }
+        if ((b0 & 0xE0U) == 0xC0U && pos + 1U < s.size()) {
+            out_cp = ((b0 & 0x1FU) << 6U) | (static_cast<uint8_t>(s[pos + 1U]) & 0x3FU);
+            pos += 2U;
+            return true;
+        }
+        if ((b0 & 0xF0U) == 0xE0U && pos + 2U < s.size()) {
+            out_cp = ((b0 & 0x0FU) << 12U) |
+                     ((static_cast<uint8_t>(s[pos + 1U]) & 0x3FU) << 6U) |
+                     (static_cast<uint8_t>(s[pos + 2U]) & 0x3FU);
+            pos += 3U;
+            return true;
+        }
+        if ((b0 & 0xF8U) == 0xF0U && pos + 3U < s.size()) {
+            out_cp = ((b0 & 0x07U) << 18U) |
+                     ((static_cast<uint8_t>(s[pos + 1U]) & 0x3FU) << 12U) |
+                     ((static_cast<uint8_t>(s[pos + 2U]) & 0x3FU) << 6U) |
+                     (static_cast<uint8_t>(s[pos + 3U]) & 0x3FU);
+            pos += 4U;
+            return true;
+        }
+        out_cp = 0xFFFDU;
+        ++pos;
+        return true;
+    }
+
+    void render_text_node(int text_node_idx,
+                          std::vector<uint8_t>& rgba,
+                          const Mat2D& ctm,
+                          const PaintState& text_st,
+                          float rw,
+                          float rh,
+                          const std::vector<uint8_t>* eff_clip,
+                          int shadow_stop) {
+        struct GlyphPathInfo {
+            std::vector<Pt> pts;
+            std::vector<float> cum_len;
+            float total_len = 0.0F;
+            float start_offset = 0.0F;
+            bool skip = false;
+            bool valid = false;
+        };
+
+        struct GlyphItem {
+            uint32_t cp = 0U;
+            PaintState st;
+            float em = kDefaultFontSizePx;
+            bool is_ahem = false;
+            bool has_x = false;
+            bool has_y = false;
+            float abs_x = 0.0F;
+            float abs_y = 0.0F;
+            float dx = 0.0F;
+            float dy = 0.0F;
+            float rot_deg = 0.0F;
+            float nat_adv = 0.0F;
+            float pos_x = 0.0F;
+            float pos_y = 0.0F;
+            bool starts_chunk = false;
+            bool on_path = false;
+            float path_angle_rad = 0.0F;
+            bool hidden_by_path = false;
+            int tp_idx = -1;
+        };
+
+        std::vector<GlyphPathInfo> text_paths;
+
+        auto sample_path_at = [](const GlyphPathInfo& gp, float s, Pt& out_pt, float& out_ang) -> bool {
+            if (!gp.valid || gp.pts.size() < 2U || s < 0.0F || s > gp.total_len) return false;
+            for (size_t i = 1U; i < gp.pts.size(); ++i) {
+                if (s <= gp.cum_len[i] || i + 1U == gp.pts.size()) {
+                    const float seg_len = gp.cum_len[i] - gp.cum_len[i - 1U];
+                    const float t = (seg_len > kEps) ? std::clamp((s - gp.cum_len[i - 1U]) / seg_len, 0.0F, 1.0F) : 0.0F;
+                    out_pt.x = gp.pts[i - 1U].x + (gp.pts[i].x - gp.pts[i - 1U].x) * t;
+                    out_pt.y = gp.pts[i - 1U].y + (gp.pts[i].y - gp.pts[i - 1U].y) * t;
+                    out_ang = std::atan2(gp.pts[i].y - gp.pts[i - 1U].y,
+                                         gp.pts[i].x - gp.pts[i - 1U].x);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto is_zero_width_cp = [](uint32_t cp) noexcept -> bool {
+            return cp == 0x200BU || cp == 0x200EU || cp == 0x200FU ||
+                   (cp >= 0x202AU && cp <= 0x202EU) || (cp >= 0x2066U && cp <= 0x2069U) ||
+                   (cp >= 0x0300U && cp <= 0x036FU);
+        };
+
+        const SvgNode& root = dom.nodes[static_cast<size_t>(text_node_idx)];
+        bool preserve_ws = false;
+        for (int anc = text_node_idx; anc >= 0 && static_cast<size_t>(anc) < dom.nodes.size();
+             anc = dom.nodes[static_cast<size_t>(anc)].parent) {
+            const std::string* xsp = dom.find_attr(anc, "xml:space");
+            if (xsp == nullptr) xsp = dom.find_attr(anc, "space");
+            if (xsp != nullptr) {
+                preserve_ws = eq_ci(trim_ws(*xsp), "preserve");
+                break;
+            }
+        }
+        std::vector<GlyphItem> glyphs;
+        bool prev_ws = true; /* Trim leading whitespace by default. */
+        bool rlo_active = false;
+        size_t addr_idx = 0U;
+        auto collect = [&](auto&& self,
+                           int nidx,
+                           const PaintState& cur_st,
+                           const std::vector<float>& inherited_x,
+                           const std::vector<float>& inherited_y,
+                           const std::vector<float>& inherited_dx,
+                           const std::vector<float>& inherited_dy,
+                           const std::vector<float>& inherited_rot,
+                           int cur_tp_idx,
+                           size_t depth) -> void {
+            if (depth > kMaxSvgTextDepth || glyphs.size() >= kMaxSvgTextGlyphs) return;
+            const SvgNode& nd = dom.nodes[static_cast<size_t>(nidx)];
+            if (nd.tag_lower == "#text") {
+                const bool ahem = is_ahem_font(cur_st.font_family);
+                float em = cur_st.font_size;
+                if (cur_st.font_size_adjust > 0.0F && ahem) {
+                    em *= (cur_st.font_size_adjust / kAhemXHeightRatio);
+                }
+                if (em <= 0.0F) return;
+                size_t p = 0U;
+                uint32_t cp = 0U;
+                size_t rlo_start = glyphs.size();
+                while (decode_next_utf8(nd.text, p, cp) && glyphs.size() < kMaxSvgTextGlyphs) {
+                    if (cp == 0x202EU) {
+                        rlo_active = true;
+                        rlo_start = glyphs.size();
+                        continue;
+                    }
+                    if (cp == 0x202CU) {
+                        if (rlo_active && glyphs.size() > rlo_start + 1U) {
+                            std::reverse(glyphs.begin() + static_cast<ptrdiff_t>(rlo_start), glyphs.end());
+                        }
+                        rlo_active = false;
+                        continue;
+                    }
+                    /* SVG 2 §11.4.2: combining marks consume positioning list entries as addressable chars. */
+                    if (cp >= 0x0300U && cp <= 0x036FU) {
+                        ++addr_idx;
+                        continue;
+                    }
+                    if (is_zero_width_cp(cp)) continue;
+                    const bool ws = (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n');
+                    if (!preserve_ws) {
+                        if (ws) {
+                            if (prev_ws) continue;
+                            prev_ws = true;
+                            cp = ' ';
+                        } else {
+                            prev_ws = false;
+                        }
+                    }
+                    GlyphItem g;
+                    g.cp = cp;
+                    g.st = cur_st;
+                    g.em = em;
+                    g.is_ahem = ahem;
+                    g.tp_idx = cur_tp_idx;
+                    g.nat_adv = cur_st.vertical_writing
+                                    ? em
+                                    : (ahem ? em : (em * kDefaultSansAdvanceRatio));
+                    const size_t gi = addr_idx++;
+                    if (gi < inherited_x.size()) { g.has_x = true; g.abs_x = inherited_x[gi]; }
+                    if (gi < inherited_y.size()) { g.has_y = true; g.abs_y = inherited_y[gi]; }
+                    if (gi < inherited_dx.size()) g.dx = inherited_dx[gi];
+                    if (gi < inherited_dy.size()) g.dy = inherited_dy[gi];
+                    if (!inherited_rot.empty()) {
+                        g.rot_deg = inherited_rot[std::min(gi, inherited_rot.size() - 1U)];
+                    }
+                    glyphs.push_back(std::move(g));
+                }
+                if (rlo_active) {
+                    if (!preserve_ws) {
+                        while (glyphs.size() > rlo_start && glyphs.back().cp == ' ') glyphs.pop_back();
+                    }
+                    if (glyphs.size() > rlo_start + 1U) {
+                        std::reverse(glyphs.begin() + static_cast<ptrdiff_t>(rlo_start), glyphs.end());
+                    }
+                }
+                return;
+            }
+            PaintState child_st = cur_st;
+            int next_tp_idx = cur_tp_idx;
+            if (nidx != text_node_idx) {
+                if (nd.tag_lower != "tspan" && nd.tag_lower != "a" && nd.tag_lower != "textpath") return;
+                const PropLookup cprops = compute_node_props(dom, rules, nidx, shadow_stop);
+                float gop = 1.0F;
+                bool dnone = false;
+                child_st = derive_state(dom, nidx, cprops, cur_st, rw, rh, gop, dnone);
+                if (dnone) return;
+                if (gop < 1.0F) {
+                    child_st.fill_opacity *= gop;
+                    child_st.stroke_opacity *= gop;
+                }
+                if (nd.tag_lower == "textpath") {
+                    GlyphPathInfo gpi;
+                    std::vector<Subpath> psubs;
+                    const std::string inline_d = dom.attr_str(nidx, "path");
+                    bool used_inline_path = false;
+                    if (!inline_d.empty()) {
+                        parse_svg_path_subpaths(inline_d, psubs);
+                        used_inline_path = !psubs.empty() && psubs.front().pts.size() >= 2U;
+                    }
+                    bool has_path_len_attr = false;
+                    float path_len_val = 0.0F;
+                    bool has_path_len_zero = false;
+                    if (!used_inline_path) {
+                        psubs.clear();
+                        std::string href = dom.attr_str(nidx, "href");
+                        if (href.empty()) href = dom.attr_str(nidx, "xlink:href");
+                        const int pnode = dom.find_id(extract_hash_ref(href));
+                        if (pnode >= 0) {
+                            const PropLookup pprops = compute_node_props(dom, rules, pnode, shadow_stop);
+                            float p_gop = 1.0F;
+                            bool p_dn = false;
+                            const PaintState pst = derive_state(dom, pnode, pprops, cur_st, rw, rh, p_gop, p_dn);
+                            (void)p_gop;
+                            (void)p_dn;
+                            (void)build_shape_subpaths(pnode, pprops, pst, rw, rh, pst.font_size, psubs);
+                            /* SVG 2 §11.5: apply referenced path's own transform + transform-origin/transform-box. */
+                            const std::string pxf_s = get_styled_or_attr_resolved(dom, pnode, pprops, pst, "transform");
+                            if (!pxf_s.empty() && !eq_ci(trim_ws(pxf_s), "none")) {
+                                Mat2D pxf = parse_transform_list(pxf_s);
+                                const std::string to_raw = get_styled_or_attr_resolved(dom, pnode, pprops, pst, "transform-origin");
+                                const std::string_view to_s = trim_ws(to_raw);
+                                if (!to_s.empty()) {
+                                    const bool fill_box = eq_ci(
+                                        trim_ws(get_styled_or_attr_resolved(dom, pnode, pprops, pst, "transform-box")),
+                                        "fill-box");
+                                    const RectF pbb = fill_box ? compute_bbox(psubs) : RectF{0.0F, 0.0F, rw, rh, true};
+                                    const float bx = pbb.valid ? pbb.x : 0.0F;
+                                    const float by = pbb.valid ? pbb.y : 0.0F;
+                                    const float bw = pbb.valid ? pbb.w : rw;
+                                    const float bh = pbb.valid ? pbb.h : rh;
+                                    auto parse_origin_tok = [&](std::string_view tok, float base, float span, LenAxis ax) -> float {
+                                        if (eq_ci(tok, "left") || eq_ci(tok, "top")) return base;
+                                        if (eq_ci(tok, "center")) return base + span * kHalf;
+                                        if (eq_ci(tok, "right") || eq_ci(tok, "bottom")) return base + span;
+                                        return base + parse_svg_length(tok, span, span, pst.font_size, ax, 0.0F);
+                                    };
+                                    std::vector<std::string_view> otoks;
+                                    size_t op = 0U;
+                                    while (op < to_s.size() && otoks.size() < 2U) {
+                                        while (op < to_s.size() && is_ws(to_s[op])) ++op;
+                                        const size_t os = op;
+                                        while (op < to_s.size() && !is_ws(to_s[op])) ++op;
+                                        if (op > os) otoks.push_back(to_s.substr(os, op - os));
+                                    }
+                                    const float ox = !otoks.empty() ? parse_origin_tok(otoks[0], bx, bw, LenAxis::X) : (bx + bw * kHalf);
+                                    const float oy = (otoks.size() >= 2U) ? parse_origin_tok(otoks[1], by, bh, LenAxis::Y) : (by + bh * kHalf);
+                                    pxf = mul(Mat2D::translate(ox, oy), mul(pxf, Mat2D::translate(-ox, -oy)));
+                                }
+                                for (Subpath& sp : psubs) {
+                                    for (Pt& pt : sp.pts) pt = pxf.apply(pt);
+                                }
+                            }
+                            std::string pl_s = get_styled_or_attr_resolved(dom, pnode, pprops, pst, "path-length");
+                            if (pl_s.empty()) pl_s = dom.attr_str(pnode, "pathlength");
+                            if (!pl_s.empty() && !eq_ci(trim_ws(pl_s), "none") && !eq_ci(trim_ws(pl_s), "auto")) {
+                                float plv = -1.0F;
+                                if (parse_svg_length_ex(pl_s, rw, rh, pst.font_size, LenAxis::Diag, plv) && plv >= 0.0F) {
+                                    has_path_len_attr = true;
+                                    path_len_val = plv;
+                                    has_path_len_zero = (plv == 0.0F);
+                                }
+                            }
+                        }
+                    }
+                    if (!psubs.empty() && !psubs.front().pts.empty()) {
+                        /* Flatten all subpaths respecting side="right" reversal (SVG 2 §11.5). */
+                        const bool side_right = eq_ci(trim_ws(dom.attr_str(nidx, "side")), "right");
+                        if (side_right) {
+                            for (auto sit = psubs.rbegin(); sit != psubs.rend(); ++sit) {
+                                if (sit->pts.size() < 2U) continue;
+                                if (sit->closed) {
+                                    gpi.pts.push_back(sit->pts.front());
+                                    for (auto pit = sit->pts.rbegin(); pit != sit->pts.rend(); ++pit) {
+                                        gpi.pts.push_back(*pit);
+                                    }
+                                } else {
+                                    for (auto pit = sit->pts.rbegin(); pit != sit->pts.rend(); ++pit) {
+                                        gpi.pts.push_back(*pit);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (const Subpath& sp : psubs) {
+                                if (sp.pts.size() < 2U) continue;
+                                for (const Pt& pt : sp.pts) gpi.pts.push_back(pt);
+                                if (sp.closed) gpi.pts.push_back(sp.pts.front());
+                            }
+                        }
+                        if (gpi.pts.size() >= 2U) {
+                            gpi.cum_len.resize(gpi.pts.size(), 0.0F);
+                            for (size_t pi = 1U; pi < gpi.pts.size(); ++pi) {
+                                const float dx = gpi.pts[pi].x - gpi.pts[pi - 1U].x;
+                                const float dy = gpi.pts[pi].y - gpi.pts[pi - 1U].y;
+                                gpi.cum_len[pi] = gpi.cum_len[pi - 1U] + std::sqrt(dx * dx + dy * dy);
+                            }
+                            gpi.total_len = gpi.cum_len.back();
+                            gpi.valid = (gpi.total_len > kEps);
+                        }
+                        const std::string so_s = dom.attr_str(nidx, "startoffset");
+                        if (!so_s.empty()) {
+                            const std::string_view sov = trim_ws(so_s);
+                            const bool is_pct = (sov.find('%') != std::string_view::npos);
+                            float raw_so = 0.0F;
+                            if (is_pct) {
+                                size_t si = 0U;
+                                bool sok = false;
+                                const float pct = read_svg_num(sov, si, sok);
+                                if (sok) raw_so = pct * 0.01F * gpi.total_len;
+                            } else {
+                                (void)parse_svg_length_ex(sov, gpi.total_len, gpi.total_len, child_st.font_size, LenAxis::X, raw_so);
+                                if (has_path_len_attr && path_len_val > kEps && gpi.valid) {
+                                    raw_so *= (gpi.total_len / path_len_val);
+                                }
+                            }
+                            if (has_path_len_zero && !is_pct && std::fabs(raw_so) > kEps) {
+                                /* SVG 2 §9.3: pathLength=0 scales non-zero non-% startOffset to infinity. */
+                                gpi.skip = true;
+                            } else {
+                                gpi.start_offset = raw_so;
+                            }
+                        }
+                    }
+                    next_tp_idx = static_cast<int>(text_paths.size());
+                    text_paths.push_back(std::move(gpi));
+                    prev_ws = true;
+                }
+            }
+            const std::vector<float> lx = dom.find_attr(nidx, "x")
+                                              ? parse_length_list(dom.attr_str(nidx, "x"), rw, rh, child_st.font_size, LenAxis::X)
+                                              : inherited_x;
+            const std::vector<float> ly = dom.find_attr(nidx, "y")
+                                              ? parse_length_list(dom.attr_str(nidx, "y"), rw, rh, child_st.font_size, LenAxis::Y)
+                                              : inherited_y;
+            const std::vector<float> ldx = dom.find_attr(nidx, "dx")
+                                               ? parse_length_list(dom.attr_str(nidx, "dx"), rw, rh, child_st.font_size, LenAxis::X)
+                                               : inherited_dx;
+            const std::vector<float> ldy = dom.find_attr(nidx, "dy")
+                                               ? parse_length_list(dom.attr_str(nidx, "dy"), rw, rh, child_st.font_size, LenAxis::Y)
+                                               : inherited_dy;
+            const std::vector<float> lrot = dom.find_attr(nidx, "rotate")
+                                                ? parse_angle_list_deg(dom.attr_str(nidx, "rotate"))
+                                                : inherited_rot;
+            for (const int ch : nd.children) {
+                self(self, ch, child_st, lx, ly, ldx, ldy, lrot, next_tp_idx, depth + 1U);
+            }
+            if (nd.tag_lower == "textpath" && !preserve_ws) {
+                while (!glyphs.empty() && glyphs.back().tp_idx == next_tp_idx && glyphs.back().cp == ' ') {
+                    glyphs.pop_back();
+                }
+            }
+        };
+
+        (void)root;
+        collect(collect, text_node_idx, text_st, {}, {}, {}, {}, {}, -1, 0U);
+        if (!preserve_ws) {
+            while (!glyphs.empty() && glyphs.back().cp == ' ') glyphs.pop_back();
+        }
+        if (glyphs.empty()) return;
+
+        /* textLength & lengthAdjust (SVG 2 §11.4.2). */
+        float total_nat_adv = 0.0F;
+        for (const GlyphItem& g : glyphs) total_nat_adv += g.nat_adv;
+        float glyph_scale = 1.0F;
+        float extra_spacing = 0.0F;
+        bool has_text_length = false;
+        const std::string tl_s = dom.attr_str(text_node_idx, "textlength");
+        float target_tl = 0.0F;
+        if (!tl_s.empty() && parse_svg_length_ex(tl_s, rw, rh, text_st.font_size,
+                                                 text_st.vertical_writing ? LenAxis::Y : LenAxis::X,
+                                                 target_tl) &&
+            target_tl > 0.0F && total_nat_adv > kEps) {
+            has_text_length = true;
+            const std::string la_raw = dom.attr_str(text_node_idx, "lengthadjust");
+            if (eq_ci(trim_ws(la_raw), "spacingAndGlyphs")) {
+                glyph_scale = target_tl / total_nat_adv;
+            } else if (glyphs.size() > 1U) {
+                extra_spacing = (target_tl - total_nat_adv) / static_cast<float>(glyphs.size() - 1U);
+            }
+        }
+
+        /* Place glyphs (with absolute x/y resets, dx/dy, textPath, and textLength). */
+        float pen_x = 0.0F;
+        float pen_y = 0.0F;
+        int cur_tp = -1;
+        float tp_dist = 0.0F;
+        for (size_t i = 0U; i < glyphs.size(); ++i) {
+            GlyphItem& g = glyphs[i];
+            const float adv = g.nat_adv * (has_text_length ? glyph_scale : 1.0F) + extra_spacing;
+            if (g.tp_idx >= 0 && static_cast<size_t>(g.tp_idx) < text_paths.size()) {
+                const GlyphPathInfo& gp = text_paths[static_cast<size_t>(g.tp_idx)];
+                if (g.tp_idx != cur_tp) {
+                    cur_tp = g.tp_idx;
+                    tp_dist = gp.start_offset;
+                }
+                if (gp.skip || !gp.valid) {
+                    g.hidden_by_path = true;
+                } else {
+                    Pt pt{};
+                    float ang = 0.0F;
+                    if (sample_path_at(gp, tp_dist + adv * kHalf, pt, ang)) {
+                        g.on_path = true;
+                        g.path_angle_rad = ang;
+                        g.pos_x = pt.x - std::cos(ang) * (adv * kHalf);
+                        g.pos_y = pt.y - std::sin(ang) * (adv * kHalf);
+                    } else {
+                        g.hidden_by_path = true;
+                    }
+                    tp_dist += adv;
+                }
+                continue;
+            }
+            cur_tp = -1;
+            const bool reset = (i == 0U) || g.has_x || g.has_y;
+            g.starts_chunk = reset;
+            if (g.has_x) pen_x = g.abs_x;
+            if (g.has_y) pen_y = g.abs_y;
+            pen_x += g.dx;
+            pen_y += g.dy;
+            g.pos_x = pen_x;
+            g.pos_y = pen_y;
+            if (g.st.vertical_writing) pen_y += adv;
+            else pen_x += adv;
+        }
+
+        /* Apply text-anchor per non-path chunk. */
+        size_t cs = 0U;
+        while (cs < glyphs.size()) {
+            if (glyphs[cs].tp_idx >= 0) { ++cs; continue; }
+            size_t ce = cs + 1U;
+            while (ce < glyphs.size() && glyphs[ce].tp_idx < 0 && !glyphs[ce].starts_chunk) ++ce;
+            TextAnchor anc = glyphs[cs].st.text_anchor;
+            if (glyphs[cs].st.rtl_dir) {
+                if (anc == TextAnchor::Start) anc = TextAnchor::End;
+                else if (anc == TextAnchor::End) anc = TextAnchor::Start;
+            }
+            if (anc != TextAnchor::Start) {
+                float chunk_adv = 0.0F;
+                for (size_t k = cs; k < ce; ++k) {
+                    chunk_adv += glyphs[k].nat_adv * (has_text_length ? glyph_scale : 1.0F) +
+                                 ((k + 1U < ce) ? extra_spacing : 0.0F);
+                }
+                const float shift = (anc == TextAnchor::Middle) ? (-chunk_adv * kHalf) : -chunk_adv;
+                for (size_t k = cs; k < ce; ++k) {
+                    if (glyphs[k].st.vertical_writing) glyphs[k].pos_y += shift;
+                    else glyphs[k].pos_x += shift;
+                }
+            }
+            cs = ce;
+        }
+
+        /* Paint optional CSS text-shadow pass underneath text glyphs. */
+        float sh_dx = 0.0F, sh_dy = 0.0F, sh_blur = 0.0F;
+        GravityCssColor sh_col{};
+        if (!text_st.text_shadow.empty() &&
+            parse_text_shadow_spec(text_st.text_shadow, text_st, rw, rh, sh_dx, sh_dy, sh_blur, sh_col)) {
+            std::vector<float> mask(static_cast<size_t>(w) * h, 0.0F);
+            const Mat2D sh_ctm = mul(ctm, Mat2D::translate(sh_dx, sh_dy));
+            std::vector<Edge> sh_edges;
+            for (const GlyphItem& g : glyphs) {
+                if (!g.st.visible || g.hidden_by_path) continue;
+                std::vector<Subpath> gsubs;
+                append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing, gsubs);
+                if (gsubs.empty()) continue;
+                const float bshift = g.st.vertical_writing ? 0.0F : dominant_baseline_shift(g.st.dominant_baseline, g.em);
+                Mat2D gxf = mul(sh_ctm, Mat2D::translate(g.pos_x, g.pos_y + bshift));
+                if (g.on_path) gxf = mul(gxf, Mat2D::rotate_rad(g.path_angle_rad));
+                if (std::fabs(g.rot_deg) > kEps) gxf = mul(gxf, Mat2D::rotate_rad(g.rot_deg * kDegToRad));
+                if (std::fabs(glyph_scale - 1.0F) > kEps) {
+                    gxf = mul(gxf, g.st.vertical_writing ? Mat2D::scale(1.0F, glyph_scale)
+                                                         : Mat2D::scale(glyph_scale, 1.0F));
+                }
+                build_edges_transformed(gsubs, gxf, sh_edges);
+                scanline_fill_edges(w, h, sh_edges, FillRule::NonZero, [&](int px, int py, float cov) {
+                    const size_t pix = static_cast<size_t>(py) * w + static_cast<size_t>(px);
+                    mask[pix] = std::min(1.0F, mask[pix] + cov);
+                });
+            }
+            const float sigma = sh_blur * kTextShadowSigmaFactor * std::max(kEps, ctm.avg_scale());
+            const int box_r = std::min(kMaxTextShadowBlurRadius,
+                                       std::max(0, static_cast<int>(std::ceil(sigma * std::sqrt(12.0F / kTextShadowBoxDivisor) * kHalf))));
+            if (box_r > 0) {
+                std::vector<float> tmp;
+                for (int pass = 0; pass < kTextShadowBlurPasses; ++pass) {
+                    box_blur_alpha_1d(mask, tmp, w, h, box_r, true);
+                    box_blur_alpha_1d(tmp, mask, w, h, box_r, false);
+                }
+            }
+            for (uint32_t py = 0U; py < h; ++py) {
+                for (uint32_t px = 0U; px < w; ++px) {
+                    const size_t pix = static_cast<size_t>(py) * w + static_cast<size_t>(px);
+                    float cov = mask[pix];
+                    if (cov <= 0.0F) continue;
+                    if (eff_clip != nullptr) cov *= static_cast<float>((*eff_clip)[pix]) / kChannelMaxF;
+                    if (cov > 0.0F) blend_rgba_over(&rgba[pix * kRgbaStride], sh_col, cov, text_st.blend_mode);
+                }
+            }
+        }
+
+        /* SVG 2 §11.2: Compute union objectBoundingBox of all glyphs for paint servers. */
+        RectF text_obb{};
+        float omin_x = 0.0F, omin_y = 0.0F, omax_x = 0.0F, omax_y = 0.0F;
+        for (const GlyphItem& g : glyphs) {
+            if (g.hidden_by_path) continue;
+            std::vector<Subpath> gsubs;
+            append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing, gsubs);
+            if (gsubs.empty()) continue;
+            const float bshift = g.st.vertical_writing ? 0.0F : dominant_baseline_shift(g.st.dominant_baseline, g.em);
+            const float sx = g.st.vertical_writing ? 1.0F : glyph_scale;
+            const float sy = g.st.vertical_writing ? glyph_scale : 1.0F;
+            for (const Subpath& sp : gsubs) {
+                for (const Pt& p : sp.pts) {
+                    const float tx = g.pos_x + p.x * sx;
+                    const float ty = g.pos_y + bshift + p.y * sy;
+                    if (!text_obb.valid) {
+                        omin_x = omax_x = tx;
+                        omin_y = omax_y = ty;
+                        text_obb.valid = true;
+                    } else {
+                        omin_x = std::min(omin_x, tx);
+                        omin_y = std::min(omin_y, ty);
+                        omax_x = std::max(omax_x, tx);
+                        omax_y = std::max(omax_y, ty);
+                    }
+                }
+            }
+        }
+        if (text_obb.valid) {
+            text_obb.x = omin_x;
+            text_obb.y = omin_y;
+            text_obb.w = omax_x - omin_x;
+            text_obb.h = omax_y - omin_y;
+        }
+
+        /* Apply CSS ::first-letter pseudo-element styles to first non-whitespace glyph. */
+        {
+            PropLookup fl_props;
+            for (const CssRule& rule : rules) {
+                if (rule.chain.empty()) continue;
+                const SimpleSel& last = rule.chain.back().simple;
+                if (last.tag.size() > 14U && last.tag.ends_with("::first-letter")) {
+                    SimpleSel base = last;
+                    base.tag.resize(base.tag.size() - 14U);
+                    if (match_simple(dom.nodes[static_cast<size_t>(text_node_idx)], base)) {
+                        for (const CssDecl& d : rule.decls) {
+                            fl_props.apply(d.prop, d.val, rule.specificity + (d.important ? kSpecImportantBoost : 0U));
+                        }
+                    }
+                }
+            }
+            if (!fl_props.css_props.empty()) {
+                for (GlyphItem& g : glyphs) {
+                    if (g.cp != ' ' && g.cp != '\t' && g.cp != '\r' && g.cp != '\n') {
+                        float fl_op = 1.0F;
+                        bool fl_none = false;
+                        g.st = derive_state(dom, text_node_idx, fl_props, g.st, rw, rh, fl_op, fl_none);
+                        if (fl_op < 1.0F) { g.st.fill_opacity *= fl_op; g.st.stroke_opacity *= fl_op; }
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* Rasterize each glyph obeying paint-order and context-fill/context-stroke. */
+        std::vector<Edge> edges;
+        for (const GlyphItem& g : glyphs) {
+            if (!g.st.visible || g.hidden_by_path) continue;
+            std::vector<Subpath> gsubs;
+            append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing, gsubs);
+            if (gsubs.empty()) continue;
+            const float bshift = g.st.vertical_writing ? 0.0F : dominant_baseline_shift(g.st.dominant_baseline, g.em);
+            Mat2D gxf = mul(ctm, Mat2D::translate(g.pos_x, g.pos_y + bshift));
+            if (g.on_path) gxf = mul(gxf, Mat2D::rotate_rad(g.path_angle_rad));
+            if (std::fabs(g.rot_deg) > kEps) gxf = mul(gxf, Mat2D::rotate_rad(g.rot_deg * kDegToRad));
+            if (std::fabs(glyph_scale - 1.0F) > kEps) {
+                gxf = mul(gxf, g.st.vertical_writing ? Mat2D::scale(1.0F, glyph_scale)
+                                                     : Mat2D::scale(glyph_scale, 1.0F));
+            }
+            const RectF gbb = text_obb.valid ? text_obb : compute_bbox(gsubs);
+            for (const uint8_t po : g.st.paint_order) {
+                if (po == 0U) {
+                    GravityCssColor fc{};
+                    GradSampler fg{};
+                    if (resolve_paint(g.st.fill, g.st.fill_opacity, gbb, ctm, g.st, fc, fg)) {
+                        build_edges_transformed(gsubs, gxf, edges);
+                        scanline_fill_edges(w, h, edges, g.st.fill_rule, [&](int px, int py, float cov) {
+                            const size_t pix = static_cast<size_t>(py) * w + static_cast<size_t>(px);
+                            if (eff_clip != nullptr) cov *= static_cast<float>((*eff_clip)[pix]) / kChannelMaxF;
+                            if (cov <= 0.0F) return;
+                            const GravityCssColor c = fg.active
+                                                          ? fg.at(static_cast<float>(px) + kHalf,
+                                                                  static_cast<float>(py) + kHalf)
+                                                          : fc;
+                            blend_rgba_over(&rgba[pix * kRgbaStride], c, cov, g.st.blend_mode);
+                        });
+                    }
+                } else if (po == 1U) {
+                    GravityCssColor sc{};
+                    GradSampler sg{};
+                    if (resolve_paint(g.st.stroke, g.st.stroke_opacity, gbb, gxf, g.st, sc, sg)) {
+                        stroke_subpaths(rgba, w, h, eff_clip, gsubs, gxf, g.st, sc, -1.0F,
+                                        sg.active ? &sg : nullptr);
+                    }
+                }
+            }
+        }
+    }
+
     void render_node_body(int node_idx,
                           const PropLookup& /*props*/,
                           std::vector<uint8_t>& rgba,
@@ -4186,7 +5691,11 @@ struct RenderContext {
                                 udepth + 1U, clip_depth, layer_depth);
             return;
         }
-        if (!st.visible) return;
+        if (!st.visible && node.tag_lower != "text") return;
+        if (node.tag_lower == "text") {
+            render_text_node(node_idx, rgba, ctm, st, rw, rh, eff_clip, -1);
+            return;
+        }
         const PropLookup local_props = compute_node_props(dom, rules, node_idx);
         std::vector<Subpath> subs;
         if (!build_shape_subpaths(node_idx, local_props, st, rw, rh, st.font_size, subs)) return;
@@ -4217,6 +5726,192 @@ struct RenderContext {
 };
 
 } /* namespace */
+
+/* SVG/SMIL static animation evaluation for t=0 (or data-gravity-smil-time) on <set>/<animate>/<animateTransform>. */
+void apply_smil_static_attributes(SvgDom& dom) {
+    auto parse_smil_sec = [](std::string_view raw, float fallback) -> float {
+        raw = trim_ws(raw);
+        if (raw.empty()) return fallback;
+        if (eq_ci(raw, "indefinite")) return 1e9F;
+        size_t i = 0U;
+        bool ok = false;
+        const float v = read_svg_num(raw, i, ok);
+        if (!ok) return fallback;
+        const std::string_view u = trim_ws(raw.substr(i));
+        if (eq_ci(u, "ms")) return v * 0.001F;
+        if (eq_ci(u, "min")) return v * 60.0F;
+        if (eq_ci(u, "h")) return v * 3600.0F;
+        return v;
+    };
+    auto set_dom_attr = [&](int tidx, const std::string& name_low, const std::string& val, bool append_xf) {
+        if (tidx < 0 || static_cast<size_t>(tidx) >= dom.nodes.size() || name_low.empty()) return;
+        SvgNode& tn = dom.nodes[static_cast<size_t>(tidx)];
+        for (SvgAttr& a : tn.attrs) {
+            if (eq_ci(a.name, name_low)) {
+                if (append_xf && !a.val.empty()) {
+                    a.val.push_back(' ');
+                    a.val.append(val);
+                } else {
+                    a.val = val;
+                }
+                return;
+            }
+        }
+        tn.attrs.push_back(SvgAttr{name_low, val});
+    };
+    auto split_semicolon_items = [](std::string_view s) -> std::vector<std::string_view> {
+        std::vector<std::string_view> items;
+        size_t pos = 0U;
+        while (pos <= s.size()) {
+            const size_t sc = s.find(';', pos);
+            const std::string_view part = trim_ws(sc == std::string_view::npos ? s.substr(pos) : s.substr(pos, sc - pos));
+            if (!part.empty()) items.push_back(part);
+            if (sc == std::string_view::npos) break;
+            pos = sc + 1U;
+        }
+        return items;
+    };
+    auto eval_anim_value = [&](int aidx, float cur_t, float begin_t, float dur_t, bool ended) -> std::string {
+        const std::string vals_s = dom.attr_str(aidx, "values");
+        const std::string from_s = dom.attr_str(aidx, "from");
+        const std::string to_s = dom.attr_str(aidx, "to");
+        if (!vals_s.empty()) {
+            const auto vals = split_semicolon_items(vals_s);
+            if (!vals.empty()) {
+                if (ended) return std::string(vals.back());
+                const std::string kt_s = dom.attr_str(aidx, "keytimes");
+                const float progress = (dur_t > 1e-6F) ? std::clamp((cur_t - begin_t) / dur_t, 0.0F, 1.0F) : 0.0F;
+                if (!kt_s.empty()) {
+                    const auto kts = split_semicolon_items(kt_s);
+                    if (kts.size() == vals.size()) {
+                        size_t pick = 0U;
+                        for (size_t ki = 0U; ki < kts.size(); ++ki) {
+                            size_t kp = 0U;
+                            bool kok = false;
+                            const float kv = read_svg_num(kts[ki], kp, kok);
+                            if (kok && progress + 1e-5F >= kv) pick = ki;
+                        }
+                        return std::string(vals[pick]);
+                    }
+                }
+                const bool discrete = eq_ci(trim_ws(dom.attr_str(aidx, "calcmode")), "discrete");
+                if (discrete && vals.size() > 1U) {
+                    const size_t idx = std::min(vals.size() - 1U,
+                                                static_cast<size_t>(std::floor(progress * static_cast<float>(vals.size()))));
+                    return std::string(vals[idx]);
+                }
+                return std::string(vals.front());
+            }
+        }
+        if (ended) {
+            if (!to_s.empty()) return to_s;
+        } else {
+            if (!from_s.empty()) return from_s;
+            if (!to_s.empty()) {
+                /* SMIL Animation §3.2.2: to-only animation on discrete properties switches at 50% progress. */
+                const std::string an_low = ascii_lower(trim_ws(dom.attr_str(aidx, "attributename")));
+                const bool is_discrete_prop =
+                    eq_ci(trim_ws(dom.attr_str(aidx, "calcmode")), "discrete") ||
+                    an_low == "display" || an_low == "visibility" || an_low == "overflow" ||
+                    an_low == "fill-rule" || an_low == "clip-rule";
+                if (is_discrete_prop) {
+                    const float progress = (dur_t > 1e-6F) ? std::clamp((cur_t - begin_t) / dur_t, 0.0F, 1.0F) : 0.0F;
+                    return (progress >= kHalf) ? to_s : std::string{};
+                }
+                return to_s;
+            }
+        }
+        return {};
+    };
+
+    const float cur_t = parse_smil_sec(dom.attr_str(dom.root_svg, "data-gravity-smil-time"), 0.0F);
+    const size_t n = dom.nodes.size();
+    for (size_t i = 0U; i < n; ++i) {
+        const SvgNode& nd = dom.nodes[i];
+        const bool is_set = (nd.tag_lower == "set");
+        const bool is_anim = (nd.tag_lower == "animate");
+        const bool is_at = (nd.tag_lower == "animatetransform");
+        if (!is_set && !is_anim && !is_at) continue;
+
+        /* Respect conditional processing when nested inside <switch> or any failing element/ancestor. */
+        bool cond_blocked = false;
+        for (int anc = static_cast<int>(i); anc >= 0 && static_cast<size_t>(anc) < n;
+             anc = dom.nodes[static_cast<size_t>(anc)].parent) {
+            const std::string& atag = dom.nodes[static_cast<size_t>(anc)].tag_lower;
+            if (atag == "clippath" || atag == "mask" || atag == "filter" ||
+                atag == "lineargradient" || atag == "radialgradient" ||
+                atag == "pattern" || atag == "marker" || atag == "symbol") {
+                /* SVG 2 §5.11: conditional processing on never-rendered resource containers is ignored. */
+                continue;
+            }
+            const std::string sl = dom.attr_str(anc, "systemlanguage");
+            const std::string_view sl_all = trim_ws(sl);
+            if (!sl_all.empty()) {
+                bool matched_en = false;
+                size_t sp_i = 0U;
+                while (sp_i <= sl_all.size()) {
+                    const size_t cm = sl_all.find(',', sp_i);
+                    const std::string_view tok = trim_ws(
+                        (cm == std::string_view::npos) ? sl_all.substr(sp_i) : sl_all.substr(sp_i, cm - sp_i));
+                    if (eq_ci(tok, "en") || (tok.size() >= 3U && eq_ci(tok.substr(0U, 3U), "en-"))) {
+                        matched_en = true;
+                        break;
+                    }
+                    if (cm == std::string_view::npos) break;
+                    sp_i = cm + 1U;
+                }
+                if (!matched_en) {
+                    cond_blocked = true;
+                    break;
+                }
+            }
+            if (dom.find_attr(anc, "requiredextensions") != nullptr &&
+                trim_ws(dom.attr_str(anc, "requiredextensions")).empty()) {
+                cond_blocked = true;
+                break;
+            }
+        }
+        if (cond_blocked) continue;
+
+        const std::string attr_name = ascii_lower(trim_ws(dom.attr_str(static_cast<int>(i), "attributename")));
+        if (attr_name.empty()) continue;
+
+        int target = nd.parent;
+        std::string href = dom.attr_str(static_cast<int>(i), "href");
+        if (href.empty()) href = dom.attr_str(static_cast<int>(i), "xlink:href");
+        if (!href.empty()) {
+            const int resolved = dom.find_id(extract_hash_ref(href));
+            if (resolved < 0) continue;
+            target = resolved;
+        }
+        if (target < 0 || static_cast<size_t>(target) >= n) continue;
+
+        const std::string begin_s = dom.attr_str(static_cast<int>(i), "begin");
+        const float begin_t = begin_s.empty() ? 0.0F : parse_smil_sec(begin_s, 0.0F);
+        if (cur_t + 1e-4F < begin_t) continue;
+        const std::string dur_s = dom.attr_str(static_cast<int>(i), "dur");
+        const float dur_t = dur_s.empty() ? 1e9F : parse_smil_sec(dur_s, 1e9F);
+        const bool freeze = eq_ci(trim_ws(dom.attr_str(static_cast<int>(i), "fill")), "freeze");
+        const bool ended = (cur_t > begin_t + dur_t + 1e-4F);
+        if (ended && !freeze) continue;
+
+        if (is_set) {
+            const std::string to_s = dom.attr_str(static_cast<int>(i), "to");
+            if (!to_s.empty()) set_dom_attr(target, attr_name, to_s, false);
+        } else if (is_anim) {
+            const std::string chosen = eval_anim_value(static_cast<int>(i), cur_t, begin_t, dur_t, ended);
+            if (!chosen.empty()) set_dom_attr(target, attr_name, chosen, false);
+        } else if (is_at) {
+            const std::string type_s = dom.attr_str(static_cast<int>(i), "type");
+            if (type_s.empty()) continue;
+            const std::string arg = eval_anim_value(static_cast<int>(i), cur_t, begin_t, dur_t, ended);
+            if (arg.empty()) continue;
+            const std::string xf = type_s + "(" + arg + ")";
+            const bool additive = eq_ci(trim_ws(dom.attr_str(static_cast<int>(i), "additive")), "sum");
+            set_dom_attr(target, "transform", xf, additive);
+        }
+    }
+}
 
 bool looks_like_svg(const uint8_t* bytes, size_t len) noexcept {
     if (bytes == nullptr || len < 4U) return false;
@@ -4261,6 +5956,7 @@ GravityStatus decode_svg_vector(const uint8_t* bytes,
 
     SvgDom dom;
     if (!parse_svg_dom(src, dom) || dom.root_svg < 0) return GRAVITY_ERR_SYNTAX;
+    apply_smil_static_attributes(dom);
 
     const std::string w_attr = dom.attr_str(dom.root_svg, "width");
     const std::string h_attr = dom.attr_str(dom.root_svg, "height");
@@ -4376,10 +6072,46 @@ GravityStatus decode_svg_vector(const uint8_t* bytes,
         std::stable_sort(root_kids.begin(), root_kids.end(),
                          [](const auto& a, const auto& b) { return a.first < b.first; });
     }
+    const std::string root_mask_s = get_styled_or_attr(dom, dom.root_svg, root_props, "mask");
+    std::vector<uint8_t> root_clip_mask;
+    const std::vector<uint8_t>* root_clip_ptr = nullptr;
+    if (!root_mask_s.empty() && !eq_ci(trim_ws(root_mask_s), "none")) {
+        const int mk_node = dom.find_id(extract_url_id(root_mask_s));
+        if (mk_node >= 0 && dom.nodes[static_cast<size_t>(mk_node)].tag_lower == "mask") {
+            bool mk_dnone = false;
+            for (int manc = mk_node; manc >= 0 && static_cast<size_t>(manc) < dom.nodes.size();
+                 manc = dom.nodes[static_cast<size_t>(manc)].parent) {
+                const PropLookup mp_chk = compute_node_props(dom, rules, manc);
+                if (eq_ci(trim_ws(get_styled_or_attr(dom, manc, mp_chk, "display")), "none")) {
+                    mk_dnone = true;
+                    break;
+                }
+            }
+            if (!mk_dnone) {
+                std::vector<uint8_t> mbuf(byte_len, 0U);
+                PaintState mst;
+                const SvgNode& mnd = dom.nodes[static_cast<size_t>(mk_node)];
+                for (const int mch : mnd.children) {
+                    ctx.render_subtree_flat(mch, mbuf, root_ctm, mst, root_rw, root_rh,
+                                            nullptr, 0U, 1U, 1U);
+                }
+                root_clip_mask.assign(total_px, 0U);
+                for (size_t pix = 0U; pix < total_px; ++pix) {
+                    const float mr = static_cast<float>(mbuf[pix * kRgbaStride + 0U]) / kChannelMaxF;
+                    const float mg = static_cast<float>(mbuf[pix * kRgbaStride + 1U]) / kChannelMaxF;
+                    const float mb = static_cast<float>(mbuf[pix * kRgbaStride + 2U]) / kChannelMaxF;
+                    const float ma = static_cast<float>(mbuf[pix * kRgbaStride + 3U]) / kChannelMaxF;
+                    const float luma = (kLumaR * mr + kLumaG * mg + kLumaB * mb) * ma;
+                    root_clip_mask[pix] = static_cast<uint8_t>(std::clamp(std::lround(luma * kChannelMaxF), 0L, 255L));
+                }
+                root_clip_ptr = &root_clip_mask;
+            }
+        }
+    }
     for (const auto& [zi, ch] : root_kids) {
         (void)zi;
         ctx.render_subtree_flat(ch, out_rgba, root_ctm, root_state, root_rw, root_rh,
-                                nullptr, 0U, 0U, 0U);
+                                root_clip_ptr, 0U, 0U, 0U);
     }
     return GRAVITY_OK;
 }

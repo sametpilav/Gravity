@@ -7081,6 +7081,11 @@ void apply_resolved_properties(PropMap& prop_map,
                     kw == "rotate" || kw == "translate") {
                     cb = true;
                 }
+                if (kw == "opacity" || kw == "mix-blend-mode" || kw == "isolation" ||
+                    kw == "mask" || kw == "mask-image" || kw == "clip-path") {
+                    /* CSS Will Change 1 §2.2: establishes stacking context / isolated group (not CB). */
+                    ext.isolate = true;
+                }
             }
             if (!wc_ser.empty()) extra_vals.extra_ser_props["will-change"] = std::move(wc_ser);
             ext.will_change_cb = cb;
@@ -13889,6 +13894,82 @@ GravityStatus resolve_styles_core(
                 tree->cssom_unvisited_tree = unvis_tree;
             }
             in_cssom_unvisited_pass = false;
+        }
+    }
+
+    /* Compositing 1 / SVG 2: hoist descendant mix-blend-mode from non-isolated <svg> onto its CSS box. */
+    {
+        const size_t n_nodes = std::min(tree->styles.size(), tree->ext_styles.size());
+        for (size_t nid_s = 0U; nid_s < n_nodes; ++nid_s) {
+            const GravityNodeId nid = static_cast<GravityNodeId>(nid_s);
+            if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT ||
+                gravity_dom_node_local_name(doc, nid) != GRAVITY_ATOM_SVG) {
+                continue;
+            }
+            const GravityComputedStyle& s_st = tree->styles[nid_s];
+            if (s_st.opacity < 1.0F || s_st.has_z_index ||
+                s_st.position == GRAVITY_POSITION_STICKY ||
+                s_st.position == GRAVITY_POSITION_FIXED) {
+                continue;
+            }
+            GravityComputedStyleExt& s_ext = tree->ext_styles[nid_s];
+            const bool has_flt = (s_ext.filter.blur_px > 0.0F || s_ext.filter.has_drop_shadow ||
+                                  s_ext.filter.opacity < 1.0F || s_ext.filter.grayscale > 0.0F);
+            if (s_ext.isolate || s_ext.mix_blend_mode != GRAVITY_BLEND_NORMAL ||
+                s_ext.will_change_cb ||
+                (s_ext.contain_flags & GRAVITY_CONTAIN_PAINT) != 0U ||
+                s_ext.has_mask_gradient || s_ext.mask_image_url[0] != '\0' ||
+                has_flt || s_ext.clip_path.kind != GRAVITY_CLIP_PATH_NONE) {
+                continue;
+            }
+            std::vector<GravityNodeId> stk;
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, nid);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                stk.push_back(ch);
+            }
+            GravityCssBlendMode hoisted = GRAVITY_BLEND_NORMAL;
+            while (!stk.empty() && hoisted == GRAVITY_BLEND_NORMAL) {
+                const GravityNodeId cn = stk.back();
+                stk.pop_back();
+                if (cn >= n_nodes || gravity_dom_node_kind(doc, cn) != GRAVITY_NODE_ELEMENT) continue;
+                const GravityStrSpan ctag = gravity_dom_node_tag_name(doc, cn);
+                if (ctag.data != nullptr &&
+                    (gravity_str_eq_ascii_ci(ctag, {"defs", 4U}) ||
+                     gravity_str_eq_ascii_ci(ctag, {"pattern", 7U}) ||
+                     gravity_str_eq_ascii_ci(ctag, {"clippath", 8U}) ||
+                     gravity_str_eq_ascii_ci(ctag, {"mask", 4U}) ||
+                     gravity_str_eq_ascii_ci(ctag, {"filter", 6U}) ||
+                     gravity_str_eq_ascii_ci(ctag, {"marker", 6U}))) {
+                    continue;
+                }
+                const GravityComputedStyleExt& ce = tree->ext_styles[cn];
+                if (ce.mix_blend_mode != GRAVITY_BLEND_NORMAL) {
+                    hoisted = ce.mix_blend_mode;
+                    break;
+                }
+                if (ctag.data != nullptr && gravity_str_eq_ascii_ci(ctag, {"foreignobject", 13U})) {
+                    /* Compositing 2: <foreignObject> establishes an isolated group for its HTML descendants. */
+                    continue;
+                }
+                if (ce.isolate || tree->styles[cn].opacity < 1.0F) continue;
+                for (GravityNodeId ch = gravity_dom_node_first_child(doc, cn);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_next_sibling(doc, ch)) {
+                    stk.push_back(ch);
+                }
+            }
+            const GravityNodeId svg_par = gravity_dom_node_parent(doc, nid);
+            const bool has_opaque_par_bg =
+                (svg_par != GRAVITY_NODE_INVALID && svg_par < n_nodes &&
+                 tree->styles[svg_par].background_color.a > 0U &&
+                 !(gravity_dom_node_local_name(doc, svg_par) == GRAVITY_ATOM_BODY &&
+                   tree->styles[svg_par].background_color.r == 255U &&
+                   tree->styles[svg_par].background_color.g == 255U &&
+                   tree->styles[svg_par].background_color.b == 255U));
+            if (hoisted != GRAVITY_BLEND_NORMAL && has_opaque_par_bg) {
+                s_ext.mix_blend_mode = hoisted;
+            }
         }
     }
 

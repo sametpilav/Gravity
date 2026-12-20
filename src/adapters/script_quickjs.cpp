@@ -11734,7 +11734,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  for (const hn of ['HTMLVideoElement','HTMLAudioElement']) { globalThis[hn] = class extends globalThis.HTMLMediaElement {}; }\n"
         "  for (const hn of ['HTMLHtmlElement','HTMLHeadElement','HTMLBodyElement','HTMLFrameSetElement','HTMLDirectoryElement','HTMLFontElement','HTMLFrameElement','HTMLLIElement','HTMLParamElement','HTMLDivElement','HTMLSpanElement','HTMLParagraphElement','HTMLAnchorElement','HTMLAreaElement','HTMLLinkElement','HTMLImageElement','HTMLIFrameElement','HTMLScriptElement','HTMLStyleElement','HTMLInputElement','HTMLTextAreaElement','HTMLButtonElement','HTMLFormElement','HTMLTableElement','HTMLTemplateElement','HTMLTitleElement','HTMLMetaElement','HTMLBaseElement','HTMLOutputElement','HTMLUListElement','HTMLOListElement','HTMLDListElement','HTMLPreElement','HTMLQuoteElement','HTMLHRElement','HTMLBRElement','HTMLCanvasElement','HTMLSelectElement','HTMLOptionElement','HTMLOptGroupElement','HTMLLabelElement','HTMLFieldSetElement','HTMLLegendElement','HTMLSourceElement','HTMLTrackElement','HTMLObjectElement','HTMLEmbedElement','HTMLMapElement','HTMLModElement','HTMLTableCaptionElement','HTMLTableColElement','HTMLTableRowElement','HTMLTableSectionElement','HTMLTableCellElement','HTMLDataElement','HTMLDataListElement','HTMLDetailsElement','HTMLDialogElement','HTMLMeterElement','HTMLPictureElement','HTMLProgressElement','HTMLSlotElement','HTMLTimeElement','HTMLHeadingElement']) { globalThis[hn] = class extends globalThis.HTMLElement {}; }\n"
         "  Object.defineProperties(globalThis.HTMLImageElement.prototype, {\n"
-        "    src: { get(){ return this.getAttribute('src')||''; }, set(v){ this.setAttribute('src', String(v)); const el = this; globalThis.setTimeout(() => { if(globalThis._gravityNodeRect) globalThis._gravityNodeRect(el); const ev = new globalThis.Event('load'); el.dispatchEvent(ev); const ol = el.getAttribute('onload'); if(ol && !el._gravityOnloadRan){ el._gravityOnloadRan = true; try { (0, eval)(ol); } catch(_) {} } }, 0); }, enumerable:true, configurable:true },\n"
+        "    src: { get(){ return this.getAttribute('src')||''; }, set(v){ this.setAttribute('src', String(v)); const el = this; globalThis.setTimeout(() => { if(globalThis._gravityNodeRect) globalThis._gravityNodeRect(el); const ev = new globalThis.Event('load'); el.dispatchEvent(ev); if(typeof el.onload === 'function'){ try { el.onload(ev); } catch(_) {} } const ol = el.getAttribute('onload'); if(ol && !el._gravityOnloadRan){ el._gravityOnloadRan = true; try { (0, eval)(ol); } catch(_) {} } }, 0); }, enumerable:true, configurable:true },\n"
         "    alt: { get(){ return this.getAttribute('alt')||''; }, set(v){ this.setAttribute('alt', String(v)); }, enumerable:true, configurable:true },\n"
         "    width: { get(){ const v=parseInt(this.getAttribute('width')||'',10); return Number.isFinite(v)?v:0; }, set(v){ this.setAttribute('width', String(v)); }, enumerable:true, configurable:true },\n"
         "    height: { get(){ const v=parseInt(this.getAttribute('height')||'',10); return Number.isFinite(v)?v:0; }, set(v){ this.setAttribute('height', String(v)); }, enumerable:true, configurable:true }\n"
@@ -11782,6 +11782,76 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    const rect = { get x(){ return rd()[0]; }, set x(v){ wr(0,v); }, get y(){ return rd()[1]; }, set y(v){ wr(1,v); }, get width(){ return rd()[2]; }, set width(v){ wr(2,v); }, get height(){ return rd()[3]; }, set height(v){ wr(3,v); } };\n"
         "    return { baseVal: rect, animVal: rect };\n"
         "  }, enumerable:true, configurable:true });\n"
+        "  globalThis.SVGElement.prototype.setCurrentTime = function(sec){\n"
+        "    const t = Number(sec); if (Number.isFinite(t)) this.setAttribute('data-gravity-smil-time', String(Math.max(0, t)));\n"
+        "  };\n"
+        "  globalThis.SVGElement.prototype.getCurrentTime = function(){\n"
+        "    const v = parseFloat(this.getAttribute('data-gravity-smil-time') || '0'); return Number.isFinite(v) ? v : 0;\n"
+        "  };\n"
+        "  globalThis.SVGElement.prototype.pauseAnimations = function(){ this._gravitySmilPaused = true; };\n"
+        "  globalThis.SVGElement.prototype.unpauseAnimations = function(){ this._gravitySmilPaused = false; };\n"
+        "  globalThis.SVGElement.prototype.animationsPaused = function(){ return !!this._gravitySmilPaused; };\n"
+        "  globalThis.SVGElement.prototype.beginElement = function(){\n"
+        "    const svg = (this.ownerSVGElement || (this.closest && this.closest('svg')) || document.documentElement);\n"
+        "    const cur = (svg && svg.getCurrentTime) ? svg.getCurrentTime() : 0;\n"
+        "    this.setAttribute('begin', cur + 's');\n"
+        "  };\n"
+        "  globalThis.SVGElement.prototype.beginElementAt = function(off){\n"
+        "    const svg = (this.ownerSVGElement || (this.closest && this.closest('svg')) || document.documentElement);\n"
+        "    const cur = (svg && svg.getCurrentTime) ? svg.getCurrentTime() : 0;\n"
+        "    this.setAttribute('begin', (cur + (Number(off)||0)) + 's');\n"
+        "  };\n"
+        "  globalThis.SVGElement.prototype.endElement = function(){ this.setAttribute('end', '0s'); };\n"
+        "  Object.defineProperty(globalThis.SVGElement.prototype, 'currentScale', {\n"
+        "    get(){ const v = Number(this._gravityCurrentScale); return Number.isFinite(v) && v > 0 ? v : 1; },\n"
+        "    set(v){ const n = Number(v); if (Number.isFinite(n) && n > 0) { this._gravityCurrentScale = n; if (this === document.documentElement && String(this.localName||this.tagName||'').toLowerCase() === 'svg' && this.style) { this.style.transformOrigin = '0 0'; this.style.transform = 'scale(' + n + ')'; } } },\n"
+        "    enumerable:true, configurable:true\n"
+        "  });\n"
+        "  if (!globalThis.Image) {\n"
+        "    globalThis.Image = function Image(w, h) {\n"
+        "      const el = document.createElement('img');\n"
+        "      if (w !== undefined) el.width = w;\n"
+        "      if (h !== undefined) el.height = h;\n"
+        "      return el;\n"
+        "    };\n"
+        "  }\n"
+        "  if (globalThis.HTMLCanvasElement && globalThis.HTMLCanvasElement.prototype) {\n"
+        "    const _origGetCtx = globalThis.Element.prototype.getContext;\n"
+        "    const _escXml = s => String(s).replace(/&/g,'&amp;').replace(/\"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\n"
+        "    globalThis.HTMLCanvasElement.prototype.getContext = function(kind){\n"
+        "      if (_origGetCtx) { const r = _origGetCtx.call(this, kind); if (r) return r; }\n"
+        "      if (String(kind).toLowerCase() !== '2d') return null;\n"
+        "      if (!this._gravityCanvas2d) {\n"
+        "        const canvas = this;\n"
+        "        const ops = [];\n"
+        "        this._gravityCanvasOps = ops;\n"
+        "        this._gravityCanvas2d = {\n"
+        "          canvas, fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, globalAlpha: 1,\n"
+        "          fillRect(x,y,w,h){ ops.push('<rect x=\"'+x+'\" y=\"'+y+'\" width=\"'+w+'\" height=\"'+h+'\" fill=\"'+_escXml(this.fillStyle)+'\" opacity=\"'+this.globalAlpha+'\"/>'); },\n"
+        "          clearRect(x,y,w,h){ ops.length = 0; },\n"
+        "          drawImage(img, x, y, w, h){\n"
+        "            let src = (img && (img.src || (img.getAttribute && img.getAttribute('src')))) || '';\n"
+        "            if (!src) return;\n"
+        "            try { const bu = (document && document.baseURI) || (globalThis.location && globalThis.location.href) || ''; if (bu && globalThis.URL && !/^(data:|blob:|https?:|file:)/i.test(src)) src = new URL(src, bu).href; } catch(_) {}\n"
+        "            const dx = (x!==undefined)?x:0, dy = (y!==undefined)?y:0;\n"
+        "            const dw = (w!==undefined)?w:(Number(img.width)||canvas.width||300);\n"
+        "            const dh = (h!==undefined)?h:(Number(img.height)||canvas.height||150);\n"
+        "            ops.push('<image x=\"'+dx+'\" y=\"'+dy+'\" width=\"'+dw+'\" height=\"'+dh+'\" href=\"'+_escXml(src)+'\"/>');\n"
+        "          },\n"
+        "          save(){}, restore(){}, translate(){}, scale(){}, rotate(){}, beginPath(){}, closePath(){}, moveTo(){}, lineTo(){}, rect(){}, fill(){}, stroke(){}\n"
+        "        };\n"
+        "      }\n"
+        "      return this._gravityCanvas2d;\n"
+        "    };\n"
+        "    if (!globalThis.HTMLCanvasElement.prototype.toDataURL) {\n"
+        "      globalThis.HTMLCanvasElement.prototype.toDataURL = function(){\n"
+        "        const cw = Number(this.width) || 300, ch = Number(this.height) || 150;\n"
+        "        const ops = this._gravityCanvasOps || [];\n"
+        "        const svg = '<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"'+cw+'\" height=\"'+ch+'\" viewBox=\"0 0 '+cw+' '+ch+'\">'+ops.join('')+'</svg>';\n"
+        "        return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);\n"
+        "      };\n"
+        "    }\n"
+        "  }\n"
         "  globalThis.DOMRect = DOMRectReadOnly;\n"
         "  globalThis.NodeList = globalThis._gravityNodeList || Array; globalThis.HTMLCollection = globalThis._gravityHTMLCollection || Array;\n"
         "  const _selObj = { _rs: [], get rangeCount(){ return this._rs.length; }, get isCollapsed(){ return this._rs.length===0 || this._rs[0].collapsed; }, get anchorNode(){ return this._rs[0]?this._rs[0].startContainer:null; }, get anchorOffset(){ return this._rs[0]?this._rs[0].startOffset:0; }, get focusNode(){ return this._rs[0]?this._rs[0].endContainer:null; }, get focusOffset(){ return this._rs[0]?this._rs[0].endOffset:0; }, getRangeAt(i){ if(i<0||i>=this._rs.length) throw new DOMException('IndexSizeError','IndexSizeError'); return this._rs[i]; }, addRange(r){ if(r) this._rs=[r]; }, removeAllRanges(){ this._rs=[]; }, collapse(n,o=0){ const r=document.createRange(); r.setStart(n,o); this._rs=[r]; }, collapseToStart(){ if(this._rs[0]) this._rs[0].collapse(true); }, collapseToEnd(){ if(this._rs[0]) this._rs[0].collapse(false); }, toString(){ return this._rs[0]?this._rs[0].toString():''; } };\n"
@@ -15246,6 +15316,22 @@ GravityStatus port_dispatch_event(void* raw_vm,
         const bool is_dcl = (ev_sv == "DOMContentLoaded");
         JSContext* ctx = vm->ctx;
         JSValue glob = JS_GetGlobalObject(ctx);
+        /* HTML §8.1.8.1: ensure content-attribute handlers (e.g. <body onload> parsed after <head><script>) are bound before 'load'. */
+        if (ev_sv == "load") {
+            const GravityDocument* hdoc = get_host_doc(vm);
+            if (hdoc != nullptr) {
+                const size_t ncnt = gravity_document_node_count(hdoc);
+                if (ncnt != vm->last_synced_node_count) {
+                    vm->last_synced_node_count = ncnt;
+                    JSValue sfn = JS_GetPropertyStr(ctx, glob, "_gravitySyncIds");
+                    if (JS_IsFunction(ctx, sfn)) {
+                        JSValue sr = JS_Call(ctx, sfn, glob, 0, nullptr);
+                        JS_FreeValue(ctx, sr);
+                    }
+                    JS_FreeValue(ctx, sfn);
+                }
+            }
+        }
         if (is_pagehide) {
             JSValue afn = JS_GetPropertyStr(ctx, glob, "_gravityAbortNavs");
             if (JS_IsFunction(ctx, afn)) {

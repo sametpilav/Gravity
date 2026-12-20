@@ -36,6 +36,12 @@ constexpr size_t kQuickJsMemBytes = 32U * 1024U * 1024U;
 constexpr uint32_t kQuickJsTimeoutMs = 2500U;
 constexpr uint64_t kScriptTickMs = 16U;
 constexpr int kScriptMaxTicks = 12;
+constexpr int kTestRenderedExtraTicks = 4;
+constexpr std::string_view kTestRenderedShimJs =
+    "<script>requestAnimationFrame(function(){requestAnimationFrame(function(){"
+    "if(document&&document.documentElement&&document.documentElement.dispatchEvent){"
+    "document.documentElement.dispatchEvent(new Event('TestRendered'));"
+    "}});});</script>";
 constexpr std::string_view kReftestWaitShimJs =
     "function takeScreenshot(){ if(document&&document.documentElement)document.documentElement.classList.remove('reftest-wait'); }\n"
     "function takeScreenshotDelayed(ms){ setTimeout(takeScreenshot, ms||0); }\n"
@@ -521,7 +527,8 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
     }
 
     const std::string ext = ascii_lower(doc_path.extension().string());
-    const bool raw_has_script = contains_ci(raw, "<script") || contains_ci(raw, "onload=");
+    const bool raw_has_script = contains_ci(raw, "<script") || contains_ci(raw, "onload=") ||
+                                contains_ci(raw, "onbegin=") || contains_ci(raw, "onend=");
     std::string html;
     if (ext == ".svg") {
         std::string xml = strip_svg_metadata_links(strip_xml_decl(raw));
@@ -533,11 +540,16 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
             "</style>");
         if (raw_has_script) {
             html.append(
-                "<script>if(document.documentElement&&!document.documentElement.createSVGTransform)"
-                "{document.documentElement.createSVGTransform=function(){const s=document.querySelector('svg');"
+                "<script>if(document.documentElement){const _de=document.documentElement;"
+                "if(!_de.createSVGTransform){_de.createSVGTransform=function(){const s=document.querySelector('svg');"
                 "return s&&s.createSVGTransform?s.createSVGTransform():{type:1,matrix:{a:1,b:0,c:0,d:1,e:0,f:0},"
                 "setTranslate(x,y){this._raw='translate('+x+','+y+')';},setScale(x,y){this._raw='scale('+x+','+y+')';},"
                 "setRotate(a){this._raw='rotate('+a+')';}};};}"
+                "['setCurrentTime','getCurrentTime','pauseAnimations','unpauseAnimations','animationsPaused'].forEach(function(fn){"
+                "if(!_de[fn]){_de[fn]=function(){const s=document.querySelector('svg');return s&&s[fn]?s[fn].apply(s,arguments):undefined;};}});"
+                "if(!Object.getOwnPropertyDescriptor(_de,'currentScale')){"
+                "Object.defineProperty(_de,'currentScale',{configurable:true,get(){const s=document.querySelector('svg');return s?s.currentScale:1;},"
+                "set(v){const s=document.querySelector('svg');if(s)s.currentScale=v;}});}}"
                 "{const _oq=document.querySelector.bind(document);"
                 "document.querySelector=function(s){return(s===':root')?(_oq('svg')||_oq(s)):_oq(s);};}</script>");
         }
@@ -549,12 +561,15 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
             std::string open_tag = xml.substr(svg_pos, svg_gt - svg_pos + 1U);
             const std::string w_attr = extract_attr_ci(open_tag, "width");
             const std::string h_attr = extract_attr_ci(open_tag, "height");
+            const std::string st_attr = ascii_lower(extract_attr_ci(open_tag, "style"));
+            const bool style_has_w = st_attr.find("width") != std::string::npos;
+            const bool style_has_h = st_attr.find("height") != std::string::npos;
             std::string inject;
-            if (w_attr.empty() || w_attr.find('%') != std::string::npos) {
-                if (w_attr.empty()) inject.append(" width=\"800\"");
+            if (w_attr.empty() && !style_has_w) {
+                inject.append(" width=\"800\"");
             }
-            if (h_attr.empty() || h_attr.find('%') != std::string::npos) {
-                if (h_attr.empty()) inject.append(" height=\"600\"");
+            if (h_attr.empty() && !style_has_h) {
+                inject.append(" height=\"600\"");
             }
             if (!inject.empty()) {
                 const bool self_close = open_tag.size() >= 2U && open_tag[open_tag.size() - 2U] == '/';
@@ -600,6 +615,25 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
         out_err = "page_init_failed";
         return false;
     }
+    if (has_script && (html.find("waitForAtLeastOneFrame") != std::string::npos ||
+                       html.find("takeScreenshot") != std::string::npos) &&
+        ext == ".svg") {
+        const std::string shim = std::string("<script>") + std::string(kReftestWaitShimJs) + "</script>";
+        const size_t body_end = html.rfind("</body>");
+        if (body_end != std::string::npos) {
+            html.insert(body_end, shim);
+        } else {
+            html.append(shim);
+        }
+    }
+    if (has_script && html.find("TestRendered") != std::string::npos) {
+        const size_t body_end = html.rfind("</body>");
+        if (body_end != std::string::npos) {
+            html.insert(body_end, kTestRenderedShimJs);
+        } else {
+            html.append(kTestRenderedShimJs);
+        }
+    }
     const GravityStatus lst = page.load_html(html, base_url);
     if (lst != GRAVITY_OK) {
         out_err = "load_failed";
@@ -607,7 +641,7 @@ bool render_svg_doc(gravity::BuiltinCodecs& codecs,
     }
 #ifdef GRAVITY_HAVE_QUICKJS
     if (has_script && qjs.valid()) {
-        for (int ti = 0; ti < kScriptMaxTicks; ++ti) {
+        for (int ti = 0; ti < kScriptMaxTicks + kTestRenderedExtraTicks; ++ti) {
             (void)page.tick(kScriptTickMs);
         }
         const std::string jerr(qjs.last_error());
@@ -669,7 +703,7 @@ SvgReftestOutcome evaluate_case(gravity::BuiltinCodecs& codecs,
             if (m > max_ch) max_ch = m;
         }
     }
-    if (first_x >= 0 && diff_px <= 1000U) {
+    if (first_x >= 0) {
         const size_t fo = (static_cast<size_t>(first_y) * kViewportW + static_cast<size_t>(first_x)) * kRgbaStride;
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "first(%d,%d) a=(%u,%u,%u) b=(%u,%u,%u)",
