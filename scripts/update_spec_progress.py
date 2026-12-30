@@ -303,6 +303,9 @@ def parse_conformance_metrics(output: str) -> list[MetricResult]:
         ("URL / IDNA", "wpt-percent-encoding", r"\[wpt-percent-encoding\]\s*(\d+)\s*/\s*(\d+)\s+passed"),
         ("CSS Reftest", "wpt-css-reftests", r"\[wpt-css-reftests\]\s*total\s+[^:]+:\s*(\d+)\s*/\s*(\d+)\s+passed"),
         ("CSS Reftest (Ext)", "wpt-css-reftests-extended", r"\[wpt-css-reftests-extended\]\s*total\s+[^:]+:\s*(\d+)\s*/\s*(\d+)\s+passed"),
+        ("CSS Reftest (Extra)", "wpt-css-reftests-extra", r"\[wpt-css-reftests-extra\]\s*total\s+[^:]+:\s*(\d+)\s*/\s*(\d+)\s+passed"),
+        ("Scripted Reftest", "wpt-scripted-reftests", r"\[wpt-scripted-reftests\]\s*total:\s*(\d+)\s*/\s*(\d+)\s+passed"),
+        ("WPT Crashtest", "wpt-crashtests", r"\[wpt-crashtests\]\s*total:\s*(\d+)\s*/\s*(\d+)\s+passed"),
     )
     for group, label, pat in simple_patterns:
         mm = re.search(pat, output, re.IGNORECASE)
@@ -328,6 +331,33 @@ def parse_conformance_metrics(output: str) -> list[MetricResult]:
             metrics.append(MetricResult("CSS Reftest (Ext)", label, int(mm.group(2)), int(mm.group(3))))
 
     for mm in re.finditer(
+        r"\[wpt-css-reftest-extra\]\s+([a-z0-9_/-]+)\s+(\d+)\s*/\s*(\d+)\s+passed",
+        output,
+        re.IGNORECASE,
+    ):
+        label = f"reftest-extra:{mm.group(1)}"
+        if not any(x.label == label for x in metrics):
+            metrics.append(MetricResult("CSS Reftest (Extra)", label, int(mm.group(2)), int(mm.group(3))))
+
+    for mm in re.finditer(
+        r"\[wpt-scripted-reftest\]\s+([a-z0-9_/-]+)\s+(\d+)\s*/\s*(\d+)\s+passed",
+        output,
+        re.IGNORECASE,
+    ):
+        label = f"scripted:{mm.group(1)}"
+        if not any(x.label == label for x in metrics):
+            metrics.append(MetricResult("Scripted Reftest", label, int(mm.group(2)), int(mm.group(3))))
+
+    for mm in re.finditer(
+        r"\[wpt-crashtest\]\s+([a-z0-9_/-]+)\s+(\d+)\s*/\s*(\d+)\s+passed",
+        output,
+        re.IGNORECASE,
+    ):
+        label = f"crashtest:{mm.group(1)}"
+        if not any(x.label == label for x in metrics):
+            metrics.append(MetricResult("WPT Crashtest", label, int(mm.group(2)), int(mm.group(3))))
+
+    for mm in re.finditer(
         r"\[wpt-testharness\]\s+([A-Za-z0-9_-]+)\s+(\d+)\s*/\s*(\d+)\s+files\s*\(\s*(\d+)\s*/\s*(\d+)\s+subtests\)",
         output,
     ):
@@ -338,6 +368,30 @@ def parse_conformance_metrics(output: str) -> list[MetricResult]:
         else:
             metrics.append(MetricResult("WPT Testharness", f"{name} (files)", int(mm.group(2)), int(mm.group(3))))
             metrics.append(MetricResult("WPT Testharness", f"{name} (subtests)", int(mm.group(4)), int(mm.group(5))))
+
+    for mm in re.finditer(
+        r"\[wpt-testharness-extra\]\s+([A-Za-z0-9_-]+)\s+(\d+)\s*/\s*(\d+)\s+files\s*\(\s*(\d+)\s*/\s*(\d+)\s+subtests\)",
+        output,
+    ):
+        name = mm.group(1)
+        if name.upper() == "TOTAL":
+            metrics.append(MetricResult("WPT Testharness (Extra)", "EXTRA TOTAL (files)", int(mm.group(2)), int(mm.group(3))))
+            metrics.append(MetricResult("WPT Testharness (Extra)", "EXTRA TOTAL (subtests)", int(mm.group(4)), int(mm.group(5))))
+        else:
+            metrics.append(MetricResult("WPT Testharness (Extra)", f"extra:{name} (files)", int(mm.group(2)), int(mm.group(3))))
+            metrics.append(MetricResult("WPT Testharness (Extra)", f"extra:{name} (subtests)", int(mm.group(4)), int(mm.group(5))))
+
+    for mm in re.finditer(
+        r"\[wpt-testharness-generated\]\s+([A-Za-z0-9_-]+)\s+(\d+)\s*/\s*(\d+)\s+files\s*\(\s*(\d+)\s*/\s*(\d+)\s+subtests\)",
+        output,
+    ):
+        name = mm.group(1)
+        if name.upper() == "TOTAL":
+            metrics.append(MetricResult("WPT Testharness (JS-Gen)", "JS-GEN TOTAL (files)", int(mm.group(2)), int(mm.group(3))))
+            metrics.append(MetricResult("WPT Testharness (JS-Gen)", "JS-GEN TOTAL (subtests)", int(mm.group(4)), int(mm.group(5))))
+        else:
+            metrics.append(MetricResult("WPT Testharness (JS-Gen)", f"jsgen:{name} (files)", int(mm.group(2)), int(mm.group(3))))
+            metrics.append(MetricResult("WPT Testharness (JS-Gen)", f"jsgen:{name} (subtests)", int(mm.group(4)), int(mm.group(5))))
 
     for mm in re.finditer(
         r"\[wpt-svg-reftest\]\s+([a-z0-9_-]+)\s+(\d+)\s*/\s*(\d+)\s+passed",
@@ -390,29 +444,43 @@ def _run_exe(cmd: list[str], timeout_s: int) -> tuple[int, str]:
         return -1, str(exc)
 
 
+def _resolve_exe(build_dir: pathlib.Path, stem: str) -> pathlib.Path:
+    cand_win = build_dir / f"{stem}.exe"
+    if cand_win.is_file():
+        return cand_win
+    cand_posix = build_dir / stem
+    if cand_posix.is_file():
+        return cand_posix
+    return cand_win if os.name == "nt" else cand_posix
+
+
 def run_conformance_suites(build_dir: pathlib.Path, jobs: int, timeout_s: int) -> tuple[list[MetricResult], list[str]]:
     """Run existing conformance binaries and parse their metrics."""
+    css_exe = str(_resolve_exe(build_dir, "gravity_test_css_layout_conformance"))
+    svg_exe = str(_resolve_exe(build_dir, "gravity_test_svg_conformance"))
+    wpt_exe = str(_resolve_exe(build_dir, "gravity_test_wpt_webplatform_conformance"))
+    jobs_s = str(jobs)
     commands: list[tuple[str, list[str]]] = [
-        ("tokenizer", [str(build_dir / "gravity_test_tokenizer_conformance.exe")]),
-        ("tree", [str(build_dir / "gravity_test_tree_conformance.exe")]),
-        ("url", [str(build_dir / "gravity_test_url_conformance.exe")]),
-        ("css-reftest", [str(build_dir / "gravity_test_css_layout_conformance.exe"), "--full-pool", "--strict"]),
-        ("css-reftest-ext", [str(build_dir / "gravity_test_css_layout_conformance.exe"), "--extended-pool"]),
-        (
-            "svg-reftest",
-            [str(build_dir / "gravity_test_svg_conformance.exe"), "--jobs", str(jobs)],
-        ),
+        ("tokenizer", [str(_resolve_exe(build_dir, "gravity_test_tokenizer_conformance"))]),
+        ("tree", [str(_resolve_exe(build_dir, "gravity_test_tree_conformance"))]),
+        ("url", [str(_resolve_exe(build_dir, "gravity_test_url_conformance"))]),
+        ("css-reftest", [css_exe, "--full-pool", "--strict", "--jobs", jobs_s]),
+        ("css-reftest-ext", [css_exe, "--extended-pool", "--jobs", jobs_s]),
+        ("css-reftest-extra", [css_exe, "--extra-reftests", "--jobs", jobs_s]),
+        ("svg-reftest", [svg_exe, "--jobs", jobs_s]),
+        ("wpt-scripted-reftest", [svg_exe, "--wpt-scripted-reftests", "--jobs", jobs_s]),
+        ("wpt-crashtests", [svg_exe, "--wpt-crashtests", "--jobs", jobs_s]),
         (
             "wpt-webplatform",
-            [
-                str(build_dir / "gravity_test_wpt_webplatform_conformance.exe"),
-                "--suite",
-                "all",
-                "--full-pool",
-                "--exclude-testdriver",
-                "--jobs",
-                str(jobs),
-            ],
+            [wpt_exe, "--suite", "all", "--full-pool", "--exclude-testdriver", "--jobs", jobs_s],
+        ),
+        (
+            "wpt-webplatform-extra",
+            [wpt_exe, "--suite", "all", "--extra-pool", "--jobs", jobs_s],
+        ),
+        (
+            "wpt-webplatform-jsgen",
+            [wpt_exe, "--suite", "all", "--js-generated", "--jobs", jobs_s],
         ),
     ]
     all_metrics: list[MetricResult] = []
@@ -422,8 +490,12 @@ def run_conformance_suites(build_dir: pathlib.Path, jobs: int, timeout_s: int) -
         if not exe.is_file():
             notes.append(f"`{name}` binary not found: `{exe}`")
             continue
+        t_start = dt.datetime.now(dt.timezone.utc)
+        print(f"[spec-progress] Running {name}...", flush=True)
         rc, out = _run_exe(cmd, timeout_s)
+        elapsed_s = (dt.datetime.now(dt.timezone.utc) - t_start).total_seconds()
         parsed = parse_conformance_metrics(out)
+        print(f"[spec-progress] Finished {name} (rc={rc}, {len(parsed)} metrics, {elapsed_s:.1f}s)", flush=True)
         if parsed:
             all_metrics.extend(parsed)
         else:
@@ -518,19 +590,33 @@ def render_progress_markdown(
     )
     reftest_m = by_label.get("wpt-css-reftests")
     reftest_ext_m = by_label.get("wpt-css-reftests-extended")
+    reftest_extra_m = by_label.get("wpt-css-reftests-extra")
     svg_honest_m = by_label.get("wpt-svg-reftests (honest)")
     svg_nb_m = svg_honest_m or by_label.get("wpt-svg-reftests (non-blank)")
     svg_raw_m = by_label.get("wpt-svg-reftests (raw)")
+    scripted_ref_m = by_label.get("wpt-scripted-reftests")
+    crashtest_m = by_label.get("wpt-crashtests")
     th_files_m = by_label.get("TOTAL (files)")
     th_subs_m = by_label.get("TOTAL (subtests)")
+    th_extra_files_m = by_label.get("EXTRA TOTAL (files)")
+    th_extra_subs_m = by_label.get("EXTRA TOTAL (subtests)")
+    th_jsgen_files_m = by_label.get("JS-GEN TOTAL (files)")
+    th_jsgen_subs_m = by_label.get("JS-GEN TOTAL (subtests)")
 
     core_pct = _pct(core_passed, core_total) if core_total > 0 else None
     reftest_pct = reftest_m.pct if reftest_m and reftest_m.total > 0 else None
     reftest_ext_pct = reftest_ext_m.pct if reftest_ext_m and reftest_ext_m.total > 0 else None
+    reftest_extra_pct = reftest_extra_m.pct if reftest_extra_m and reftest_extra_m.total > 0 else None
     svg_nb_pct = svg_nb_m.pct if svg_nb_m and svg_nb_m.total > 0 else None
     svg_raw_pct = svg_raw_m.pct if svg_raw_m and svg_raw_m.total > 0 else None
+    scripted_ref_pct = scripted_ref_m.pct if scripted_ref_m and scripted_ref_m.total > 0 else None
+    crashtest_pct = crashtest_m.pct if crashtest_m and crashtest_m.total > 0 else None
     th_files_pct = th_files_m.pct if th_files_m and th_files_m.total > 0 else None
     th_subs_pct = th_subs_m.pct if th_subs_m and th_subs_m.total > 0 else None
+    th_extra_files_pct = th_extra_files_m.pct if th_extra_files_m and th_extra_files_m.total > 0 else None
+    th_extra_subs_pct = th_extra_subs_m.pct if th_extra_subs_m and th_extra_subs_m.total > 0 else None
+    th_jsgen_files_pct = th_jsgen_files_m.pct if th_jsgen_files_m and th_jsgen_files_m.total > 0 else None
+    th_jsgen_subs_pct = th_jsgen_subs_m.pct if th_jsgen_subs_m and th_jsgen_subs_m.total > 0 else None
     ssim_pct = (mean_ssim_val * PERCENT_SCALE) if mean_ssim_val is not None else None
 
     headline_parts: list[str] = []
@@ -555,11 +641,17 @@ def render_progress_markdown(
         f"ΔSSIM {_format_delta(ssim_pct, prev_ssim_pct)}"
     )
 
+    # Sum strictly pairwise-disjoint pools matching the 34 tracked HTML/HTM/XHTML/SVG WPT suites.
+    # (.window.js / .any.js generated suites are reported separately and NOT added into total_files.)
     executed_pool = (
         (reftest_m.total if reftest_m else 0)
         + (reftest_ext_m.total if reftest_ext_m else 0)
+        + (reftest_extra_m.total if reftest_extra_m else 0)
         + (svg_raw_m.total if svg_raw_m else 0)
+        + (scripted_ref_m.total if scripted_ref_m else 0)
+        + (crashtest_m.total if crashtest_m else 0)
         + (th_files_m.total if th_files_m else 0)
+        + (th_extra_files_m.total if th_extra_files_m else 0)
     )
     pool_coverage_pct = _pct(executed_pool, total_files)
     suite_connected = sum(1 for s in suites if s.exists and s.rel_path in RUNNER_CONNECTED_SUITES)
@@ -592,6 +684,12 @@ def render_progress_markdown(
         lines.append(f"| CSS Layout Reftest (çekirdek 7-suite kapısı) | `{reftest_m.passed} / {reftest_m.total}` | **`{reftest_pct:.2f}%`** | `{make_progress_bar(reftest_pct)}` |")
     if reftest_ext_m and reftest_ext_pct is not None:
         lines.append(f"| CSS Layout Reftest (genişletilmiş 20-suite havuzu) | `{reftest_ext_m.passed} / {reftest_ext_m.total}` | **`{reftest_ext_pct:.2f}%`** | `{make_progress_bar(reftest_ext_pct)}` |")
+    if reftest_extra_m and reftest_extra_pct is not None:
+        lines.append(f"| WPT Ek Statik Reftest (webfont/HTML/SVG/XHTML/orthogonal) | `{reftest_extra_m.passed} / {reftest_extra_m.total}` | **`{reftest_extra_pct:.2f}%`** | `{make_progress_bar(reftest_extra_pct)}` |")
+    if scripted_ref_m and scripted_ref_pct is not None:
+        lines.append(f"| WPT Betikli Reftest (QuickJS `<script>` CSS/HTML/DOM) | `{scripted_ref_m.passed} / {scripted_ref_m.total}` | **`{scripted_ref_pct:.2f}%`** | `{make_progress_bar(scripted_ref_pct)}` |")
+    if crashtest_m and crashtest_pct is not None:
+        lines.append(f"| WPT Crashtest Havuzu (34 suite kararlılık kapısı) | `{crashtest_m.passed} / {crashtest_m.total}` | **`{crashtest_pct:.2f}%`** | `{make_progress_bar(crashtest_pct)}` |")
     if svg_nb_m and svg_nb_pct is not None:
         svg_lbl = "SVG 2 WPT Reftest (dürüst: non-blank + spec-blank)" if svg_honest_m else "SVG 2 WPT Reftest (gerçek non-blank)"
         svg_detail = f" ({svg_honest_m.note})" if svg_honest_m and svg_honest_m.note else ""
@@ -599,9 +697,16 @@ def render_progress_markdown(
     if svg_raw_m and svg_raw_pct is not None:
         lines.append(f"| SVG 2 WPT Reftest (ham toplam) | `{svg_raw_m.passed} / {svg_raw_m.total}` | **`{svg_raw_pct:.2f}%`** | `{make_progress_bar(svg_raw_pct)}` |")
     if th_files_m and th_files_pct is not None:
-        lines.append(f"| WPT Testharness (dosya) | `{th_files_m.passed} / {th_files_m.total}` | **`{th_files_pct:.2f}%`** | `{make_progress_bar(th_files_pct)}` |")
+        lines.append(f"| WPT Testharness (çekirdek 9-suite dosya) | `{th_files_m.passed} / {th_files_m.total}` | **`{th_files_pct:.2f}%`** | `{make_progress_bar(th_files_pct)}` |")
     if th_subs_m and th_subs_pct is not None:
-        lines.append(f"| WPT Testharness (alt-test) | `{th_subs_m.passed} / {th_subs_m.total}` | **`{th_subs_pct:.2f}%`** | `{make_progress_bar(th_subs_pct)}` |")
+        lines.append(f"| WPT Testharness (çekirdek 9-suite alt-test) | `{th_subs_m.passed} / {th_subs_m.total}` | **`{th_subs_pct:.2f}%`** | `{make_progress_bar(th_subs_pct)}` |")
+    if th_extra_files_m and th_extra_files_pct is not None:
+        lines.append(f"| WPT Testharness Ek Havuz (`testdriver` + `.svg`/`.htm`/`.xhtml` dosya) | `{th_extra_files_m.passed} / {th_extra_files_m.total}` | **`{th_extra_files_pct:.2f}%`** | `{make_progress_bar(th_extra_files_pct)}` |")
+    if th_extra_subs_m and th_extra_subs_pct is not None:
+        lines.append(f"| WPT Testharness Ek Havuz (alt-test) | `{th_extra_subs_m.passed} / {th_extra_subs_m.total}` | **`{th_extra_subs_pct:.2f}%`** | `{make_progress_bar(th_extra_subs_pct)}` |")
+    if th_jsgen_files_m and th_jsgen_files_pct is not None:
+        sub_part = f", alt-test `{th_jsgen_subs_m.passed}/{th_jsgen_subs_m.total}` ({th_jsgen_subs_pct:.2f}%)" if th_jsgen_subs_m and th_jsgen_subs_pct is not None else ""
+        lines.append(f"| WPT Üretilen JS Testleri (`.window.js`/`.any.js`, ayrı havuz) | `{th_jsgen_files_m.passed} / {th_jsgen_files_m.total}`{sub_part} | **`{th_jsgen_files_pct:.2f}%`** | `{make_progress_bar(th_jsgen_files_pct)}` |")
     if executed_pool > 0:
         lines.append(f"| İndirilen WPT Havuzu Otomatik Kapsamı | `{executed_pool} / {total_files}` | **`{pool_coverage_pct:.2f}%`** | `{make_progress_bar(pool_coverage_pct)}` |")
     if ssim_pct is not None:
@@ -748,6 +853,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
     parser.add_argument("--timeout-s", type=int, default=DEFAULT_RUNNER_TIMEOUT_S)
     parser.add_argument("--label", default="baseline", help="Short label recorded in the history table.")
+    parser.add_argument("--dry-run", action="store_true", help="Compute metrics and print summary without modifying --output.")
     return parser.parse_args(argv)
 
 
@@ -778,6 +884,18 @@ def main(argv: list[str] | None = None) -> int:
         history_rows=history_rows,
         label=args.label,
     )
+    if args.dry_run:
+        print(f"[spec-progress] DRY-RUN ({len(suites)} suites, {len(metrics)} metrics; {args.output} untouched)")
+        for line in md.splitlines():
+            if line.startswith("## 0.") or line.startswith("| ") or line.startswith("> "):
+                if line.startswith("| `") and " | " in line and "dosya)" in line:
+                    continue
+                if line.startswith("| `") and ("BAGLI" in line or "EKSIK" in line or "BEKLIYOR" in line):
+                    continue
+                print(line)
+            if line.startswith("## 2."):
+                break
+        return 0
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(md, encoding="utf-8")
     print(f"[spec-progress] Wrote {args.output} ({len(suites)} suites, {len(metrics)} metrics)")

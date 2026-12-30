@@ -1,9 +1,27 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "gravity/gravity.hpp"
 #include "gravity/adapters/reference_ports.h"
 #ifdef GRAVITY_HAVE_BUILTIN_CODECS
 #include "gravity/codecs/codecs.h"
 #endif
 #include "../unit/test_harness.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -275,6 +294,8 @@ struct ReftestSpec {
     size_t max_diff_pixels = 0U;
 };
 
+constexpr int kFuzzyUpperValueCap = 1000000;
+
 int parse_fuzzy_upper_int(std::string_view expr) noexcept {
     const size_t dash = expr.find('-');
     const std::string_view num_part =
@@ -283,7 +304,11 @@ int parse_fuzzy_upper_int(std::string_view expr) noexcept {
     bool any = false;
     for (char ch : num_part) {
         if (ch >= '0' && ch <= '9') {
-            val = val * 10 + (ch - '0');
+            if (val <= (kFuzzyUpperValueCap - (ch - '0')) / 10) {
+                val = val * 10 + (ch - '0');
+            } else {
+                val = kFuzzyUpperValueCap;
+            }
             any = true;
         }
     }
@@ -441,12 +466,19 @@ void release_wpt_transport_resp(GravityTransportResponse* resp, void* user_ctx) 
 
 std::string_view mime_for_ext(std::string_view ext) noexcept {
     if (ext == ".css") return "text/css";
+    if (ext == ".js") return "application/javascript";
     if (ext == ".png") return "image/png";
     if (ext == ".gif") return "image/gif";
     if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
     if (ext == ".svg") return "image/svg+xml";
     if (ext == ".webp") return "image/webp";
-    if (ext == ".html" || ext == ".htm" || ext == ".xht") return "text/html";
+    if (ext == ".woff") return "font/woff";
+    if (ext == ".woff2") return "font/woff2";
+    if (ext == ".ttf") return "font/ttf";
+    if (ext == ".otf") return "font/otf";
+    if (ext == ".xhtml" || ext == ".xht") return "application/xhtml+xml";
+    if (ext == ".xml") return "application/xml";
+    if (ext == ".html" || ext == ".htm") return "text/html";
     return "application/octet-stream";
 }
 
@@ -505,7 +537,7 @@ GravityStatus wpt_fs_transport_execute(const GravityTransportRequest* req,
         return GRAVITY_OK;
     }
     std::string rel(href.substr(kWptHostPrefix.size()));
-    const size_t qm = rel.find('?');
+    const size_t qm = rel.find_first_of("?#");
     if (qm != std::string::npos) rel.resize(qm);
     if (rel.find("..") != std::string::npos) {
         out_resp->status_code = static_cast<uint16_t>(GRAVITY_REF_HTTP_NOT_FOUND);
@@ -529,15 +561,56 @@ constexpr size_t kTargetTestsPerDir = 40U;
 constexpr int kDefaultChannelTol = 2;
 constexpr size_t kSampledFailureLogCap = 12U;
 constexpr size_t kFullPoolFailureLogCap = 256U;
+constexpr size_t kMaxWorkersCap = 64U;
+constexpr size_t kMaxExtraDocBytes = 2U * 1024U * 1024U;
+constexpr size_t kSvgWrapExtraReserveBytes = 512U;
+constexpr size_t kUtf8BomBytes = 3U;
+constexpr uint8_t kUtf8Bom0 = 0xEFU;
+constexpr uint8_t kUtf8Bom1 = 0xBBU;
+constexpr uint8_t kUtf8Bom2 = 0xBFU;
+constexpr size_t kReportJsonArgPrefixLen = 14U;
+constexpr size_t kJobsArgPrefixLen = 7U;
+constexpr size_t kFuzzyMaxDiffKeyLen = 14U;
+constexpr size_t kFuzzyTotalPixelsKeyLen = 12U;
+constexpr int kDecimalRadix = 10;
+#ifdef GRAVITY_SOURCE_DIR
+constexpr size_t kExtraWorkerShardSize = 24U;
+constexpr uint64_t kExtraPerTestWatchdogMs = 12000ULL;
+constexpr uint64_t kSupervisorPollSleepMs = 15ULL;
+constexpr size_t kCssManifestColCount = 7U;
+constexpr size_t kCssWalLinePrefixLen = 2U;
+constexpr size_t kCssMinWalLineLen = 3U;
+#ifdef _WIN32
+constexpr DWORD kWin32MaxPathBuf = 32768U;
+constexpr DWORD kWin32WatchdogExitCode = 124U;
+constexpr DWORD kWin32KillJoinMs = 2000U;
+#else
+constexpr size_t kPosixExePathBufLen = 4096U;
+constexpr int kPosixExecFailExitCode = 127;
+#endif
+#endif
 constexpr double kPercentScale = 100.0;
 constexpr double kMsPerSec = 1000.0;
+#ifdef GRAVITY_SOURCE_DIR
+constexpr std::string_view kAboutBlankHref = "about:blank";
+constexpr std::string_view kAboutBlankHtml =
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>";
+#endif
 
 struct RunnerConfig {
+    std::string self_exe_path;
     std::string pattern;
     bool full_pool = false;
     bool extended_pool = false;
+    bool extra_reftests = false;
     bool strict = false;
+    size_t jobs = 0U;
     std::string report_json_path;
+    bool worker_mode = false;
+    size_t worker_start = 0U;
+    size_t worker_end = 0U;
+    std::string worker_manifest_path;
+    std::string worker_wal_path;
 };
 
 RunnerConfig& mutable_runner_config() noexcept {
@@ -876,7 +949,8 @@ std::vector<uint8_t> render_wpt_page(std::string_view html,
                                      GravityTransportPort transport,
                                      GravityImageDecoderPort image_port,
                                      GravityJobSystemPort jobs,
-                                     const char* trace_label = nullptr) {
+                                     const char* trace_label = nullptr,
+                                     bool enable_font_loader = false) {
     GravityPageConfig cfg = gravity_page_default_config();
     cfg.viewport_width = kWptViewportWidth;
     cfg.viewport_height = kWptViewportHeight;
@@ -884,6 +958,13 @@ std::vector<uint8_t> render_wpt_page(std::string_view html,
     if (use_ahem) cfg.glyph_port = ahem_font.glyph_port;
     cfg.transport = transport;
     cfg.image_port = image_port;
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    if (enable_font_loader) {
+        cfg.font_loader_port = gravity_codecs_font_loader_port(nullptr);
+    }
+#else
+    (void)enable_font_loader;
+#endif
     cfg.job_system = jobs;
     auto page = gravity::Page::create(&cfg);
     if (!page.valid() ||
@@ -925,8 +1006,812 @@ std::vector<uint8_t> render_wpt_page(std::string_view html,
     return std::vector<uint8_t>(px, px + blen);
 }
 
+#ifdef GRAVITY_SOURCE_DIR
+bool is_wpt_skip_dir_name(std::string_view name_lower) noexcept {
+    return name_lower == "support" || name_lower == "resources" || name_lower == "reference" ||
+           name_lower == "references" || name_lower == "ref" || name_lower == "tools" ||
+           name_lower == "metadata" || name_lower == "expected" || name_lower == "__pycache__";
+}
+
+bool is_wpt_ref_filename(std::string_view fname_lower) noexcept {
+    return fname_lower.find("-ref.") != std::string_view::npos ||
+           fname_lower.find("-notref.") != std::string_view::npos ||
+           fname_lower.find("_ref.") != std::string_view::npos ||
+           fname_lower.find("_notref.") != std::string_view::npos;
+}
+
+bool doc_has_script_or_onload(std::string_view src) noexcept {
+    return contains_ascii_ci(src, "<script") || contains_ascii_ci(src, "<html:script") ||
+           contains_ascii_ci(src, "<h:script") || contains_ascii_ci(src, "onload=");
+}
+
+ReftestSpec extract_reftest_spec_extended(std::string_view src) {
+    ReftestSpec spec{};
+    size_t pos = 0U;
+    while (pos < src.size()) {
+        const size_t lt = src.find('<', pos);
+        if (lt == std::string_view::npos) break;
+        const size_t gt = src.find('>', lt);
+        if (gt == std::string_view::npos) break;
+        const std::string_view tag = src.substr(lt, gt - lt + 1U);
+        size_t ns_end = 1U;
+        while (ns_end < tag.size() && !std::isspace(static_cast<unsigned char>(tag[ns_end])) &&
+               tag[ns_end] != '>' && tag[ns_end] != '/') {
+            ++ns_end;
+        }
+        std::string_view local = tag.substr(1U, ns_end - 1U);
+        if (const size_t colon = local.find(':'); colon != std::string_view::npos) {
+            local = local.substr(colon + 1U);
+        }
+        const std::string local_low = ascii_lower_str(local);
+        if (local_low == "link") {
+            const std::string rel = extract_html_attr_ci(tag, "rel");
+            const std::string href = extract_html_attr_ci(tag, "href");
+            if (!href.empty()) {
+                if (spec.match_href.empty() && rel_token_eq_ci(rel, "match")) {
+                    spec.match_href = href;
+                } else if (spec.mismatch_href.empty() && rel_token_eq_ci(rel, "mismatch")) {
+                    spec.mismatch_href = href;
+                }
+            }
+        } else if (local_low == "meta" &&
+                   ascii_lower_str(extract_html_attr_ci(tag, "name")) == "fuzzy") {
+            const std::string low = ascii_lower_str(extract_html_attr_ci(tag, "content"));
+            const bool has_keys = (low.find("maxdifference=") != std::string::npos) ||
+                                  (low.find("totalpixels=") != std::string::npos);
+            if (has_keys) {
+                if (const size_t md = low.find("maxdifference="); md != std::string::npos) {
+                    const size_t end = low.find_first_of("; \t", md + kFuzzyMaxDiffKeyLen);
+                    spec.max_diff_channel = std::max(
+                        spec.max_diff_channel,
+                        parse_fuzzy_upper_int(std::string_view(low).substr(
+                            md + kFuzzyMaxDiffKeyLen,
+                            end == std::string::npos ? std::string_view::npos
+                                                     : end - (md + kFuzzyMaxDiffKeyLen))));
+                }
+                if (const size_t tp = low.find("totalpixels="); tp != std::string::npos) {
+                    const size_t end = low.find_first_of("; \t", tp + kFuzzyTotalPixelsKeyLen);
+                    spec.max_diff_pixels = std::max(
+                        spec.max_diff_pixels,
+                        static_cast<size_t>(parse_fuzzy_upper_int(std::string_view(low).substr(
+                            tp + kFuzzyTotalPixelsKeyLen,
+                            end == std::string::npos ? std::string_view::npos
+                                                     : end - (tp + kFuzzyTotalPixelsKeyLen)))));
+                }
+            } else {
+                const size_t semi = low.find(';');
+                if (semi != std::string::npos) {
+                    spec.max_diff_channel = std::max(
+                        spec.max_diff_channel,
+                        parse_fuzzy_upper_int(std::string_view(low).substr(0U, semi)));
+                    spec.max_diff_pixels = std::max(
+                        spec.max_diff_pixels,
+                        static_cast<size_t>(
+                            parse_fuzzy_upper_int(std::string_view(low).substr(semi + 1U))));
+                }
+            }
+        }
+        pos = gt + 1U;
+    }
+    return spec;
+}
+
+std::string wrap_svg_for_html_render(std::string_view raw) {
+    size_t pos = 0U;
+    if (raw.size() >= kUtf8BomBytes &&
+        static_cast<uint8_t>(raw[0]) == kUtf8Bom0 &&
+        static_cast<uint8_t>(raw[1]) == kUtf8Bom1 &&
+        static_cast<uint8_t>(raw[2]) == kUtf8Bom2) {
+        pos = kUtf8BomBytes;
+    }
+    while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
+    if (raw.substr(pos).starts_with("<?xml")) {
+        const size_t end = raw.find("?>", pos);
+        if (end != std::string_view::npos) pos = end + 2U;
+    }
+    std::string xml(raw.substr(pos));
+    auto strip_block = [](std::string& s, std::string_view open_p, std::string_view close_p) {
+        size_t p = 0U;
+        while (p < s.size()) {
+            const size_t st = s.find(open_p, p);
+            if (st == std::string::npos) break;
+            const size_t en = s.find(close_p, st);
+            if (en == std::string::npos) break;
+            s.erase(st, (en + close_p.size()) - st);
+            p = st;
+        }
+    };
+    strip_block(xml, "<metadata", "</metadata>");
+    for (const std::string_view self_tag : {"<html:link", "<html:meta", "<xhtml:link", "<xhtml:meta"}) {
+        size_t p = 0U;
+        while (p < xml.size()) {
+            const size_t st = xml.find(self_tag, p);
+            if (st == std::string::npos) break;
+            const size_t gt = xml.find('>', st);
+            if (gt == std::string::npos) break;
+            xml.erase(st, gt - st + 1U);
+            p = st;
+        }
+    }
+    const size_t svg_pos = xml.find("<svg");
+    const size_t svg_gt = (svg_pos != std::string::npos) ? xml.find('>', svg_pos) : std::string::npos;
+    if (svg_pos != std::string::npos && svg_gt != std::string::npos) {
+        std::string open_tag = xml.substr(svg_pos, svg_gt - svg_pos + 1U);
+        const std::string w_attr = extract_html_attr_ci(open_tag, "width");
+        const std::string h_attr = extract_html_attr_ci(open_tag, "height");
+        const std::string st_attr = ascii_lower_str(extract_html_attr_ci(open_tag, "style"));
+        std::string inject;
+        if (w_attr.empty() && st_attr.find("width") == std::string::npos) {
+            inject.append(" width=\"800\"");
+        }
+        if (h_attr.empty() && st_attr.find("height") == std::string::npos) {
+            inject.append(" height=\"600\"");
+        }
+        if (!inject.empty()) {
+            const bool self_close = open_tag.size() >= 2U && open_tag[open_tag.size() - 2U] == '/';
+            const size_t ins = self_close ? (open_tag.size() - 2U) : (open_tag.size() - 1U);
+            open_tag.insert(ins, inject);
+            xml.replace(svg_pos, svg_gt - svg_pos + 1U, open_tag);
+        }
+    }
+    std::string html;
+    html.reserve(xml.size() + kSvgWrapExtraReserveBytes);
+    html.append(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>"
+        "html,body{margin:0;padding:0;background:#ffffff;overflow:hidden;width:800px;height:600px;}"
+        "svg{display:block;}"
+        "</style></head><body>");
+    html.append(xml);
+    html.append("</body></html>");
+    return html;
+}
+
+bool is_covered_by_locked_css_pool(const std::filesystem::path& p,
+                                   std::string_view html,
+                                   const std::filesystem::path& wpt_root) {
+    namespace fs = std::filesystem;
+    const std::string ext = ascii_lower_str(p.extension().string());
+    if (ext != ".html" && ext != ".htm" && ext != ".xht") return false;
+    const std::string full_low = ascii_lower_str(p.generic_string());
+    const std::string fname_low = ascii_lower_str(p.filename().string());
+    if (fname_low.find("-ref") != std::string::npos ||
+        full_low.find("/support/") != std::string::npos ||
+        full_low.find("/reference/") != std::string::npos ||
+        is_orthogonal_wpt_path(full_low, fname_low)) {
+        return false;
+    }
+    const ReftestSpec locked_spec = extract_reftest_spec(html);
+    if (locked_spec.match_href.empty() && locked_spec.mismatch_href.empty()) return false;
+    if (!is_static_self_contained_wpt(html) || !wpt_has_all_local_resources(html, p, wpt_root)) {
+        return false;
+    }
+    const std::string& href =
+        locked_spec.match_href.empty() ? locked_spec.mismatch_href : locked_spec.match_href;
+    const std::string href_low = ascii_lower_str(href);
+    if (href_low.find("with-scrollbars") != std::string::npos ||
+        href_low.find("-scrollbar") != std::string::npos) {
+        return false;
+    }
+    const fs::path ref_path = (p.parent_path() / href).lexically_normal();
+    std::error_code ec;
+    if (!fs::exists(ref_path, ec) || !fs::is_regular_file(ref_path, ec)) return false;
+    const std::string ref_html = read_file_text(ref_path);
+    return is_static_self_contained_wpt(ref_html) &&
+           wpt_has_all_local_resources(ref_html, ref_path, wpt_root);
+}
+
+struct ExtraStaticCase {
+    std::string suite;
+    std::string test_rel;
+    std::string ref_rel;
+    ReftestSpec spec{};
+    bool is_mismatch = false;
+    bool ref_is_about_blank = false;
+};
+
+struct ExtraWalTempDirGuard {
+    std::filesystem::path dir;
+    ~ExtraWalTempDirGuard() {
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+};
+
+std::string resolve_current_exe_path(std::string_view argv0) {
+#ifdef _WIN32
+    std::vector<char> buf(static_cast<size_t>(kWin32MaxPathBuf), '\0');
+    const DWORD len = GetModuleFileNameA(nullptr, buf.data(), kWin32MaxPathBuf);
+    if (len > 0U && len < kWin32MaxPathBuf) {
+        return std::string(buf.data(), static_cast<size_t>(len));
+    }
+    return std::string(argv0);
+#else
+    std::vector<char> buf(kPosixExePathBufLen, '\0');
+    const ssize_t n = readlink("/proc/self/exe", buf.data(), buf.size() - 1U);
+    if (n > 0) {
+        return std::string(buf.data(), static_cast<size_t>(n));
+    }
+    std::error_code ec;
+    const std::filesystem::path abs_p = std::filesystem::absolute(std::filesystem::path(argv0), ec);
+    return ec ? std::string(argv0) : abs_p.string();
+#endif
+}
+
+uint64_t current_process_id_u64() noexcept {
+#ifdef _WIN32
+    return static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<uint64_t>(getpid());
+#endif
+}
+
+void suppress_worker_crash_dialogs() noexcept {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#ifdef _MSC_VER
+    _set_abort_behavior(0U, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+#endif
+}
+
+struct SpawnedWorker {
+    size_t start_idx = 0U;
+    size_t end_idx = 0U;
+    std::filesystem::path wal_path;
+    uintmax_t last_wal_bytes = 0U;
+    std::chrono::steady_clock::time_point last_progress{};
+    bool active = false;
+    bool timed_out = false;
+#ifdef _WIN32
+    HANDLE h_process = nullptr;
+#else
+    pid_t pid = -1;
+#endif
+};
+
+bool spawn_extra_worker(const std::string& exe_path,
+                        const std::filesystem::path& manifest_path,
+                        const std::filesystem::path& wal_path,
+                        size_t start_idx,
+                        size_t end_idx,
+                        SpawnedWorker& out) {
+    out = SpawnedWorker{};
+    out.start_idx = start_idx;
+    out.end_idx = end_idx;
+    out.wal_path = wal_path;
+    out.last_progress = std::chrono::steady_clock::now();
+    const std::string s_start = std::to_string(start_idx);
+    const std::string s_end = std::to_string(end_idx);
+    const std::string s_man = manifest_path.string();
+    const std::string s_wal = wal_path.string();
+#ifdef _WIN32
+    std::string cmd = "\"" + exe_path + "\" --extra-reftests --worker-range " + s_start + " " +
+                      s_end + " --worker-manifest \"" + s_man + "\" --worker-wal \"" + s_wal + "\"";
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(exe_path.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    out.h_process = pi.hProcess;
+    out.active = true;
+    return true;
+#else
+    std::vector<std::string> args = {
+        exe_path, "--extra-reftests", "--worker-range", s_start, s_end,
+        "--worker-manifest", s_man, "--worker-wal", s_wal};
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(args.size() + 1U);
+    for (std::string& a : args) argv_ptrs.push_back(a.data());
+    argv_ptrs.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        execv(exe_path.c_str(), argv_ptrs.data());
+        _exit(kPosixExecFailExitCode);
+    }
+    out.pid = pid;
+    out.active = true;
+    return true;
+#endif
+}
+
+bool poll_worker_finished(SpawnedWorker& w) noexcept {
+    if (!w.active) return true;
+#ifdef _WIN32
+    return WaitForSingleObject(w.h_process, 0U) == WAIT_OBJECT_0;
+#else
+    int status = 0;
+    return waitpid(w.pid, &status, WNOHANG) > 0;
+#endif
+}
+
+void kill_and_close_worker(SpawnedWorker& w, bool force_kill) noexcept {
+    if (!w.active) return;
+#ifdef _WIN32
+    if (force_kill) {
+        (void)TerminateProcess(w.h_process, kWin32WatchdogExitCode);
+        (void)WaitForSingleObject(w.h_process, kWin32KillJoinMs);
+    }
+    CloseHandle(w.h_process);
+    w.h_process = nullptr;
+#else
+    if (force_kill) {
+        (void)kill(w.pid, SIGKILL);
+        int status = 0;
+        (void)waitpid(w.pid, &status, 0);
+    }
+    w.pid = -1;
+#endif
+    w.active = false;
+}
+
+bool write_extra_manifest(const std::filesystem::path& p, const std::vector<ExtraStaticCase>& cases) {
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    for (const ExtraStaticCase& c : cases) {
+        ofs << c.suite << '\t' << c.test_rel << '\t' << c.ref_rel << '\t'
+            << (c.is_mismatch ? 1 : 0) << '\t' << (c.ref_is_about_blank ? 1 : 0) << '\t'
+            << c.spec.max_diff_channel << '\t' << c.spec.max_diff_pixels << '\n';
+    }
+    return ofs.good();
+}
+
+bool read_extra_manifest(const std::filesystem::path& p, std::vector<ExtraStaticCase>& out) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        std::vector<std::string> cols;
+        size_t pos = 0U;
+        while (pos <= line.size()) {
+            const size_t tab = line.find('\t', pos);
+            if (tab == std::string::npos) {
+                cols.push_back(line.substr(pos));
+                break;
+            }
+            cols.push_back(line.substr(pos, tab - pos));
+            pos = tab + 1U;
+        }
+        if (cols.size() < kCssManifestColCount) continue;
+        ExtraStaticCase c{};
+        c.suite = std::move(cols[0]);
+        c.test_rel = std::move(cols[1]);
+        c.ref_rel = std::move(cols[2]);
+        c.is_mismatch = (cols[3] == "1");
+        c.ref_is_about_blank = (cols[4] == "1");
+        c.spec.max_diff_channel = std::atoi(cols[5].c_str());
+        c.spec.max_diff_pixels =
+            static_cast<size_t>(std::strtoull(cols[6].c_str(), nullptr, kDecimalRadix));
+        out.push_back(std::move(c));
+    }
+    return true;
+}
+
+TestOutcomeRecord evaluate_extra_static_case(const std::filesystem::path& wpt_root,
+                                             const ExtraStaticCase& ct,
+                                             const GravityFixedTextPortState& text_st,
+                                             const GravityAhemFontState& ahem_st,
+                                             GravityTransportPort transport,
+                                             GravityImageDecoderPort img_p,
+                                             GravityJobSystemPort jobs,
+                                             bool do_trace) {
+    namespace fs = std::filesystem;
+    const fs::path test_path = wpt_root / fs::path(ct.test_rel);
+    const fs::path ref_path = ct.ref_is_about_blank ? fs::path{} : (wpt_root / fs::path(ct.ref_rel));
+    std::string html = read_file_text(test_path);
+    std::string ref_html =
+        ct.ref_is_about_blank ? std::string(kAboutBlankHtml) : read_file_text(ref_path);
+    if (ascii_lower_str(test_path.extension().string()) == ".svg") {
+        html = wrap_svg_for_html_render(html);
+    }
+    if (!ct.ref_is_about_blank && ascii_lower_str(ref_path.extension().string()) == ".svg") {
+        ref_html = wrap_svg_for_html_render(ref_html);
+    }
+    const bool use_ahem = contains_ascii_ci(html, "ahem") || contains_ascii_ci(ref_html, "ahem");
+    TestOutcomeRecord rec{};
+    rec.category = ct.suite;
+    rec.test_rel = ct.test_rel;
+    rec.ref_rel = ct.ref_rel;
+    rec.is_mismatch = ct.is_mismatch;
+    const std::string test_url = std::string(kWptHostPrefix) + rec.test_rel;
+    const std::string ref_url =
+        ct.ref_is_about_blank ? std::string(kAboutBlankHref)
+                              : (std::string(kWptHostPrefix) + rec.ref_rel);
+
+    const auto fb_test = render_wpt_page(html, test_url, use_ahem, text_st, ahem_st, transport,
+                                         img_p, jobs, do_trace ? "TEST" : nullptr, true);
+    const auto fb_ref = render_wpt_page(ref_html, ref_url, use_ahem, text_st, ahem_st, transport,
+                                        img_p, jobs, do_trace ? "REF" : nullptr, true);
+    if (fb_test.empty() || fb_test.size() != fb_ref.size()) {
+        rec.empty_render = true;
+        return rec;
+    }
+    const int ch_tol = std::max(kDefaultChannelTol, ct.spec.max_diff_channel);
+    const size_t px_budget = ct.spec.max_diff_pixels;
+    const size_t pixel_count = fb_test.size() / kWptChannelCountRgba;
+    for (size_t p = 0U; p < pixel_count; ++p) {
+        const size_t off = p * kWptChannelCountRgba;
+        int p_max = 0;
+        for (size_t c = 0U; c < kWptChannelCountRgba; ++c) {
+            const int d_c = std::abs(static_cast<int>(fb_test[off + c]) -
+                                     static_cast<int>(fb_ref[off + c]));
+            if (d_c > p_max) p_max = d_c;
+        }
+        if (p_max > rec.max_ch_diff) rec.max_ch_diff = p_max;
+        if (p_max > ch_tol) {
+            ++rec.diff_pixels;
+            const uint32_t px = static_cast<uint32_t>(p % kWptViewportWidth);
+            const uint32_t py = static_cast<uint32_t>(p / kWptViewportWidth);
+            if (px < rec.bbox_x0) rec.bbox_x0 = px;
+            if (px > rec.bbox_x1) rec.bbox_x1 = px;
+            if (py < rec.bbox_y0) rec.bbox_y0 = py;
+            if (py > rec.bbox_y1) rec.bbox_y1 = py;
+            if (!rec.has_sample) {
+                rec.has_sample = true;
+                for (size_t c = 0U; c < kWptChannelCountRgba; ++c) {
+                    rec.sample_t[c] = fb_test[off + c];
+                    rec.sample_r[c] = fb_ref[off + c];
+                }
+            }
+        }
+    }
+    rec.ok = ct.is_mismatch ? (rec.diff_pixels > 0U) : (rec.diff_pixels <= px_budget);
+    return rec;
+}
+
+int run_extra_reftests_worker(const RunnerConfig& rcfg) {
+    namespace fs = std::filesystem;
+    suppress_worker_crash_dialogs();
+    const fs::path wpt_root = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt";
+    std::vector<ExtraStaticCase> cases;
+    if (!read_extra_manifest(fs::path(rcfg.worker_manifest_path), cases)) return 1;
+    std::ofstream wal(rcfg.worker_wal_path, std::ios::binary | std::ios::trunc);
+    if (!wal.is_open()) return 1;
+
+    const float adv_ratio = static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
+                            static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN);
+    const float asc_ratio = static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
+                            static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
+    const float desc_ratio = 1.0F - asc_ratio;
+    GravityFixedTextPortState text_st{};
+    (void)gravity_ref_fixed_text_port_init(&text_st, adv_ratio, asc_ratio, desc_ratio);
+    GravityAhemFontState ahem_st{};
+    (void)gravity_ref_ahem_font_port_init(&ahem_st, nullptr);
+    WptFilesystemTransportCtx transport_ctx{wpt_root, nullptr};
+    GravityTransportPort transport{};
+    transport.execute = &wpt_fs_transport_execute;
+    transport.user_ctx = &transport_ctx;
+    GravityImageDecoderPort img_p{};
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    GravityImageDecoderRegistry* img_reg = gravity_image_registry_create(nullptr);
+    if (img_reg != nullptr && gravity_codecs_register_all(img_reg) == GRAVITY_OK) {
+        img_p = gravity_image_registry_as_image_port(img_reg);
+    }
+#endif
+    const GravityJobSystemPort serial_jobs{};
+    const size_t lim = std::min(rcfg.worker_end, cases.size());
+    for (size_t idx = rcfg.worker_start; idx < lim; ++idx) {
+        wal << "B " << idx << '\n';
+        wal.flush();
+        const TestOutcomeRecord rec = evaluate_extra_static_case(
+            wpt_root, cases[idx], text_st, ahem_st, transport, img_p, serial_jobs, false);
+        wal << "R " << idx << ' ' << (rec.ok ? 1 : 0) << ' ' << (rec.empty_render ? 1 : 0) << ' '
+            << rec.diff_pixels << ' ' << rec.max_ch_diff << '\n';
+        wal.flush();
+    }
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    gravity_image_registry_destroy(img_reg);
+#endif
+    return 0;
+}
+
+int run_extra_reftests_supervised(const RunnerConfig& rcfg) {
+    namespace fs = std::filesystem;
+    using Clock = std::chrono::steady_clock;
+    const fs::path wpt_root = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt";
+    if (!fs::exists(wpt_root / "css")) return 0;
+
+    static constexpr const char* kCoreDirs[] = {
+        "css/selectors", "css/css-cascade", "css/css-values", "css/css-flexbox",
+        "css/css-grid", "css/css-tables", "css/css-position",
+    };
+    static constexpr const char* kExtendedDirs[] = {
+        "css/css-sizing", "css/css-align", "css/css-contain", "css/css-anchor-position",
+        "css/css-multicol", "css/css-writing-modes", "css/css-display", "css/css-box",
+        "css/css-logical", "css/css-overflow", "css/css-color", "css/css-color-adjust",
+        "css/css-backgrounds", "css/css-text", "css/css-fonts", "css/css-masking",
+        "css/css-images", "css/css-transforms", "css/css-pseudo", "compat",
+    };
+    static constexpr const char* kNonCssExtraDirs[] = {
+        "html/syntax/parsing", "html/semantics/embedded-content", "html/semantics/forms",
+        "url", "dom", "fetch/api/cors",
+    };
+    std::vector<std::pair<const char*, bool>> dirs;
+    for (const char* d : kCoreDirs) dirs.emplace_back(d, true);
+    for (const char* d : kExtendedDirs) dirs.emplace_back(d, true);
+    for (const char* d : kNonCssExtraDirs) dirs.emplace_back(d, false);
+
+    const auto t0 = Clock::now();
+    std::vector<ExtraStaticCase> cases;
+    for (const auto& [rel_dir, locked_dir] : dirs) {
+        const fs::path d = wpt_root / rel_dir;
+        std::error_code exist_ec;
+        if (!fs::is_directory(d, exist_ec)) continue;
+        std::vector<fs::path> all_files;
+        std::error_code dir_ec;
+        fs::recursive_directory_iterator it(d, fs::directory_options::skip_permission_denied, dir_ec);
+        const fs::recursive_directory_iterator end_it;
+        for (; it != end_it; it.increment(dir_ec)) {
+            if (dir_ec) { dir_ec.clear(); continue; }
+            const fs::path p = it->path();
+            const std::string fname_low = ascii_lower_str(p.filename().string());
+            if (it->is_directory(dir_ec)) {
+                if (is_wpt_skip_dir_name(fname_low)) it.disable_recursion_pending();
+                continue;
+            }
+            if (!it->is_regular_file(dir_ec)) continue;
+            const std::string ext = ascii_lower_str(p.extension().string());
+            if (ext != ".html" && ext != ".htm" && ext != ".xhtml" && ext != ".svg") continue;
+            if (is_wpt_ref_filename(fname_low)) continue;
+            all_files.push_back(p);
+        }
+        std::sort(all_files.begin(), all_files.end(),
+                  [](const fs::path& a, const fs::path& b) {
+                      return a.generic_string() < b.generic_string();
+                  });
+        for (const fs::path& p : all_files) {
+            const std::string test_rel = p.lexically_relative(wpt_root).generic_string();
+            if (!rcfg.pattern.empty() && test_rel.find(rcfg.pattern) == std::string::npos) continue;
+            std::error_code sz_ec;
+            const auto fsz = fs::file_size(p, sz_ec);
+            if (sz_ec || fsz > kMaxExtraDocBytes) continue;
+            const std::string html = read_file_text(p);
+            if (contains_ascii_ci(html, "testharness.js")) continue;
+            const ReftestSpec spec = extract_reftest_spec_extended(html);
+            if (spec.match_href.empty() && spec.mismatch_href.empty()) continue;
+            const bool is_mismatch = spec.match_href.empty();
+            std::string clean_href = is_mismatch ? spec.mismatch_href : spec.match_href;
+            if (const size_t q = clean_href.find_first_of("?#"); q != std::string::npos) {
+                clean_href.resize(q);
+            }
+            const bool is_blank_ref = (ascii_lower_str(clean_href) == kAboutBlankHref);
+            fs::path ref_path;
+            std::string ref_html;
+            if (is_blank_ref) {
+                ref_html = std::string(kAboutBlankHtml);
+            } else {
+                if (clean_href.empty()) continue;
+                ref_path = clean_href.starts_with("/")
+                               ? (wpt_root / clean_href.substr(1U)).lexically_normal()
+                               : (p.parent_path() / clean_href).lexically_normal();
+                std::error_code ref_ec;
+                if (!fs::is_regular_file(ref_path, ref_ec)) continue;
+                const auto rsz = fs::file_size(ref_path, ref_ec);
+                if (ref_ec || rsz > kMaxExtraDocBytes) continue;
+                ref_html = read_file_text(ref_path);
+            }
+            if (doc_has_script_or_onload(html) || doc_has_script_or_onload(ref_html)) continue;
+            if (locked_dir && is_covered_by_locked_css_pool(p, html, wpt_root)) continue;
+            const std::string ref_rel = is_blank_ref
+                                            ? std::string(kAboutBlankHref)
+                                            : ref_path.lexically_relative(wpt_root).generic_string();
+            cases.push_back(ExtraStaticCase{rel_dir, test_rel, ref_rel, spec, is_mismatch, is_blank_ref});
+        }
+    }
+
+    if (cases.empty()) {
+        std::printf("[wpt-css-reftests-extra] total extra-static-reftests: 0 / 0 passed (0.0%%, pool=0, 0.0 ms)\n");
+        return 0;
+    }
+
+    std::vector<TestOutcomeRecord> outcomes(cases.size());
+    std::vector<bool> completed(cases.size(), false);
+    size_t crashes = 0U;
+    size_t timeouts = 0U;
+
+    if (!rcfg.pattern.empty()) {
+        const float adv_ratio = static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_NUM) /
+                                static_cast<float>(GRAVITY_LAYOUT_GLYPH_ADVANCE_DEN);
+        const float asc_ratio = static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
+                                static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
+        GravityFixedTextPortState text_st{};
+        (void)gravity_ref_fixed_text_port_init(&text_st, adv_ratio, asc_ratio, 1.0F - asc_ratio);
+        GravityAhemFontState ahem_st{};
+        (void)gravity_ref_ahem_font_port_init(&ahem_st, nullptr);
+        WptFilesystemTransportCtx transport_ctx{wpt_root, nullptr};
+        GravityTransportPort transport{};
+        transport.execute = &wpt_fs_transport_execute;
+        transport.user_ctx = &transport_ctx;
+        GravityImageDecoderPort img_p{};
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+        GravityImageDecoderRegistry* img_reg = gravity_image_registry_create(nullptr);
+        if (img_reg != nullptr && gravity_codecs_register_all(img_reg) == GRAVITY_OK) {
+            img_p = gravity_image_registry_as_image_port(img_reg);
+        }
+#endif
+        const GravityJobSystemPort serial_jobs{};
+        for (size_t i = 0U; i < cases.size(); ++i) {
+            outcomes[i] = evaluate_extra_static_case(
+                wpt_root, cases[i], text_st, ahem_st, transport, img_p, serial_jobs, true);
+            completed[i] = true;
+        }
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+        gravity_image_registry_destroy(img_reg);
+#endif
+    } else {
+        const auto stamp = static_cast<uint64_t>(Clock::now().time_since_epoch().count());
+        ExtraWalTempDirGuard tmp_guard{
+            fs::temp_directory_path() /
+            ("gravity_css_extra_" + std::to_string(current_process_id_u64()) + "_" + std::to_string(stamp))};
+        std::error_code mk_ec;
+        fs::create_directories(tmp_guard.dir, mk_ec);
+        const fs::path manifest_path = tmp_guard.dir / "manifest.tsv";
+        if (!write_extra_manifest(manifest_path, cases)) return 1;
+
+        std::vector<std::pair<size_t, size_t>> queue;
+        for (size_t s = 0U; s < cases.size(); s += kExtraWorkerShardSize) {
+            queue.emplace_back(s, std::min(s + kExtraWorkerShardSize, cases.size()));
+        }
+        const size_t detected_hw =
+            std::max<size_t>(1U, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t req_workers =
+            (rcfg.jobs > 0U) ? std::min(rcfg.jobs, kMaxWorkersCap) : detected_hw;
+        const size_t max_slots = std::min(req_workers, queue.size());
+        std::vector<SpawnedWorker> slots(max_slots);
+        size_t next_wal_id = 0U;
+
+        auto launch_next = [&](SpawnedWorker& slot) {
+            while (!queue.empty()) {
+                const auto [st, en] = queue.back();
+                queue.pop_back();
+                const fs::path wp = tmp_guard.dir / ("w_" + std::to_string(next_wal_id++) + ".wal");
+                if (spawn_extra_worker(rcfg.self_exe_path, manifest_path, wp, st, en, slot)) {
+                    return;
+                }
+            }
+        };
+
+        for (SpawnedWorker& slot : slots) launch_next(slot);
+
+        for (;;) {
+            size_t active_cnt = 0U;
+            const auto now = Clock::now();
+            for (SpawnedWorker& slot : slots) {
+                if (!slot.active) continue;
+                bool finished = poll_worker_finished(slot);
+                if (!finished) {
+                    std::error_code sz_ec;
+                    const uintmax_t cur_sz = fs::file_size(slot.wal_path, sz_ec);
+                    if (!sz_ec && cur_sz > slot.last_wal_bytes) {
+                        slot.last_wal_bytes = cur_sz;
+                        slot.last_progress = now;
+                    }
+                    const auto idle_ms = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - slot.last_progress)
+                            .count());
+                    if (idle_ms >= kExtraPerTestWatchdogMs) {
+                        slot.timed_out = true;
+                        kill_and_close_worker(slot, true);
+                        finished = true;
+                    }
+                } else {
+                    kill_and_close_worker(slot, false);
+                }
+                if (finished) {
+                    size_t last_started = 0U;
+                    bool has_started = false;
+                    std::ifstream wal_in(slot.wal_path, std::ios::binary);
+                    std::string line;
+                    while (std::getline(wal_in, line)) {
+                        if (line.size() < kCssMinWalLineLen) continue;
+                        if (line[0] == 'B' && line[1] == ' ') {
+                            last_started = static_cast<size_t>(std::strtoull(
+                                line.c_str() + kCssWalLinePrefixLen, nullptr, kDecimalRadix));
+                            has_started = true;
+                        } else if (line[0] == 'R' && line[1] == ' ') {
+                            size_t r_idx = 0U;
+                            int r_ok = 0;
+                            int r_empty = 0;
+                            size_t r_diff = 0U;
+                            int r_mch = 0;
+                            std::istringstream iss(line.substr(kCssWalLinePrefixLen));
+                            if (iss >> r_idx >> r_ok >> r_empty >> r_diff >> r_mch &&
+                                r_idx < cases.size()) {
+                                TestOutcomeRecord rec{};
+                                rec.category = cases[r_idx].suite;
+                                rec.test_rel = cases[r_idx].test_rel;
+                                rec.ref_rel = cases[r_idx].ref_rel;
+                                rec.is_mismatch = cases[r_idx].is_mismatch;
+                                rec.ok = (r_ok != 0);
+                                rec.empty_render = (r_empty != 0);
+                                rec.diff_pixels = r_diff;
+                                rec.max_ch_diff = r_mch;
+                                outcomes[r_idx] = std::move(rec);
+                                completed[r_idx] = true;
+                            }
+                        }
+                    }
+                    wal_in.close();
+                    std::error_code rm_ec;
+                    fs::remove(slot.wal_path, rm_ec);
+
+                    size_t first_missing = slot.end_idx;
+                    for (size_t k = slot.start_idx; k < slot.end_idx; ++k) {
+                        if (!completed[k]) {
+                            first_missing = k;
+                            break;
+                        }
+                    }
+                    if (first_missing < slot.end_idx) {
+                        const size_t fault_idx =
+                            (has_started && last_started >= slot.start_idx &&
+                             last_started < slot.end_idx && !completed[last_started])
+                                ? last_started
+                                : first_missing;
+                        TestOutcomeRecord fail_rec{};
+                        fail_rec.category = cases[fault_idx].suite;
+                        fail_rec.test_rel = cases[fault_idx].test_rel;
+                        fail_rec.ref_rel = cases[fault_idx].ref_rel;
+                        fail_rec.is_mismatch = cases[fault_idx].is_mismatch;
+                        fail_rec.ok = false;
+                        fail_rec.empty_render = true;
+                        outcomes[fault_idx] = std::move(fail_rec);
+                        completed[fault_idx] = true;
+                        if (slot.timed_out) ++timeouts;
+                        else ++crashes;
+                        if (fault_idx + 1U < slot.end_idx) {
+                            queue.emplace_back(fault_idx + 1U, slot.end_idx);
+                        }
+                    }
+                    launch_next(slot);
+                }
+                if (slot.active) ++active_cnt;
+            }
+            if (active_cnt == 0U && queue.empty()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(kSupervisorPollSleepMs));
+        }
+    }
+
+    std::map<std::string, std::pair<size_t, size_t>> by_suite;
+    size_t total_passed = 0U;
+    for (size_t i = 0U; i < cases.size(); ++i) {
+        auto& entry = by_suite[cases[i].suite];
+        entry.second += 1U;
+        if (outcomes[i].ok) {
+            entry.first += 1U;
+            ++total_passed;
+        }
+    }
+    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    for (const auto& [suite, pt] : by_suite) {
+        std::printf("[wpt-css-reftest-extra] %-32s %zu / %zu passed (pool=%zu, 0.0 ms)\n",
+                    suite.c_str(), pt.first, pt.second, pt.second);
+    }
+    const double pass_pct =
+        (kPercentScale * static_cast<double>(total_passed)) / static_cast<double>(cases.size());
+    std::printf("[wpt-css-reftests-extra] total extra-static-reftests: %zu / %zu passed (%.1f%%, pool=%zu, %.1f ms, crashes=%zu, timeouts=%zu)\n",
+                total_passed, cases.size(), pass_pct, cases.size(), total_ms, crashes, timeouts);
+    std::fflush(stdout);
+    return 0;
+}
+#endif
+
 int test_wpt_css_reftests_baseline() {
 #ifdef GRAVITY_SOURCE_DIR
+    const RunnerConfig& rcfg_check = mutable_runner_config();
+    if (rcfg_check.extra_reftests) {
+        if (rcfg_check.worker_mode) return run_extra_reftests_worker(rcfg_check);
+        return run_extra_reftests_supervised(rcfg_check);
+    }
     namespace fs = std::filesystem;
     const fs::path wpt_root = fs::path(GRAVITY_SOURCE_DIR) / "third_party" / "specs" / "wpt";
     const fs::path css_root = wpt_root / "css";
@@ -935,7 +1820,8 @@ int test_wpt_css_reftests_baseline() {
     using Clock = std::chrono::steady_clock;
     const RunnerConfig& rcfg = mutable_runner_config();
     const bool use_extended_pool = rcfg.extended_pool;
-    const bool use_full_pool = rcfg.full_pool || use_extended_pool || read_env_flag("GRAVITY_WPT_FULL_POOL");
+    const bool use_full_pool =
+        rcfg.full_pool || use_extended_pool || read_env_flag("GRAVITY_WPT_FULL_POOL");
     const std::string& trace_pat = rcfg.pattern;
     const bool do_trace = !trace_pat.empty();
     const float kDefaultAdvRatio =
@@ -1168,8 +2054,11 @@ int test_wpt_css_reftests_baseline() {
             gravity_image_registry_destroy(img_reg);
 #endif
         } else {
-            const size_t hw = std::max<size_t>(1U, static_cast<size_t>(std::thread::hardware_concurrency()));
-            const size_t worker_cnt = std::min(hw, selected_indices.size());
+            const size_t detected_hw =
+                std::max<size_t>(1U, static_cast<size_t>(std::thread::hardware_concurrency()));
+            const size_t req_workers =
+                (rcfg.jobs > 0U) ? std::min(rcfg.jobs, kMaxWorkersCap) : detected_hw;
+            const size_t worker_cnt = std::min(req_workers, selected_indices.size());
             std::atomic<size_t> next_slot{0U};
             std::vector<std::thread> workers;
             workers.reserve(worker_cnt);
@@ -1247,6 +2136,7 @@ int test_wpt_css_reftests_baseline() {
         std::printf("%s %-18s %zu / %zu passed (pool=%zu, %.1f ms)\n",
                     use_extended_pool ? "[wpt-css-reftest-ext]" : "[wpt-css-reftest]",
                     dir_name, dir_pass, crep.run, eligible.size(), crep.elapsed_ms);
+        std::fflush(stdout);
         if (!do_trace && !use_extended_pool && (!use_full_pool || rcfg.strict)) {
             GRAVITY_TEST_CHECK(sample_count > 0U && dir_pass == sample_count);
         }
@@ -1274,6 +2164,9 @@ int test_wpt_css_reftests_baseline() {
 
 int main(int argc, char** argv) {
     RunnerConfig& cfg = mutable_runner_config();
+#ifdef GRAVITY_SOURCE_DIR
+    cfg.self_exe_path = resolve_current_exe_path(argc > 0 && argv[0] != nullptr ? argv[0] : "");
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--trace" && i + 1 < argc) {
@@ -1282,18 +2175,37 @@ int main(int argc, char** argv) {
             cfg.full_pool = true;
         } else if (arg == "--extended-pool") {
             cfg.extended_pool = true;
+        } else if (arg == "--extra-reftests") {
+            cfg.extra_reftests = true;
         } else if (arg == "--strict") {
             cfg.strict = true;
+        } else if (arg == "--jobs" && i + 1 < argc) {
+            const int parsed = std::atoi(argv[++i]);
+            cfg.jobs = static_cast<size_t>(std::clamp(parsed, 1, static_cast<int>(kMaxWorkersCap)));
+        } else if (arg.starts_with("--jobs=")) {
+            const int parsed = std::atoi(std::string(arg.substr(kJobsArgPrefixLen)).c_str());
+            cfg.jobs = static_cast<size_t>(std::clamp(parsed, 1, static_cast<int>(kMaxWorkersCap)));
         } else if (arg == "--report-json" && i + 1 < argc) {
             cfg.report_json_path = argv[++i];
         } else if (arg.starts_with("--report-json=")) {
-            cfg.report_json_path = std::string(arg.substr(14U));
+            cfg.report_json_path = std::string(arg.substr(kReportJsonArgPrefixLen));
+        } else if (arg == "--worker-range" && i + 2 < argc) {
+            cfg.worker_mode = true;
+            cfg.worker_start = static_cast<size_t>(std::strtoull(argv[++i], nullptr, kDecimalRadix));
+            cfg.worker_end = static_cast<size_t>(std::strtoull(argv[++i], nullptr, kDecimalRadix));
+        } else if (arg == "--worker-manifest" && i + 1 < argc) {
+            cfg.worker_manifest_path = argv[++i];
+        } else if (arg == "--worker-wal" && i + 1 < argc) {
+            cfg.worker_wal_path = argv[++i];
         }
+    }
+    if (cfg.worker_mode) {
+        return test_wpt_css_reftests_baseline();
     }
     if (!cfg.pattern.empty()) {
         return test_wpt_css_reftests_baseline();
     }
-    if (cfg.full_pool || cfg.extended_pool || !cfg.report_json_path.empty()) {
+    if (cfg.full_pool || cfg.extended_pool || cfg.extra_reftests || !cfg.report_json_path.empty()) {
         GRAVITY_RUN_TEST(test_wpt_css_reftests_baseline);
         GRAVITY_TEST_SUMMARY();
     }
