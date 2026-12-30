@@ -2481,8 +2481,38 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
             (!cell_has_pct_w || has_definite_width);
         const float cell_avail_w = cell_has_pct_w ? content_width : kZeroPx;
         layout_box_node(tree, styles, ce.box, cell_avail_w, sp_h, cell_has_def_w, opts, depth + 1U);
-        cb.style.height = sv_h;
-        cb.style.box_sizing = sv_bs;
+        /* CSS Tables 3 §3.10: a table cell's specified block-size acts as a minimum size;
+         * in vertical writing modes, expand the cell's physical width to fit in-flow content. */
+        if (cell_has_def_w) {
+            BoxRecord& mut_cb = tree->boxes[ce.box];
+            float max_child_blk = kZeroPx;
+            for (GravityBoxId ch = mut_cb.first_child; ch != GRAVITY_BOX_INVALID;
+                 ch = tree->boxes[ch].next_sibling) {
+                const BoxRecord& chb = tree->boxes[ch];
+                if (is_out_of_flow(chb) || chb.border_box.width <= kTableEps) continue;
+                const float ext_w = row_rev
+                    ? ((mut_cb.content_box.x + mut_cb.content_box.width) -
+                       (chb.border_box.x - chb.margin.left))
+                    : ((chb.border_box.x + chb.border_box.width + chb.margin.right) -
+                       mut_cb.content_box.x);
+                max_child_blk = std::max(max_child_blk, ext_w);
+            }
+            if (max_child_blk > mut_cb.content_box.width + kTableEps) {
+                const float delta_w = max_child_blk - mut_cb.content_box.width;
+                mut_cb.content_box.width = max_child_blk;
+                update_border_box_from_content(mut_cb);
+                if (row_rev) {
+                    for (GravityBoxId ch = mut_cb.first_child; ch != GRAVITY_BOX_INVALID;
+                         ch = tree->boxes[ch].next_sibling) {
+                        if (!is_out_of_flow(tree->boxes[ch])) {
+                            shift_box_subtree(tree, ch, delta_w, kZeroPx);
+                        }
+                    }
+                }
+            }
+        }
+        tree->boxes[ce.box].style.height = sv_h;
+        tree->boxes[ce.box].style.box_sizing = sv_bs;
         if (ce.rowspan == 1U && !row_collapsed[ce.row]) {
             row_widths[ce.row] = std::max(row_widths[ce.row], tree->boxes[ce.box].border_box.width);
         }
@@ -3838,22 +3868,28 @@ void layout_table_container(GravityLayoutTree* tree,
             if ((valign == 0U || valign >= 4U) && ce.row < num_rows) {
                 bool has_line_bl = false;
                 float cbl = compute_box_baseline_offset(tree, ce.box, false, &has_line_bl, false, false);
+                bool has_flow_child = false;
                 if (!has_line_bl) {
                     float bottom_child_y = cb.border_box.y + cb.border.top + cb.padding.top;
                     for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
                          ch = tree->boxes[ch].next_sibling) {
                         const BoxRecord& c_child = tree->boxes[ch];
                         if (is_out_of_flow(c_child)) continue;
+                        has_flow_child = true;
                         bottom_child_y = std::max(
                             bottom_child_y, c_child.border_box.y + c_child.border_box.height + c_child.margin.bottom);
                     }
                     cbl = std::max(kZeroPx, bottom_child_y - cb.border_box.y);
                 }
-                cell_bl_offsets[ci] = cbl;
-                cell_has_bl_align[ci] = true;
-                if (!row_has_bl[ce.row] || cbl > row_max_bl[ce.row]) {
-                    row_max_bl[ce.row] = cbl;
-                    row_has_bl[ce.row] = true;
+                /* CSS Tables 3 / CSS Align 3 §9.2: empty childless table cells do not synthesize
+                 * a baseline that shifts sibling cells with real in-flow baselines downward. */
+                if (has_line_bl || has_flow_child) {
+                    cell_bl_offsets[ci] = cbl;
+                    cell_has_bl_align[ci] = true;
+                    if (!row_has_bl[ce.row] || cbl > row_max_bl[ce.row]) {
+                        row_max_bl[ce.row] = cbl;
+                        row_has_bl[ce.row] = true;
+                    }
                 }
             }
         }

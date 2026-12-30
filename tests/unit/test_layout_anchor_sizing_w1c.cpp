@@ -1,11 +1,105 @@
 #include "gravity/gravity.hpp"
 #include "test_harness.h"
 
+#include <cmath>
+#include <cstring>
+#include <string>
 #include <string_view>
 
 namespace {
 
-int test_w1c_abi_and_anchor_sizing_smoke() {
+constexpr float kFloatTol = 0.05F;
+constexpr float kLayoutTol = 0.5F;
+constexpr uint32_t kViewportW = 800U;
+constexpr uint32_t kViewportH = 600U;
+constexpr size_t kCssBufCap = 8192U;
+constexpr const char* kTestBaseUrl = "https://w1c.test/";
+constexpr float kArTwo = 2.0F;
+constexpr float kArThree = 3.0F;
+constexpr float kArFour = 4.0F;
+constexpr float kLogicalBlockWidthPx = 90.0F;
+constexpr float kLogicalInlineHeightPx = 60.0F;
+constexpr float kAnchorQuarterRatio = 0.25F;
+constexpr float kAnchorFlippedQuarterRatio = 0.75F;
+constexpr float kAnchorFallbackTopPx = 12.0F;
+constexpr size_t kExpectedTryCandidateCount = 3U;
+constexpr int32_t kOrdinalFirst = 1;
+constexpr int32_t kOrdinalSecond = 2;
+constexpr float kFlexShrinkZero = 0.0F;
+constexpr float kFlexGrowOne = 1.0F;
+constexpr uint8_t kGreenChannel = 128U;
+constexpr uint8_t kMaxChannel = 255U;
+constexpr float kStrokeWidthPx = 2.0F;
+
+bool near_f(float a, float b, float tol = kFloatTol) noexcept {
+    return std::fabs(a - b) <= tol;
+}
+
+GravityNodeId find_element_by_id(const GravityDocument* doc, std::string_view target_id) {
+    if (doc == nullptr) return GRAVITY_NODE_INVALID;
+    const GravityAtomTable* atoms = gravity_document_atoms_const(doc);
+    const GravityAtom id_atom = gravity_atom_lookup(atoms, "id", 2U);
+    if (id_atom == GRAVITY_ATOM_INVALID) return GRAVITY_NODE_INVALID;
+    const size_t total = gravity_document_node_count(doc);
+    for (size_t i = 1U; i <= total; ++i) {
+        const GravityNodeId nid = static_cast<GravityNodeId>(i);
+        if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
+        GravityStrSpan val{};
+        if (gravity_dom_element_get_attr(doc, nid, id_atom, &val) &&
+            val.data != nullptr && std::string_view(val.data, val.length) == target_id) {
+            return nid;
+        }
+    }
+    return GRAVITY_NODE_INVALID;
+}
+
+bool get_box_view_by_id(const gravity::Page& page,
+                        std::string_view target_id,
+                        GravityLayoutBoxView& out_view) {
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityLayoutTree* lyt = gravity_page_layout(page.handle());
+    const GravityNodeId nid = find_element_by_id(doc, target_id);
+    if (nid == GRAVITY_NODE_INVALID || lyt == nullptr) return false;
+    const GravityBoxId bid = gravity_layout_box_for_node(lyt, nid);
+    if (bid == GRAVITY_BOX_INVALID) return false;
+    return gravity_layout_get_box(lyt, bid, &out_view);
+}
+
+std::string serialize_computed_style(const GravityStyleTree* styles, GravityNodeId nid) {
+    if (styles == nullptr || nid == GRAVITY_NODE_INVALID) return {};
+    char buf[kCssBufCap]{};
+    size_t len = 0U;
+    if (gravity_css_serialize_node_computed_style(styles, nid, buf, sizeof(buf), &len) != GRAVITY_OK) {
+        return {};
+    }
+    return std::string(buf, len);
+}
+
+std::string serialize_pseudo_style(const GravityStyleTree* styles,
+                                   GravityNodeId nid,
+                                   std::string_view pseudo) {
+    if (styles == nullptr || nid == GRAVITY_NODE_INVALID) return {};
+    char buf[kCssBufCap]{};
+    size_t len = 0U;
+    if (gravity_css_serialize_pseudo_computed_style(
+            styles, nid, pseudo.data(), pseudo.size(), buf, sizeof(buf), &len) != GRAVITY_OK) {
+        return {};
+    }
+    return std::string(buf, len);
+}
+
+gravity::Page create_test_page(std::string_view html) {
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kViewportW;
+    cfg.viewport_height = kViewportH;
+    auto page = gravity::Page::create(&cfg);
+    if (page.valid()) {
+        (void)page.load_html(html, kTestBaseUrl);
+    }
+    return page;
+}
+
+int test_w1c_abi_and_spec_constants() {
     /* CSS Anchor Positioning 1 named constants */
     GRAVITY_TEST_CHECK(GRAVITY_CSS_ANCHOR_MAX_FALLBACKS == 16);
     GRAVITY_TEST_CHECK(GRAVITY_CSS_POSITION_AREA_GRID_TRACKS == 3);
@@ -21,20 +115,517 @@ int test_w1c_abi_and_anchor_sizing_smoke() {
     GRAVITY_TEST_CHECK(!ext.display_run_in);
     GRAVITY_TEST_CHECK((GRAVITY_ALIGN_FLAG_UNSAFE & GRAVITY_ALIGN_FLAG_SAFE) == 0);
 
-    /* Smoke-test basic layout page load */
-    GravityPageConfig cfg = gravity_page_default_config();
-    auto page = gravity::Page::create(&cfg);
-    GRAVITY_TEST_CHECK(page.valid());
     constexpr std::string_view kHtml =
         "<!DOCTYPE html><html><body><div style='display:flex;width:100px;height:50px'></div></body></html>";
-    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://w1c.test/") == GRAVITY_OK);
+    auto page = create_test_page(kHtml);
+    GRAVITY_TEST_CHECK(page.valid());
     GRAVITY_TEST_CHECK(gravity_layout_box_count(gravity_page_layout(page.handle())) > 0U);
+    return 0;
+}
+
+int test_css_sizing4_aspect_ratio_and_math_edge_cases() {
+    /* CSS Values 4 §10.6 math functions (atan2/hypot/mod/rem/round) + CSS Sizing 4 aspect-ratio */
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html><html><body style="margin:0">
+      <div id="m_hypot" style="width:hypot(30px, 40px); height:10px"></div>
+      <div id="m_mod_pos" style="width:mod(17px, 5px); height:10px"></div>
+      <div id="m_mod_neg" style="width:mod(-17px, 5px); height:10px"></div>
+      <div id="m_rem_neg" style="width:calc(20px + rem(-17px, 5px)); height:10px"></div>
+      <div id="m_round_near" style="width:round(nearest, 14px, 5px); height:10px"></div>
+      <div id="m_round_up" style="width:round(up, 11px, 5px); height:10px"></div>
+      <div id="m_round_down" style="width:round(down, 14px, 5px); height:10px"></div>
+      <div id="m_round_zero" style="width:calc(30px + round(to-zero, -14px, 5px)); height:10px"></div>
+      <div id="m_atan2" style="width:calc(atan2(1, 1) / 1deg * 1px); height:10px"></div>
+
+      <div id="ar_plain" style="width:100px; aspect-ratio:2 / 1"></div>
+      <div id="ar_auto_first" style="width:120px; aspect-ratio:auto 3 / 1"></div>
+      <div id="ar_auto_last" style="width:120px; aspect-ratio:4 / 1 auto"></div>
+      <div id="ar_calc" style="width:100px; aspect-ratio:calc(4 / 2) / 1"></div>
+
+      <div style="display:flex; width:200px; height:100px; align-items:stretch">
+        <svg id="flex_svg_auto" width="40" height="20" style="aspect-ratio:auto 1 / 4; height:100px"></svg>
+        <svg id="flex_svg_override" width="40" height="20" style="aspect-ratio:1 / 2; height:100px"></svg>
+      </div>
+
+      <div style="display:grid; grid-template-columns:200px; grid-template-rows:100px; align-items:stretch; justify-items:start">
+        <svg id="grid_svg_auto" width="40" height="20" style="aspect-ratio:auto 1 / 4"></svg>
+      </div>
+      <div style="display:grid; grid-template-columns:200px; grid-template-rows:100px; align-items:stretch; justify-items:start">
+        <svg id="grid_svg_override" width="40" height="20" style="aspect-ratio:1 / 2"></svg>
+      </div>
+
+      <div style="width:200px">
+        <div id="sz_stretch" style="width:stretch; margin:0 20px; height:10px"></div>
+        <div id="sz_fc" style="width:fit-content(80px)"><span style="display:inline-block; width:60px; height:5px"></span> <span style="display:inline-block; width:60px; height:5px"></span></div>
+        <div id="sz_fc_floor" style="width:fit-content(40px)"><span style="display:inline-block; width:60px; height:5px"></span> <span style="display:inline-block; width:60px; height:5px"></span></div>
+      </div>
+
+      <div style="writing-mode:vertical-lr">
+        <table id="vtbl_max" style="width:150px; max-width:min-content; border-spacing:0">
+          <tr><td><div style="width:40px; height:40px"></div></td></tr>
+        </table>
+        <table id="vtbl_small_td" style="border-spacing:0">
+          <tr><td id="vtd_small" style="width:1px; padding:0"><div style="width:50px; height:50px"></div></td></tr>
+        </table>
+      </div>
+    </body></html>)HTML";
+
+    auto page = create_test_page(kHtml);
+    GRAVITY_TEST_CHECK(page.valid());
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* styles = gravity_page_styles(page.handle());
+
+    GravityLayoutBoxView v{};
+    constexpr float kHypotExpected = 50.0F;
+    constexpr float kModPosExpected = 2.0F;
+    constexpr float kModNegExpected = 3.0F;
+    constexpr float kRemNegExpected = 18.0F;
+    constexpr float kRoundNearExpected = 15.0F;
+    constexpr float kRoundUpExpected = 15.0F;
+    constexpr float kRoundDownExpected = 10.0F;
+    constexpr float kRoundZeroExpected = 20.0F;
+    constexpr float kAtan2DegExpected = 45.0F;
+
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_hypot", v) && near_f(v.content_box.width, kHypotExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_mod_pos", v) && near_f(v.content_box.width, kModPosExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_mod_neg", v) && near_f(v.content_box.width, kModNegExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_rem_neg", v) && near_f(v.content_box.width, kRemNegExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_round_near", v) && near_f(v.content_box.width, kRoundNearExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_round_up", v) && near_f(v.content_box.width, kRoundUpExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_round_down", v) && near_f(v.content_box.width, kRoundDownExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_round_zero", v) && near_f(v.content_box.width, kRoundZeroExpected, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "m_atan2", v) && near_f(v.content_box.width, kAtan2DegExpected, kLayoutTol));
+
+    /* Aspect-ratio computed ext flags + values */
+    const GravityComputedStyleExt* ex_plain = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_plain"));
+    const GravityComputedStyleExt* ex_af = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_auto_first"));
+    const GravityComputedStyleExt* ex_al = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_auto_last"));
+    const GravityComputedStyleExt* ex_calc = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_calc"));
+    GRAVITY_TEST_CHECK(ex_plain != nullptr && ex_plain->has_aspect_ratio && !ex_plain->aspect_ratio_auto && near_f(ex_plain->aspect_ratio, kArTwo));
+    GRAVITY_TEST_CHECK(ex_af != nullptr && ex_af->has_aspect_ratio && ex_af->aspect_ratio_auto && near_f(ex_af->aspect_ratio, kArThree));
+    GRAVITY_TEST_CHECK(ex_al != nullptr && ex_al->has_aspect_ratio && ex_al->aspect_ratio_auto && near_f(ex_al->aspect_ratio, kArFour));
+    GRAVITY_TEST_CHECK(ex_calc != nullptr && ex_calc->has_aspect_ratio && !ex_calc->aspect_ratio_auto && near_f(ex_calc->aspect_ratio, kArTwo));
+
+    constexpr float kArPlainH = 50.0F;
+    constexpr float kArAutoFirstH = 40.0F;
+    constexpr float kArAutoLastH = 30.0F;
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "ar_plain", v) && near_f(v.content_box.height, kArPlainH, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "ar_auto_first", v) && near_f(v.content_box.height, kArAutoFirstH, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "ar_auto_last", v) && near_f(v.content_box.height, kArAutoLastH, kLayoutTol));
+
+    /* Replaced SVG with aspect-ratio: auto 1/4 prefers natural 2/1 ratio in Grid/Flex, while bare 1/2 overrides. */
+    constexpr float kExpectedNaturalStretchedW = 200.0F;
+    constexpr float kExpectedOverrideStretchedW = 50.0F;
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "grid_svg_auto", v) && near_f(v.content_box.width, kExpectedNaturalStretchedW, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "grid_svg_override", v) && near_f(v.content_box.width, kExpectedOverrideStretchedW, kLayoutTol));
+
+    /* stretch & fit-content(<len>): min(max-content, max(min-content, arg)) */
+    constexpr float kStretchExpectedW = 160.0F;
+    constexpr float kFitContentCapW = 80.0F;
+    constexpr float kFitContentMinFloorW = 60.0F;
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sz_stretch", v) && near_f(v.content_box.width, kStretchExpectedW, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sz_fc", v) && near_f(v.content_box.width, kFitContentCapW, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sz_fc_floor", v) && near_f(v.content_box.width, kFitContentMinFloorW, kLayoutTol));
+
+    /* Vertical-WM table block-axis max-width:min-content ignored (keeps 150px) & td min block-size expands to 50px */
+    constexpr float kVertTblBigW = 150.0F;
+    constexpr float kVertTdMinW = 50.0F;
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "vtbl_max", v) && near_f(v.content_box.width, kVertTblBigW, kLayoutTol));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "vtd_small", v) && near_f(v.content_box.width, kVertTdMinW, kLayoutTol));
+    return 0;
+}
+
+int test_css_align3_place_shorthands_safe_unsafe_and_baseline() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html><html><body style="margin:0">
+      <div id="pc_base" style="display:grid; place-content:baseline"></div>
+      <div id="pc_safe_unsafe" style="display:flex; align-content:safe center; justify-content:unsafe end"></div>
+      <div id="pi_legacy" style="display:block; justify-items:legacy right"></div>
+      <div id="ps_invalid" style="display:grid; place-self:safe stretch"></div>
+
+      <div id="flex_safe" style="display:flex; width:100px; height:40px; justify-content:safe center">
+        <div id="flex_safe_item" style="width:160px; height:20px; flex:none"></div>
+      </div>
+      <div id="flex_unsafe" style="display:flex; width:100px; height:40px; justify-content:unsafe center">
+        <div id="flex_unsafe_item" style="width:160px; height:20px; flex:none"></div>
+      </div>
+
+      <div id="grid_rtl_safe" style="display:grid; direction:rtl; width:100px; grid-template-columns:100px; justify-items:safe left">
+        <div id="grid_rtl_item" style="width:140px; height:20px"></div>
+      </div>
+
+      <table style="border-spacing:0">
+        <tr>
+          <td id="td_empty_pad" style="vertical-align:baseline; padding:50px 0 0 0; width:10px"></td>
+          <td id="td_text_sib" style="vertical-align:baseline; padding:0"><div id="td_text_inner" style="height:20px; font-size:16px">X</div></td>
+        </tr>
+      </table>
+    </body></html>)HTML";
+
+    auto page = create_test_page(kHtml);
+    GRAVITY_TEST_CHECK(page.valid());
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* styles = gravity_page_styles(page.handle());
+
+    /* CSS Align 3 §5.3: single-value place-content: baseline -> justify-content: start */
+    const GravityNodeId n_pc = find_element_by_id(doc, "pc_base");
+    const GravityComputedStyle* st_pc = gravity_css_style_for_node(styles, n_pc);
+    const GravityComputedStyleExt* ex_pc = gravity_css_style_ext_for_node(styles, n_pc);
+    GRAVITY_TEST_CHECK(st_pc != nullptr && ex_pc != nullptr);
+    GRAVITY_TEST_CHECK(st_pc->align_content == GRAVITY_ALIGN_BASELINE);
+    GRAVITY_TEST_CHECK(st_pc->justify_content == GRAVITY_ALIGN_FLEX_START);
+    GRAVITY_TEST_CHECK((ex_pc->justify_content_flags & GRAVITY_ALIGN_FLAG_LOGICAL_START_END) != 0U);
+
+    /* safe / unsafe flags & serialization */
+    const GravityNodeId n_su = find_element_by_id(doc, "pc_safe_unsafe");
+    const GravityComputedStyleExt* ex_su = gravity_css_style_ext_for_node(styles, n_su);
+    GRAVITY_TEST_CHECK(ex_su != nullptr);
+    GRAVITY_TEST_CHECK((ex_su->align_content_flags & GRAVITY_ALIGN_FLAG_SAFE) != 0U);
+    GRAVITY_TEST_CHECK((ex_su->align_content_flags & GRAVITY_ALIGN_FLAG_UNSAFE) == 0U);
+    GRAVITY_TEST_CHECK((ex_su->justify_content_flags & GRAVITY_ALIGN_FLAG_UNSAFE) != 0U);
+    GRAVITY_TEST_CHECK((ex_su->justify_content_flags & GRAVITY_ALIGN_FLAG_SAFE) == 0U);
+    const std::string ser_su = serialize_computed_style(styles, n_su);
+    GRAVITY_TEST_CHECK(ser_su.find("align-content: safe center;") != std::string::npos);
+    GRAVITY_TEST_CHECK(ser_su.find("justify-content: unsafe end;") != std::string::npos);
+
+    /* legacy right parsed cleanly */
+    const GravityComputedStyleExt* ex_leg = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "pi_legacy"));
+    GRAVITY_TEST_CHECK(ex_leg != nullptr && ex_leg->justify_items == GRAVITY_ALIGN_FLEX_END);
+    GRAVITY_TEST_CHECK((ex_leg->justify_items_flags & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) != 0U);
+
+    /* Invalid `safe stretch` rejected -> remains initial auto/normal */
+    const GravityNodeId n_inv = find_element_by_id(doc, "ps_invalid");
+    const GravityComputedStyle* st_inv = gravity_css_style_for_node(styles, n_inv);
+    GRAVITY_TEST_CHECK(st_inv != nullptr && !st_inv->has_align_self);
+
+    /* Flex safe vs unsafe overflow geometry */
+    GravityLayoutBoxView v_safe{}, v_unsafe{}, v_rtl{};
+    constexpr float kUnsafeCenterOverflowX = -30.0F;
+    constexpr float kRtlSafeStartOverflowX = -40.0F;
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "flex_safe_item", v_safe));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "flex_unsafe_item", v_unsafe));
+    GRAVITY_TEST_CHECK(near_f(v_safe.border_box.x, 0.0F, kLayoutTol));
+    GRAVITY_TEST_CHECK(near_f(v_unsafe.border_box.x, kUnsafeCenterOverflowX, kLayoutTol));
+
+    /* Grid RTL safe left falls back to alignment container's start edge (right edge => x = 100 - 140 = -40) */
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "grid_rtl_item", v_rtl));
+    GRAVITY_TEST_CHECK(near_f(v_rtl.border_box.x, kRtlSafeStartOverflowX, kLayoutTol));
+
+    /* Empty table cell with 50px top padding must NOT shift sibling text cell downward */
+    GravityLayoutBoxView v_td{}, v_inner{};
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "td_text_sib", v_td));
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "td_text_inner", v_inner));
+    GRAVITY_TEST_CHECK(near_f(v_inner.border_box.y, v_td.content_box.y, kLayoutTol));
+    return 0;
+}
+
+int test_css_contain2_display3_pseudo4() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html><html><head><style>
+      #p_marker { display: list-item; }
+      #p_marker::marker { color: rgb(10, 20, 30); }
+      #p_fline::first-line { color: rgb(40, 50, 60); }
+      #p_dlg::backdrop { background-color: rgb(70, 80, 90); }
+      #p_inp::placeholder { color: rgb(100, 110, 120); }
+    </style></head><body style="margin:0">
+      <div id="grid_cis" style="display:grid; grid-template:1fr 2fr / 3fr 4fr; gap:5px; contain:size; contain-intrinsic-size:70px 80px; width:max-content">
+        <div id="gc1"></div><div id="gc2"></div><div id="gc3"></div><div id="gc4"></div>
+      </div>
+      <div id="grid_logical_cis" style="display:grid; writing-mode:vertical-lr; contain:size; contain-intrinsic-inline-size:60px; contain-intrinsic-block-size:90px; width:max-content"></div>
+      <div id="flex_cis" style="display:flex; contain:size; contain-intrinsic-size:120px 50px; width:max-content">
+        <div style="width:300px; height:200px"></div>
+      </div>
+
+      <span id="c_inline" style="contain:strict">inline</span>
+      <table id="c_table" style="contain:size layout paint"><tr><td id="c_cell" style="contain:size paint">cell</td></tr></table>
+      <div id="c_paint_blk" style="contain:paint; width:50px; height:50px"></div>
+      <div id="c_wc" style="will-change:contain"></div>
+
+      <div id="cv_auto" style="content-visibility:auto">a</div>
+      <div id="cv_hidden" style="content-visibility:hidden"><div id="cv_hidden_child">hidden</div></div>
+      <ruby id="cv_ruby" style="content-visibility:hidden">base<rt id="cv_rt">ann</rt></ruby>
+
+      <div id="d_flow_root" style="display:flow-root"></div>
+      <div id="d_run_in" style="display:run-in"></div>
+      <div id="d_li_fr" style="display:flow-root list-item"></div>
+      <button id="d_btn_cell" style="display:table-cell">btn</button>
+      <fieldset id="d_fs_row" style="display:table-row"></fieldset>
+
+      <div id="p_marker">item</div>
+      <div id="p_fline">first line text</div>
+      <dialog id="p_dlg" open>dialog</dialog>
+      <input id="p_inp" placeholder="hint">
+    </body></html>)HTML";
+
+    auto page = create_test_page(kHtml);
+    GRAVITY_TEST_CHECK(page.valid());
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* styles = gravity_page_styles(page.handle());
+
+    /* Grid contain:size + contain-intrinsic-size: 70px 80px */
+    GravityLayoutBoxView v{};
+    constexpr float kGridCisW = 70.0F;
+    constexpr float kGridCisH = 80.0F;
+    constexpr float kFlexCisW = 120.0F;
+    constexpr float kFlexCisH = 50.0F;
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "grid_cis", v));
+    GRAVITY_TEST_CHECK(near_f(v.content_box.width, kGridCisW, kLayoutTol));
+    GRAVITY_TEST_CHECK(near_f(v.content_box.height, kGridCisH, kLayoutTol));
+
+    /* Logical contain-intrinsic-inline/block-size in vertical-lr map to physical height=60, width=90 */
+    const GravityComputedStyleExt* ex_lcis =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "grid_logical_cis"));
+    GRAVITY_TEST_CHECK(ex_lcis != nullptr);
+    GRAVITY_TEST_CHECK(ex_lcis->contain_intrinsic_width.unit == GRAVITY_LEN_PX &&
+                       near_f(ex_lcis->contain_intrinsic_width.value, kLogicalBlockWidthPx));
+    GRAVITY_TEST_CHECK(ex_lcis->contain_intrinsic_height.unit == GRAVITY_LEN_PX &&
+                       near_f(ex_lcis->contain_intrinsic_height.value, kLogicalInlineHeightPx));
+
+    /* Flex contain:size + contain-intrinsic-size */
+    GRAVITY_TEST_CHECK(get_box_view_by_id(page, "flex_cis", v));
+    GRAVITY_TEST_CHECK(near_f(v.content_box.width, kFlexCisW, kLayoutTol));
+    GRAVITY_TEST_CHECK(near_f(v.content_box.height, kFlexCisH, kLayoutTol));
+
+    /* Display-type applicability (CSS Contain 2 §3.1-§3.3) */
+    const GravityComputedStyleExt* ex_inl =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "c_inline"));
+    GRAVITY_TEST_CHECK(ex_inl != nullptr);
+    GRAVITY_TEST_CHECK((ex_inl->contain_flags & (GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_PAINT)) == 0U);
+    GRAVITY_TEST_CHECK((ex_inl->contain_flags & GRAVITY_CONTAIN_STYLE) != 0U);
+
+    const GravityComputedStyleExt* ex_tbl =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "c_table"));
+    const GravityComputedStyleExt* ex_cell =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "c_cell"));
+    GRAVITY_TEST_CHECK(ex_tbl != nullptr && (ex_tbl->contain_flags & GRAVITY_CONTAIN_SIZE) == 0U);
+    GRAVITY_TEST_CHECK((ex_tbl->contain_flags & GRAVITY_CONTAIN_PAINT) != 0U);
+    GRAVITY_TEST_CHECK(ex_cell != nullptr && (ex_cell->contain_flags & GRAVITY_CONTAIN_SIZE) == 0U);
+    GRAVITY_TEST_CHECK((ex_cell->contain_flags & GRAVITY_CONTAIN_PAINT) != 0U);
+
+    /* contain: paint sets clip & stacking context while keeping CSSOM overflow: visible & display: block */
+    const GravityNodeId n_pb = find_element_by_id(doc, "c_paint_blk");
+    const GravityComputedStyle* st_pb = gravity_css_style_for_node(styles, n_pb);
+    const GravityComputedStyleExt* ex_pb = gravity_css_style_ext_for_node(styles, n_pb);
+    GRAVITY_TEST_CHECK(st_pb != nullptr && ex_pb != nullptr);
+    GRAVITY_TEST_CHECK(ex_pb->isolate);
+    GRAVITY_TEST_CHECK(st_pb->overflow_x == GRAVITY_OVERFLOW_CLIP);
+    GRAVITY_TEST_CHECK(ex_pb->overflow_x == GRAVITY_OVERFLOW_VISIBLE);
+    const std::string ser_pb = serialize_computed_style(styles, n_pb);
+    GRAVITY_TEST_CHECK(ser_pb.find("display: block;") != std::string::npos);
+    GRAVITY_TEST_CHECK(ser_pb.find("overflow-x: visible;") != std::string::npos);
+
+    /* will-change: contain establishes stacking context and CB */
+    const GravityComputedStyleExt* ex_wc =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "c_wc"));
+    GRAVITY_TEST_CHECK(ex_wc != nullptr && ex_wc->isolate && ex_wc->will_change_cb);
+
+    /* content-visibility: auto | hidden & non-applicability on <ruby> */
+    const GravityComputedStyleExt* ex_cva =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "cv_auto"));
+    const GravityComputedStyleExt* ex_cvh =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "cv_hidden"));
+    const GravityComputedStyle* st_cvhc =
+        gravity_css_style_for_node(styles, find_element_by_id(doc, "cv_hidden_child"));
+    const GravityComputedStyle* st_rt =
+        gravity_css_style_for_node(styles, find_element_by_id(doc, "cv_rt"));
+    GRAVITY_TEST_CHECK(ex_cva != nullptr && ex_cva->content_visibility == GRAVITY_CONTENT_VISIBILITY_AUTO);
+    GRAVITY_TEST_CHECK((ex_cva->contain_flags & (GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_STYLE | GRAVITY_CONTAIN_PAINT)) ==
+                       (GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_STYLE | GRAVITY_CONTAIN_PAINT));
+    GRAVITY_TEST_CHECK(ex_cvh != nullptr && ex_cvh->content_visibility == GRAVITY_CONTENT_VISIBILITY_HIDDEN);
+    GRAVITY_TEST_CHECK((ex_cvh->contain_flags & GRAVITY_CONTAIN_SIZE) != 0U);
+    GRAVITY_TEST_CHECK(st_cvhc != nullptr && st_cvhc->display == GRAVITY_DISPLAY_NONE);
+    GRAVITY_TEST_CHECK(st_rt != nullptr && st_rt->display != GRAVITY_DISPLAY_NONE);
+
+    /* Display 3: flow-root, run-in, flow-root list-item, widget/fieldset coercion */
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_flow_root"))->display == GRAVITY_DISPLAY_FLOW_ROOT);
+    const GravityComputedStyleExt* ex_ri =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "d_run_in"));
+    GRAVITY_TEST_CHECK(ex_ri != nullptr && ex_ri->display_run_in);
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_li_fr"))->display == GRAVITY_DISPLAY_LIST_ITEM);
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_btn_cell"))->display == GRAVITY_DISPLAY_INLINE_BLOCK);
+    GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_fs_row"))->display == GRAVITY_DISPLAY_BLOCK);
+
+    /* Pseudo 4: ::marker, ::first-line, ::backdrop, ::placeholder */
+    GRAVITY_TEST_CHECK(serialize_pseudo_style(styles, find_element_by_id(doc, "p_marker"), "::marker").find("rgb(10, 20, 30)") != std::string::npos);
+    GRAVITY_TEST_CHECK(serialize_pseudo_style(styles, find_element_by_id(doc, "p_fline"), "::first-line").find("rgb(40, 50, 60)") != std::string::npos);
+    GRAVITY_TEST_CHECK(serialize_pseudo_style(styles, find_element_by_id(doc, "p_dlg"), "::backdrop").find("rgb(70, 80, 90)") != std::string::npos);
+    GRAVITY_TEST_CHECK(serialize_pseudo_style(styles, find_element_by_id(doc, "p_inp"), "::placeholder").find("rgb(100, 110, 120)") != std::string::npos);
+    return 0;
+}
+
+int test_css_anchor_positioning1() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html><html><head><style>
+      @position-try --below {
+        top: anchor(--a bottom);
+        bottom: auto;
+      }
+    </style></head><body style="margin:0">
+      <div id="sc_all" style="anchor-scope:all">
+        <div id="anc_multi" style="anchor-name:--a, --b"></div>
+      </div>
+      <div id="sc_list" style="anchor-scope:--a, --b"></div>
+      <div id="sc_none" style="anchor-scope:none"></div>
+
+      <div id="par_anc" style="position:fixed; position-anchor:--a">
+        <div id="ch_match" style="position:fixed; position-anchor:match-parent"></div>
+      </div>
+      <div id="par_stat" style="position:static; position-anchor:--a">
+        <div id="ch_nomatch" style="position:fixed; position-anchor:match-parent"></div>
+      </div>
+
+      <div id="pa_box" style="position:absolute; position-anchor:--a; position-area:top span-right"></div>
+      <div id="afn_box" style="position:absolute; position-anchor:--a;
+                               top:anchor(25% --a, 12px);
+                               left:anchor(--a right);
+                               width:anchor-size();
+                               height:anchor-size(block --a, 30px);
+                               position-try-fallbacks:flip-block, flip-inline, --below;
+                               position-try-order:most-block-size"></div>
+    </body></html>)HTML";
+
+    auto page = create_test_page(kHtml);
+    GRAVITY_TEST_CHECK(page.valid());
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* styles = gravity_page_styles(page.handle());
+
+    /* anchor-name comma list + anchor-scope */
+    const GravityComputedStyleExt* ex_am =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "anc_multi"));
+    GRAVITY_TEST_CHECK(ex_am != nullptr && std::string_view(ex_am->anchor_name) == "--a");
+
+    const GravityComputedStyleExt* ex_sa =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "sc_all"));
+    const GravityComputedStyleExt* ex_sl =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "sc_list"));
+    const GravityComputedStyleExt* ex_sn =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "sc_none"));
+    GRAVITY_TEST_CHECK(ex_sa != nullptr && ex_sa->anchor_scope_all);
+    GRAVITY_TEST_CHECK(ex_sl != nullptr && !ex_sl->anchor_scope_all &&
+                       std::string_view(ex_sl->anchor_scope) == "--a, --b");
+    GRAVITY_TEST_CHECK(ex_sn != nullptr && !ex_sn->anchor_scope_all && ex_sn->anchor_scope[0] == '\0');
+
+    /* position-anchor: match-parent */
+    const GravityComputedStyleExt* ex_cm =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ch_match"));
+    const GravityComputedStyleExt* ex_cn =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ch_nomatch"));
+    GRAVITY_TEST_CHECK(ex_cm != nullptr && std::string_view(ex_cm->position_anchor) == "--a");
+    GRAVITY_TEST_CHECK(ex_cn != nullptr && ex_cn->position_anchor[0] == '\0');
+
+    /* position-area 3x3 grid */
+    GravityCssPositionAreaTracks tracks{};
+    const GravityNodeId n_pa = find_element_by_id(doc, "pa_box");
+    GRAVITY_TEST_CHECK(gravity_css_resolve_position_area(
+        styles, n_pa, GRAVITY_WM_HORIZONTAL_TB, GRAVITY_DIRECTION_LTR, &tracks));
+    GRAVITY_TEST_CHECK(tracks.active && tracks.y0 == 0U && tracks.y1 == 1U &&
+                       tracks.x0 == 1U && tracks.x1 == static_cast<uint8_t>(GRAVITY_CSS_POSITION_AREA_GRID_TRACKS));
+
+    /* anchor() reversed arg order + 25% ratio + anchor-size() 0/2 args */
+    const GravityNodeId n_afn = find_element_by_id(doc, "afn_box");
+    const GravityComputedStyleExt* ex_afn = gravity_css_style_ext_for_node(styles, n_afn);
+    const GravityComputedStyle* st_afn = gravity_css_style_for_node(styles, n_afn);
+    GRAVITY_TEST_CHECK(ex_afn != nullptr && st_afn != nullptr);
+    GRAVITY_TEST_CHECK(ex_afn->anchor_insets[0].has_anchor &&
+                       std::string_view(ex_afn->anchor_insets[0].target_name) == "--a" &&
+                       near_f(ex_afn->anchor_insets[0].ratio, kAnchorQuarterRatio));
+    GRAVITY_TEST_CHECK(st_afn->inset.top.unit == GRAVITY_LEN_PX && near_f(st_afn->inset.top.value, kAnchorFallbackTopPx));
+    GRAVITY_TEST_CHECK(ex_afn->anchor_insets[3].has_anchor &&
+                       ex_afn->anchor_insets[3].edge == GRAVITY_ANCHOR_RIGHT);
+    GRAVITY_TEST_CHECK(ex_afn->anchor_sizes[0].has_anchor &&
+                       ex_afn->anchor_sizes[0].edge == GRAVITY_ANCHOR_CENTER);
+    GRAVITY_TEST_CHECK(ex_afn->anchor_sizes[1].has_anchor &&
+                       ex_afn->anchor_sizes[1].edge == GRAVITY_ANCHOR_SIZE_BLOCK &&
+                       std::string_view(ex_afn->anchor_sizes[1].target_name) == "--a");
+
+    /* position-try-fallbacks (flip-block flips 25% -> 75% involution, flip-inline flips left->right, @position-try) */
+    GravityCssPositionTryCandidate cands[GRAVITY_CSS_ANCHOR_MAX_FALLBACKS]{};
+    GravityCssPositionTryOrder order = GRAVITY_POS_TRY_ORDER_NORMAL;
+    const size_t n_cands = gravity_css_build_position_try_candidates(
+        styles, n_afn, GRAVITY_WM_HORIZONTAL_TB, GRAVITY_DIRECTION_LTR,
+        cands, GRAVITY_CSS_ANCHOR_MAX_FALLBACKS, &order);
+    GRAVITY_TEST_CHECK(order == GRAVITY_POS_TRY_ORDER_MOST_BLOCK_SIZE);
+    GRAVITY_TEST_CHECK(n_cands == kExpectedTryCandidateCount);
+    /* Candidate 0 (flip-block): top -> bottom with flipped ratio 1.0 - 0.25 = 0.75 */
+    GRAVITY_TEST_CHECK(cands[0].anchor_insets[2].has_anchor && near_f(cands[0].anchor_insets[2].ratio, kAnchorFlippedQuarterRatio));
+    /* Candidate 1 (flip-inline): left: anchor(--a right) -> right: anchor(--a left) */
+    GRAVITY_TEST_CHECK(cands[1].anchor_insets[1].has_anchor &&
+                       cands[1].anchor_insets[1].edge == GRAVITY_ANCHOR_LEFT);
+    /* Candidate 2 (@position-try --below): top: anchor(--a bottom) */
+    GRAVITY_TEST_CHECK(cands[2].anchor_insets[0].has_anchor &&
+                       cands[2].anchor_insets[0].edge == GRAVITY_ANCHOR_BOTTOM);
+    return 0;
+}
+
+int test_whatwg_compat_webkit_aliases() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html><html><body style="margin:0">
+      <div id="wb_box" style="display:-webkit-box; width:200px; flex-wrap:wrap">
+        <div id="wb_c1" style="width:120px; height:20px; -webkit-box-ordinal-group:2"></div>
+        <div id="wb_c2" style="width:120px; height:20px; -webkit-box-ordinal-group:1; -webkit-box-flex:1"></div>
+      </div>
+      <fieldset id="wb_fs" style="display:-webkit-box"></fieldset>
+
+      <div id="wk_grad_side" style="width:50px; height:50px; background-image:-webkit-linear-gradient(left, red, blue)"></div>
+      <div id="wk_grad_deg" style="width:50px; height:50px; background-image:-webkit-linear-gradient(0deg, red, blue)"></div>
+
+      <div id="wk_app" style="-webkit-appearance:none"></div>
+      <div id="wk_bgclip" style="-webkit-background-clip:content"></div>
+
+      <div id="wk_tfc_par" style="color:rgb(255, 0, 0); -webkit-text-fill-color:rgb(0, 128, 0); -webkit-text-stroke:2px rgb(0, 0, 255)">
+        <span id="wk_tfc_child">text</span>
+      </div>
+    </body></html>)HTML";
+
+    auto page = create_test_page(kHtml);
+    GRAVITY_TEST_CHECK(page.valid());
+    const GravityDocument* doc = gravity_page_document(page.handle());
+    const GravityStyleTree* styles = gravity_page_styles(page.handle());
+
+    /* -webkit-box ignores flex-wrap, defaults children flex-shrink:0, maps ordinal-group & box-flex, fieldset->block */
+    const GravityComputedStyle* st_wb = gravity_css_style_for_node(styles, find_element_by_id(doc, "wb_box"));
+    const GravityComputedStyle* st_c1 = gravity_css_style_for_node(styles, find_element_by_id(doc, "wb_c1"));
+    const GravityComputedStyle* st_c2 = gravity_css_style_for_node(styles, find_element_by_id(doc, "wb_c2"));
+    const GravityComputedStyle* st_fs = gravity_css_style_for_node(styles, find_element_by_id(doc, "wb_fs"));
+    GRAVITY_TEST_CHECK(st_wb != nullptr && st_wb->display == GRAVITY_DISPLAY_FLEX && st_wb->flex_wrap == GRAVITY_FLEX_NOWRAP);
+    GRAVITY_TEST_CHECK(st_c1 != nullptr && near_f(st_c1->flex_shrink, kFlexShrinkZero) && st_c1->order == kOrdinalSecond);
+    GRAVITY_TEST_CHECK(st_c2 != nullptr && near_f(st_c2->flex_grow, kFlexGrowOne) && st_c2->order == kOrdinalFirst);
+    GRAVITY_TEST_CHECK(st_fs != nullptr && st_fs->display == GRAVITY_DISPLAY_BLOCK);
+
+    /* -webkit-linear-gradient: `left` -> 90deg bearing; polar `0deg` -> 90deg modern bearing */
+    const GravityComputedStyle* st_gs = gravity_css_style_for_node(styles, find_element_by_id(doc, "wk_grad_side"));
+    const GravityComputedStyle* st_gd = gravity_css_style_for_node(styles, find_element_by_id(doc, "wk_grad_deg"));
+    constexpr float kRightBearingDeg = 90.0F;
+    GRAVITY_TEST_CHECK(st_gs != nullptr && st_gs->background_gradient.has_gradient &&
+                       near_f(st_gs->background_gradient.angle_deg, kRightBearingDeg));
+    GRAVITY_TEST_CHECK(st_gd != nullptr && st_gd->background_gradient.has_gradient &&
+                       near_f(st_gd->background_gradient.angle_deg, kRightBearingDeg));
+
+    /* -webkit-appearance: none & -webkit-background-clip: content -> content-box */
+    const GravityComputedStyleExt* ex_app =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "wk_app"));
+    GRAVITY_TEST_CHECK(ex_app != nullptr && ex_app->appearance == GRAVITY_APPEARANCE_NONE);
+    const std::string ser_bc = serialize_computed_style(styles, find_element_by_id(doc, "wk_bgclip"));
+    GRAVITY_TEST_CHECK(ser_bc.find("background-clip: content-box;") != std::string::npos);
+
+    /* -webkit-text-fill-color & -webkit-text-stroke inheritance + CSSOM color preservation */
+    const GravityNodeId n_tfc = find_element_by_id(doc, "wk_tfc_par");
+    const GravityNodeId n_ch = find_element_by_id(doc, "wk_tfc_child");
+    const GravityComputedStyle* st_tfc = gravity_css_style_for_node(styles, n_tfc);
+    const GravityComputedStyleExt* ex_ch = gravity_css_style_ext_for_node(styles, n_ch);
+    GRAVITY_TEST_CHECK(st_tfc != nullptr && st_tfc->color.r == 0U && st_tfc->color.g == kGreenChannel && st_tfc->color.b == 0U);
+    GRAVITY_TEST_CHECK(ex_ch != nullptr && ex_ch->has_text_fill_color &&
+                       ex_ch->text_fill_color.g == kGreenChannel &&
+                       ex_ch->has_text_stroke_color && ex_ch->text_stroke_color.b == kMaxChannel &&
+                       near_f(ex_ch->text_stroke_width_px, kStrokeWidthPx));
+    const std::string ser_tfc = serialize_computed_style(styles, n_tfc);
+    GRAVITY_TEST_CHECK(ser_tfc.find("color: rgb(255, 0, 0);") != std::string::npos);
     return 0;
 }
 
 } /* namespace */
 
 int main() {
-    GRAVITY_RUN_TEST(test_w1c_abi_and_anchor_sizing_smoke);
+    GRAVITY_RUN_TEST(test_w1c_abi_and_spec_constants);
+    GRAVITY_RUN_TEST(test_css_sizing4_aspect_ratio_and_math_edge_cases);
+    GRAVITY_RUN_TEST(test_css_align3_place_shorthands_safe_unsafe_and_baseline);
+    GRAVITY_RUN_TEST(test_css_contain2_display3_pseudo4);
+    GRAVITY_RUN_TEST(test_css_anchor_positioning1);
+    GRAVITY_RUN_TEST(test_whatwg_compat_webkit_aliases);
     GRAVITY_TEST_SUMMARY();
 }

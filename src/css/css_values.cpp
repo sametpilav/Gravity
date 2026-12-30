@@ -35,6 +35,20 @@ constexpr double kSrgbDecodeDiv = 12.92;
 constexpr double kSrgbDecodeExp = 2.4;
 constexpr double kOklabPercentChromaRef = 0.4;
 constexpr double kDefaultGradientAngleDeg = 180.0;
+/* CSS Images 3 §3.2 & WHATWG Compat §3.1.1: cardinal/diagonal linear-gradient bearings */
+constexpr double kGradAngleTopDeg = 0.0;
+constexpr double kGradAngleTopRightDeg = 45.0;
+constexpr double kGradAngleRightDeg = 90.0;
+constexpr double kGradAngleBottomRightDeg = 135.0;
+constexpr double kGradAngleBottomDeg = 180.0;
+constexpr double kGradAngleBottomLeftDeg = 225.0;
+constexpr double kGradAngleLeftDeg = 270.0;
+constexpr double kGradAngleTopLeftDeg = 315.0;
+constexpr double kWebkitGradPolarOriginDeg = 90.0;
+/* CSS Anchor Positioning 1 §4.1: percentage anchor reference midpoint and tolerance */
+constexpr double kAnchorMidPct = 50.0;
+constexpr double kAnchorMidPctEps = 1e-3;
+constexpr float kAnchorCenterRatio = 0.5F;
 constexpr float kTransformIdentity = 1.0F;
 constexpr int kMaxCalcRecursion = 64;
 
@@ -1907,8 +1921,14 @@ private:
                                   ? std::numeric_limits<double>::quiet_NaN()
                                   : a;
                     } else {
-                        res = a - raw_b * std::floor(a / raw_b);
-                        if (res == 0.0) res = std::signbit(raw_b) ? -0.0 : 0.0;
+                        /* CSS Values 4 §10.6.6: exact IEEE-754 remainder shifted to match sign of B */
+                        res = std::fmod(a, raw_b);
+                        if (res != 0.0 && std::signbit(res) != std::signbit(raw_b)) {
+                            res += raw_b;
+                        }
+                        if (res == 0.0 || res == raw_b) {
+                            res = std::signbit(raw_b) ? -0.0 : 0.0;
+                        }
                     }
                 } else if (fn == "rem") {
                     if (std::isinf(a)) {
@@ -1916,8 +1936,11 @@ private:
                     } else if (std::isinf(raw_b)) {
                         res = a;
                     } else {
-                        res = a - raw_b * std::trunc(a / raw_b);
-                        if (res == 0.0 && std::signbit(a)) res = -0.0;
+                        /* CSS Values 4 §10.6.6: exact IEEE-754 truncated remainder matching sign of A */
+                        res = std::fmod(a, raw_b);
+                        if (res == 0.0) {
+                            res = std::signbit(a) ? -0.0 : 0.0;
+                        }
                     }
                 } else {
                     const double b = std::fabs(raw_b);
@@ -1935,6 +1958,9 @@ private:
                             res = (a < 0.0 || a_neg_z) ? -0.0 : 0.0;
                         }
                     } else if (std::isinf(a)) {
+                        res = a;
+                    } else if (std::fmod(a, b) == 0.0) {
+                        /* Exact multiple of step B: preserve A and signed zero without division drift */
                         res = a;
                     } else {
                         const double q = a / b;
@@ -4640,6 +4666,7 @@ bool parse_color_from_tokens(const std::vector<Token>& tokens,
 }
 
 bool parse_aspect_ratio_tokens(const std::vector<Token>& tokens, float& out_ratio) {
+    /* CSS Sizing 4 §5.1: aspect-ratio: auto | <ratio> | auto && <ratio> */
     std::vector<Token> clean;
     for (const Token& t : tokens) {
         if (t.kind != TokenKind::Whitespace && t.kind != TokenKind::Eof) clean.push_back(t);
@@ -4650,27 +4677,68 @@ bool parse_aspect_ratio_tokens(const std::vector<Token>& tokens, float& out_rati
         out_ratio = 0.0F;
         return true;
     }
-    size_t idx = 0U;
-    if (clean[0].kind == TokenKind::Ident && ascii_lower(clean[0].text) == "auto") {
-        idx = 1U;
+    size_t start = 0U;
+    size_t end = clean.size();
+    bool saw_auto = false;
+    if (clean[start].kind == TokenKind::Ident && ascii_lower(clean[start].text) == "auto") {
+        saw_auto = true;
+        ++start;
+    } else if (clean[end - 1U].kind == TokenKind::Ident &&
+               ascii_lower(clean[end - 1U].text) == "auto") {
+        saw_auto = true;
+        --end;
     }
-    if (idx < clean.size() && clean[idx].kind == TokenKind::Number) {
-        const double num = clean[idx].number_value;
+    if (start >= end) return false;
+    /* Reject duplicate `auto` tokens inside the ratio portion. */
+    if (saw_auto) {
+        for (size_t k = start; k < end; ++k) {
+            if (clean[k].kind == TokenKind::Ident && ascii_lower(clean[k].text) == "auto") {
+                return false;
+            }
+        }
+    }
+    /* Find top-level '/' separating numerator and denominator (respecting math parens). */
+    size_t slash = end;
+    size_t paren_depth = 0U;
+    for (size_t k = start; k < end; ++k) {
+        if (clean[k].kind == TokenKind::Function || clean[k].kind == TokenKind::LeftParen) {
+            ++paren_depth;
+        } else if (clean[k].kind == TokenKind::RightParen && paren_depth > 0U) {
+            --paren_depth;
+        } else if (paren_depth == 0U && clean[k].kind == TokenKind::Delim && clean[k].delim == '/') {
+            if (slash != end) return false;
+            slash = k;
+        }
+    }
+    GravityCssCalcContext ratio_ctx{};
+    ratio_ctx.viewport_width_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_WIDTH);
+    ratio_ctx.viewport_height_px = static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT);
+    ratio_ctx.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    ratio_ctx.font_px = ratio_ctx.root_font_px;
+    auto eval_ratio_side = [&](size_t s_idx, size_t e_idx, double& out_val) -> bool {
+        if (s_idx >= e_idx) return false;
+        if (s_idx + 1U == e_idx && clean[s_idx].kind == TokenKind::Number) {
+            out_val = clean[s_idx].number_value;
+            return std::isfinite(out_val) && out_val >= 0.0;
+        }
+        std::vector<Token> sub(clean.begin() + static_cast<std::ptrdiff_t>(s_idx),
+                               clean.begin() + static_cast<std::ptrdiff_t>(e_idx));
+        return parse_scalar_number_ex(sub, ratio_ctx, false, out_val) &&
+               std::isfinite(out_val) && out_val >= 0.0;
+    };
+    double num = 0.0;
+    if (slash < end) {
+        double den = 0.0;
+        if (!eval_ratio_side(start, slash, num) || !eval_ratio_side(slash + 1U, end, den)) {
+            return false;
+        }
         /* CSS Values 4 §10.4: <ratio> permits non-negative numbers including degenerate 0. */
-        if (!std::isfinite(num) || num < 0.0) return false;
-        if (idx + 2U < clean.size() && clean[idx + 1U].kind == TokenKind::Delim &&
-            clean[idx + 1U].delim == '/' && clean[idx + 2U].kind == TokenKind::Number) {
-            const double den = clean[idx + 2U].number_value;
-            if (!std::isfinite(den) || den < 0.0) return false;
-            out_ratio = (num > 0.0 && den > 0.0) ? static_cast<float>(num / den) : 0.0F;
-            return true;
-        }
-        if (idx + 1U == clean.size()) {
-            out_ratio = static_cast<float>(num);
-            return true;
-        }
+        out_ratio = (num > 0.0 && den > 0.0) ? static_cast<float>(num / den) : 0.0F;
+        return true;
     }
-    return false;
+    if (!eval_ratio_side(start, end, num)) return false;
+    out_ratio = static_cast<float>(num);
+    return true;
 }
 
 bool parse_font_family_tokens(const std::vector<Token>& tokens, std::string& out_family) {
@@ -5073,7 +5141,8 @@ struct ParsedGradientPrelude {
 bool word_slice_is_grad_prelude_start(const std::vector<std::vector<Token>>& words,
                                       bool is_lin,
                                       bool is_rad,
-                                      bool is_con) {
+                                      bool is_con,
+                                      bool is_webkit_legacy = false) {
     if (words.empty()) return false;
     for (const auto& w : words) {
         if (w.size() == 1U && w[0].kind == TokenKind::Ident &&
@@ -5086,9 +5155,16 @@ bool word_slice_is_grad_prelude_start(const std::vector<std::vector<Token>>& wor
     if (w0.size() == 1U && w0[0].kind == TokenKind::Ident) {
         const std::string kw = ascii_lower(w0[0].text);
         if (is_lin && kw == "to") return true;
+        if (is_webkit_legacy && is_lin &&
+            (kw == "top" || kw == "bottom" || kw == "left" || kw == "right")) {
+            return true;
+        }
         if (is_rad && (kw == "circle" || kw == "ellipse" || kw == "closest-side" ||
                        kw == "farthest-side" || kw == "closest-corner" ||
-                       kw == "farthest-corner" || kw == "at")) {
+                       kw == "farthest-corner" || kw == "at" ||
+                       (is_webkit_legacy &&
+                        (kw == "top" || kw == "bottom" || kw == "left" || kw == "right" ||
+                         kw == "center")))) {
             return true;
         }
         if (is_con && (kw == "from" || kw == "at")) return true;
@@ -5121,12 +5197,13 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
                             bool is_con,
                             const GravityCssCalcContext& ctx,
                             bool resolve_computed,
-                            ParsedGradientPrelude& out) {
+                            ParsedGradientPrelude& out,
+                            bool is_webkit_legacy = false) {
     out = ParsedGradientPrelude{};
     out.angle_deg = is_con ? 0.0 : kDefaultGradientAngleDeg;
     const auto words = split_tokens_by_space(first_arg);
     if (words.empty()) return false; /* Empty first arg e.g. gradient(, red, blue) */
-    if (!word_slice_is_grad_prelude_start(words, is_lin, is_rad, is_con)) {
+    if (!word_slice_is_grad_prelude_start(words, is_lin, is_rad, is_con, is_webkit_legacy)) {
         return true; /* Not a prelude; treat as first color stop */
     }
     out.is_prelude = true;
@@ -5149,9 +5226,10 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
         if (is_lin) {
             double parsed_deg = 0.0;
             if (words[wi].size() == 1U && parse_angle_deg(words[wi][0], parsed_deg)) {
-                out.angle_deg = parsed_deg;
+                /* WHATWG Compat §3.1.1: -webkit-linear-gradient polar angle is CCW from east (0deg -> 90deg). */
+                out.angle_deg = is_webkit_legacy ? (kWebkitGradPolarOriginDeg - parsed_deg) : parsed_deg;
                 if (resolve_computed) {
-                    spec_parts.push_back(fmt_grad_num(parsed_deg) + "deg");
+                    spec_parts.push_back(fmt_grad_num(out.angle_deg) + "deg");
                 } else {
                     spec_parts.push_back(serialize_token_slice(words[wi], 0U, words[wi].size()));
                 }
@@ -5159,14 +5237,60 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
             } else if (!words[wi].empty() && words[wi][0].kind == TokenKind::Function &&
                        is_css_math_function_name(ascii_lower(words[wi][0].text)) &&
                        evaluate_angle_calc_deg(words[wi], 0U, words[wi].size(), ctx, parsed_deg)) {
-                out.angle_deg = parsed_deg;
+                out.angle_deg = is_webkit_legacy ? (kWebkitGradPolarOriginDeg - parsed_deg) : parsed_deg;
                 if (resolve_computed) {
-                    spec_parts.push_back(fmt_grad_num(parsed_deg) + "deg");
+                    spec_parts.push_back(fmt_grad_num(out.angle_deg) + "deg");
                 } else {
                     spec_parts.push_back(serialize_token_slice(words[wi], 0U, words[wi].size()));
                 }
                 ++wi;
-            } else if (words[wi].size() == 1U && words[wi][0].kind == TokenKind::Ident &&
+            } else if (is_webkit_legacy && words[wi].size() == 1U &&
+                       words[wi][0].kind == TokenKind::Ident &&
+                       ascii_lower(words[wi][0].text) != "to") {
+                /* WHATWG Compat §3.1.1: legacy -webkit-linear-gradient(<side-or-corner>) gives START edge. */
+                bool from_top = false, from_bottom = false, from_left = false, from_right = false;
+                size_t dir_count = 0U;
+                std::string side_str;
+                while (wi < words.size() && words[wi].size() == 1U &&
+                       words[wi][0].kind == TokenKind::Ident) {
+                    const std::string dir = ascii_lower(words[wi][0].text);
+                    if (dir == "top") {
+                        if (from_top || from_bottom) return false;
+                        from_top = true;
+                    } else if (dir == "bottom") {
+                        if (from_top || from_bottom) return false;
+                        from_bottom = true;
+                    } else if (dir == "left") {
+                        if (from_left || from_right) return false;
+                        from_left = true;
+                    } else if (dir == "right") {
+                        if (from_left || from_right) return false;
+                        from_right = true;
+                    } else {
+                        break;
+                    }
+                    if (!side_str.empty()) side_str.push_back(' ');
+                    side_str.append(dir);
+                    ++dir_count;
+                    ++wi;
+                }
+                if (dir_count == 0U || dir_count > 2U) return false;
+                /* Starting from X == modern "to opposite(X)". */
+                const bool go_bottom = from_top;
+                const bool go_top = from_bottom;
+                const bool go_right = from_left;
+                const bool go_left = from_right;
+                if (go_right && !go_top && !go_bottom) out.angle_deg = kGradAngleRightDeg;
+                else if (go_left && !go_top && !go_bottom) out.angle_deg = kGradAngleLeftDeg;
+                else if (go_top && !go_left && !go_right) out.angle_deg = kGradAngleTopDeg;
+                else if (go_bottom && !go_left && !go_right) out.angle_deg = kGradAngleBottomDeg;
+                else if (go_top && go_right) out.angle_deg = kGradAngleTopRightDeg;
+                else if (go_bottom && go_right) out.angle_deg = kGradAngleBottomRightDeg;
+                else if (go_bottom && go_left) out.angle_deg = kGradAngleBottomLeftDeg;
+                else if (go_top && go_left) out.angle_deg = kGradAngleTopLeftDeg;
+                spec_parts.push_back(side_str);
+            } else if (!is_webkit_legacy && words[wi].size() == 1U &&
+                       words[wi][0].kind == TokenKind::Ident &&
                        ascii_lower(words[wi][0].text) == "to") {
                 bool go_top = false, go_bottom = false, go_left = false, go_right = false;
                 size_t dir_count = 0U;
@@ -5196,14 +5320,14 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
                     ++wi;
                 }
                 if (dir_count == 0U || dir_count > 2U) return false;
-                if (go_right && !go_top && !go_bottom) out.angle_deg = 90.0;
-                else if (go_left && !go_top && !go_bottom) out.angle_deg = 270.0;
-                else if (go_top && !go_left && !go_right) out.angle_deg = 0.0;
-                else if (go_bottom && !go_left && !go_right) out.angle_deg = 180.0;
-                else if (go_top && go_right) out.angle_deg = 45.0;
-                else if (go_bottom && go_right) out.angle_deg = 135.0;
-                else if (go_bottom && go_left) out.angle_deg = 225.0;
-                else if (go_top && go_left) out.angle_deg = 315.0;
+                if (go_right && !go_top && !go_bottom) out.angle_deg = kGradAngleRightDeg;
+                else if (go_left && !go_top && !go_bottom) out.angle_deg = kGradAngleLeftDeg;
+                else if (go_top && !go_left && !go_right) out.angle_deg = kGradAngleTopDeg;
+                else if (go_bottom && !go_left && !go_right) out.angle_deg = kGradAngleBottomDeg;
+                else if (go_top && go_right) out.angle_deg = kGradAngleTopRightDeg;
+                else if (go_bottom && go_right) out.angle_deg = kGradAngleBottomRightDeg;
+                else if (go_bottom && go_left) out.angle_deg = kGradAngleBottomLeftDeg;
+                else if (go_top && go_left) out.angle_deg = kGradAngleTopLeftDeg;
                 spec_parts.push_back(to_str);
             } else {
                 return false;
@@ -5216,6 +5340,18 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
             bool has_extent_kw = false;
             bool has_pos = false;
             std::string pos_str;
+            if (is_webkit_legacy) {
+                /* WHATWG Compat §3.1.2: legacy -webkit-radial-gradient(<position>, ...) allows leading position without "at". */
+                size_t probe_wi = wi;
+                std::string legacy_pos;
+                if (parse_grad_position_phrase(
+                        words, probe_wi, ctx, resolve_computed, out.cx_pct, out.cy_pct, legacy_pos) &&
+                    probe_wi == words.size()) {
+                    wi = probe_wi;
+                    has_pos = true;
+                    pos_str = std::move(legacy_pos);
+                }
+            }
             while (wi < words.size()) {
                 if (words[wi].size() == 1U && words[wi][0].kind == TokenKind::Ident) {
                     const std::string lw = ascii_lower(words[wi][0].text);
@@ -5375,8 +5511,15 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
     for (size_t i = 0U; i < tokens.size(); ++i) {
         if (tokens[i].kind != TokenKind::Function) continue;
         const std::string fn = ascii_lower(tokens[i].text);
-        const bool is_lin = (fn == "linear-gradient" || fn == "repeating-linear-gradient");
-        const bool is_rad = (fn == "radial-gradient" || fn == "repeating-radial-gradient");
+        const bool is_webkit_lin =
+            (fn == "-webkit-linear-gradient" || fn == "-webkit-repeating-linear-gradient");
+        const bool is_webkit_rad =
+            (fn == "-webkit-radial-gradient" || fn == "-webkit-repeating-radial-gradient");
+        const bool is_webkit_legacy = is_webkit_lin || is_webkit_rad;
+        const bool is_lin =
+            (fn == "linear-gradient" || fn == "repeating-linear-gradient" || is_webkit_lin);
+        const bool is_rad =
+            (fn == "radial-gradient" || fn == "repeating-radial-gradient" || is_webkit_rad);
         const bool is_con = (fn == "conic-gradient" || fn == "repeating-conic-gradient");
         if (!is_lin && !is_rad && !is_con) continue;
 
@@ -5384,12 +5527,13 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
         const auto args = split_fn_args_by_comma(tokens, i, closed);
         if (!closed || args.empty()) return false;
 
-        out_repeating = (fn.rfind("repeating-", 0U) == 0U);
+        out_repeating = (fn.find("repeating-") != std::string::npos);
         out_kind = is_rad ? GRAVITY_GRADIENT_RADIAL
                           : (is_con ? GRAVITY_GRADIENT_CONIC : GRAVITY_GRADIENT_LINEAR);
 
         ParsedGradientPrelude prelude{};
-        if (!parse_gradient_prelude(args[0], is_lin, is_rad, is_con, stop_ctx, false, prelude)) {
+        if (!parse_gradient_prelude(
+                args[0], is_lin, is_rad, is_con, stop_ctx, false, prelude, is_webkit_legacy)) {
             return false;
         }
         const double angle_deg = prelude.angle_deg;
@@ -5612,15 +5756,23 @@ bool format_gradient_string_impl(const std::vector<Token>& tokens,
     while (fn_idx < tokens.size() && tokens[fn_idx].kind != TokenKind::Function) ++fn_idx;
     if (fn_idx >= tokens.size()) return false;
     const std::string fn = ascii_lower(tokens[fn_idx].text);
-    const bool is_lin = (fn == "linear-gradient" || fn == "repeating-linear-gradient");
-    const bool is_rad = (fn == "radial-gradient" || fn == "repeating-radial-gradient");
+    const bool is_webkit_lin =
+        (fn == "-webkit-linear-gradient" || fn == "-webkit-repeating-linear-gradient");
+    const bool is_webkit_rad =
+        (fn == "-webkit-radial-gradient" || fn == "-webkit-repeating-radial-gradient");
+    const bool is_webkit_legacy = is_webkit_lin || is_webkit_rad;
+    const bool is_lin =
+        (fn == "linear-gradient" || fn == "repeating-linear-gradient" || is_webkit_lin);
+    const bool is_rad =
+        (fn == "radial-gradient" || fn == "repeating-radial-gradient" || is_webkit_rad);
     const bool is_con = (fn == "conic-gradient" || fn == "repeating-conic-gradient");
     bool closed = false;
     const auto args = split_fn_args_by_comma(tokens, fn_idx, closed);
     if (!closed || args.empty()) return false;
 
     ParsedGradientPrelude prelude{};
-    if (!parse_gradient_prelude(args[0], is_lin, is_rad, is_con, stop_ctx, resolve_computed, prelude)) {
+    if (!parse_gradient_prelude(
+            args[0], is_lin, is_rad, is_con, stop_ctx, resolve_computed, prelude, is_webkit_legacy)) {
         return false;
     }
     const size_t stop_start = prelude.is_prelude ? 1U : 0U;
@@ -6672,13 +6824,16 @@ bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
                                   GravityCssAnchorSpec& out_spec,
                                   GravityCssLength& out_fallback,
                                   bool& out_has_fallback) {
+    /* CSS Anchor Positioning Level 1 §4.1 / §4.2:
+     * anchor( <anchor-element>? && <anchor-side>, <length-percentage>? )
+     * anchor-size( [ <anchor-element> || <anchor-size> ]?, <length-percentage>? ) */
     out_spec = GravityCssAnchorSpec{};
     out_has_fallback = false;
     size_t s = 0U;
     size_t e = tokens.size();
     while (s < e && tokens[s].kind == TokenKind::Whitespace) ++s;
     while (e > s && tokens[e - 1U].kind == TokenKind::Whitespace) --e;
-    if (e < s + 3U || tokens[s].kind != TokenKind::Function) return false;
+    if (e < s + 2U || tokens[s].kind != TokenKind::Function) return false;
     const std::string fn = ascii_lower(tokens[s].text);
     const std::string_view expected = is_size_fn ? "anchor-size" : "anchor";
     if (fn != expected || tokens[e - 1U].kind != TokenKind::RightParen) return false;
@@ -6686,52 +6841,85 @@ bool parse_anchor_function_tokens(const std::vector<Token>& tokens,
     std::vector<Token> inner(tokens.begin() + static_cast<ptrdiff_t>(s + 1U),
                              tokens.begin() + static_cast<ptrdiff_t>(e - 1U));
     const auto comma_parts = split_tokens_by_comma(inner);
-    if (comma_parts.empty() || comma_parts.size() > 2U) return false;
-
-    const auto head_parts = split_tokens_by_space(comma_parts[0]);
-    if (head_parts.empty() || head_parts.size() > 2U) return false;
-
-    std::string name_part;
-    size_t edge_idx = 0U;
-    if (head_parts.size() == 2U && head_parts[0].size() == 1U &&
-        head_parts[0][0].kind == TokenKind::Ident &&
-        head_parts[0][0].text.starts_with("--")) {
-        name_part = head_parts[0][0].text;
-        edge_idx = 1U;
-    } else if (head_parts.size() != 1U) {
+    if (comma_parts.size() > 2U) return false;
+    if (comma_parts.empty()) {
+        if (!is_size_fn) return false;
+    } else if (comma_parts.size() == 2U && comma_parts[0].empty()) {
         return false;
     }
-    if (head_parts[edge_idx].size() != 1U) return false;
-    const Token& et = head_parts[edge_idx][0];
+
+    const auto head_parts = comma_parts.empty() ? std::vector<std::vector<Token>>{}
+                                                : split_tokens_by_space(comma_parts[0]);
+    if (head_parts.size() > 2U) return false;
+    if (!is_size_fn && head_parts.empty()) return false;
+
+    std::string name_part;
+    bool has_edge = false;
     GravityCssAnchorEdge edge = GRAVITY_ANCHOR_EDGE_NONE;
     float pct_ratio = 0.0F;
-    if (et.kind == TokenKind::Ident) {
-        const std::string kw = ascii_lower(et.text);
-        if (!is_size_fn) {
-            if (kw == "top") edge = GRAVITY_ANCHOR_TOP;
-            else if (kw == "right") edge = GRAVITY_ANCHOR_RIGHT;
-            else if (kw == "bottom") edge = GRAVITY_ANCHOR_BOTTOM;
-            else if (kw == "left") edge = GRAVITY_ANCHOR_LEFT;
-            else if (kw == "start" || kw == "self-start") edge = GRAVITY_ANCHOR_START;
-            else if (kw == "end" || kw == "self-end") edge = GRAVITY_ANCHOR_END;
-            else if (kw == "center") { edge = GRAVITY_ANCHOR_CENTER; pct_ratio = 0.5F; }
-            else if (kw == "inside") edge = GRAVITY_ANCHOR_INSIDE;
-            else if (kw == "outside") edge = GRAVITY_ANCHOR_OUTSIDE;
-        } else {
-            if (kw == "width") edge = GRAVITY_ANCHOR_SIZE_WIDTH;
-            else if (kw == "height") edge = GRAVITY_ANCHOR_SIZE_HEIGHT;
-            else if (kw == "block" || kw == "self-block") edge = GRAVITY_ANCHOR_SIZE_BLOCK;
-            else if (kw == "inline" || kw == "self-inline") edge = GRAVITY_ANCHOR_SIZE_INLINE;
+
+    auto parse_side_or_size = [&](const std::vector<Token>& grp) -> bool {
+        if (grp.empty()) return false;
+        if (grp.size() == 1U && grp[0].kind == TokenKind::Ident) {
+            const std::string kw = ascii_lower(grp[0].text);
+            if (!is_size_fn) {
+                if (kw == "top") { edge = GRAVITY_ANCHOR_TOP; return true; }
+                if (kw == "right") { edge = GRAVITY_ANCHOR_RIGHT; return true; }
+                if (kw == "bottom") { edge = GRAVITY_ANCHOR_BOTTOM; return true; }
+                if (kw == "left") { edge = GRAVITY_ANCHOR_LEFT; return true; }
+                if (kw == "start" || kw == "self-start") { edge = GRAVITY_ANCHOR_START; return true; }
+                if (kw == "end" || kw == "self-end") { edge = GRAVITY_ANCHOR_END; return true; }
+                if (kw == "center") { edge = GRAVITY_ANCHOR_CENTER; pct_ratio = kAnchorCenterRatio; return true; }
+                if (kw == "inside") { edge = GRAVITY_ANCHOR_INSIDE; return true; }
+                if (kw == "outside") { edge = GRAVITY_ANCHOR_OUTSIDE; return true; }
+            } else {
+                if (kw == "width") { edge = GRAVITY_ANCHOR_SIZE_WIDTH; return true; }
+                if (kw == "height") { edge = GRAVITY_ANCHOR_SIZE_HEIGHT; return true; }
+                if (kw == "block" || kw == "self-block") { edge = GRAVITY_ANCHOR_SIZE_BLOCK; return true; }
+                if (kw == "inline" || kw == "self-inline") { edge = GRAVITY_ANCHOR_SIZE_INLINE; return true; }
+            }
+            return false;
         }
-    } else if (!is_size_fn && et.kind == TokenKind::Percentage) {
-        constexpr double kMidPct = 50.0;
-        constexpr double kHundredPct = 100.0;
-        pct_ratio = static_cast<float>(et.number_value / kHundredPct);
-        if (std::fabs(et.number_value - kMidPct) < 1e-3) edge = GRAVITY_ANCHOR_CENTER;
-        else if (et.number_value < kMidPct) edge = GRAVITY_ANCHOR_START;
-        else edge = GRAVITY_ANCHOR_END;
+        if (!is_size_fn) {
+            double pct_val = 0.0;
+            bool ok_pct = false;
+            if (grp.size() == 1U && grp[0].kind == TokenKind::Percentage) {
+                pct_val = grp[0].number_value;
+                ok_pct = std::isfinite(pct_val);
+            } else if (grp[0].kind == TokenKind::Function &&
+                       is_css_math_function_name(ascii_lower(grp[0].text))) {
+                bool is_pct = false;
+                if (evaluate_scalar_or_pct_calc_ex(grp, 0U, grp.size(), ctx, false, true, is_pct, pct_val) &&
+                    is_pct && std::isfinite(pct_val)) {
+                    ok_pct = true;
+                }
+            }
+            if (ok_pct) {
+                pct_ratio = static_cast<float>(pct_val / kPercentDivisor);
+                edge = (std::fabs(pct_val - kAnchorMidPct) < kAnchorMidPctEps)
+                           ? GRAVITY_ANCHOR_CENTER
+                           : GRAVITY_ANCHOR_START;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (const auto& grp : head_parts) {
+        if (grp.size() == 1U && grp[0].kind == TokenKind::Ident && grp[0].text.starts_with("--")) {
+            if (!name_part.empty()) return false;
+            name_part = grp[0].text;
+        } else if (!has_edge && parse_side_or_size(grp)) {
+            has_edge = true;
+        } else {
+            return false;
+        }
     }
-    if (edge == GRAVITY_ANCHOR_EDGE_NONE) return false;
+    if (!is_size_fn && !has_edge) return false;
+    if (is_size_fn && !has_edge) {
+        /* CSS Anchor Positioning 1 §4.2: omitted <anchor-size> resolves against the same axis as the property. */
+        edge = GRAVITY_ANCHOR_CENTER;
+    }
 
     if (comma_parts.size() == 2U) {
         if (!parse_length_from_tokens(comma_parts[1], ctx, true, out_fallback)) {

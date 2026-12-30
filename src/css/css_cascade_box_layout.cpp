@@ -13,14 +13,20 @@ namespace gravity::css_internal {
 
 namespace {
 
+/* CSS Contain 2 / CSS Display 3 / WHATWG Compat named helpers */
+constexpr uint8_t kBreakInsideAvoidBit = 1U;
+
 bool parse_display_kw(std::string_view kw, GravityCssDisplay& out) noexcept {
     if (kw == "none") { out = GRAVITY_DISPLAY_NONE; return true; }
     if (kw == "block") { out = GRAVITY_DISPLAY_BLOCK; return true; }
     if (kw == "flow-root") { out = GRAVITY_DISPLAY_FLOW_ROOT; return true; }
     if (kw == "inline") { out = GRAVITY_DISPLAY_INLINE; return true; }
     if (kw == "inline-block") { out = GRAVITY_DISPLAY_INLINE_BLOCK; return true; }
-    if (kw == "flex" || kw == "-webkit-box") { out = GRAVITY_DISPLAY_FLEX; return true; }
-    if (kw == "inline-flex" || kw == "-webkit-inline-box") { out = GRAVITY_DISPLAY_INLINE_FLEX; return true; }
+    if (kw == "flex" || kw == "-webkit-flex" || kw == "-webkit-box") { out = GRAVITY_DISPLAY_FLEX; return true; }
+    if (kw == "inline-flex" || kw == "-webkit-inline-flex" || kw == "-webkit-inline-box") {
+        out = GRAVITY_DISPLAY_INLINE_FLEX;
+        return true;
+    }
     if (kw == "grid" || kw == "grid-lanes") { out = GRAVITY_DISPLAY_GRID; return true; }
     if (kw == "inline-grid" || kw == "inline-grid-lanes") { out = GRAVITY_DISPLAY_INLINE_GRID; return true; }
     if (kw == "list-item") { out = GRAVITY_DISPLAY_LIST_ITEM; return true; }
@@ -41,9 +47,13 @@ bool parse_display_kw(std::string_view kw, GravityCssDisplay& out) noexcept {
 bool parse_display_tokens(const std::vector<Token>& tokens,
                           GravityCssDisplay& out,
                           bool& out_grid_lanes,
-                          bool& out_legacy_box) noexcept {
+                          bool& out_legacy_box,
+                          bool& out_run_in,
+                          bool& out_list_item_flow_root) noexcept {
     out_grid_lanes = false;
     out_legacy_box = false;
+    out_run_in = false;
+    out_list_item_flow_root = false;
     std::vector<std::string> kws;
     for (const Token& t : tokens) {
         if (t.kind == TokenKind::Ident) kws.push_back(ascii_lower(t.text));
@@ -51,29 +61,55 @@ bool parse_display_tokens(const std::vector<Token>& tokens,
     }
     if (kws.size() == 1U) {
         const std::string& kw = kws[0];
+        if (kw == "run-in") {
+            out = GRAVITY_DISPLAY_BLOCK;
+            out_run_in = true;
+            return true;
+        }
         if (!parse_display_kw(kw, out)) return false;
         out_grid_lanes = (kw == "grid-lanes" || kw == "inline-grid-lanes");
         out_legacy_box = (kw == "-webkit-box" || kw == "-webkit-inline-box");
         return true;
     }
-    if (kws.size() == 2U) {
+    if (kws.size() == 2U || kws.size() == 3U) {
         bool has_inline = false;
         bool has_block = false;
+        bool has_run_in = false;
+        bool has_list_item = false;
         std::string inner;
         for (const std::string& w : kws) {
             if (w == "inline") {
-                if (has_inline || has_block) return false;
+                if (has_inline || has_block || has_run_in) return false;
                 has_inline = true;
             } else if (w == "block") {
-                if (has_inline || has_block) return false;
+                if (has_inline || has_block || has_run_in) return false;
                 has_block = true;
+            } else if (w == "run-in") {
+                if (has_inline || has_block || has_run_in) return false;
+                has_run_in = true;
+            } else if (w == "list-item") {
+                if (has_list_item) return false;
+                has_list_item = true;
             } else if (inner.empty()) {
                 inner = w;
             } else {
                 return false;
             }
         }
-        if ((!has_inline && !has_block) || inner.empty()) return false;
+        if (has_list_item) {
+            /* CSS Display 3 §2: <display-listitem> = <display-outside>? && [ flow | flow-root ]? && list-item */
+            if (!inner.empty() && inner != "flow" && inner != "flow-root") return false;
+            out = GRAVITY_DISPLAY_LIST_ITEM;
+            out_run_in = has_run_in;
+            out_list_item_flow_root = (inner == "flow-root");
+            return true;
+        }
+        if (kws.size() != 2U || (!has_inline && !has_block && !has_run_in) || inner.empty()) return false;
+        if (has_run_in) {
+            if (inner == "flow") { out = GRAVITY_DISPLAY_BLOCK; out_run_in = true; return true; }
+            if (inner == "flow-root") { out = GRAVITY_DISPLAY_FLOW_ROOT; out_run_in = true; return true; }
+            return false;
+        }
         if (inner == "flow") { out = has_inline ? GRAVITY_DISPLAY_INLINE : GRAVITY_DISPLAY_BLOCK; return true; }
         if (inner == "flow-root") { out = has_inline ? GRAVITY_DISPLAY_INLINE_BLOCK : GRAVITY_DISPLAY_FLOW_ROOT; return true; }
         if (inner == "flex") { out = has_inline ? GRAVITY_DISPLAY_INLINE_FLEX : GRAVITY_DISPLAY_FLEX; return true; }
@@ -82,6 +118,60 @@ bool parse_display_tokens(const std::vector<Token>& tokens,
             out = has_inline ? GRAVITY_DISPLAY_INLINE_GRID : GRAVITY_DISPLAY_GRID;
             out_grid_lanes = (inner == "grid-lanes");
             return true;
+        }
+    }
+    return false;
+}
+
+bool is_table_internal_display(GravityCssDisplay d) noexcept {
+    return d == GRAVITY_DISPLAY_TABLE_ROW || d == GRAVITY_DISPLAY_TABLE_CELL ||
+           d == GRAVITY_DISPLAY_TABLE_ROW_GROUP || d == GRAVITY_DISPLAY_TABLE_HEADER_GROUP ||
+           d == GRAVITY_DISPLAY_TABLE_FOOTER_GROUP || d == GRAVITY_DISPLAY_TABLE_COLUMN ||
+           d == GRAVITY_DISPLAY_TABLE_COLUMN_GROUP || d == GRAVITY_DISPLAY_TABLE_CAPTION;
+}
+
+bool is_legend_element(const GravityDocument* doc, GravityAtom tag) noexcept {
+    if (doc == nullptr || tag == GRAVITY_ATOM_INVALID) return false;
+    const GravityStrSpan nm = gravity_atom_name(gravity_document_atoms_const(doc), tag);
+    return nm.data != nullptr && std::string_view(nm.data, nm.length) == "legend";
+}
+
+bool is_ruby_non_containable(GravityAtom tag,
+                             GravityCssDisplay display,
+                             PropMap& prop_map) noexcept {
+    if (tag == GRAVITY_ATOM_RB || tag == GRAVITY_ATOM_RT ||
+        tag == GRAVITY_ATOM_RTC || tag == GRAVITY_ATOM_RP) {
+        return true;
+    }
+    if (tag == GRAVITY_ATOM_RUBY && display == GRAVITY_DISPLAY_INLINE) {
+        return true;
+    }
+    if (auto it = prop_map.find("display"); it != prop_map.end() && !it->second.empty()) {
+        const CandidateDecl* w = select_winning_candidate(it->second);
+        if (w != nullptr) {
+            const std::string kw = ident_lower(w->tokens);
+            if (kw == "ruby" || kw == "ruby-base" || kw == "ruby-text" ||
+                kw == "ruby-base-container" || kw == "ruby-text-container") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool is_replaced_or_widget_element(const GravityDocument* doc, GravityAtom tag) noexcept {
+    if (tag == GRAVITY_ATOM_IMG || tag == GRAVITY_ATOM_SVG || tag == GRAVITY_ATOM_IFRAME ||
+        tag == GRAVITY_ATOM_EMBED || tag == GRAVITY_ATOM_OBJECT || tag == GRAVITY_ATOM_INPUT ||
+        tag == GRAVITY_ATOM_SELECT || tag == GRAVITY_ATOM_TEXTAREA || tag == GRAVITY_ATOM_BUTTON) {
+        return true;
+    }
+    if (doc != nullptr && tag != GRAVITY_ATOM_INVALID) {
+        const GravityStrSpan nm = gravity_atom_name(gravity_document_atoms_const(doc), tag);
+        if (nm.data != nullptr) {
+            const std::string_view sv(nm.data, nm.length);
+            if (sv == "canvas" || sv == "video" || sv == "audio") {
+                return true;
+            }
         }
     }
     return false;
@@ -114,20 +204,51 @@ bool parse_align_value(const std::vector<Token>& tokens,
     for (const Token& t : tokens) {
         if (t.kind == TokenKind::Ident) {
             idents.push_back(ascii_lower(t.text));
+        } else if (t.kind != TokenKind::Whitespace && t.kind != TokenKind::Eof) {
+            return false;
         }
     }
     if (idents.empty()) return false;
-    if (idents.size() >= 2U && idents[1] == "baseline") {
+    if (idents.size() == 2U && idents[1] == "baseline" &&
+        (idents[0] == "first" || idents[0] == "last")) {
         out_align = GRAVITY_ALIGN_BASELINE;
         if (idents[0] == "last") out_flags |= GRAVITY_ALIGN_FLAG_LAST_BASELINE;
         return true;
     }
+    if (allow_left_right && idents.size() == 2U &&
+        (idents[0] == "legacy" || idents[1] == "legacy")) {
+        const std::string& side = (idents[0] == "legacy") ? idents[1] : idents[0];
+        if (side == "left") {
+            out_align = GRAVITY_ALIGN_FLEX_START;
+            out_flags |= GRAVITY_ALIGN_FLAG_PHYSICAL_LR;
+            return true;
+        }
+        if (side == "right") {
+            out_align = GRAVITY_ALIGN_FLEX_END;
+            out_flags |= GRAVITY_ALIGN_FLAG_PHYSICAL_LR;
+            return true;
+        }
+        if (side == "center") {
+            out_align = GRAVITY_ALIGN_CENTER;
+            return true;
+        }
+        return false;
+    }
     size_t idx = 0U;
-    if ((idents[0] == "safe" || idents[0] == "unsafe") && idents.size() >= 2U) {
-        if (idents[0] == "safe") out_flags |= GRAVITY_ALIGN_FLAG_SAFE;
+    bool has_overflow_kw = false;
+    if ((idents[0] == "safe" || idents[0] == "unsafe") && idents.size() == 2U) {
+        out_flags |= (idents[0] == "safe") ? static_cast<uint8_t>(GRAVITY_ALIGN_FLAG_SAFE)
+                                           : static_cast<uint8_t>(GRAVITY_ALIGN_FLAG_UNSAFE);
+        has_overflow_kw = true;
         idx = 1U;
+    } else if (idents.size() != 1U) {
+        return false;
     }
     const std::string& kw = idents[idx];
+    if (has_overflow_kw && (kw == "normal" || kw == "stretch" || kw == "baseline" ||
+                            kw == "space-between" || kw == "space-around" || kw == "space-evenly")) {
+        return false;
+    }
     if (kw == "normal") {
         out_align = GRAVITY_ALIGN_STRETCH;
         out_flags |= GRAVITY_ALIGN_FLAG_NORMAL;
@@ -800,14 +921,60 @@ bool expand_box_layout_shorthand(PropMap& map,
         push_candidate(map, "flex-wrap", key, wrap_toks);
         return true;
     }
+    if (name_lower == "-webkit-appearance") {
+        push_candidate(map, "appearance", key, resolved_tokens);
+        return true;
+    }
+    if (name_lower == "-webkit-background-clip") {
+        if (is_css_wide_kw_toks(resolved_tokens)) {
+            push_candidate(map, "background-clip", key, resolved_tokens);
+            return true;
+        }
+        std::vector<Token> mapped;
+        mapped.reserve(resolved_tokens.size());
+        for (Token tk : resolved_tokens) {
+            if (tk.kind == TokenKind::Ident) {
+                const std::string lw = ascii_lower(tk.text);
+                if (lw == "border") tk.text = "border-box";
+                else if (lw == "padding") tk.text = "padding-box";
+                else if (lw == "content") tk.text = "content-box";
+            }
+            mapped.push_back(std::move(tk));
+        }
+        push_candidate(map, "background-clip", key, std::move(mapped));
+        return true;
+    }
+    if (name_lower == "-webkit-text-stroke") {
+        if (is_css_wide_kw_toks(resolved_tokens)) {
+            push_candidate(map, "-webkit-text-stroke-width", key, resolved_tokens);
+            push_candidate(map, "-webkit-text-stroke-color", key, resolved_tokens);
+            return true;
+        }
+        std::vector<Token> w_toks;
+        std::vector<Token> s_toks;
+        std::vector<Token> c_toks;
+        extract_line_box_parts(resolved_tokens, w_toks, s_toks, c_toks, false);
+        if (!s_toks.empty() || (w_toks.empty() && c_toks.empty())) return true;
+        push_candidate(map, "-webkit-text-stroke-width", key,
+                       w_toks.empty() ? std::vector<Token>{Token{TokenKind::Dimension, "0", "px", 0.0, true, false, '\0'}}
+                                      : std::move(w_toks));
+        push_candidate(map, "-webkit-text-stroke-color", key,
+                       c_toks.empty() ? make_ident_toks("currentcolor") : std::move(c_toks));
+        return true;
+    }
     if (name_lower == "place-content" || name_lower == "place-items" || name_lower == "place-self") {
-        const auto parts = split_tokens_by_space(resolved_tokens);
         const std::string first_prop = (name_lower == "place-content")
                                            ? "align-content"
                                            : (name_lower == "place-items" ? "align-items" : "align-self");
         const std::string second_prop = (name_lower == "place-content")
                                             ? "justify-content"
                                             : (name_lower == "place-items" ? "justify-items" : "justify-self");
+        if (is_css_wide_kw_toks(resolved_tokens)) {
+            push_candidate(map, first_prop, key, resolved_tokens);
+            push_candidate(map, second_prop, key, resolved_tokens);
+            return true;
+        }
+        const auto parts = split_tokens_by_space(resolved_tokens);
         if (!parts.empty()) {
             auto consume_align_part = [&](size_t start_idx, std::vector<Token>& out_toks, size_t& next_idx) {
                 out_toks.clear();
@@ -820,7 +987,9 @@ bool expand_box_layout_shorthand(PropMap& map,
                     const std::string kw0 = ascii_lower(parts[start_idx][0].text);
                     const std::string kw1 = ascii_lower(parts[next_idx][0].text);
                     if (((kw0 == "first" || kw0 == "last") && kw1 == "baseline") ||
-                        (kw0 == "safe" || kw0 == "unsafe")) {
+                        (kw0 == "safe" || kw0 == "unsafe") ||
+                        (kw0 == "legacy" && (kw1 == "left" || kw1 == "right" || kw1 == "center")) ||
+                        ((kw0 == "left" || kw0 == "right" || kw0 == "center") && kw1 == "legacy")) {
                         for (const Token& tk : parts[next_idx]) out_toks.push_back(tk);
                         ++next_idx;
                     }
@@ -834,7 +1003,15 @@ bool expand_box_layout_shorthand(PropMap& map,
             if (idx2 < parts.size()) {
                 consume_align_part(idx2, second_toks, idx_end);
             } else {
-                second_toks = first_toks;
+                const bool first_is_baseline =
+                    (!first_toks.empty() && first_toks.back().kind == TokenKind::Ident &&
+                     ascii_lower(first_toks.back().text) == "baseline");
+                /* CSS Align 3 §5.3: single baseline value in place-content sets justify-content to start. */
+                if (name_lower == "place-content" && first_is_baseline) {
+                    second_toks = make_ident_toks("start");
+                } else {
+                    second_toks = first_toks;
+                }
                 idx_end = idx2;
             }
             if (idx_end == parts.size() && !first_toks.empty() && !second_toks.empty()) {
@@ -1208,6 +1385,43 @@ void apply_box_layout_sizing_and_edges(CascadeApplyContext& ctx) {
               &ext.has_explicit_min_height);
     apply_len("max-height", false, style.max_height, initial_style.max_height, parent_style.max_height);
 
+    /* CSS Sizing 3 §5.1, CSSWG #3973 & #4525: on the block axis (physical width in vertical WM),
+     * min-width/max-width min-content/max-content behave as initial (auto/none). Block-size
+     * (width) behaves as auto only for in-flow non-orthogonal, non-flex/grid-item boxes so
+     * orthogonal abspos boxes (CSSWG #3973) and grid/flex items (CSSWG #4525) retain shrink-to-fit. */
+    if (ext.writing_mode != GRAVITY_WM_HORIZONTAL_TB) {
+        const bool par_is_grid_or_flex =
+            (parent_style.display == GRAVITY_DISPLAY_GRID ||
+             parent_style.display == GRAVITY_DISPLAY_INLINE_GRID ||
+             parent_style.display == GRAVITY_DISPLAY_FLEX ||
+             parent_style.display == GRAVITY_DISPLAY_INLINE_FLEX);
+        const bool parent_is_vert = (parent_ext.writing_mode != GRAVITY_WM_HORIZONTAL_TB);
+        bool is_oof_decl = false;
+        if (auto pit = prop_map.find("position"); pit != prop_map.end() && !pit->second.empty()) {
+            const CandidateDecl* pw = select_winning_candidate(pit->second);
+            if (pw != nullptr && eval_keyword("position", false, pw) == 0) {
+                const std::string pkw = ident_lower(pw->tokens);
+                is_oof_decl = (pkw == "absolute" || pkw == "fixed");
+            }
+        }
+        if (parent_is_vert && !is_oof_decl && !par_is_grid_or_flex &&
+            (ext.calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_WIDTH)) == 0U &&
+            (style.width.unit == GRAVITY_LEN_MIN_CONTENT || style.width.unit == GRAVITY_LEN_MAX_CONTENT)) {
+            style.width = initial_style.width;
+        }
+        if ((ext.calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_MIN_WIDTH)) == 0U &&
+            (style.min_width.unit == GRAVITY_LEN_MIN_CONTENT ||
+             style.min_width.unit == GRAVITY_LEN_MAX_CONTENT)) {
+            style.min_width = initial_style.min_width;
+            ext.has_explicit_min_width = false;
+        }
+        if ((ext.calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_MAX_WIDTH)) == 0U &&
+            (style.max_width.unit == GRAVITY_LEN_MIN_CONTENT ||
+             style.max_width.unit == GRAVITY_LEN_MAX_CONTENT)) {
+            style.max_width = initial_style.max_width;
+        }
+    }
+
     apply_len("margin-top", true, style.margin.top, initial_style.margin.top, parent_style.margin.top);
     apply_len("margin-right", true, style.margin.right, initial_style.margin.right, parent_style.margin.right);
     apply_len("margin-bottom", true, style.margin.bottom, initial_style.margin.bottom, parent_style.margin.bottom);
@@ -1325,6 +1539,47 @@ void apply_box_layout_sizing_and_edges(CascadeApplyContext& ctx) {
         else if (mode == 2) ext.contain_intrinsic_height = initial_ext.contain_intrinsic_height;
         else parse_cis_axis(w->tokens, ext.contain_intrinsic_height);
     }
+    {
+        const bool is_vert_cis = (ext.writing_mode != GRAVITY_WM_HORIZONTAL_TB);
+        if (auto it = prop_map.find("contain-intrinsic-inline-size"); it != prop_map.end()) {
+            const CandidateDecl* w = select_winning_candidate(it->second);
+            const int mode = eval_keyword("contain-intrinsic-inline-size", false, w);
+            GravityCssLength& dst_len =
+                is_vert_cis ? ext.contain_intrinsic_height : ext.contain_intrinsic_width;
+            const GravityCssLength& par_len =
+                is_vert_cis ? parent_ext.contain_intrinsic_height : parent_ext.contain_intrinsic_width;
+            const GravityCssLength& ini_len =
+                is_vert_cis ? initial_ext.contain_intrinsic_height : initial_ext.contain_intrinsic_width;
+            if (mode == 1) dst_len = par_len;
+            else if (mode == 2) dst_len = ini_len;
+            else parse_cis_axis(w->tokens, dst_len);
+        }
+        if (auto it = prop_map.find("contain-intrinsic-block-size"); it != prop_map.end()) {
+            const CandidateDecl* w = select_winning_candidate(it->second);
+            const int mode = eval_keyword("contain-intrinsic-block-size", false, w);
+            GravityCssLength& dst_len =
+                is_vert_cis ? ext.contain_intrinsic_width : ext.contain_intrinsic_height;
+            const GravityCssLength& par_len =
+                is_vert_cis ? parent_ext.contain_intrinsic_width : parent_ext.contain_intrinsic_height;
+            const GravityCssLength& ini_len =
+                is_vert_cis ? initial_ext.contain_intrinsic_width : initial_ext.contain_intrinsic_height;
+            if (mode == 1) dst_len = par_len;
+            else if (mode == 2) dst_len = ini_len;
+            else parse_cis_axis(w->tokens, dst_len);
+        }
+    }
+    if (auto it = prop_map.find("content-visibility"); it != prop_map.end()) {
+        const CandidateDecl* w = select_winning_candidate(it->second);
+        const int mode = eval_keyword("content-visibility", false, w);
+        if (mode == 1) ext.content_visibility = parent_ext.content_visibility;
+        else if (mode == 2) ext.content_visibility = initial_ext.content_visibility;
+        else {
+            const std::string kw = ident_lower(w->tokens);
+            if (kw == "hidden") ext.content_visibility = GRAVITY_CONTENT_VISIBILITY_HIDDEN;
+            else if (kw == "auto") ext.content_visibility = GRAVITY_CONTENT_VISIBILITY_AUTO;
+            else if (kw == "visible") ext.content_visibility = GRAVITY_CONTENT_VISIBILITY_VISIBLE;
+        }
+    }
     if (auto it = prop_map.find("container-type"); it != prop_map.end()) {
         const CandidateDecl* w = select_winning_candidate(it->second);
         const int mode = eval_keyword("container-type", false, w);
@@ -1364,20 +1619,84 @@ void apply_box_layout_sizing_and_edges(CascadeApplyContext& ctx) {
         const int mode = eval_keyword("anchor-name", false, w);
         if (mode == 1) std::memcpy(ext.anchor_name, parent_ext.anchor_name, sizeof(ext.anchor_name));
         else if (mode == 2 || is_keyword_token(w->tokens, "none")) ext.anchor_name[0] = '\0';
-        else if (w->tokens.size() == 1U && w->tokens[0].kind == TokenKind::Ident &&
-                 w->tokens[0].text.starts_with("--")) {
-            const size_t n = std::min(w->tokens[0].text.size(),
-                                      static_cast<size_t>(GRAVITY_CSS_ANCHOR_NAME_MAX - 1));
-            std::memcpy(ext.anchor_name, w->tokens[0].text.data(), n);
-            ext.anchor_name[n] = '\0';
+        else {
+            const auto comma_groups = split_tokens_by_comma(w->tokens);
+            std::vector<std::string> names;
+            bool valid_list = !comma_groups.empty();
+            for (const auto& grp : comma_groups) {
+                const auto trimmed = trim_ws_token_edges(grp);
+                if (trimmed.size() == 1U && trimmed[0].kind == TokenKind::Ident &&
+                    trimmed[0].text.starts_with("--")) {
+                    names.push_back(trimmed[0].text);
+                } else {
+                    valid_list = false;
+                    break;
+                }
+            }
+            if (valid_list && !names.empty()) {
+                const size_t n = std::min(names[0].size(),
+                                          static_cast<size_t>(GRAVITY_CSS_ANCHOR_NAME_MAX - 1));
+                std::memcpy(ext.anchor_name, names[0].data(), n);
+                ext.anchor_name[n] = '\0';
+            }
+        }
+    }
+    if (auto it = prop_map.find("anchor-scope"); it != prop_map.end()) {
+        const CandidateDecl* w = select_winning_candidate(it->second);
+        const int mode = eval_keyword("anchor-scope", false, w);
+        if (mode == 1) {
+            ext.anchor_scope_all = parent_ext.anchor_scope_all;
+            std::memcpy(ext.anchor_scope, parent_ext.anchor_scope, sizeof(ext.anchor_scope));
+        } else if (mode == 2 || is_keyword_token(w->tokens, "none")) {
+            ext.anchor_scope_all = false;
+            ext.anchor_scope[0] = '\0';
+            ctx.extra_vals.extra_ser_props["anchor-scope"] = "none";
+        } else if (is_keyword_token(w->tokens, "all")) {
+            ext.anchor_scope_all = true;
+            ext.anchor_scope[0] = '\0';
+            ctx.extra_vals.extra_ser_props["anchor-scope"] = "all";
+        } else {
+            const auto comma_groups = split_tokens_by_comma(w->tokens);
+            std::string ser_scope;
+            bool valid_list = !comma_groups.empty();
+            for (const auto& grp : comma_groups) {
+                const auto trimmed = trim_ws_token_edges(grp);
+                if (trimmed.size() == 1U && trimmed[0].kind == TokenKind::Ident &&
+                    trimmed[0].text.starts_with("--")) {
+                    if (!ser_scope.empty()) ser_scope.append(", ");
+                    ser_scope.append(trimmed[0].text);
+                } else {
+                    valid_list = false;
+                    break;
+                }
+            }
+            if (valid_list && !ser_scope.empty()) {
+                ext.anchor_scope_all = false;
+                const size_t n = std::min(ser_scope.size(),
+                                          static_cast<size_t>(GRAVITY_CSS_ANCHOR_NAME_MAX - 1));
+                std::memcpy(ext.anchor_scope, ser_scope.data(), n);
+                ext.anchor_scope[n] = '\0';
+                ctx.extra_vals.extra_ser_props["anchor-scope"] = std::move(ser_scope);
+            }
         }
     }
     if (auto it = prop_map.find("position-anchor"); it != prop_map.end()) {
         const CandidateDecl* w = select_winning_candidate(it->second);
         const int mode = eval_keyword("position-anchor", false, w);
         if (mode == 1) std::memcpy(ext.position_anchor, parent_ext.position_anchor, sizeof(ext.position_anchor));
-        else if (mode == 2 || is_keyword_token(w->tokens, "none") || is_keyword_token(w->tokens, "auto")) {
+        else if (mode == 2 || is_keyword_token(w->tokens, "none") ||
+                 is_keyword_token(w->tokens, "auto") || is_keyword_token(w->tokens, "normal")) {
             ext.position_anchor[0] = '\0';
+        } else if (is_keyword_token(w->tokens, "match-parent")) {
+            /* CSS Anchor Positioning 1 §3.2: match-parent inherits parent's default anchor
+             * only when the parent is an absolutely or fixed positioned box. */
+            if ((parent_style.position == GRAVITY_POSITION_ABSOLUTE ||
+                 parent_style.position == GRAVITY_POSITION_FIXED) &&
+                parent_ext.position_anchor[0] != '\0') {
+                std::memcpy(ext.position_anchor, parent_ext.position_anchor, sizeof(ext.position_anchor));
+            } else {
+                ext.position_anchor[0] = '\0';
+            }
         } else if (w->tokens.size() == 1U && w->tokens[0].kind == TokenKind::Ident &&
                    w->tokens[0].text.starts_with("--")) {
             const size_t n = std::min(w->tokens[0].text.size(),
@@ -1476,23 +1795,52 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
     };
 
     bool is_legacy_webkit_box = false;
+    bool is_run_in_display = false;
+    bool is_list_item_flow_root = false;
     if (auto it = prop_map.find("display"); it != prop_map.end()) {
         (void)select_winning_candidate(it->second);
         for (const CandidateDecl& cand : it->second) {
             const int mode = eval_keyword("display", false, &cand);
-            if (mode == 1) { style.display = parent_style.display; break; }
-            if (mode == 2) { style.display = initial_style.display; break; }
+            if (mode == 1) {
+                style.display = parent_style.display;
+                ext.display_run_in = parent_ext.display_run_in;
+                break;
+            }
+            if (mode == 2) {
+                style.display = initial_style.display;
+                ext.display_run_in = false;
+                break;
+            }
             GravityCssDisplay parsed = style.display;
             bool is_gl = false;
             bool is_lwb = false;
-            if (parse_display_tokens(cand.tokens, parsed, is_gl, is_lwb)) {
+            bool is_ri = false;
+            bool is_lifr = false;
+            if (parse_display_tokens(cand.tokens, parsed, is_gl, is_lwb, is_ri, is_lifr)) {
                 style.display = parsed;
                 ext.is_grid_lanes = is_gl;
                 is_legacy_webkit_box = is_lwb;
+                is_run_in_display = is_ri;
+                is_list_item_flow_root = is_lifr;
                 break;
             }
         }
     }
+    ext.display_run_in = is_run_in_display;
+    const GravityAtom elem_tag =
+        (doc != nullptr && node != GRAVITY_NODE_INVALID) ? gravity_dom_node_local_name(doc, node)
+                                                         : GRAVITY_ATOM_INVALID;
+    /* CSS Display 3 §2.4 & HTML §15.5.4: layout-internal display coercion on widgets/replaced & fieldset. */
+    if (elem_tag == GRAVITY_ATOM_FIELDSET) {
+        if (is_legacy_webkit_box || is_table_internal_display(style.display)) {
+            style.display = GRAVITY_DISPLAY_BLOCK;
+            is_legacy_webkit_box = false;
+        }
+    } else if (is_replaced_or_widget_element(doc, elem_tag) && is_table_internal_display(style.display)) {
+        style.display = (elem_tag == GRAVITY_ATOM_BUTTON) ? GRAVITY_DISPLAY_INLINE_BLOCK
+                                                          : GRAVITY_DISPLAY_INLINE;
+    }
+    (void)is_list_item_flow_root;
     if (auto it = prop_map.find("position"); it != prop_map.end()) {
         const CandidateDecl* w = select_winning_candidate(it->second);
         const int mode = eval_keyword("position", false, w);
@@ -1644,57 +1992,270 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
         }
     }
 
-    if (auto it = prop_map.find("aspect-ratio"); it != prop_map.end()) {
-        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
-            float ar = 0.0F;
-            if (parse_aspect_ratio_tokens(w->tokens, ar)) {
-                if (ar > 0.0F) {
-                    ext.aspect_ratio = ar;
-                    ext.has_aspect_ratio = true;
+    /* CSS Contain 2 §3 / §4: apply content-visibility implied containment, display-type applicability,
+     * BFC / stacking-context / paint-clipping side effects while preserving CSSOM computed values. */
+    {
+        if (ext.content_visibility == GRAVITY_CONTENT_VISIBILITY_AUTO) {
+            ext.contain_flags = static_cast<uint8_t>(
+                ext.contain_flags | GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_STYLE | GRAVITY_CONTAIN_PAINT);
+        } else if (ext.content_visibility == GRAVITY_CONTENT_VISIBILITY_HIDDEN) {
+            ext.contain_flags = static_cast<uint8_t>(
+                ext.contain_flags | GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_STYLE |
+                GRAVITY_CONTAIN_PAINT | GRAVITY_CONTAIN_SIZE);
+        }
+        const bool is_non_atomic_inline =
+            (style.display == GRAVITY_DISPLAY_INLINE &&
+             !is_replaced_or_widget_element(doc, elem_tag) &&
+             !is_legend_element(doc, elem_tag));
+        const bool is_contents_or_none =
+            (style.display == GRAVITY_DISPLAY_CONTENTS || style.display == GRAVITY_DISPLAY_NONE);
+        const bool is_non_cell_internal_table =
+            (style.display == GRAVITY_DISPLAY_TABLE_ROW ||
+             style.display == GRAVITY_DISPLAY_TABLE_ROW_GROUP ||
+             style.display == GRAVITY_DISPLAY_TABLE_HEADER_GROUP ||
+             style.display == GRAVITY_DISPLAY_TABLE_FOOTER_GROUP ||
+             style.display == GRAVITY_DISPLAY_TABLE_COLUMN ||
+             style.display == GRAVITY_DISPLAY_TABLE_COLUMN_GROUP);
+        const bool is_ruby_box = is_ruby_non_containable(elem_tag, style.display, prop_map);
+        const bool is_table_box_no_size_c =
+            (style.display == GRAVITY_DISPLAY_TABLE ||
+             style.display == GRAVITY_DISPLAY_INLINE_TABLE ||
+             style.display == GRAVITY_DISPLAY_TABLE_CELL);
+        const bool is_body_elem = (elem_tag == GRAVITY_ATOM_BODY);
+
+        if (is_non_atomic_inline || is_contents_or_none || is_non_cell_internal_table || is_ruby_box) {
+            ext.contain_flags = static_cast<uint8_t>(
+                ext.contain_flags & ~(GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE |
+                                      GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_PAINT));
+        } else if (is_table_box_no_size_c) {
+            /* CSS Contain 2 §3.1: size/inline-size containment does not apply to table or table-cell boxes. */
+            ext.contain_flags = static_cast<uint8_t>(
+                ext.contain_flags & ~(GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE));
+        }
+
+        const bool has_layout_c = (ext.contain_flags & GRAVITY_CONTAIN_LAYOUT) != 0U;
+        const bool has_paint_c = (ext.contain_flags & GRAVITY_CONTAIN_PAINT) != 0U;
+        const bool has_size_c = (ext.contain_flags & GRAVITY_CONTAIN_SIZE) != 0U;
+        if (has_layout_c || has_paint_c) {
+            /* CSS Contain 2 §3.2 / §3.3: layout and paint containment establish a stacking context. */
+            ext.isolate = true;
+            if (style.display == GRAVITY_DISPLAY_BLOCK && !ctx.is_root_element && !is_body_elem) {
+                /* Promote to independent formatting context (BFC) without altering serialized display. */
+                style.display = GRAVITY_DISPLAY_FLOW_ROOT;
+                if (!extra_vals.extra_ser_props.contains("display")) {
+                    extra_vals.extra_ser_props["display"] = "block";
                 }
-                const auto ar_toks = trim_ws_token_edges(w->tokens);
-                const bool ar_has_auto =
-                    (!ar_toks.empty() && ar_toks[0].kind == TokenKind::Ident &&
-                     ascii_lower(ar_toks[0].text) == "auto") ||
-                    (!ar_toks.empty() && ar_toks.back().kind == TokenKind::Ident &&
-                     ascii_lower(ar_toks.back().text) == "auto");
-                const size_t num_start =
-                    (!ar_toks.empty() && ar_toks[0].kind == TokenKind::Ident &&
-                     ascii_lower(ar_toks[0].text) == "auto") ? 1U : 0U;
-                const size_t num_end =
-                    (ar_toks.size() > num_start && ar_toks.back().kind == TokenKind::Ident &&
-                     ascii_lower(ar_toks.back().text) == "auto") ? (ar_toks.size() - 1U) : ar_toks.size();
-                size_t slash_pos = num_end;
-                for (size_t k = num_start; k < num_end; ++k) {
-                    if (ar_toks[k].kind == TokenKind::Delim && ar_toks[k].delim == '/') {
-                        slash_pos = k;
+            }
+        }
+        if (has_paint_c && !ctx.is_root_element && !is_body_elem) {
+            /* CSS Contain 2 §3.3: paint containment clips to padding edge without changing CSSOM overflow.
+             * Avoid mutating style.overflow_y on inline-block so inline-block baseline export is preserved
+             * (display_list clips the full 2D padding box whenever overflow_x != visible). */
+            if (style.overflow_x == GRAVITY_OVERFLOW_VISIBLE) {
+                style.overflow_x = GRAVITY_OVERFLOW_CLIP;
+            }
+            if (style.display != GRAVITY_DISPLAY_INLINE_BLOCK &&
+                style.overflow_y == GRAVITY_OVERFLOW_VISIBLE) {
+                style.overflow_y = GRAVITY_OVERFLOW_CLIP;
+            }
+        }
+        /* CSS Will Change §2: will-change: contain establishes a stacking context and CB. */
+        if (auto wcit = prop_map.find("will-change"); wcit != prop_map.end()) {
+            const CandidateDecl* wcw = select_winning_candidate(wcit->second);
+            if (wcw != nullptr && eval_keyword("will-change", false, wcw) == 0) {
+                for (const Token& tk : wcw->tokens) {
+                    if (tk.kind == TokenKind::Ident && ascii_lower(tk.text) == "contain") {
+                        ext.isolate = true;
+                        ext.will_change_cb = true;
                         break;
                     }
                 }
-                auto fmt_ar_num = [](double v) -> std::string {
-                    if (std::abs(v - std::round(v)) < 1e-6) {
-                        return std::to_string(static_cast<long long>(std::llround(v)));
+            }
+        }
+        /* CSS Contain 2 §4: content-visibility: hidden skips contents only when size containment applies. */
+        if (ext.content_visibility == GRAVITY_CONTENT_VISIBILITY_HIDDEN && has_size_c &&
+            !is_contents_or_none) {
+            ext.break_flags = static_cast<uint8_t>(ext.break_flags | kBreakInsideAvoidBit);
+            if (!extra_vals.extra_ser_props.contains("color")) {
+                extra_vals.extra_ser_props["color"] = format_css_color_srgb(style.color);
+            }
+            style.color.a = 0U;
+        }
+        if (parent_ext.content_visibility == GRAVITY_CONTENT_VISIBILITY_HIDDEN &&
+            (parent_ext.contain_flags & GRAVITY_CONTAIN_SIZE) != 0U) {
+            /* CSS Contain 2 §4: descendants of an active content-visibility: hidden box skip layout/paint. */
+            style.display = GRAVITY_DISPLAY_NONE;
+        }
+    }
+
+    /* WHATWG Compat & CSS Basic UI 4: appearance, -webkit-text-fill-color, -webkit-text-stroke-*. */
+    if (auto it = prop_map.find("appearance"); it != prop_map.end()) {
+        const CandidateDecl* w = select_winning_candidate(it->second);
+        const int mode = eval_keyword("appearance", false, w);
+        if (mode == 1) ext.appearance = parent_ext.appearance;
+        else if (mode == 2) ext.appearance = initial_ext.appearance;
+        else if (w != nullptr) {
+            const std::string kw = ident_lower(w->tokens);
+            if (kw == "none") ext.appearance = GRAVITY_APPEARANCE_NONE;
+            else if (kw == "auto" || kw == "base" || kw == "base-select" ||
+                     kw == "textfield" || kw == "button" || kw == "checkbox" ||
+                     kw == "radio" || kw == "menulist" || kw == "menulist-button" ||
+                     kw == "listbox" || kw == "meter" || kw == "progress-bar" ||
+                     kw == "searchfield" || kw == "textarea") {
+                ext.appearance = GRAVITY_APPEARANCE_AUTO;
+            }
+        }
+    }
+    {
+        auto it = prop_map.find("-webkit-text-fill-color");
+        const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
+        const int mode = eval_keyword("-webkit-text-fill-color", true, w);
+        if (mode == 1) {
+            ext.has_text_fill_color = parent_ext.has_text_fill_color;
+            ext.text_fill_color = parent_ext.text_fill_color;
+        } else if (mode == 2) {
+            ext.has_text_fill_color = false;
+            ext.text_fill_color = GravityCssColor{};
+        } else if (w != nullptr) {
+            if (is_keyword_token(w->tokens, "currentcolor")) {
+                ext.has_text_fill_color = false;
+                ext.text_fill_color = style.color;
+            } else {
+                GravityCssColor parsed_tfc{};
+                if (parse_color_with_scheme(w->tokens, style.color, ctx.elem_prefers_dark, parsed_tfc,
+                                            &elem_ctx)) {
+                    ext.has_text_fill_color = true;
+                    ext.text_fill_color = parsed_tfc;
+                } else {
+                    ext.has_text_fill_color = parent_ext.has_text_fill_color;
+                    ext.text_fill_color = parent_ext.text_fill_color;
+                }
+            }
+        }
+        if (ext.has_text_fill_color) {
+            if (!extra_vals.extra_ser_props.contains("color")) {
+                extra_vals.extra_ser_props["color"] = format_css_color_srgb(style.color);
+            }
+            extra_vals.extra_ser_props["-webkit-text-fill-color"] =
+                format_css_color_srgb(ext.text_fill_color);
+            if (ext.content_visibility != GRAVITY_CONTENT_VISIBILITY_HIDDEN) {
+                style.color = ext.text_fill_color;
+            }
+        }
+    }
+    {
+        auto it = prop_map.find("-webkit-text-stroke-width");
+        const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
+        const int mode = eval_keyword("-webkit-text-stroke-width", true, w);
+        if (mode == 1) {
+            ext.text_stroke_width_px = parent_ext.text_stroke_width_px;
+        } else if (mode == 2) {
+            ext.text_stroke_width_px = 0.0F;
+        } else if (w != nullptr) {
+            const std::string kw = ident_lower(w->tokens);
+            if (kw == "thin") ext.text_stroke_width_px = static_cast<float>(GRAVITY_CSS_BORDER_THIN_PX);
+            else if (kw == "medium") ext.text_stroke_width_px = static_cast<float>(GRAVITY_CSS_BORDER_MEDIUM_PX);
+            else if (kw == "thick") ext.text_stroke_width_px = static_cast<float>(GRAVITY_CSS_BORDER_THICK_PX);
+            else {
+                GravityCssLength sw{};
+                if (parse_length_from_tokens(w->tokens, elem_ctx, false, sw, &font_metric_hint) &&
+                    sw.unit == GRAVITY_LEN_PX) {
+                    ext.text_stroke_width_px = clamp_css_float(sw.value, true);
+                } else {
+                    ext.text_stroke_width_px = parent_ext.text_stroke_width_px;
+                }
+            }
+        }
+    }
+    {
+        auto it = prop_map.find("-webkit-text-stroke-color");
+        const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
+        const int mode = eval_keyword("-webkit-text-stroke-color", true, w);
+        if (mode == 1) {
+            ext.has_text_stroke_color = parent_ext.has_text_stroke_color;
+            ext.text_stroke_color = parent_ext.text_stroke_color;
+        } else if (mode == 2) {
+            ext.has_text_stroke_color = false;
+            ext.text_stroke_color = GravityCssColor{};
+        } else if (w != nullptr) {
+            GravityCssColor parsed_tsc{};
+            if (parse_color_with_scheme(w->tokens, style.color, ctx.elem_prefers_dark, parsed_tsc,
+                                        &elem_ctx)) {
+                ext.has_text_stroke_color = true;
+                ext.text_stroke_color = parsed_tsc;
+            } else {
+                ext.has_text_stroke_color = parent_ext.has_text_stroke_color;
+                ext.text_stroke_color = parent_ext.text_stroke_color;
+            }
+        }
+    }
+
+    if (auto it = prop_map.find("aspect-ratio"); it != prop_map.end()) {
+        if (const CandidateDecl* w = select_winning_candidate(it->second)) {
+            const int ar_mode = eval_keyword("aspect-ratio", false, w);
+            if (ar_mode == 1) {
+                ext.aspect_ratio = parent_ext.aspect_ratio;
+                ext.has_aspect_ratio = parent_ext.has_aspect_ratio;
+                ext.aspect_ratio_auto = parent_ext.aspect_ratio_auto;
+            } else if (ar_mode == 2) {
+                ext.aspect_ratio = 0.0F;
+                ext.has_aspect_ratio = false;
+                ext.aspect_ratio_auto = false;
+            } else {
+                float ar = 0.0F;
+                if (parse_aspect_ratio_tokens(w->tokens, ar)) {
+                    const auto ar_toks = trim_ws_token_edges(w->tokens);
+                    const bool ar_has_auto =
+                        (!ar_toks.empty() && ar_toks[0].kind == TokenKind::Ident &&
+                         ascii_lower(ar_toks[0].text) == "auto") ||
+                        (!ar_toks.empty() && ar_toks.back().kind == TokenKind::Ident &&
+                         ascii_lower(ar_toks.back().text) == "auto");
+                    ext.aspect_ratio_auto = ar_has_auto;
+                    if (ar > 0.0F) {
+                        ext.aspect_ratio = ar;
+                        ext.has_aspect_ratio = true;
+                    } else {
+                        ext.aspect_ratio = 0.0F;
+                        ext.has_aspect_ratio = false;
                     }
-                    char buf[48];
-                    std::snprintf(buf, sizeof(buf), "%.6g", v);
-                    return std::string(buf);
-                };
-                if (slash_pos < num_end) {
-                    std::vector<Token> num_t(ar_toks.begin() + static_cast<ptrdiff_t>(num_start),
-                                             ar_toks.begin() + static_cast<ptrdiff_t>(slash_pos));
-                    std::vector<Token> den_t(ar_toks.begin() + static_cast<ptrdiff_t>(slash_pos + 1U),
-                                             ar_toks.begin() + static_cast<ptrdiff_t>(num_end));
-                    double nv = 0.0, dv = 0.0;
-                    if (parse_scalar_number_ex(trim_ws_token_edges(num_t), elem_ctx, false, nv) &&
-                        parse_scalar_number_ex(trim_ws_token_edges(den_t), elem_ctx, false, dv) &&
-                        std::isfinite(nv) && std::isfinite(dv) && nv >= 0.0 && dv >= 0.0) {
+                    const size_t num_start =
+                        (!ar_toks.empty() && ar_toks[0].kind == TokenKind::Ident &&
+                         ascii_lower(ar_toks[0].text) == "auto") ? 1U : 0U;
+                    const size_t num_end =
+                        (ar_toks.size() > num_start && ar_toks.back().kind == TokenKind::Ident &&
+                         ascii_lower(ar_toks.back().text) == "auto") ? (ar_toks.size() - 1U) : ar_toks.size();
+                    size_t slash_pos = num_end;
+                    for (size_t k = num_start; k < num_end; ++k) {
+                        if (ar_toks[k].kind == TokenKind::Delim && ar_toks[k].delim == '/') {
+                            slash_pos = k;
+                            break;
+                        }
+                    }
+                    auto fmt_ar_num = [](double v) -> std::string {
+                        if (std::abs(v - std::round(v)) < kSerIntEps) {
+                            return std::to_string(static_cast<long long>(std::llround(v)));
+                        }
+                        char buf[kNumFmtBufCap + 16U];
+                        std::snprintf(buf, sizeof(buf), "%.6g", v);
+                        return std::string(buf);
+                    };
+                    if (slash_pos < num_end) {
+                        std::vector<Token> num_t(ar_toks.begin() + static_cast<ptrdiff_t>(num_start),
+                                                 ar_toks.begin() + static_cast<ptrdiff_t>(slash_pos));
+                        std::vector<Token> den_t(ar_toks.begin() + static_cast<ptrdiff_t>(slash_pos + 1U),
+                                                 ar_toks.begin() + static_cast<ptrdiff_t>(num_end));
+                        double nv = 0.0, dv = 0.0;
+                        if (parse_scalar_number_ex(trim_ws_token_edges(num_t), elem_ctx, false, nv) &&
+                            parse_scalar_number_ex(trim_ws_token_edges(den_t), elem_ctx, false, dv) &&
+                            std::isfinite(nv) && std::isfinite(dv) && nv >= 0.0 && dv >= 0.0) {
+                            extra_vals.extra_ser_props["aspect-ratio"] =
+                                (ar_has_auto ? std::string("auto ") : std::string{}) +
+                                fmt_ar_num(nv) + " / " + fmt_ar_num(dv);
+                        }
+                    } else if (ar_has_auto && ar > 0.0F) {
                         extra_vals.extra_ser_props["aspect-ratio"] =
-                            (ar_has_auto ? std::string("auto ") : std::string{}) +
-                            fmt_ar_num(nv) + " / " + fmt_ar_num(dv);
+                            "auto " + fmt_ar_num(static_cast<double>(ar)) + " / 1";
                     }
-                } else if (ar_has_auto && ar > 0.0F) {
-                    extra_vals.extra_ser_props["aspect-ratio"] =
-                        "auto " + fmt_ar_num(static_cast<double>(ar)) + " / 1";
                 }
             }
         }
@@ -1768,7 +2329,7 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
             else if (kw == "column-reverse") style.flex_direction = GRAVITY_FLEX_COLUMN_REVERSE;
         }
     }
-    if (auto it = prop_map.find("flex-wrap"); it != prop_map.end()) {
+    if (auto it = prop_map.find("flex-wrap"); it != prop_map.end() && !is_legacy_webkit_box) {
         const CandidateDecl* w = select_winning_candidate(it->second);
         const int mode = eval_keyword("flex-wrap", false, w);
         if (mode == 1) style.flex_wrap = parent_style.flex_wrap;
@@ -2015,21 +2576,33 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
             }
         }
     }
+    /* WHATWG Compat: -webkit-box children default to flex-shrink: 0 and support -webkit-box-flex / -webkit-box-ordinal-group. */
+    const bool parent_is_legacy_webkit_box = [&]() noexcept -> bool {
+        const auto pit = ctx.parent_extra_vals.extra_ser_props.find("display");
+        if (pit == ctx.parent_extra_vals.extra_ser_props.end()) return false;
+        return pit->second == "-webkit-box" || pit->second == "-webkit-inline-box";
+    }();
+    bool has_explicit_flex_grow = false;
+    bool has_explicit_flex_shrink = false;
+    bool has_explicit_flex_basis = false;
+    bool has_explicit_order = false;
     if (auto it = prop_map.find("flex-grow"); it != prop_map.end()) {
         (void)select_winning_candidate(it->second);
         for (const CandidateDecl& cand : it->second) {
             const int mode = eval_keyword("flex-grow", false, &cand);
-            if (mode == 1) { style.flex_grow = parent_style.flex_grow; break; }
-            if (mode == 2) { style.flex_grow = initial_style.flex_grow; break; }
+            if (mode == 1) { style.flex_grow = parent_style.flex_grow; has_explicit_flex_grow = true; break; }
+            if (mode == 2) { style.flex_grow = initial_style.flex_grow; has_explicit_flex_grow = true; break; }
             const GravityCssCalcContext cand_ctx = ctx_for_cand(&cand);
             float fg = 0.0F;
             if (parse_float_ctx(cand.tokens, fg, &cand_ctx)) {
                 if (fg >= 0.0F) {
                     style.flex_grow = fg;
+                    has_explicit_flex_grow = true;
                     break;
                 }
                 if (token_slice_is_calc(cand.tokens)) {
                     style.flex_grow = 0.0F;
+                    has_explicit_flex_grow = true;
                     break;
                 }
             }
@@ -2039,17 +2612,19 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
         (void)select_winning_candidate(it->second);
         for (const CandidateDecl& cand : it->second) {
             const int mode = eval_keyword("flex-shrink", false, &cand);
-            if (mode == 1) { style.flex_shrink = parent_style.flex_shrink; break; }
-            if (mode == 2) { style.flex_shrink = initial_style.flex_shrink; break; }
+            if (mode == 1) { style.flex_shrink = parent_style.flex_shrink; has_explicit_flex_shrink = true; break; }
+            if (mode == 2) { style.flex_shrink = initial_style.flex_shrink; has_explicit_flex_shrink = true; break; }
             const GravityCssCalcContext cand_ctx = ctx_for_cand(&cand);
             float fs = 1.0F;
             if (parse_float_ctx(cand.tokens, fs, &cand_ctx)) {
                 if (fs >= 0.0F) {
                     style.flex_shrink = fs;
+                    has_explicit_flex_shrink = true;
                     break;
                 }
                 if (token_slice_is_calc(cand.tokens)) {
                     style.flex_shrink = 0.0F;
+                    has_explicit_flex_shrink = true;
                     break;
                 }
             }
@@ -2059,13 +2634,49 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
         (void)select_winning_candidate(it->second);
         for (const CandidateDecl& cand : it->second) {
             const int mode = eval_keyword("order", false, &cand);
-            if (mode == 1) { style.order = parent_style.order; break; }
-            if (mode == 2) { style.order = initial_style.order; break; }
+            if (mode == 1) { style.order = parent_style.order; has_explicit_order = true; break; }
+            if (mode == 2) { style.order = initial_style.order; has_explicit_order = true; break; }
             const GravityCssCalcContext cand_ctx = ctx_for_cand(&cand);
-            if (parse_int_ctx(cand.tokens, style.order, &cand_ctx)) break;
+            if (parse_int_ctx(cand.tokens, style.order, &cand_ctx)) { has_explicit_order = true; break; }
         }
     }
-    apply_len("flex-basis", true, style.flex_basis, initial_style.flex_basis, parent_style.flex_basis);
+    apply_len("flex-basis", true, style.flex_basis, initial_style.flex_basis, parent_style.flex_basis,
+              &has_explicit_flex_basis);
+    if (parent_is_legacy_webkit_box) {
+        if (!has_explicit_flex_shrink) {
+            style.flex_shrink = 0.0F;
+        }
+        if (auto it = prop_map.find("-webkit-box-flex"); it != prop_map.end()) {
+            const CandidateDecl* w = select_winning_candidate(it->second);
+            if (w != nullptr) {
+                float bf = 0.0F;
+                const GravityCssCalcContext cand_ctx = ctx_for_cand(w);
+                if (parse_float_ctx(w->tokens, bf, &cand_ctx) && bf >= 0.0F) {
+                    if (!has_explicit_flex_grow) style.flex_grow = bf;
+                    if (!has_explicit_flex_shrink) style.flex_shrink = bf;
+                    if (bf > 0.0F && !has_explicit_flex_basis) {
+                        const bool parent_vert_box =
+                            (parent_style.flex_direction == GRAVITY_FLEX_COLUMN ||
+                             parent_style.flex_direction == GRAVITY_FLEX_COLUMN_REVERSE);
+                        const GravityCssLength& main_sz = parent_vert_box ? style.height : style.width;
+                        if (main_sz.unit == GRAVITY_LEN_AUTO || main_sz.unit == GRAVITY_LEN_NONE) {
+                            style.flex_basis = GravityCssLength{GRAVITY_LEN_PERCENT, 0.0F, 0.0F};
+                        }
+                    }
+                }
+            }
+        }
+        if (!has_explicit_order) {
+            if (auto it = prop_map.find("-webkit-box-ordinal-group"); it != prop_map.end()) {
+                const CandidateDecl* w = select_winning_candidate(it->second);
+                int32_t og = 1;
+                const GravityCssCalcContext cand_ctx = ctx_for_cand(w);
+                if (w != nullptr && parse_int_ctx(w->tokens, og, &cand_ctx) && og >= 1) {
+                    style.order = og;
+                }
+            }
+        }
+    }
     ext.flex_basis_fn_kind = 0U;
     ext.flex_basis_fn_arg = GravityCssLength{};
     if (auto it = prop_map.find("flex-basis"); it != prop_map.end()) {
@@ -3183,7 +3794,7 @@ void serialize_box_layout_display_and_flow(const ComputedStyleSerializeContext& 
         style->float_mode == GRAVITY_FLOAT_NONE) {
         const std::string& dsp_ov = xtra->extra_ser_props.at("display");
         static constexpr std::string_view kExtraDisplayKeywords[] = {
-            "run-in", "ruby", "ruby-base", "ruby-text",
+            "block", "run-in", "ruby", "ruby-base", "ruby-text",
             "ruby-base-container", "ruby-text-container",
             "flow-root list-item", "inline flow-root list-item",
             "run-in flow-root list-item", "run-in list-item",
@@ -3274,6 +3885,11 @@ void serialize_box_layout_table_flex_sizing(const ComputedStyleSerializeContext&
         if ((flags & GRAVITY_ALIGN_FLAG_NORMAL) != 0U) return "normal";
         std::string res;
         if ((flags & GRAVITY_ALIGN_FLAG_SAFE) != 0U) res.append("safe ");
+        else if ((flags & GRAVITY_ALIGN_FLAG_UNSAFE) != 0U) res.append("unsafe ");
+        if ((flags & GRAVITY_ALIGN_FLAG_ANCHOR_CENTER) != 0U) {
+            res.append("anchor-center");
+            return res;
+        }
         if (a == GRAVITY_ALIGN_BASELINE) {
             res.append(((flags & GRAVITY_ALIGN_FLAG_LAST_BASELINE) != 0U) ? "last baseline" : "baseline");
             return res;
@@ -4464,7 +5080,7 @@ bool gravity_css_eval_calc_size_slot(const GravityStyleTree* tree,
 
 namespace {
 
-constexpr uint8_t kPosAreaTrackCount = 3U;
+constexpr uint8_t kPosAreaTrackCount = static_cast<uint8_t>(GRAVITY_CSS_POSITION_AREA_GRID_TRACKS);
 
 inline bool pa_is_vertical_wm(GravityCssWritingMode wm) noexcept {
     return wm == GRAVITY_WM_VERTICAL_RL || wm == GRAVITY_WM_VERTICAL_LR ||
@@ -4680,13 +5296,37 @@ void flip_anchor_spec_axis(GravityCssAnchorSpec& sp, bool is_horiz) noexcept {
     if (is_horiz) {
         if (sp.edge == GRAVITY_ANCHOR_LEFT) sp.edge = GRAVITY_ANCHOR_RIGHT;
         else if (sp.edge == GRAVITY_ANCHOR_RIGHT) sp.edge = GRAVITY_ANCHOR_LEFT;
-        else if (sp.edge == GRAVITY_ANCHOR_START) { sp.edge = GRAVITY_ANCHOR_END; sp.ratio = 1.0F - sp.ratio; }
-        else if (sp.edge == GRAVITY_ANCHOR_END) { sp.edge = GRAVITY_ANCHOR_START; sp.ratio = 1.0F - sp.ratio; }
+        else if (sp.edge == GRAVITY_ANCHOR_START) {
+            if (sp.ratio != 0.0F) {
+                sp.ratio = 1.0F - sp.ratio;
+            } else {
+                sp.edge = GRAVITY_ANCHOR_END;
+            }
+        } else if (sp.edge == GRAVITY_ANCHOR_END) {
+            if (sp.ratio != 0.0F) {
+                sp.edge = GRAVITY_ANCHOR_START;
+                sp.ratio = 1.0F - sp.ratio;
+            } else {
+                sp.edge = GRAVITY_ANCHOR_START;
+            }
+        }
     } else {
         if (sp.edge == GRAVITY_ANCHOR_TOP) sp.edge = GRAVITY_ANCHOR_BOTTOM;
         else if (sp.edge == GRAVITY_ANCHOR_BOTTOM) sp.edge = GRAVITY_ANCHOR_TOP;
-        else if (sp.edge == GRAVITY_ANCHOR_START) { sp.edge = GRAVITY_ANCHOR_END; sp.ratio = 1.0F - sp.ratio; }
-        else if (sp.edge == GRAVITY_ANCHOR_END) { sp.edge = GRAVITY_ANCHOR_START; sp.ratio = 1.0F - sp.ratio; }
+        else if (sp.edge == GRAVITY_ANCHOR_START) {
+            if (sp.ratio != 0.0F) {
+                sp.ratio = 1.0F - sp.ratio;
+            } else {
+                sp.edge = GRAVITY_ANCHOR_END;
+            }
+        } else if (sp.edge == GRAVITY_ANCHOR_END) {
+            if (sp.ratio != 0.0F) {
+                sp.edge = GRAVITY_ANCHOR_START;
+                sp.ratio = 1.0F - sp.ratio;
+            } else {
+                sp.edge = GRAVITY_ANCHOR_START;
+            }
+        }
     }
 }
 
@@ -4804,10 +5444,19 @@ size_t gravity_css_build_position_try_candidates(const GravityStyleTree* tree,
     const auto xit = tree->extra_css_values.find(node);
     if (xit == tree->extra_css_values.end()) return 0U;
 
+    const GravityComputedStyle& st = tree->styles[node];
+    const GravityComputedStyleExt& ext =
+        (node < tree->ext_styles.size()) ? tree->ext_styles[node] : tree->fallback_ext;
+    const GravityCssWritingMode self_wm = ext.writing_mode;
+    const GravityCssDirection self_dir = st.direction;
+    const bool self_vert = pa_is_vertical_wm(self_wm);
+
     if (out_order != nullptr) {
         if (auto oit = xit->second.extra_ser_props.find("position-try-order");
             oit != xit->second.extra_ser_props.end()) {
             const std::string& ov = oit->second;
+            /* CSS Anchor Positioning 1 §6.2 (CSSWG #12869): most-block-size / most-inline-size
+             * resolve against the containing block's writing mode during candidate ordering. */
             if (ov == "most-width") *out_order = GRAVITY_POS_TRY_ORDER_MOST_WIDTH;
             else if (ov == "most-height") *out_order = GRAVITY_POS_TRY_ORDER_MOST_HEIGHT;
             else if (ov == "most-block-size") *out_order = GRAVITY_POS_TRY_ORDER_MOST_BLOCK_SIZE;
@@ -4820,12 +5469,6 @@ size_t gravity_css_build_position_try_candidates(const GravityStyleTree* tree,
         fbit->second == "none") {
         return 0U;
     }
-
-    const GravityComputedStyle& st = tree->styles[node];
-    const GravityComputedStyleExt& ext =
-        (node < tree->ext_styles.size()) ? tree->ext_styles[node] : tree->fallback_ext;
-    const GravityCssWritingMode self_wm = ext.writing_mode;
-    const GravityCssDirection self_dir = st.direction;
 
     GravityCssPositionTryCandidate base{};
     base.inset = st.inset;
@@ -4849,13 +5492,18 @@ size_t gravity_css_build_position_try_candidates(const GravityStyleTree* tree,
 
     GravityCssCalcContext cctx{};
     cctx.font_px = st.font_size_px;
-    cctx.root_font_px = (tree->cached_root_font_px > 0.0F) ? tree->cached_root_font_px : 16.0F;
-    cctx.viewport_width_px = (tree->cached_viewport_w > 0.0F) ? tree->cached_viewport_w : 800.0F;
-    cctx.viewport_height_px = (tree->cached_viewport_h > 0.0F) ? tree->cached_viewport_h : 600.0F;
+    cctx.root_font_px = (tree->cached_root_font_px > 0.0F)
+                            ? tree->cached_root_font_px
+                            : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    cctx.viewport_width_px = (tree->cached_viewport_w > 0.0F)
+                                 ? tree->cached_viewport_w
+                                 : static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_WIDTH);
+    cctx.viewport_height_px = (tree->cached_viewport_h > 0.0F)
+                                  ? tree->cached_viewport_h
+                                  : static_cast<float>(GRAVITY_DEFAULT_VIEWPORT_HEIGHT);
     cctx.zoom_scale = 1.0F;
 
     const bool cb_vert = pa_is_vertical_wm(cb_wm);
-    const bool self_vert = pa_is_vertical_wm(self_wm);
     const bool self_x_rev = pa_is_x_reversed(self_wm, self_dir);
     const bool self_y_rev = pa_is_y_reversed(self_wm, self_dir);
 

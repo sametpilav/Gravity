@@ -17,6 +17,22 @@ constexpr std::string_view kAttrValueFalse = "false";
 constexpr std::string_view kAttrType = "type";
 constexpr std::string_view kAttrValueRange = "range";
 
+/* CSS Sizing 4 §5.1: resolve preferred aspect ratio (`auto && <ratio>` prefers a replaced
+ * element's natural aspect ratio when present, whereas bare `<ratio>` overrides it). */
+float effective_box_aspect_ratio(const BoxRecord& b,
+                                 const GravityComputedStyleExt* ex) noexcept {
+    const bool has_nat =
+        (b.has_intrinsic_ratio && b.intrinsic_hint_w > 0.0F && b.intrinsic_hint_h > 0.0F);
+    const float nat_ratio = has_nat ? (b.intrinsic_hint_w / b.intrinsic_hint_h) : 0.0F;
+    if (ex != nullptr && ex->has_aspect_ratio && ex->aspect_ratio > 0.0F) {
+        if (ex->aspect_ratio_auto && has_nat) {
+            return nat_ratio;
+        }
+        return ex->aspect_ratio;
+    }
+    return nat_ratio;
+}
+
 bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (size_t i = 0U; i < a.size(); ++i) {
@@ -2295,6 +2311,23 @@ IntrinsicSizes compute_grid_intrinsic_sizes(const GravityLayoutTree* tree,
     if (tree == nullptr || grid_box == GRAVITY_BOX_INVALID) return res;
     const BoxRecord& gb = tree->boxes[grid_box];
     const GravityComputedStyleExt* gex = box_ext(tree, grid_box);
+    /* CSS Contain 2 §3.1 & CSS Sizing 4 §4.1: size / inline-size containment overrides grid
+     * intrinsic inline size to contain-intrinsic-size (or 0px when none). */
+    if (gex != nullptr) {
+        const bool is_vert_c = is_vertical_writing_mode(gex->writing_mode);
+        const bool size_c = (gex->contain_flags & GRAVITY_CONTAIN_SIZE) != 0U;
+        const bool inline_c =
+            (gex->contain_flags & (GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE)) != 0U;
+        if ((!is_vert_c && inline_c) || (is_vert_c && size_c)) {
+            const float ci_w = (gex->contain_intrinsic_width.unit == GRAVITY_LEN_PX)
+                                   ? gex->contain_intrinsic_width.value
+                                   : 0.0F;
+            const GravityEdgeSizes pad = resolve_edges_px(gb.style.padding, 0.0F);
+            const GravityEdgeSizes brd = resolve_edges_px(gb.style.border_width, 0.0F);
+            const float chrome = pad.left + pad.right + brd.left + brd.right;
+            return IntrinsicSizes{chrome + ci_w, chrome + ci_w};
+        }
+    }
     float par_w = 0.0F;
     float par_h = 0.0F;
     if (gb.parent != GRAVITY_BOX_INVALID && gb.parent < tree->boxes.size()) {
@@ -2732,6 +2765,26 @@ void layout_flex_container(GravityLayoutTree* tree,
     const GravityCssWritingMode cont_wm =
         (cont_fex != nullptr) ? cont_fex->writing_mode : GRAVITY_WM_HORIZONTAL_TB;
     const bool cont_is_vert = is_vertical_writing_mode(cont_wm);
+    /* CSS Contain 2 §3.1 & CSS Sizing 4 §4.1: size containment fixes intrinsic height to
+     * contain-intrinsic-height (or 0px) when height is auto. */
+    const bool flex_size_c = (cont_fex != nullptr && (cont_fex->contain_flags & GRAVITY_CONTAIN_SIZE) != 0U);
+    const bool flex_inline_c =
+        (cont_fex != nullptr &&
+         (cont_fex->contain_flags & (GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE)) != 0U);
+    const bool flex_y_contained = (!cont_is_vert && flex_size_c) || (cont_is_vert && flex_inline_c);
+    const bool orig_flex_def_h = has_definite_height;
+    float flex_contained_h = 0.0F;
+    if (flex_y_contained && !has_definite_height) {
+        const float raw_ci_h =
+            (cont_fex->contain_intrinsic_height.unit == GRAVITY_LEN_PX)
+                ? cont_fex->contain_intrinsic_height.value
+                : 0.0F;
+        flex_contained_h = clamp_dimension_box(tree, container, false, raw_ci_h,
+                                               cbox.style.min_height, cbox.style.max_height,
+                                               std::max(0.0F, cb_content_height), nullptr);
+        content_height = flex_contained_h;
+        has_definite_height = true;
+    }
     const bool raw_is_row = (cbox.style.flex_direction == GRAVITY_FLEX_ROW ||
                              cbox.style.flex_direction == GRAVITY_FLEX_ROW_REVERSE);
     const bool raw_is_rev = (cbox.style.flex_direction == GRAVITY_FLEX_ROW_REVERSE ||
@@ -2847,7 +2900,8 @@ void layout_flex_container(GravityLayoutTree* tree,
             tree->boxes[container].content_box.width = empty_cw;
             update_border_box_from_content(tree->boxes[container]);
         }
-        out_used_height = is_row ? editable_line : 0.0F;
+        out_used_height = (flex_y_contained && !orig_flex_def_h) ? flex_contained_h
+                                                                 : (is_row ? editable_line : 0.0F);
         const float flex_h = has_definite_height ? content_height : out_used_height;
         const GravityRect align_r{cbox.content_box.x, cbox.content_box.y,
                                   tree->boxes[container].content_box.width, flex_h};
@@ -3166,12 +3220,7 @@ void layout_flex_container(GravityLayoutTree* tree,
         }
 
         const GravityComputedStyleExt* iex_min = box_ext(tree, ch);
-        const float item_ratio =
-            (iex_min != nullptr && iex_min->has_aspect_ratio && iex_min->aspect_ratio > 0.0F)
-                ? iex_min->aspect_ratio
-                : ((b.has_intrinsic_ratio && b.intrinsic_hint_w > 0.0F && b.intrinsic_hint_h > 0.0F)
-                       ? (b.intrinsic_hint_w / b.intrinsic_hint_h)
-                       : 0.0F);
+        const float item_ratio = effective_box_aspect_ratio(b, iex_min);
         const GravityCssAlign item_ca = b.style.has_align_self ? b.style.align_self : cbox.style.align_items;
         /* CSS Flexbox §7.2.1: `flex-basis:auto` defers to the main-size property, so the content
          * size is the basis only when that property is itself `auto`. */
@@ -4315,7 +4364,9 @@ void layout_flex_container(GravityLayoutTree* tree,
         cur_cross_d += static_cast<double>(ln.cross_size) + cross_step_gap_d;
     }
 
-    if (is_row) {
+    if (flex_y_contained && !orig_flex_def_h) {
+        out_used_height = flex_contained_h;
+    } else if (is_row) {
         out_used_height = container_cross;
     } else {
         out_used_height = (orth_inline_h > 0.0F) ? orth_inline_h : max_line_main_used;
@@ -4370,13 +4421,36 @@ void layout_grid_container(GravityLayoutTree* tree,
     const BoxRecord cbox = tree->boxes[container];
     const GravityComputedStyleExt* cex = box_ext(tree, container);
 
+    /* CSS Contain 2 §3.1 & CSS Sizing 4 §4.1: size containment sizes a grid container as if
+     * it had no contents (or using contain-intrinsic-size), providing a definite block size
+     * for track sizing (fr / repeat(auto-fit)) while still laying out grid items normally. */
+    const bool grid_vert_c = (cex != nullptr && is_vertical_writing_mode(cex->writing_mode));
+    const bool grid_size_c = (cex != nullptr && (cex->contain_flags & GRAVITY_CONTAIN_SIZE) != 0U);
+    const bool grid_inline_c =
+        (cex != nullptr &&
+         (cex->contain_flags & (GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE)) != 0U);
+    const bool grid_y_contained = (!grid_vert_c && grid_size_c) || (grid_vert_c && grid_inline_c);
+    const bool orig_grid_def_h = has_definite_height;
+    float grid_contained_h = 0.0F;
+    if (grid_y_contained && !has_definite_height) {
+        const float raw_ci_h =
+            (cex->contain_intrinsic_height.unit == GRAVITY_LEN_PX)
+                ? cex->contain_intrinsic_height.value
+                : 0.0F;
+        grid_contained_h = clamp_dimension_box(tree, container, false, raw_ci_h,
+                                               cbox.style.min_height, cbox.style.max_height,
+                                               0.0F, nullptr);
+        content_height = grid_contained_h;
+        has_definite_height = true;
+    }
+
     GridModel model;
     build_grid_model(tree, styles, container, content_width, content_height, opts,
                      true, model, indef_min_height);
     const size_t num_cols = model.cols.size();
     const size_t num_rows = model.rows.size();
     if (model.placed.empty() && model.oof_children.empty() && num_rows == 0U && num_cols == 0U) {
-        out_used_height = 0.0F;
+        out_used_height = (grid_y_contained && !orig_grid_def_h) ? grid_contained_h : 0.0F;
         return;
     }
 
@@ -7698,29 +7772,27 @@ void layout_grid_container(GravityLayoutTree* tree,
             }
             update_border_box_from_content(b);
         }
-        if (!b.has_intrinsic_hint && iex != nullptr && iex->has_aspect_ratio &&
-            iex->aspect_ratio > 0.0F && item_auto_w && item_auto_h &&
+        const float grid_item_ratio = effective_box_aspect_ratio(b, iex);
+        if (!b.has_intrinsic_hint && grid_item_ratio > 0.0F && item_auto_w && item_auto_h &&
             y_align == GRAVITY_ALIGN_STRETCH && !gl_no_y_stretch2 && !vert_wm &&
             rows_def2 && b.content_box.height > 0.0F &&
             (gl_row_stack || x_align != GRAVITY_ALIGN_STRETCH)) {
             b.content_box.width = clamp_dimension_box(
-                tree, gi.box, true, b.content_box.height * iex->aspect_ratio,
+                tree, gi.box, true, b.content_box.height * grid_item_ratio,
                 b.style.min_width, b.style.max_width, cell_w, nullptr);
             update_border_box_from_content(b);
         }
-        if (b.has_intrinsic_hint && b.has_intrinsic_ratio &&
-            b.intrinsic_hint_w > 0.0F && b.intrinsic_hint_h > 0.0F) {
-            const float ratio = b.intrinsic_hint_w / b.intrinsic_hint_h;
+        if (b.has_intrinsic_hint && grid_item_ratio > 0.0F) {
             if (y_align == GRAVITY_ALIGN_STRETCH && item_auto_h && item_auto_w &&
                 x_align != GRAVITY_ALIGN_STRETCH) {
                 b.content_box.width = clamp_dimension_box(
-                    tree, gi.box, true, b.content_box.height * ratio, b.style.min_width,
+                    tree, gi.box, true, b.content_box.height * grid_item_ratio, b.style.min_width,
                     b.style.max_width, cell_w, nullptr);
                 update_border_box_from_content(b);
             } else if (x_align == GRAVITY_ALIGN_STRETCH && item_auto_w && item_auto_h &&
                        y_align != GRAVITY_ALIGN_STRETCH) {
                 b.content_box.height = clamp_dimension_box(
-                    tree, gi.box, false, b.content_box.width / ratio, b.style.min_height,
+                    tree, gi.box, false, b.content_box.width / grid_item_ratio, b.style.min_height,
                     b.style.max_height, cell_h, nullptr);
                 update_border_box_from_content(b);
             }
@@ -8757,7 +8829,8 @@ void layout_grid_container(GravityLayoutTree* tree,
         if (eff == GRAVITY_ALIGN_CENTER) off = (cell_span - item_span) * kHalf;
         else if (eff == GRAVITY_ALIGN_FLEX_END) off = cell_span - item_span;
         if ((flags & GRAVITY_ALIGN_FLAG_SAFE) != 0U && item_span > cell_span) {
-            off = use_rev ? (cell_span - item_span) : 0.0F;
+            /* CSS Align 3 §5.4: safe overflow falls back to alignment container's start edge. */
+            off = axis_rev ? (cell_span - item_span) : 0.0F;
         }
         return off;
     };
@@ -9082,7 +9155,9 @@ void layout_grid_container(GravityLayoutTree* tree,
         }
     }
 
-    if (!gl_col_cursor_y.empty()) {
+    if (grid_y_contained && !orig_grid_def_h) {
+        out_used_height = grid_contained_h;
+    } else if (!gl_col_cursor_y.empty()) {
         float max_gl_y = cbox.content_box.y;
         for (const float cyv : gl_col_cursor_y) max_gl_y = std::max(max_gl_y, cyv);
         out_used_height =
