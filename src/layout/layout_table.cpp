@@ -2810,8 +2810,49 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
         size_t first_c = inline_rev ? std::min(num_cols - 1U, ce.col + ce.colspan - 1U) : ce.col;
         shift_box_subtree(tree, ce.box, row_x[first_r] - cb.border_box.x, col_y[first_c] - cb.border_box.y);
 
+        static constexpr uint8_t kCellVerticalAlignMiddle = 2U;
+        static constexpr uint8_t kCellVerticalAlignBottom = 3U;
         const GravityComputedStyleExt* cell_ex = box_ext(tree, ce.box);
         const uint8_t valign = cell_ex != nullptr ? cell_ex->vertical_align : 0U;
+        if ((valign == kCellVerticalAlignMiddle || valign == kCellVerticalAlignBottom) &&
+            cb.first_child != GRAVITY_BOX_INVALID &&
+            cell_ex != nullptr && is_vertical_writing_mode(cell_ex->writing_mode)) {
+            /* CSS Tables 3 / CSS Writing Modes 4: vertical-align: middle/bottom aligns cell
+               contents along the table's block progression axis (physical X in vertical WM). */
+            bool has_in_flow = false;
+            float min_cx = std::numeric_limits<float>::infinity();
+            float max_cx = -std::numeric_limits<float>::infinity();
+            for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                 ch = tree->boxes[ch].next_sibling) {
+                const BoxRecord& chb = tree->boxes[ch];
+                if (is_out_of_flow(chb)) continue;
+                has_in_flow = true;
+                min_cx = std::min(min_cx, chb.border_box.x - chb.margin.left);
+                max_cx = std::max(max_cx, chb.border_box.x + chb.border_box.width + chb.margin.right);
+            }
+            if (has_in_flow && std::isfinite(min_cx) && std::isfinite(max_cx)) {
+                const float used_b = std::max(0.0F, max_cx - min_cx);
+                const float avail_b = cb.content_box.width;
+                if (avail_b > used_b + kTableEps) {
+                    float target_min_x = min_cx;
+                    if (valign == 2U) {
+                        target_min_x = cb.content_box.x + (avail_b - used_b) * kHalfBorder;
+                    } else {
+                        target_min_x = row_rev ? cb.content_box.x
+                                               : (cb.content_box.x + avail_b - used_b);
+                    }
+                    const float shift_x = target_min_x - min_cx;
+                    if (std::fabs(shift_x) > kTableEps) {
+                        for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                             ch = tree->boxes[ch].next_sibling) {
+                            if (!is_out_of_flow(tree->boxes[ch])) {
+                                shift_box_subtree(tree, ch, shift_x, 0.0F);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if ((valign == 0U || valign >= 4U) && ce.rowspan == 1U && ce.row < num_rows && !row_collapsed[ce.row]) {
             bool has_vbl = false;
             const float center_x = first_vert_inline_center(ce.box, has_vbl);
@@ -3214,6 +3255,9 @@ void layout_table_container(GravityLayoutTree* tree,
     }
 
     const BoxRecord& tbl_ref = tree->boxes[container];
+    const GravityComputedStyleExt* tbl_paint_ex = box_ext(tree, container);
+    const bool tbl_has_paint_contain =
+        (tbl_paint_ex != nullptr && (tbl_paint_ex->contain_flags & GRAVITY_CONTAIN_PAINT) != 0U);
     const float tbl_h_chrome =
         tbl_ref.padding.left + tbl_ref.padding.right + tbl_ref.border.left + tbl_ref.border.right;
     const float cap_box_x = tbl_ref.content_box.x - tbl_ref.padding.left - tbl_ref.border.left;
@@ -3222,6 +3266,14 @@ void layout_table_container(GravityLayoutTree* tree,
     float top_cap_y = tbl_outer_top_y;
     for (const GravityBoxId cap : top_captions) {
         BoxRecord& cap_b = tree->boxes[cap];
+        if (tbl_has_paint_contain) {
+            if (cap_b.style.overflow_x == GRAVITY_OVERFLOW_VISIBLE) {
+                cap_b.style.overflow_x = GRAVITY_OVERFLOW_CLIP;
+            }
+            if (cap_b.style.overflow_y == GRAVITY_OVERFLOW_VISIBLE) {
+                cap_b.style.overflow_y = GRAVITY_OVERFLOW_CLIP;
+            }
+        }
         const GravityEdgeSizes cm = resolve_edges_px(cap_b.style.margin, cap_avail_w);
         cap_b.content_box.x = cap_box_x + cm.left;
         cap_b.content_box.y = top_cap_y + cm.top;
@@ -3369,6 +3421,14 @@ void layout_table_container(GravityLayoutTree* tree,
         const float bot_start_y = bot_cap_y;
         for (const GravityBoxId cap : bot_captions) {
             BoxRecord& cap_b = tree->boxes[cap];
+            if (tbl_has_paint_contain) {
+                if (cap_b.style.overflow_x == GRAVITY_OVERFLOW_VISIBLE) {
+                    cap_b.style.overflow_x = GRAVITY_OVERFLOW_CLIP;
+                }
+                if (cap_b.style.overflow_y == GRAVITY_OVERFLOW_VISIBLE) {
+                    cap_b.style.overflow_y = GRAVITY_OVERFLOW_CLIP;
+                }
+            }
             const GravityEdgeSizes cm = resolve_edges_px(cap_b.style.margin, cap_avail_w);
             cap_b.content_box.x = cap_box_x + cm.left;
             cap_b.content_box.y = bot_cap_y + cm.top;
@@ -4075,6 +4135,14 @@ void layout_table_container(GravityLayoutTree* tree,
     const float bot_start_y = bot_cap_y;
     for (const GravityBoxId cap : bot_captions) {
         BoxRecord& cap_b = tree->boxes[cap];
+        if (tbl_has_paint_contain) {
+            if (cap_b.style.overflow_x == GRAVITY_OVERFLOW_VISIBLE) {
+                cap_b.style.overflow_x = GRAVITY_OVERFLOW_CLIP;
+            }
+            if (cap_b.style.overflow_y == GRAVITY_OVERFLOW_VISIBLE) {
+                cap_b.style.overflow_y = GRAVITY_OVERFLOW_CLIP;
+            }
+        }
         const GravityEdgeSizes cm = resolve_edges_px(cap_b.style.margin, cap_avail_w);
         cap_b.content_box.x = cap_box_x + cm.left;
         cap_b.content_box.y = bot_cap_y + cm.top;

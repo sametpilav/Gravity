@@ -795,6 +795,165 @@ int test_w1b_multicol_balance_spanners_and_margin_trim() {
     return 0;
 }
 
+int test_w2_align_pseudo_wm_valign_line_clamp_and_hanging() {
+    LayoutFixture fx;
+
+    /* 1. CSS Align 3: block align-content center/safe and justify-items/justify-self. */
+    {
+        constexpr std::string_view kAlignHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<div id='ac_c' style='width:200px;height:100px;align-content:center;justify-items:end'>"
+            "  <div id='ac_ch' style='width:60px;height:20px'></div>"
+            "</div>"
+            "<div id='ac_safe' style='width:200px;height:40px;align-content:safe center'>"
+            "  <div id='ac_ovf' style='width:50px;height:80px'></div>"
+            "</div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kAlignHtml));
+        GravityLayoutBoxView v_ac{}, v_ch{}, v_safe{}, v_ovf{};
+        GRAVITY_TEST_CHECK(fx.query_box("#ac_c", v_ac));
+        GRAVITY_TEST_CHECK(fx.query_box("#ac_ch", v_ch));
+        GRAVITY_TEST_CHECK(fx.query_box("#ac_safe", v_safe));
+        GRAVITY_TEST_CHECK(fx.query_box("#ac_ovf", v_ovf));
+        constexpr float kCenteredY = 40.0F;     /* (100 - 20) / 2 */
+        constexpr float kEndJustifiedX = 140.0F; /* 200 - 60 */
+        GRAVITY_TEST_CHECK(approx_px(v_ch.border_box.y - v_ac.content_box.y, kCenteredY));
+        GRAVITY_TEST_CHECK(approx_px(v_ch.border_box.x - v_ac.content_box.x, kEndJustifiedX));
+        GRAVITY_TEST_CHECK(approx_px(v_ovf.border_box.y - v_safe.content_box.y, kZeroPx));
+    }
+
+    /* 2. CSS Writing Modes 3/4: vertical-align text-top / text-bottom / middle (central &
+     *    alphabetic baselines), negative inline-start margin in vertical-rl, and over-constrained
+     *    position: relative in vertical-rl / vertical-lr (LTR & RTL). */
+    {
+        constexpr std::string_view kVertHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<div id='v_top' style='writing-mode:vertical-rl;font-size:60px;line-height:180px'>"
+            "A<span id='v_neg' style='font-size:30px;line-height:90px;vertical-align:top;margin-top:-30px'>O</span>"
+            "</div>"
+            "<div id='v_tt' style='writing-mode:vertical-rl;font-size:60px;line-height:180px'>"
+            "A<span id='s_tt' style='font-size:30px;line-height:90px;vertical-align:text-top'>O</span>"
+            "</div>"
+            "<div id='v_mid' style='writing-mode:vertical-lr;font-size:100px;line-height:300px'>"
+            "X<span id='s_mid' style='font-size:20px;line-height:60px;vertical-align:middle'>X</span>"
+            "</div>"
+            "<div id='v_rel_cb' style='writing-mode:vertical-rl;direction:ltr;width:300px;height:200px'>"
+            "  <div id='v_rel_lr' style='position:relative;left:80px;right:80px;width:40px;height:40px'></div>"
+            "</div>"
+            "<div id='v_rel_rtl' style='writing-mode:vertical-rl;direction:rtl;width:300px;height:200px'>"
+            "  <div id='v_rel_tb' style='position:relative;top:50px;bottom:50px;width:40px;height:40px'></div>"
+            "</div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kVertHtml));
+        GravityLayoutBoxView v_top{}, v_neg{}, v_tt{}, s_tt{}, v_mid{}, s_mid{};
+        GRAVITY_TEST_CHECK(fx.query_box("#v_top", v_top));
+        GRAVITY_TEST_CHECK(fx.query_box("#v_neg", v_neg));
+        GRAVITY_TEST_CHECK(fx.query_box("#v_tt", v_tt));
+        GRAVITY_TEST_CHECK(fx.query_box("#s_tt", s_tt));
+        GRAVITY_TEST_CHECK(fx.query_box("#v_mid", v_mid));
+        GRAVITY_TEST_CHECK(fx.query_box("#s_mid", s_mid));
+        constexpr float kVertTopSpanWidthPx = 90.0F;
+        constexpr float kVertTextTopOffsetX = 30.0F; /* parent content right 120 - 90 = 30 */
+        constexpr float kVertMidCenterMinX = 155.0F; /* central base 150 + half x-height > 150 */
+        constexpr float kHalfFactor = 0.5F;
+        GRAVITY_TEST_CHECK(approx_px(v_neg.border_box.width, kVertTopSpanWidthPx));
+        GRAVITY_TEST_CHECK(v_neg.border_box.y < v_top.content_box.y + kVertTopSpanWidthPx);
+        GRAVITY_TEST_CHECK(approx_px(s_tt.border_box.x - v_tt.content_box.x, kVertTextTopOffsetX));
+        GRAVITY_TEST_CHECK(s_mid.border_box.x + s_mid.border_box.width * kHalfFactor >
+                           v_mid.content_box.x + kVertMidCenterMinX);
+
+        GravityLayoutBoxView v_cb{}, v_rlr{}, v_rtl_cb{}, v_rtb{};
+        GRAVITY_TEST_CHECK(fx.query_box("#v_rel_cb", v_cb));
+        GRAVITY_TEST_CHECK(fx.query_box("#v_rel_lr", v_rlr));
+        GRAVITY_TEST_CHECK(fx.query_box("#v_rel_rtl", v_rtl_cb));
+        GRAVITY_TEST_CHECK(fx.query_box("#v_rel_tb", v_rtb));
+        constexpr float kVrlRightWinsX = 180.0F;    /* 300 - 40 - 80 (right wins over left in vrl) */
+        constexpr float kVrlRtlBotWinsY = 110.0F;   /* 200 - 40 - 50 (bottom wins over top in vrl rtl) */
+        GRAVITY_TEST_CHECK(approx_px(v_rlr.border_box.x - v_cb.content_box.x, kVrlRightWinsX));
+        GRAVITY_TEST_CHECK(approx_px(v_rtb.border_box.y - v_rtl_cb.content_box.y, kVrlRtlBotWinsY));
+    }
+
+    /* 3. CSS Overflow 4 line-clamp: float exclusion, definite child height preservation,
+     *    max-height enforcement, -webkit-box blockification, line-clamp: auto IFC & margin sizing,
+     *    and block-ellipsis with white-space: pre (no soft-wrap opportunities). */
+    {
+        constexpr std::string_view kClampHtml =
+            "<!DOCTYPE html><html><body style='margin:0;font:16px/32px serif'>"
+            "<div id='lc_fl' style='line-clamp:2;white-space:pre'>"
+            "  <div style='float:left;width:40px;height:40px'></div>L1\nL2\nL3\nL4"
+            "</div>"
+            "<div id='lc_dh' style='line-clamp:2;white-space:pre'>"
+            "  <div id='lc_dh_in' style='height:96px'>A\nB\nC\nD</div>"
+            "</div>"
+            "<div id='lc_mh' style='line-clamp:4;max-height:64px;white-space:pre'>"
+            "  1\n2\n3\n4\n5"
+            "</div>"
+            "<div id='lc_wb' style='display:-webkit-box;-webkit-box-orient:vertical;"
+            "     line-clamp:2;align-items:center;justify-content:center;white-space:pre'>"
+            "  <div id='lc_wb_ch' style='width:100px'>W1\nW2\nW3</div>"
+            "</div>"
+            "<div id='lc_auto_ifc' style='line-clamp:auto;max-height:96px;white-space:pre'>"
+            "  P1\n<div id='kept_ifc' style='display:flow-root'>P2\nP3</div>"
+            "  <div id='cut_ifc' style='display:flow-root'>P4\nP5</div>"
+            "</div>"
+            "<div id='lc_pre' style='line-clamp:1;width:120px;white-space:pre'>"
+            "  Very long single line that exceeds container width without wrap\nSecond"
+            "</div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kClampHtml));
+        GravityLayoutBoxView v_fl{}, v_dhin{}, v_mh{}, v_wb{}, v_wbch{}, v_kifc{}, v_cifc{};
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_fl", v_fl));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_dh_in", v_dhin));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_mh", v_mh));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_wb", v_wb));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_wb_ch", v_wbch));
+        GRAVITY_TEST_CHECK(fx.query_box("#kept_ifc", v_kifc));
+        GRAVITY_TEST_CHECK(fx.query_box("#cut_ifc", v_cifc));
+
+        constexpr float kTwoLinesPx = 64.0F;
+        constexpr float kThreeLinesPx = 96.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_fl.content_box.height, kTwoLinesPx));
+        GRAVITY_TEST_CHECK(approx_px(v_dhin.content_box.height, kThreeLinesPx));
+        GRAVITY_TEST_CHECK(approx_px(v_mh.content_box.height, kTwoLinesPx));
+        GRAVITY_TEST_CHECK(v_wb.style.display == GRAVITY_DISPLAY_BLOCK);
+        GRAVITY_TEST_CHECK(approx_px(v_wbch.border_box.x - v_wb.content_box.x, kZeroPx));
+        GRAVITY_TEST_CHECK(v_kifc.border_box.height >= kTwoLinesPx - kGeomEpsPx);
+        GRAVITY_TEST_CHECK(approx_px(v_cifc.border_box.height, kZeroPx));
+
+        std::string pre_txt;
+        (void)fx.count_text_frags_under(fx.query_box_id("#lc_pre"), &pre_txt);
+        GRAVITY_TEST_CHECK(pre_txt.find("Very") == std::string::npos);
+    }
+
+    /* 4. CSS Overflow 3 text-overflow leading empty-inline + collapsible whitespace & CSS Text 3
+     *    hanging-punctuation: first/last border inhibition. */
+    {
+        constexpr std::string_view kToHangHtml =
+            "<!DOCTYPE html><html><body style='margin:0;font-size:16px;line-height:16px'>"
+            "<div id='to_box' style='width:80px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>"
+            "  <span style='margin-left:5px'></span> "
+            "  <span id='to_ib' style='display:inline-block;width:200px;height:16px'>PASS</span>"
+            "</div>"
+            "<div id='hp_brd' style='width:200px;margin-left:20px;hanging-punctuation:first'>"
+            "  <span id='hp_sp' style='border-left:16px solid blue'>(</span>NoHang"
+            "</div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kToHangHtml));
+        GravityLayoutBoxView v_to{}, v_ib{}, v_hp{}, v_sp{};
+        GRAVITY_TEST_CHECK(fx.query_box("#to_box", v_to));
+        GRAVITY_TEST_CHECK(fx.query_box("#to_ib", v_ib));
+        GRAVITY_TEST_CHECK(fx.query_box("#hp_brd", v_hp));
+        GRAVITY_TEST_CHECK(fx.query_box("#hp_sp", v_sp));
+        constexpr float kInlineBlockW = 200.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_ib.border_box.width, kInlineBlockW));
+        GRAVITY_TEST_CHECK(v_ib.border_box.x >= v_to.content_box.x);
+        /* Border-left inhibits hanging-punctuation: first so span does not shift left of container. */
+        GRAVITY_TEST_CHECK(v_sp.border_box.x >= v_hp.content_box.x - kGeomEpsPx);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -805,5 +964,6 @@ int main() {
     GRAVITY_RUN_TEST(test_w1b_text3_4_alignment_bidi_spacing_and_transforms);
     GRAVITY_RUN_TEST(test_w1b_overflow_clip_ellipsis_and_line_clamp);
     GRAVITY_RUN_TEST(test_w1b_multicol_balance_spanners_and_margin_trim);
+    GRAVITY_RUN_TEST(test_w2_align_pseudo_wm_valign_line_clamp_and_hanging);
     GRAVITY_TEST_SUMMARY();
 }

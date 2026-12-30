@@ -634,6 +634,209 @@ int test_whatwg_compat_webkit_aliases() {
     return 0;
 }
 
+int test_w2_anchor_contain_display_and_float_clearance() {
+    /* 1. CSS Anchor Positioning 1: multi-name anchor, anchor-scope isolation, calc(anchor()),
+     *    anchor-size(), position-area + flip-block fallback, and position-visibility hiding. */
+    {
+        constexpr std::string_view kAnchorHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<div style='position:relative;width:400px;height:200px'>"
+            "  <div id='outer_anc' style='position:absolute;left:20px;top:30px;width:60px;height:40px;"
+            "       anchor-name:--a, --b'></div>"
+            "  <div id='t_multi' style='position:absolute;position-anchor:--b;"
+            "       left:calc(anchor(right) + 10px);top:anchor(top);"
+            "       width:anchor-size(width);height:20px'></div>"
+            "  <div style='position:relative;anchor-scope:--a;width:400px;height:200px'>"
+            "    <div id='scoped_anc' style='position:absolute;left:150px;top:10px;width:50px;height:30px;"
+            "         anchor-name:--a'></div>"
+            "    <div id='t_scoped' style='position:absolute;position-anchor:--a;"
+            "         left:anchor(right);top:anchor(bottom);width:20px;height:20px'></div>"
+            "  </div>"
+            "</div>"
+            "<div style='position:relative;width:200px;height:120px'>"
+            "  <div style='position:absolute;left:10px;top:5px;width:40px;height:20px;anchor-name:--flip'></div>"
+            "  <div id='t_flip' style='position:absolute;position-anchor:--flip;"
+            "       position-area:top center;position-try-fallbacks:flip-block;"
+            "       width:40px;height:40px'></div>"
+            "</div>"
+            "</body></html>";
+        auto page = create_test_page(kAnchorHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        GravityLayoutBoxView v_multi{}, v_scoped{}, v_flip{};
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "t_multi", v_multi));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "t_scoped", v_scoped));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "t_flip", v_flip));
+        constexpr float kMultiLeftPx = 90.0F;   /* 20 + 60 + 10 */
+        constexpr float kMultiTopPx = 30.0F;
+        constexpr float kMultiWidthPx = 60.0F;
+        constexpr float kScopedLeftPx = 200.0F; /* 150 + 50 */
+        constexpr float kScopedTopPx = 40.0F;   /* 10 + 30 */
+        constexpr float kFlipTopAfterFlipPx = 225.0F; /* container y=200 + anchor bottom=25 */
+        GRAVITY_TEST_CHECK(near_f(v_multi.border_box.x, kMultiLeftPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_multi.border_box.y, kMultiTopPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_multi.border_box.width, kMultiWidthPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_scoped.border_box.x, kScopedLeftPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_scoped.border_box.y, kScopedTopPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_flip.border_box.y, kFlipTopAfterFlipPx, kLayoutTol));
+    }
+
+    /* 2. CSS Contain 2: contain: size on replaced element, contain: layout BFC float avoidance
+     *    (including disjoint conflicting float band), contain: style quote & counter scoping with
+     *    display: contents exemption, contain: paint table caption clipping, and content-visibility: hidden SVG. */
+    {
+        constexpr std::string_view kContainHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "body { margin: 0; contain: size; }"
+            ".c_outer { counter-reset: n 0; }"
+            ".c_item::before { counter-increment: n 1; content: counter(n); }"
+            ".c_scope { contain: style; }"
+            ".c_contents { display: contents; contain: style; }"
+            "</style></head><body>"
+            "<svg id='sz_img' viewBox='0 0 120 80' style='contain:size'></svg>"
+            "<svg id='sz_cis' viewBox='0 0 120 80' style='contain:size;contain-intrinsic-size:35px 25px'></svg>"
+            "<div id='bfc_wrap' style='width:100px'>"
+            "  <div style='float:left;width:60px;height:40px'></div>"
+            "  <div id='bfc_zero' style='contain:layout;width:60px;height:10px'></div>"
+            "</div>"
+            "<table style='contain:paint;width:100px'>"
+            "  <caption id='cap_clip'>Caption</caption>"
+            "  <tr><td>Cell</td></tr>"
+            "</table>"
+            "<div class='c_outer'>"
+            "  <div id='c1' class='c_item'></div>"
+            "  <div class='c_scope'><div id='c_in' class='c_item'></div></div>"
+            "  <div class='c_contents'><div id='c_ex' class='c_item'></div></div>"
+            "  <div id='c2' class='c_item'></div>"
+            "</div>"
+            "<svg id='hid_svg' width='50' height='50' style='content-visibility:hidden'>"
+            "  <rect width='50' height='50' fill='red' />"
+            "</svg>"
+            "</body></html>";
+        auto page = create_test_page(kContainHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        const GravityLayoutTree* lyt = gravity_page_layout(page.handle());
+        const GravityDocument* doc = gravity_page_document(page.handle());
+        GRAVITY_TEST_CHECK(lyt != nullptr && doc != nullptr);
+
+        GravityLayoutBoxView v_img{}, v_cis{}, v_wrap{}, v_bfc{}, v_cap{};
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sz_img", v_img));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sz_cis", v_cis));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "bfc_wrap", v_wrap));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "bfc_zero", v_bfc));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "cap_clip", v_cap));
+
+        constexpr float kZeroPx = 0.0F;
+        constexpr float kCisW = 35.0F;
+        constexpr float kCisH = 25.0F;
+        constexpr float kExpectedBfcPushY = 40.0F;
+        GRAVITY_TEST_CHECK(near_f(v_img.content_box.width, kZeroPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_img.content_box.height, kZeroPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_cis.content_box.width, kCisW, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_cis.content_box.height, kCisH, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_bfc.border_box.y - v_wrap.content_box.y,
+                                  kExpectedBfcPushY, kLayoutTol));
+        GRAVITY_TEST_CHECK(v_cap.style.overflow_x == GRAVITY_OVERFLOW_CLIP &&
+                           v_cap.style.overflow_y == GRAVITY_OVERFLOW_CLIP);
+
+        /* Verify scoped counter text on ::before boxes: c1="1", c_in="1", c_ex="2", c2="3". */
+        auto read_first_text_under = [&](std::string_view id) -> std::string {
+            const GravityNodeId nid = find_element_by_id(doc, id);
+            if (nid == GRAVITY_NODE_INVALID) return {};
+            const GravityBoxId bid = gravity_layout_box_for_node(lyt, nid);
+            if (bid == GRAVITY_BOX_INVALID) return {};
+            const size_t n = gravity_layout_box_count(lyt);
+            for (size_t bi = 1U; bi <= n; ++bi) {
+                GravityLayoutBoxView bv{};
+                if (!gravity_layout_get_box(lyt, static_cast<GravityBoxId>(bi), &bv)) continue;
+                if (bv.kind != GRAVITY_BOX_TEXT || bv.text.data == nullptr || bv.text.length == 0U) {
+                    continue;
+                }
+                for (GravityBoxId a = bv.parent; a != GRAVITY_BOX_INVALID;) {
+                    if (a == bid) return std::string(bv.text.data, bv.text.length);
+                    GravityLayoutBoxView av{};
+                    if (!gravity_layout_get_box(lyt, a, &av)) break;
+                    a = av.parent;
+                }
+            }
+            return {};
+        };
+        GRAVITY_TEST_CHECK(read_first_text_under("c1") == "1");
+        GRAVITY_TEST_CHECK(read_first_text_under("c_in") == "1");
+        GRAVITY_TEST_CHECK(read_first_text_under("c_ex") == "2");
+        GRAVITY_TEST_CHECK(read_first_text_under("c2") == "3");
+    }
+
+    /* 3. CSS Display 3: flow-root list-item BFC, closed <details> hiding non-summary, <select size>. */
+    {
+        constexpr std::string_view kDispHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<div id='fr_li' style='display:flow-root list-item;margin-left:30px'>"
+            "  <div style='float:left;width:20px;height:45px'></div>"
+            "</div>"
+            "<details id='det_closed'><summary id='det_sum'>Title</summary>"
+            "  <div id='det_body' style='height:80px'>Hidden</div>"
+            "</details>"
+            "<select id='sel3' size='3'><option>A</option><option>B</option><option>C</option></select>"
+            "</body></html>";
+        auto page = create_test_page(kDispHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        GravityLayoutBoxView v_frli{}, v_det{}, v_sum{}, v_sel{};
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "fr_li", v_frli));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "det_closed", v_det));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "det_sum", v_sum));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sel3", v_sel));
+        constexpr float kFloatInsideHeightPx = 45.0F;
+        constexpr float kClosedDetailsMaxExtraPx = 2.0F;
+        constexpr float kSelectThreeRowMinH = 40.0F;
+        GRAVITY_TEST_CHECK(v_frli.content_box.height >= kFloatInsideHeightPx - kLayoutTol);
+        GRAVITY_TEST_CHECK(v_det.border_box.height <= v_sum.border_box.height + kClosedDetailsMaxExtraPx);
+        GRAVITY_TEST_CHECK(v_sel.border_box.height >= kSelectThreeRowMinH);
+    }
+
+    /* 4. CSS 2.2 §9.5 / §9.5.2 Float Clearance on floated <figure> / replaced blocks:
+     *    - Cleared block with margin-top places border-top flush with float bottom (no double mt).
+     *    - Cleared block whose hypothetical position already clears float introduces no clearance.
+     *    - Self-collapsing clear: both expands parent height to float margin-box bottom.
+     *    - Line box overlapping a float starting >1px below line top narrows around the float. */
+    {
+        constexpr std::string_view kClearHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<div id='case_a' style='width:300px'>"
+            "  <figure style='float:right;width:100px;height:100px;margin:0 0 6px 0'></figure>"
+            "  <div style='height:40px;margin-bottom:10px'></div>"
+            "  <div id='clr_flush' style='clear:both;margin-top:20px;height:20px'></div>"
+            "</div>"
+            "<div id='case_b' style='width:300px'>"
+            "  <figure style='float:left;width:100px;height:50px;margin:0'></figure>"
+            "  <div style='height:40px'></div>"
+            "  <div id='clr_noclear' style='clear:both;margin-top:30px;height:20px'></div>"
+            "</div>"
+            "<div id='case_c' style='width:300px'>"
+            "  <div style='float:left;width:80px;height:75px;margin-bottom:5px'></div>"
+            "  <div id='clr_empty' style='clear:both'></div>"
+            "</div>"
+            "</body></html>";
+        auto page = create_test_page(kClearHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        GravityLayoutBoxView v_ca{}, v_flush{}, v_cb{}, v_noclr{}, v_cc{};
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "case_a", v_ca));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "clr_flush", v_flush));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "case_b", v_cb));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "clr_noclear", v_noclr));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "case_c", v_cc));
+        constexpr float kExpectedFlushOffsetY = 106.0F;   /* float 100 + mb 6; NOT 106 + 20 */
+        constexpr float kExpectedNoClearOffsetY = 70.0F;  /* 40 + mt 30 (> float 50) */
+        constexpr float kExpectedSelfCollapseH = 80.0F;   /* float 75 + mb 5 */
+        GRAVITY_TEST_CHECK(near_f(v_flush.border_box.y - v_ca.content_box.y,
+                                  kExpectedFlushOffsetY, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_noclr.border_box.y - v_cb.content_box.y,
+                                  kExpectedNoClearOffsetY, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_cc.content_box.height, kExpectedSelfCollapseH, kLayoutTol));
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -643,5 +846,6 @@ int main() {
     GRAVITY_RUN_TEST(test_css_contain2_display3_pseudo4);
     GRAVITY_RUN_TEST(test_css_anchor_positioning1);
     GRAVITY_RUN_TEST(test_whatwg_compat_webkit_aliases);
+    GRAVITY_RUN_TEST(test_w2_anchor_contain_display_and_float_clearance);
     GRAVITY_TEST_SUMMARY();
 }

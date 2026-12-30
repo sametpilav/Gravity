@@ -94,6 +94,7 @@ float compute_vertical_box_baseline_offset(const GravityLayoutTree* tree,
         GravityBoxId id = GRAVITY_BOX_INVALID;
         bool last_mode = false;
         bool is_ib_fallback = false;
+        bool is_row_fallback = false;
         float clamp_min_abs = -kUnboundedBaselineLimit;
         float clamp_max_abs = kUnboundedBaselineLimit;
     };
@@ -103,7 +104,7 @@ float compute_vertical_box_baseline_offset(const GravityLayoutTree* tree,
         init_min = root.border_box.x;
         init_max = root.border_box.x + root.border_box.width;
     }
-    std::vector<Frame> stk{Frame{item_id, use_last, false, init_min, init_max}};
+    std::vector<Frame> stk{Frame{item_id, use_last, false, false, init_min, init_max}};
     const size_t max_visits = tree->boxes.size() * 2U;
     size_t visits = 0U;
     while (!stk.empty() && visits < max_visits) {
@@ -111,6 +112,29 @@ float compute_vertical_box_baseline_offset(const GravityLayoutTree* tree,
         stk.pop_back();
         ++visits;
         const BoxRecord& bcur = tree->boxes[cur.id];
+        if (cur.is_row_fallback) {
+            /* CSS Align 3 §9.2 / CSS2 §17.5.3: when a vertical table row has no baseline-aligned
+             * cells, synthesize its baseline from its cells' content boxes (central midpoint in
+             * vertical-rl/lr mixed/upright, or under-edge in sideways). */
+            bool any_cell = false;
+            float min_cx0 = kUnboundedBaselineLimit;
+            float max_cx1 = -kUnboundedBaselineLimit;
+            for (GravityBoxId ch = bcur.first_child; ch != GRAVITY_BOX_INVALID;
+                 ch = tree->boxes[ch].next_sibling) {
+                const BoxRecord& cell = tree->boxes[ch];
+                if (is_out_of_flow(cell)) continue;
+                any_cell = true;
+                min_cx0 = std::min(min_cx0, cell.content_box.x);
+                max_cx1 = std::max(max_cx1, cell.content_box.x + cell.content_box.width);
+            }
+            if (any_cell) {
+                const float row_abs_x = root_central
+                                            ? ((min_cx0 + max_cx1) * kHalf)
+                                            : (over_is_left ? max_cx1 : min_cx0);
+                return ret_x(std::clamp(row_abs_x, cur.clamp_min_abs, cur.clamp_max_abs));
+            }
+            continue;
+        }
         const float eff_min = is_x_scroll_container(bcur, cur.id)
                                   ? std::max(cur.clamp_min_abs, bcur.border_box.x)
                                   : cur.clamp_min_abs;
@@ -236,17 +260,20 @@ float compute_vertical_box_baseline_offset(const GravityLayoutTree* tree,
                                             : (bcur.border_box.x + bcur.border_box.width + bcur.margin.right);
                     return ret_x(std::clamp(abs_x, eff_min, eff_max));
                 }
-                stk.push_back(Frame{cur.id, true, true, eff_min, eff_max});
+                stk.push_back(Frame{cur.id, true, true, false, eff_min, eff_max});
             }
         }
         std::vector<GravityBoxId> chs;
         bool child_last = cur.last_mode;
         select_container_baseline_children(tree, bcur, true, cur.last_mode, chs, child_last);
+        if (cur.id != item_id && bcur.kind == GRAVITY_BOX_TABLE_ROW) {
+            stk.push_back(Frame{cur.id, cur.last_mode, false, true, eff_min, eff_max});
+        }
         if (child_last) {
-            for (GravityBoxId c : chs) stk.push_back(Frame{c, true, false, eff_min, eff_max});
+            for (GravityBoxId c : chs) stk.push_back(Frame{c, true, false, false, eff_min, eff_max});
         } else {
             for (size_t i = chs.size(); i > 0U; --i) {
-                stk.push_back(Frame{chs[i - 1U], false, false, eff_min, eff_max});
+                stk.push_back(Frame{chs[i - 1U], false, false, false, eff_min, eff_max});
             }
         }
     }

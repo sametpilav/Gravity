@@ -6,7 +6,46 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
+#include <unordered_set>
+
+extern "C" {
+bool gravity_css_display_is_flow_root_list_item(const GravityStyleTree* tree, GravityNodeId node);
+bool gravity_css_display_is_inline_list_item(const GravityStyleTree* tree, GravityNodeId node);
+const GravityComputedStyleExt* gravity_css_marker_ext_for_node(const GravityStyleTree* tree,
+                                                               GravityNodeId node);
+const GravityComputedStyleExt* gravity_css_first_letter_ext_for_node(const GravityStyleTree* tree,
+                                                                     GravityNodeId node);
+const GravityComputedStyleExt* gravity_css_fallback_style_ext(const GravityStyleTree* tree);
+const char* gravity_css_list_style_type_string_for_node(const GravityStyleTree* tree,
+                                                        GravityNodeId node,
+                                                        size_t* out_len);
+bool gravity_css_marker_meta_for_node(const GravityStyleTree* tree,
+                                      GravityNodeId node,
+                                      uint8_t* out_content_mode,
+                                      const char** out_text,
+                                      size_t* out_text_len,
+                                      const char** out_li_spec,
+                                      size_t* out_li_spec_len,
+                                      bool* out_explicit_ws,
+                                      bool* out_explicit_ub,
+                                      bool* out_has_url);
+bool gravity_css_eval_pseudo_quote_content(const GravityStyleTree* tree,
+                                           const GravityDocument* doc,
+                                           GravityNodeId node,
+                                           uint8_t pseudo_kind,
+                                           int quote_depth,
+                                           int* out_depth_delta,
+                                           char* out_buf,
+                                           size_t out_cap,
+                                           size_t* out_len);
+void gravity_css_eval_scoped_counters_for_doc(
+    const GravityStyleTree* tree,
+    const GravityDocument* doc,
+    void (*emit_cb)(void* ctx, GravityNodeId node, uint8_t pseudo_kind, const char* text, size_t len),
+    void* user_ctx);
+}
 
 namespace gravity::layout_internal {
 GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
@@ -24,6 +63,13 @@ constexpr float kPercentDiv = 100.0F;
 constexpr float kBoldScaleNum = 108.0F;
 constexpr float kBoldScaleDen = 100.0F;
 constexpr float kMinWeightBold = 600.0F;
+constexpr uint8_t kSyntheticInsideMarkerPseudoKind = 253U;
+constexpr uint8_t kSyntheticOutsideMarkerPseudoKind = 254U;
+constexpr uint8_t kSyntheticHiddenSvgPseudoKind = 255U;
+constexpr uint32_t kScopedPseudoKeyShift = 8U;
+constexpr uint8_t kMarkerContentNormal = 0U;
+constexpr uint8_t kMarkerContentNone = 1U;
+constexpr uint8_t kMarkerContentExplicit = 2U;
 
 bool is_table_internal_box_record(const BoxRecord& cb) noexcept {
     const GravityCssDisplay d = cb.style.display;
@@ -626,23 +672,31 @@ bool detect_builtin_intrinsic_size_ctx(const GravityDocument* doc,
         out_w = static_cast<float>(GRAVITY_LAYOUT_INPUT_DEFAULT_WIDTH);
         out_h = static_cast<float>(GRAVITY_LAYOUT_INPUT_DEFAULT_HEIGHT);
         std::string_view mult_v;
-        if (get_dom_attr_ci(doc, dom_node, "multiple", mult_v)) {
-            constexpr int kDefaultMultipleSelectRows = 4;
-            int rows = kDefaultMultipleSelectRows;
-            std::string_view sz_v;
-            if (get_dom_attr_ci(doc, dom_node, "size", sz_v) && !sz_v.empty()) {
-                int parsed = 0;
-                bool ok = true;
-                for (char ch : sz_v) {
-                    if (ch >= '0' && ch <= '9' && parsed < 10000) {
-                        parsed = parsed * 10 + (ch - '0');
-                    } else if (ch != ' ' && ch != '\t') {
-                        ok = false;
-                        break;
-                    }
+        std::string_view sz_v;
+        const bool has_mult = get_dom_attr_ci(doc, dom_node, "multiple", mult_v);
+        int parsed_sz = 0;
+        bool has_sz_gt1 = false;
+        if (get_dom_attr_ci(doc, dom_node, "size", sz_v) && !sz_v.empty()) {
+            constexpr int kMaxSelectRows = 10000;
+            constexpr int kDecimalMul = 10;
+            int parsed = 0;
+            bool ok = true;
+            for (char ch : sz_v) {
+                if (ch >= '0' && ch <= '9' && parsed < kMaxSelectRows) {
+                    parsed = parsed * kDecimalMul + (ch - '0');
+                } else if (ch != ' ' && ch != '\t') {
+                    ok = false;
+                    break;
                 }
-                if (ok && parsed > 0) rows = parsed;
             }
+            if (ok && parsed > 0) {
+                parsed_sz = parsed;
+                has_sz_gt1 = (parsed > 1);
+            }
+        }
+        if (has_mult || has_sz_gt1) {
+            constexpr int kDefaultMultipleSelectRows = 4;
+            const int rows = (parsed_sz > 0) ? parsed_sz : kDefaultMultipleSelectRows;
             const float row_h = (eff_st != nullptr && eff_st->line_height_px > 0.0F)
                                     ? eff_st->line_height_px
                                     : static_cast<float>(GRAVITY_LAYOUT_INPUT_DEFAULT_HEIGHT);
@@ -975,6 +1029,46 @@ void append_pseudo_box(GravityLayoutTree* tree,
         eff_st.display = GRAVITY_DISPLAY_INLINE_BLOCK;
     }
     const GravityBoxKind pk = kind_for_display(eff_st.display);
+    if (eff_st.display == GRAVITY_DISPLAY_CONTENTS) {
+        /* CSS Display 3 §2.7: display: contents on ::before/::after generates no principal box,
+         * emitting its text children directly into parent_box while retaining computed style. */
+        if (content.data != nullptr && content.length > 0U) {
+            const GravityComputedStyleExt* pseudo_ext =
+                (pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE))
+                    ? gravity_css_before_style_ext_for_node(tree->styles, host_node)
+                    : (pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER))
+                          ? gravity_css_after_style_ext_for_node(tree->styles, host_node)
+                          : nullptr;
+            const GravityBoxId tbox = create_box(tree, GRAVITY_BOX_TEXT, GRAVITY_NODE_INVALID);
+            tree->boxes[tbox].style = *pstyle;
+            tree->boxes[tbox].style.display = GRAVITY_DISPLAY_INLINE;
+            GravityCssTextTransform ptt = GRAVITY_TEXT_TRANSFORM_NONE;
+            if (pseudo_ext != nullptr) {
+                ptt = pseudo_ext->text_transform;
+                tree->synthetic_exts[tbox] = *pseudo_ext;
+            } else if (const GravityComputedStyleExt* pex = box_ext(tree, parent_box)) {
+                ptt = pex->text_transform;
+                const GravityComputedStyleExt* base_ext =
+                    gravity_css_style_ext_for_node(tree->styles, GRAVITY_NODE_INVALID);
+                auto syn = std::make_unique<GravityComputedStyleExt>(
+                    (base_ext != nullptr) ? *base_ext : GravityComputedStyleExt{});
+                syn->writing_mode = pex->writing_mode;
+                syn->text_orientation = pex->text_orientation;
+                syn->letter_spacing_px = pex->letter_spacing_px;
+                syn->word_spacing_px = pex->word_spacing_px;
+                syn->font_italic = pex->font_italic;
+                std::memcpy(syn->font_family, pex->font_family, sizeof(syn->font_family));
+                syn->text_transform = pex->text_transform;
+                syn->text_wrap = pex->text_wrap;
+                syn->line_height_number = pex->line_height_number;
+                tree->synthetic_exts[tbox] = *syn;
+            }
+            tree->boxes[tbox].text = apply_css_text_transform(
+                std::string_view(content.data, content.length), ptt);
+            append_box_child(tree, parent_box, tbox);
+        }
+        return;
+    }
     if (pk == GRAVITY_BOX_NONE) return;
     const GravityBoxId pbox = create_box(tree, pk, GRAVITY_NODE_INVALID);
     tree->boxes[pbox].style = eff_st;
@@ -1018,6 +1112,12 @@ void append_pseudo_box(GravityLayoutTree* tree,
     if (content.data != nullptr && content.length > 0U) {
         const GravityBoxId tbox = create_box(tree, GRAVITY_BOX_TEXT, GRAVITY_NODE_INVALID);
         tree->boxes[tbox].style = *pstyle;
+        /* CSS Position 3: generated text runs inside ::before/::after are static inline text,
+         * never duplicating the pseudo-element's own relative offset or box edges. */
+        tree->boxes[tbox].style.position = GRAVITY_POSITION_STATIC;
+        tree->boxes[tbox].style.margin = GravityCssEdges{};
+        tree->boxes[tbox].style.padding = GravityCssEdges{};
+        tree->boxes[tbox].style.border_width = GravityCssEdges{};
         GravityCssTextTransform ptt = GRAVITY_TEXT_TRANSFORM_NONE;
         if (const auto pit = tree->synthetic_exts.find(pbox); pit != tree->synthetic_exts.end()) {
             ptt = pit->second.text_transform;
@@ -1057,13 +1157,124 @@ size_t utf8_char_len(std::string_view sv, size_t i) noexcept {
     return len;
 }
 
-bool is_flet_open_punct(char c) noexcept {
-    return c == '(' || c == '[' || c == '{' || c == '"' || c == '\'';
+bool is_unicode_combining_mark_cp(uint32_t cp) noexcept {
+    /* Unicode General Categories Mn / Mc / Me combining mark blocks (UAX #29 Extend subset). */
+    static constexpr uint32_t kCombDiacMin = 0x0300U;
+    static constexpr uint32_t kCombDiacMax = 0x036FU;
+    static constexpr uint32_t kCombCyrMin = 0x0483U;
+    static constexpr uint32_t kCombCyrMax = 0x0489U;
+    static constexpr uint32_t kCombHebMin = 0x0591U;
+    static constexpr uint32_t kCombHebMax = 0x05BDU;
+    static constexpr uint32_t kCombArabMin = 0x064BU;
+    static constexpr uint32_t kCombArabMax = 0x065FU;
+    static constexpr uint32_t kCombExtMin = 0x1AB0U;
+    static constexpr uint32_t kCombExtMax = 0x1AFFU;
+    static constexpr uint32_t kCombSupMin = 0x1DC0U;
+    static constexpr uint32_t kCombSupMax = 0x1DFFU;
+    static constexpr uint32_t kCombSymMin = 0x20D0U;
+    static constexpr uint32_t kCombSymMax = 0x20FFU;
+    static constexpr uint32_t kVarSelMin = 0xFE00U;
+    static constexpr uint32_t kVarSelMax = 0xFE0FU;
+    static constexpr uint32_t kCombHalfMin = 0xFE20U;
+    static constexpr uint32_t kCombHalfMax = 0xFE2FU;
+    return (cp >= kCombDiacMin && cp <= kCombDiacMax) ||
+           (cp >= kCombCyrMin && cp <= kCombCyrMax) ||
+           (cp >= kCombHebMin && cp <= kCombHebMax) ||
+           (cp >= kCombArabMin && cp <= kCombArabMax) ||
+           (cp >= kCombExtMin && cp <= kCombExtMax) ||
+           (cp >= kCombSupMin && cp <= kCombSupMax) ||
+           (cp >= kCombSymMin && cp <= kCombSymMax) ||
+           (cp >= kVarSelMin && cp <= kVarSelMax) ||
+           (cp >= kCombHalfMin && cp <= kCombHalfMax);
 }
 
-bool is_flet_close_punct(char c) noexcept {
-    return c == ')' || c == ']' || c == '}' || c == '"' || c == '\'' ||
-           c == '.' || c == ',' || c == '!' || c == '?' || c == ':' || c == ';';
+/* CSS Pseudo-Elements 4 §2.2: Unicode Punctuation (P*) classification with Ps (Open) and Pd (Dash) distinguished. */
+bool is_unicode_punct_open_or_dash_cp(uint32_t cp) noexcept {
+    static constexpr uint32_t kHyphenMin = 0x2010U;
+    static constexpr uint32_t kHyphenMax = 0x2015U;
+    static constexpr uint32_t kLeftSubParen = 0x207DU;
+    static constexpr uint32_t kLeftSub2Paren = 0x208DU;
+    static constexpr uint32_t kLeftAngle = 0x2329U;
+    static constexpr uint32_t kCjkOpenMin = 0x3008U;
+    static constexpr uint32_t kCjkOpenMax = 0x301DU;
+    static constexpr uint32_t kFullwidthOpenParen = 0xFF08U;
+    static constexpr uint32_t kFullwidthOpenBrack = 0xFF3BU;
+    static constexpr uint32_t kFullwidthOpenBrace = 0xFF5BU;
+    static constexpr uint32_t kFullwidthHyphen = 0xFF0DU;
+    if (cp == '(' || cp == '[' || cp == '{' || cp == '-') return true;
+    if (cp >= kHyphenMin && cp <= kHyphenMax) return true;
+    if (cp == kLeftSubParen || cp == kLeftSub2Paren || cp == kLeftAngle) return true;
+    if (cp == kFullwidthOpenParen || cp == kFullwidthOpenBrack ||
+        cp == kFullwidthOpenBrace || cp == kFullwidthHyphen) {
+        return true;
+    }
+    if (cp >= kCjkOpenMin && cp <= kCjkOpenMax) {
+        /* Odd/even CJK opening brackets: U+3008,300A,300C,300E,3010,3014,3016,3018,301A,301D */
+        return cp == 0x3008U || cp == 0x300AU || cp == 0x300CU || cp == 0x300EU ||
+               cp == 0x3010U || cp == 0x3014U || cp == 0x3016U || cp == 0x3018U ||
+               cp == 0x301AU || cp == 0x301DU;
+    }
+    return false;
+}
+
+bool is_unicode_punct_general_cp(uint32_t cp) noexcept {
+    if (is_unicode_punct_open_or_dash_cp(cp)) return true;
+    /* ASCII P* punctuation: ! " # % & ' ) * , . / : ; ? @ \ ] _ } */
+    if (cp == '!' || cp == '"' || cp == '#' || cp == '%' || cp == '&' || cp == '\'' ||
+        cp == ')' || cp == '*' || cp == ',' || cp == '.' || cp == '/' || cp == ':' ||
+        cp == ';' || cp == '?' || cp == '@' || cp == '\\' || cp == ']' || cp == '_' ||
+        cp == '}') {
+        return true;
+    }
+    /* Latin-1 punctuation: ¡ § « ¶ · » ¿ */
+    if (cp == 0x00A1U || cp == 0x00A7U || cp == 0x00ABU || cp == 0x00B6U ||
+        cp == 0x00B7U || cp == 0x00BBU || cp == 0x00BFU) {
+        return true;
+    }
+    /* Myanmar punctuation (e.g. U+104A..U+104F, including U+104E) */
+    static constexpr uint32_t kMyanmarPunctMin = 0x104AU;
+    static constexpr uint32_t kMyanmarPunctMax = 0x104FU;
+    /* General Punctuation quotes/daggers/bullets/ellipsis/primes/guillemets (U+2016..U+205E) */
+    static constexpr uint32_t kGenPunctMin = 0x2016U;
+    static constexpr uint32_t kGenPunctMax = 0x205EU;
+    /* CJK Symbols & Punctuation (U+3001..U+3003, U+3009..U+301F, U+3030) */
+    static constexpr uint32_t kCjkPunctMin = 0x3001U;
+    static constexpr uint32_t kCjkPunctMax = 0x301FU;
+    /* Aegean word separators (U+10100..U+10102) */
+    static constexpr uint32_t kAegeanPunctMin = 0x10100U;
+    static constexpr uint32_t kAegeanPunctMax = 0x10102U;
+    /* Fullwidth ASCII punctuation */
+    static constexpr uint32_t kFullwidthPunctMin = 0xFF01U;
+    static constexpr uint32_t kFullwidthPunctMax = 0xFF0FU;
+    static constexpr uint32_t kFullwidthColonMin = 0xFF1AU;
+    static constexpr uint32_t kFullwidthColonMax = 0xFF1FU;
+    if ((cp >= kMyanmarPunctMin && cp <= kMyanmarPunctMax) ||
+        (cp >= kGenPunctMin && cp <= kGenPunctMax && cp != 0x2028U && cp != 0x2029U &&
+         cp != 0x202FU && !(cp >= 0x202AU && cp <= 0x202EU)) ||
+        (cp >= kCjkPunctMin && cp <= kCjkPunctMax && cp != 0x3004U && cp != 0x3005U &&
+         cp != 0x3006U && cp != 0x3007U) ||
+        (cp >= kAegeanPunctMin && cp <= kAegeanPunctMax) ||
+        (cp >= kFullwidthPunctMin && cp <= kFullwidthPunctMax && cp != 0xFF04U && cp != 0xFF0BU) ||
+        (cp >= kFullwidthColonMin && cp <= kFullwidthColonMax && cp != 0xFF1CU && cp != 0xFF1DU &&
+         cp != 0xFF1EU)) {
+        return true;
+    }
+    return false;
+}
+
+bool is_flet_trailing_punct_cp(uint32_t cp) noexcept {
+    return is_unicode_punct_general_cp(cp) && !is_unicode_punct_open_or_dash_cp(cp);
+}
+
+bool is_flet_leading_space_cp(uint32_t cp) noexcept {
+    static constexpr uint32_t kNbsp = 0x00A0U;
+    return cp == kNbsp || is_other_space_separator_cp(cp);
+}
+
+bool is_flet_trailing_non_word_space_cp(uint32_t cp) noexcept {
+    /* CSS Pseudo-Elements 4 §2.2 & CSS Text 3 §4.1: non-word-separator typographic spaces
+     * (excluding ASCII space U+0020 and NBSP U+00A0 word separators) bridge to trailing punctuation. */
+    return is_other_space_separator_cp(cp);
 }
 
 uint32_t decode_utf8_cp_at(std::string_view sv, size_t pos, size_t& out_len) noexcept {
@@ -1092,29 +1303,66 @@ bool is_regional_indicator_cp(uint32_t cp) noexcept {
     return cp >= GRAVITY_UNICODE_REGIONAL_IND_MIN && cp <= GRAVITY_UNICODE_REGIONAL_IND_MAX;
 }
 
-size_t advance_first_letter_cluster(std::string_view sv, size_t pos) noexcept {
+size_t advance_combining_marks(std::string_view sv, size_t pos) noexcept {
+    while (pos < sv.size()) {
+        size_t clen = 0U;
+        const uint32_t ccp = decode_utf8_cp_at(sv, pos, clen);
+        if (clen == 0U || !is_unicode_combining_mark_cp(ccp)) break;
+        pos += clen;
+    }
+    return pos;
+}
+
+bool is_dutch_lang_for_node(const GravityDocument* doc, GravityNodeId node) noexcept {
+    if (doc == nullptr) return false;
+    for (GravityNodeId cur = node; cur != GRAVITY_NODE_INVALID;
+         cur = gravity_dom_node_parent(doc, cur)) {
+        if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) continue;
+        std::string_view lv;
+        if (get_dom_attr_ci(doc, cur, "lang", lv) && !lv.empty()) {
+            const std::string low = ascii_lower_str(lv);
+            return low == "nl" || low.rfind("nl-", 0U) == 0U;
+        }
+    }
+    return false;
+}
+
+size_t advance_first_letter_cluster(std::string_view sv, size_t pos, bool dutch_lang) noexcept {
     size_t len1 = 0U;
     const uint32_t cp1 = decode_utf8_cp_at(sv, pos, len1);
     if (len1 == 0U) return pos;
-    size_t next = pos + len1;
+    size_t next = advance_combining_marks(sv, pos + len1);
     /* UAX #29 GB12/GB13: keep a pair of Regional Indicator symbols as one flag symbol */
     if (is_regional_indicator_cp(cp1) && next < sv.size()) {
         size_t len2 = 0U;
         const uint32_t cp2 = decode_utf8_cp_at(sv, next, len2);
         if (is_regional_indicator_cp(cp2) && len2 > 0U) {
-            next += len2;
+            next = advance_combining_marks(sv, next + len2);
+        }
+    } else if (dutch_lang && (cp1 == 'I' || cp1 == 'i') && next < sv.size()) {
+        /* CSS Pseudo-Elements 4 §2.2: Dutch "IJ" / "ij" (same case) forms one typographic letter unit. */
+        size_t len2 = 0U;
+        const uint32_t cp2 = decode_utf8_cp_at(sv, next, len2);
+        if ((cp1 == 'I' && cp2 == 'J') || (cp1 == 'i' && cp2 == 'j')) {
+            next = advance_combining_marks(sv, next + len2);
         }
     }
     return next;
 }
 
 void apply_first_letter_pseudo(GravityLayoutTree* tree,
+                               const GravityStyleTree* styles,
+                               GravityNodeId owner_dom_node,
                                GravityBoxId container_box,
                                const GravityComputedStyle* flet_style) {
     if (tree == nullptr || container_box == GRAVITY_BOX_INVALID || flet_style == nullptr ||
         flet_style->display == GRAVITY_DISPLAY_NONE) {
         return;
     }
+    const GravityComputedStyleExt* flet_ext =
+        (styles != nullptr && owner_dom_node != GRAVITY_NODE_INVALID)
+            ? gravity_css_first_letter_ext_for_node(styles, owner_dom_node)
+            : nullptr;
     std::vector<GravityBoxId> stk;
     std::vector<GravityBoxId> rev;
     for (GravityBoxId ch = tree->boxes[container_box].first_child; ch != GRAVITY_BOX_INVALID;
@@ -1128,22 +1376,99 @@ void apply_first_letter_pseudo(GravityLayoutTree* tree,
         stk.pop_back();
         const BoxRecord& cb = tree->boxes[cur];
         if (is_out_of_flow(cb) || cb.style.float_mode != GRAVITY_FLOAT_NONE) continue;
+        /* CSS Pseudo-Elements 4 §2.2: ::marker pseudo-elements are excluded from ::first-letter. */
+        if (cb.pseudo_kind == kSyntheticInsideMarkerPseudoKind ||
+            cb.pseudo_kind == kSyntheticOutsideMarkerPseudoKind) {
+            continue;
+        }
         if (cb.kind == GRAVITY_BOX_FLEX || cb.kind == GRAVITY_BOX_GRID ||
             cb.kind == GRAVITY_BOX_TABLE || cb.kind == GRAVITY_BOX_INLINE_BLOCK) {
             return;
         }
         if (cb.kind == GRAVITY_BOX_TEXT) {
+            const bool preserve_nl =
+                (cb.style.white_space == GRAVITY_WHITE_SPACE_PRE ||
+                 cb.style.white_space == GRAVITY_WHITE_SPACE_PRE_WRAP ||
+                 cb.style.white_space == GRAVITY_WHITE_SPACE_PRE_LINE);
             size_t pos = 0U;
-            while (pos < cb.text.size() && is_ascii_space(cb.text[pos])) ++pos;
+            while (pos < cb.text.size() && is_ascii_space(cb.text[pos])) {
+                if (preserve_nl && cb.text[pos] == '\n') {
+                    /* CSS Pseudo-Elements 4 §2.2: a preserved forced line break before any
+                     * typographic letter leaves the first formatted line empty of letters. */
+                    return;
+                }
+                ++pos;
+            }
             if (pos >= cb.text.size()) continue;
 
+            GravityNodeId lang_dom = owner_dom_node;
+            for (GravityBoxId lb = cb.parent; lb != GRAVITY_BOX_INVALID; lb = tree->boxes[lb].parent) {
+                if (tree->boxes[lb].dom_node != GRAVITY_NODE_INVALID) {
+                    lang_dom = tree->boxes[lb].dom_node;
+                    break;
+                }
+            }
+            const bool dutch_lang = is_dutch_lang_for_node(tree->document, lang_dom);
+
             size_t end_pos = pos;
-            while (end_pos < cb.text.size() && is_flet_open_punct(cb.text[end_pos])) ++end_pos;
+            bool saw_lead_punct = false;
+            while (end_pos < cb.text.size()) {
+                size_t plen = 0U;
+                const uint32_t pcp = decode_utf8_cp_at(cb.text, end_pos, plen);
+                if (plen == 0U) break;
+                if (is_unicode_punct_general_cp(pcp)) {
+                    saw_lead_punct = true;
+                    end_pos = advance_combining_marks(cb.text, end_pos + plen);
+                    continue;
+                }
+                if (saw_lead_punct && is_flet_leading_space_cp(pcp)) {
+                    size_t probe = end_pos + plen;
+                    while (probe < cb.text.size()) {
+                        size_t slen = 0U;
+                        const uint32_t scp = decode_utf8_cp_at(cb.text, probe, slen);
+                        if (slen == 0U || !is_flet_leading_space_cp(scp)) break;
+                        probe += slen;
+                    }
+                    if (probe < cb.text.size()) {
+                        end_pos = probe;
+                        continue;
+                    }
+                }
+                break;
+            }
             if (end_pos < cb.text.size()) {
-                end_pos = advance_first_letter_cluster(cb.text, end_pos);
-                while (end_pos < cb.text.size() && is_flet_close_punct(cb.text[end_pos])) ++end_pos;
+                end_pos = advance_first_letter_cluster(cb.text, end_pos, dutch_lang);
+                /* Trailing P* punctuation excluding Ps (Open) and Pd (Dash), with bridging
+                 * non-word-separator typographic spaces only when followed by eligible punctuation. */
+                while (end_pos < cb.text.size()) {
+                    size_t tlen = 0U;
+                    const uint32_t tcp = decode_utf8_cp_at(cb.text, end_pos, tlen);
+                    if (tlen == 0U) break;
+                    if (is_flet_trailing_punct_cp(tcp)) {
+                        end_pos = advance_combining_marks(cb.text, end_pos + tlen);
+                        continue;
+                    }
+                    if (is_flet_trailing_non_word_space_cp(tcp)) {
+                        size_t probe = end_pos + tlen;
+                        while (probe < cb.text.size()) {
+                            size_t slen = 0U;
+                            const uint32_t scp = decode_utf8_cp_at(cb.text, probe, slen);
+                            if (slen == 0U || !is_flet_trailing_non_word_space_cp(scp)) break;
+                            probe += slen;
+                        }
+                        if (probe < cb.text.size()) {
+                            size_t nlen = 0U;
+                            const uint32_t ncp = decode_utf8_cp_at(cb.text, probe, nlen);
+                            if (nlen > 0U && is_flet_trailing_punct_cp(ncp)) {
+                                end_pos = advance_combining_marks(cb.text, probe + nlen);
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
             } else {
-                end_pos = advance_first_letter_cluster(cb.text, pos);
+                end_pos = advance_first_letter_cluster(cb.text, pos, dutch_lang);
             }
             if (end_pos <= pos) return;
 
@@ -1155,19 +1480,58 @@ void apply_first_letter_pseudo(GravityLayoutTree* tree,
                               cb.style.white_space == GRAVITY_WHITE_SPACE_PRE_WRAP))
                     ? cb.text.substr(0U, pos)
                     : std::string{};
+            const GravityComputedStyle orig_cb_style = cb.style;
             tree->boxes[cur].text = cb.text.substr(end_pos);
             const bool cur_empty = tree->boxes[cur].text.empty();
 
             if (!ws_prefix.empty()) {
-                const GravityBoxId ws_box = create_synthetic_box(tree, GRAVITY_BOX_TEXT, cb.style);
+                const GravityBoxId ws_box = create_synthetic_box(tree, GRAVITY_BOX_TEXT, orig_cb_style);
                 tree->boxes[ws_box].text = ws_prefix;
                 insert_box_before(tree, parent, cur, ws_box);
             }
 
+            /* CSS Pseudo-Elements 4 §2.2: ::first-letter inherits unspecified typography from
+             * its enclosing inline element (orig_cb_style), while applying properties explicitly
+             * changed on ::first-letter relative to the owning block container. */
+            const GravityComputedStyle owner_st = tree->boxes[container_box].style;
+            GravityComputedStyle eff_flet = orig_cb_style;
+            auto color_diff = [](GravityCssColor a, GravityCssColor b) noexcept {
+                return a.r != b.r || a.g != b.g || a.b != b.b || a.a != b.a;
+            };
+            static constexpr float kFletEps = 1e-3F;
+            if (color_diff(flet_style->color, owner_st.color)) eff_flet.color = flet_style->color;
+            if (std::fabs(flet_style->font_size_px - owner_st.font_size_px) > kFletEps) {
+                eff_flet.font_size_px = flet_style->font_size_px;
+            }
+            if (std::fabs(flet_style->line_height_px - owner_st.line_height_px) > kFletEps) {
+                eff_flet.line_height_px = flet_style->line_height_px;
+            }
+            if (flet_style->font_weight != owner_st.font_weight) {
+                eff_flet.font_weight = flet_style->font_weight;
+            }
+            eff_flet.background_color = flet_style->background_color;
+            eff_flet.opacity = flet_style->opacity;
+            eff_flet.float_mode = flet_style->float_mode;
+            eff_flet.margin = flet_style->margin;
+            eff_flet.padding = flet_style->padding;
+            eff_flet.border_width = flet_style->border_width;
+            eff_flet.border_radius = flet_style->border_radius;
+            eff_flet.border_top_color = flet_style->border_top_color;
+            eff_flet.border_right_color = flet_style->border_right_color;
+            eff_flet.border_bottom_color = flet_style->border_bottom_color;
+            eff_flet.border_left_color = flet_style->border_left_color;
+            static constexpr size_t kBorderEdgeCount = 4U;
+            for (size_t e = 0U; e < kBorderEdgeCount; ++e) eff_flet.border_style[e] = flet_style->border_style[e];
+            eff_flet.display = flet_style->display;
+
             const GravityBoxKind fl_kind =
-                (flet_style->float_mode != GRAVITY_FLOAT_NONE) ? GRAVITY_BOX_INLINE_BLOCK : GRAVITY_BOX_INLINE;
-            const GravityBoxId flet_box = create_synthetic_box(tree, fl_kind, *flet_style);
-            const GravityBoxId flet_text = create_synthetic_box(tree, GRAVITY_BOX_TEXT, *flet_style);
+                (eff_flet.float_mode != GRAVITY_FLOAT_NONE) ? GRAVITY_BOX_INLINE_BLOCK : GRAVITY_BOX_INLINE;
+            const GravityBoxId flet_box = create_synthetic_box(tree, fl_kind, eff_flet);
+            const GravityBoxId flet_text = create_synthetic_box(tree, GRAVITY_BOX_TEXT, eff_flet);
+            if (flet_ext != nullptr) {
+                tree->synthetic_exts[flet_box] = *flet_ext;
+                tree->synthetic_exts[flet_text] = *flet_ext;
+            }
             tree->boxes[flet_text].text = flet_str;
             append_box_child(tree, flet_box, flet_text);
             insert_box_before(tree, parent, cur, flet_box);
@@ -1188,12 +1552,424 @@ void apply_first_letter_pseudo(GravityLayoutTree* tree,
     }
 }
 
+struct ListCounterScope {
+    int32_t value = 0;
+    int32_t step = 1;
+};
+
+struct DomBuildState {
+    int quote_depth = 0;
+    std::vector<ListCounterScope> list_scopes;
+    std::unordered_map<uint64_t, std::string> scoped_pseudo_text;
+};
+
+uint64_t make_scoped_pseudo_key(GravityNodeId node, uint8_t pseudo_kind) noexcept {
+    return (static_cast<uint64_t>(node) << kScopedPseudoKeyShift) | static_cast<uint64_t>(pseudo_kind);
+}
+
+std::string format_list_counter_value(int32_t val, std::string_view style_kw) {
+    if (style_kw == "none") return {};
+    if (style_kw == "decimal-leading-zero") {
+        static constexpr int32_t kDlzSingleDigitLimit = 10;
+        if (val >= 0 && val < kDlzSingleDigitLimit) return "0" + std::to_string(val);
+        if (val > -kDlzSingleDigitLimit && val < 0) return "-0" + std::to_string(-val);
+        return std::to_string(val);
+    }
+    if (style_kw == "lower-alpha" || style_kw == "lower-latin" ||
+        style_kw == "upper-alpha" || style_kw == "upper-latin") {
+        if (val <= 0) return std::to_string(val);
+        const bool upper = (style_kw[0] == 'u');
+        uint32_t num = static_cast<uint32_t>(val);
+        std::string res;
+        static constexpr uint32_t kAlphaBase = 26U;
+        while (num > 0U) {
+            --num;
+            res.push_back(static_cast<char>((upper ? 'A' : 'a') + (num % kAlphaBase)));
+            num /= kAlphaBase;
+        }
+        std::reverse(res.begin(), res.end());
+        return res;
+    }
+    if (style_kw == "lower-roman" || style_kw == "upper-roman") {
+        static constexpr int32_t kMaxRoman = 3999;
+        if (val <= 0 || val > kMaxRoman) return std::to_string(val);
+        const bool upper = (style_kw[0] == 'u');
+        uint32_t num = static_cast<uint32_t>(val);
+        static constexpr size_t kRomanTableLen = 13U;
+        static constexpr uint32_t kVals[kRomanTableLen] = {
+            1000U, 900U, 500U, 400U, 100U, 90U, 50U, 40U, 10U, 9U, 5U, 4U, 1U};
+        static constexpr const char* kUp[kRomanTableLen] = {
+            "M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
+        static constexpr const char* kLo[kRomanTableLen] = {
+            "m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"};
+        std::string res;
+        for (size_t ri = 0U; ri < kRomanTableLen; ++ri) {
+            while (num >= kVals[ri]) {
+                res.append(upper ? kUp[ri] : kLo[ri]);
+                num -= kVals[ri];
+            }
+        }
+        return res;
+    }
+    return std::to_string(val);
+}
+
+bool parse_signed_int_attr(std::string_view sv, int32_t& out) noexcept {
+    while (!sv.empty() && is_ascii_space(sv.front())) sv.remove_prefix(1U);
+    if (sv.empty()) return false;
+    bool neg = false;
+    if (sv.front() == '-') {
+        neg = true;
+        sv.remove_prefix(1U);
+    } else if (sv.front() == '+') {
+        sv.remove_prefix(1U);
+    }
+    if (sv.empty() || sv.front() < '0' || sv.front() > '9') return false;
+    int64_t acc = 0;
+    static constexpr int64_t kMaxListOrdinal = 1000000000LL;
+    static constexpr int64_t kDecimalRadix = 10LL;
+    for (const char c : sv) {
+        if (c < '0' || c > '9') break;
+        acc = acc * kDecimalRadix + static_cast<int64_t>(c - '0');
+        if (acc > kMaxListOrdinal) {
+            acc = kMaxListOrdinal;
+            break;
+        }
+    }
+    out = static_cast<int32_t>(neg ? -acc : acc);
+    return true;
+}
+
+void append_marker_box_for_list_item(GravityLayoutTree* tree,
+                                     const GravityStyleTree* styles,
+                                     GravityNodeId dom_node,
+                                     GravityBoxId li_box,
+                                     bool is_inline_li,
+                                     const GravityComputedStyle& li_style,
+                                     const std::vector<ListCounterScope>& list_scopes) {
+    if (tree == nullptr || styles == nullptr || li_box == GRAVITY_BOX_INVALID) return;
+    const GravityComputedStyleExt* li_ext = gravity_css_style_ext_for_node(styles, dom_node);
+    const GravityComputedStyle* mk_st_ptr =
+        gravity_css_marker_style_for_node(styles, dom_node, nullptr);
+    const GravityComputedStyleExt* mk_ext_ptr = gravity_css_marker_ext_for_node(styles, dom_node);
+
+    uint8_t content_mode = kMarkerContentNormal;
+    const char* raw_mk_text = nullptr;
+    size_t raw_mk_text_len = 0U;
+    const char* li_spec = nullptr;
+    size_t li_spec_len = 0U;
+    bool explicit_ws = false;
+    bool explicit_ub = false;
+    bool has_url = false;
+    const bool has_marker_rule = gravity_css_marker_meta_for_node(
+        styles, dom_node, &content_mode, &raw_mk_text, &raw_mk_text_len,
+        &li_spec, &li_spec_len, &explicit_ws, &explicit_ub, &has_url);
+    (void)explicit_ub;
+    (void)has_url;
+
+    size_t lst_str_len = 0U;
+    const char* lst_str = gravity_css_list_style_type_string_for_node(styles, dom_node, &lst_str_len);
+    const bool is_inside = (li_ext != nullptr && li_ext->list_style_inside);
+    const GravityCssListStyleType lst = (li_ext != nullptr) ? li_ext->list_style_type : GRAVITY_LIST_DISC;
+    const bool is_symbol_type =
+        (lst_str == nullptr &&
+         (lst == GRAVITY_LIST_DISC || lst == GRAVITY_LIST_CIRCLE || lst == GRAVITY_LIST_SQUARE));
+
+    auto suppress_hardcoded_marker = [&]() {
+        if (li_ext != nullptr) {
+            tree->synthetic_exts[li_box] = *li_ext;
+            tree->synthetic_exts[li_box].list_style_type = GRAVITY_LIST_NONE;
+        }
+    };
+
+    /* CSS Lists 3 §3.1: content: none or normal with list-style-type: none suppresses marker box. */
+    if (content_mode == kMarkerContentNone) {
+        suppress_hardcoded_marker();
+        return;
+    }
+    if (content_mode == kMarkerContentNormal && lst == GRAVITY_LIST_NONE && lst_str == nullptr) {
+        return;
+    }
+    /* Multicol list-items with unstyled outside symbol bullets delegate to display_list's
+     * marker pass so column projection clips do not cut off outside bullets. */
+    if (content_mode == kMarkerContentNormal && !is_inside && is_symbol_type && !has_marker_rule &&
+        li_ext != nullptr &&
+        (li_ext->column_count > 1U ||
+         (li_ext->column_width.unit == GRAVITY_LEN_PX && li_ext->column_width.value > 0.0F))) {
+        return;
+    }
+    (void)is_inline_li;
+
+    suppress_hardcoded_marker();
+
+    const int32_t ordinal = list_scopes.empty() ? 1 : list_scopes.back().value;
+    std::string marker_str;
+    if (content_mode == kMarkerContentExplicit) {
+        if (raw_mk_text != nullptr && raw_mk_text_len > 0U) {
+            marker_str.assign(raw_mk_text, raw_mk_text_len);
+        }
+        if (li_spec != nullptr && li_spec_len > 0U) {
+            const std::string_view spec_sv(li_spec, li_spec_len);
+            const size_t p1 = spec_sv.find('|');
+            const size_t p2 = (p1 != std::string_view::npos) ? spec_sv.find('|', p1 + 1U) : std::string_view::npos;
+            const size_t p3 = (p2 != std::string_view::npos) ? spec_sv.find('|', p2 + 1U) : std::string_view::npos;
+            if (p1 != std::string_view::npos && p2 != std::string_view::npos && p3 != std::string_view::npos) {
+                const bool is_counters = (spec_sv[0] == 'S');
+                int32_t pref_i = 0;
+                (void)parse_signed_int_attr(spec_sv.substr(p1 + 1U, p2 - p1 - 1U), pref_i);
+                const size_t pref_pos = (pref_i > 0) ? static_cast<size_t>(pref_i) : 0U;
+                const std::string_view style_kw = spec_sv.substr(p2 + 1U, p3 - p2 - 1U);
+                std::string_view sep_sv = spec_sv.substr(p3 + 1U);
+                bool pad_trailing_dlz = false;
+                static constexpr std::string_view kDlzSuffixTag = "|dlz";
+                if (sep_sv.size() >= kDlzSuffixTag.size() &&
+                    sep_sv.substr(sep_sv.size() - kDlzSuffixTag.size()) == kDlzSuffixTag) {
+                    pad_trailing_dlz = true;
+                    sep_sv = sep_sv.substr(0U, sep_sv.size() - kDlzSuffixTag.size());
+                }
+                std::string formatted;
+                if (is_counters && !list_scopes.empty()) {
+                    for (size_t si = 0U; si < list_scopes.size(); ++si) {
+                        if (si > 0U) formatted.append(sep_sv);
+                        formatted.append(format_list_counter_value(list_scopes[si].value, style_kw));
+                    }
+                } else {
+                    formatted = format_list_counter_value(ordinal, style_kw);
+                }
+                if (pref_pos < marker_str.size() && marker_str[pref_pos] == '0') {
+                    marker_str.replace(pref_pos, 1U, formatted);
+                    if (pad_trailing_dlz) {
+                        const size_t tail_pos = pref_pos + formatted.size();
+                        if (tail_pos + 1U == marker_str.size() &&
+                            marker_str[tail_pos] >= '0' && marker_str[tail_pos] <= '9') {
+                            marker_str.insert(tail_pos, 1U, '0');
+                        }
+                    }
+                }
+            }
+        }
+    } else if (lst_str != nullptr) {
+        marker_str.assign(lst_str, lst_str_len);
+    } else if (is_symbol_type) {
+        if (lst == GRAVITY_LIST_CIRCLE) marker_str = "\xE2\x97\xA6 ";
+        else if (lst == GRAVITY_LIST_SQUARE) marker_str = "\xE2\x96\xAA ";
+        else marker_str = "\xE2\x80\xA2 ";
+    } else {
+        std::string_view kw = "decimal";
+        if (lst == GRAVITY_LIST_LOWER_ALPHA) kw = "lower-alpha";
+        else if (lst == GRAVITY_LIST_UPPER_ALPHA) kw = "upper-alpha";
+        else if (lst == GRAVITY_LIST_LOWER_ROMAN) kw = "lower-roman";
+        else if (lst == GRAVITY_LIST_UPPER_ROMAN) kw = "upper-roman";
+        marker_str = format_list_counter_value(ordinal, kw);
+        marker_str.append(". ");
+    }
+
+    GravityComputedStyle mk_style{};
+    if (has_marker_rule && mk_st_ptr != nullptr) {
+        mk_style = *mk_st_ptr;
+    } else {
+        mk_style = li_style;
+        mk_style.background_color = GravityCssColor{0U, 0U, 0U, 0U};
+        mk_style.opacity = 1.0F;
+        mk_style.margin = GravityCssEdges{};
+        mk_style.padding = GravityCssEdges{};
+        mk_style.border_width = GravityCssEdges{};
+        static constexpr size_t kBorderEdgeCount = 4U;
+        for (size_t e = 0U; e < kBorderEdgeCount; ++e) mk_style.border_style[e] = GRAVITY_BORDER_NONE;
+        mk_style.width = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+        mk_style.height = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+        mk_style.min_width = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
+        mk_style.min_height = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
+        mk_style.max_width = GravityCssLength{GRAVITY_LEN_NONE, 0.0F, 0.0F};
+        mk_style.max_height = GravityCssLength{GRAVITY_LEN_NONE, 0.0F, 0.0F};
+        mk_style.overflow_x = GRAVITY_OVERFLOW_VISIBLE;
+        mk_style.overflow_y = GRAVITY_OVERFLOW_VISIBLE;
+        mk_style.transform = {};
+    }
+    mk_style.display = is_inside ? GRAVITY_DISPLAY_INLINE : GRAVITY_DISPLAY_BLOCK;
+    mk_style.position = GRAVITY_POSITION_STATIC;
+    mk_style.float_mode = GRAVITY_FLOAT_NONE;
+    mk_style.clear_mode = GRAVITY_CLEAR_NONE;
+    if (!is_inside && !explicit_ws && mk_style.white_space == GRAVITY_WHITE_SPACE_NORMAL) {
+        /* CSS Lists 3 §3.1.2: outside markers preserve trailing space (e.g. "1. "). */
+        mk_style.white_space = GRAVITY_WHITE_SPACE_PRE;
+    }
+
+    auto mk_ext_uptr = std::make_unique<GravityComputedStyleExt>();
+    if (const GravityComputedStyleExt* fb_ext = gravity_css_fallback_style_ext(styles);
+        fb_ext != nullptr) {
+        *mk_ext_uptr = *fb_ext;
+    }
+    if (has_marker_rule && mk_ext_ptr != nullptr) {
+        *mk_ext_uptr = *mk_ext_ptr;
+    } else if (li_ext != nullptr) {
+        std::memcpy(mk_ext_uptr->font_family, li_ext->font_family, sizeof(mk_ext_uptr->font_family));
+        mk_ext_uptr->font_italic = li_ext->font_italic;
+        mk_ext_uptr->loaded_font_ch_ratio = li_ext->loaded_font_ch_ratio;
+        mk_ext_uptr->letter_spacing_px = li_ext->letter_spacing_px;
+        mk_ext_uptr->word_spacing_px = li_ext->word_spacing_px;
+        mk_ext_uptr->text_shadow = li_ext->text_shadow;
+        mk_ext_uptr->word_break = li_ext->word_break;
+        mk_ext_uptr->word_break_break_all = li_ext->word_break_break_all;
+        mk_ext_uptr->overflow_wrap = li_ext->overflow_wrap;
+        mk_ext_uptr->hyphens = li_ext->hyphens;
+        mk_ext_uptr->writing_mode = li_ext->writing_mode;
+        mk_ext_uptr->text_orientation = li_ext->text_orientation;
+        mk_ext_uptr->text_decoration_line = li_ext->text_decoration_line;
+        mk_ext_uptr->text_decoration_color = li_ext->text_decoration_color;
+        mk_ext_uptr->unicode_bidi_override = li_ext->unicode_bidi_override;
+        mk_ext_uptr->white_space_collapse = li_ext->white_space_collapse;
+        mk_ext_uptr->text_wrap = li_ext->text_wrap;
+        mk_ext_uptr->has_tab_size = li_ext->has_tab_size;
+        mk_ext_uptr->tab_size_is_px = li_ext->tab_size_is_px;
+        mk_ext_uptr->tab_size_value = li_ext->tab_size_value;
+        mk_ext_uptr->text_transform = li_ext->text_transform;
+    }
+    mk_ext_uptr->list_style_type = GRAVITY_LIST_NONE;
+    /* CSS Pseudo-Elements 4 §3.2: text-indent and text-align* neither apply nor inherit to ::marker. */
+    mk_ext_uptr->text_indent = GravityCssLength{GRAVITY_LEN_NONE, 0.0F, 0.0F};
+    mk_ext_uptr->text_indent_hanging = false;
+    mk_ext_uptr->text_indent_each_line = false;
+    mk_ext_uptr->text_align_last = GRAVITY_TEXT_ALIGN_LAST_AUTO;
+    mk_style.text_align = (mk_style.direction == GRAVITY_DIRECTION_RTL)
+                              ? GRAVITY_TEXT_ALIGN_LEFT
+                              : GRAVITY_TEXT_ALIGN_RIGHT;
+    if (content_mode == kMarkerContentNormal && is_symbol_type && !is_inside) {
+        /* Render styled/aligned outside disc/circle/square with exact geometric dimensions
+         * matching display_list's vector bullet painter. */
+        static constexpr float kBulletDiaRatio = 0.34F;
+        static constexpr float kBulletGapRatio = 0.72F;
+        static constexpr float kBulletCircleStrokeRatio = 0.075F;
+        static constexpr float kBulletHalf = 0.5F;
+        static constexpr float kBulletMinDiaPx = 3.0F;
+        static constexpr float kBulletMinStrokePx = 1.0F;
+        const float fs = (mk_style.font_size_px > 0.0F)
+                             ? mk_style.font_size_px
+                             : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+        const float dia = std::max(kBulletMinDiaPx, std::round(fs * kBulletDiaRatio));
+        const float gap = fs * kBulletGapRatio;
+        const bool is_rtl_mk = (li_style.direction == GRAVITY_DIRECTION_RTL);
+        mk_style.width = GravityCssLength{GRAVITY_LEN_PX, dia, 0.0F};
+        mk_style.height = GravityCssLength{GRAVITY_LEN_PX, dia, 0.0F};
+        mk_style.box_sizing = GRAVITY_BOX_SIZING_BORDER_BOX;
+        if (is_rtl_mk) mk_style.margin.left = GravityCssLength{GRAVITY_LEN_PX, gap, 0.0F};
+        else mk_style.margin.right = GravityCssLength{GRAVITY_LEN_PX, gap, 0.0F};
+        if (lst == GRAVITY_LIST_CIRCLE) {
+            const float sw = std::max(kBulletMinStrokePx, std::round(fs * kBulletCircleStrokeRatio));
+            mk_style.background_color = GravityCssColor{0U, 0U, 0U, 0U};
+            mk_style.border_width = GravityCssEdges{
+                GravityCssLength{GRAVITY_LEN_PX, sw, 0.0F}, GravityCssLength{GRAVITY_LEN_PX, sw, 0.0F},
+                GravityCssLength{GRAVITY_LEN_PX, sw, 0.0F}, GravityCssLength{GRAVITY_LEN_PX, sw, 0.0F}};
+            static constexpr size_t kBulletBorderEdges = 4U;
+            for (size_t e = 0U; e < kBulletBorderEdges; ++e) {
+                mk_style.border_style[e] = GRAVITY_BORDER_SOLID;
+            }
+            mk_style.border_top_color = mk_style.color;
+            mk_style.border_right_color = mk_style.color;
+            mk_style.border_bottom_color = mk_style.color;
+            mk_style.border_left_color = mk_style.color;
+            const float rad = dia * kBulletHalf;
+            mk_style.border_radius = GravityCssCornerRadii{rad, rad, rad, rad};
+        } else {
+            mk_style.background_color = mk_style.color;
+            if (lst == GRAVITY_LIST_DISC) {
+                const float rad = dia * kBulletHalf;
+                mk_style.border_radius = GravityCssCornerRadii{rad, rad, rad, rad};
+            }
+        }
+        const GravityBoxId mk_box = create_synthetic_box(tree, GRAVITY_BOX_BLOCK, mk_style);
+        tree->boxes[mk_box].pseudo_kind = kSyntheticOutsideMarkerPseudoKind;
+        tree->boxes[mk_box].pseudo_host_node = GRAVITY_NODE_INVALID;
+        tree->synthetic_exts[mk_box] = *mk_ext_uptr;
+        append_box_child(tree, li_box, mk_box);
+        return;
+    }
+    if (content_mode == kMarkerContentNormal && is_symbol_type) {
+        /* CSS Lists 3 §3.1.2: default symbol bullets (disc/circle/square) are atomic glyphs
+         * unaffected by letter-spacing, word-spacing, or intraword line-breaking properties. */
+        mk_ext_uptr->letter_spacing_px = 0.0F;
+        mk_ext_uptr->word_spacing_px = 0.0F;
+        mk_ext_uptr->word_break = GRAVITY_WORD_BREAK_NORMAL;
+        mk_ext_uptr->word_break_break_all = false;
+        mk_ext_uptr->overflow_wrap = GRAVITY_OVERFLOW_WRAP_NORMAL;
+        mk_style.white_space = GRAVITY_WHITE_SPACE_NOWRAP;
+    }
+    if (!is_inside && mk_style.white_space == GRAVITY_WHITE_SPACE_PRE) {
+        mk_ext_uptr->white_space_collapse = GRAVITY_WS_COLLAPSE_PRESERVE;
+    }
+    if (!marker_str.empty() && mk_ext_uptr->text_transform != GRAVITY_TEXT_TRANSFORM_NONE &&
+        !(content_mode == kMarkerContentNormal && is_symbol_type)) {
+        marker_str = apply_css_text_transform(marker_str, mk_ext_uptr->text_transform);
+    }
+
+    const GravityBoxKind mk_kind = is_inside ? GRAVITY_BOX_INLINE : GRAVITY_BOX_BLOCK;
+    const GravityBoxId mk_box = create_synthetic_box(tree, mk_kind, mk_style);
+    tree->boxes[mk_box].pseudo_kind =
+        is_inside ? kSyntheticInsideMarkerPseudoKind : kSyntheticOutsideMarkerPseudoKind;
+    tree->boxes[mk_box].pseudo_host_node = GRAVITY_NODE_INVALID;
+    tree->synthetic_exts[mk_box] = *mk_ext_uptr;
+    if (!marker_str.empty()) {
+        GravityComputedStyle mt_style = mk_style;
+        mt_style.display = GRAVITY_DISPLAY_INLINE;
+        mt_style.background_color = GravityCssColor{0U, 0U, 0U, 0U};
+        mt_style.margin = GravityCssEdges{};
+        mt_style.padding = GravityCssEdges{};
+        mt_style.border_width = GravityCssEdges{};
+        const GravityBoxId mt_box = create_synthetic_box(tree, GRAVITY_BOX_TEXT, mt_style);
+        tree->boxes[mt_box].pseudo_kind = kSyntheticInsideMarkerPseudoKind;
+        tree->boxes[mt_box].pseudo_host_node = GRAVITY_NODE_INVALID;
+        tree->boxes[mt_box].text = std::move(marker_str);
+        tree->synthetic_exts[mt_box] = *mk_ext_uptr;
+        append_box_child(tree, mk_box, mt_box);
+    }
+    append_box_child(tree, li_box, mk_box);
+}
+
+void maybe_append_quote_pseudo_box(GravityLayoutTree* tree,
+                                   const GravityDocument* doc,
+                                   const GravityStyleTree* styles,
+                                   GravityNodeId dom_node,
+                                   GravityBoxId target_parent,
+                                   uint8_t pseudo_kind,
+                                   const GravityComputedStyle& host_style,
+                                   int& quote_depth) {
+    if (tree == nullptr || doc == nullptr || styles == nullptr ||
+        target_parent == GRAVITY_BOX_INVALID) {
+        return;
+    }
+    static constexpr size_t kQuoteContentBufCap = 256U;
+    static constexpr size_t kQuoteBorderEdges = 4U;
+    char qbuf[kQuoteContentBufCap];
+    size_t qlen = 0U;
+    int delta = 0;
+    if (!gravity_css_eval_pseudo_quote_content(styles, doc, dom_node, pseudo_kind, quote_depth,
+                                               &delta, qbuf, sizeof(qbuf), &qlen)) {
+        return;
+    }
+    quote_depth = std::max(0, quote_depth + delta);
+    if (qlen == 0U) return;
+    GravityComputedStyle qst = host_style;
+    qst.display = GRAVITY_DISPLAY_INLINE;
+    qst.position = GRAVITY_POSITION_STATIC;
+    qst.float_mode = GRAVITY_FLOAT_NONE;
+    qst.background_color = GravityCssColor{0U, 0U, 0U, 0U};
+    qst.margin = GravityCssEdges{};
+    qst.padding = GravityCssEdges{};
+    qst.border_width = GravityCssEdges{};
+    for (size_t e = 0U; e < kQuoteBorderEdges; ++e) qst.border_style[e] = GRAVITY_BORDER_NONE;
+    qst.width = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+    qst.height = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
+    const GravityStrSpan qspan{qbuf, std::min(qlen, sizeof(qbuf))};
+    append_pseudo_box(tree, target_parent, dom_node, pseudo_kind, &qst, qspan);
+}
+
 void build_boxes_from_dom(GravityLayoutTree* tree,
                           const GravityDocument* doc,
                           const GravityStyleTree* styles,
                           GravityNodeId dom_node,
                           GravityBoxId parent_box,
-                          size_t depth) {
+                          size_t depth,
+                          DomBuildState& state) {
     if (dom_node == GRAVITY_NODE_INVALID || depth > tree->options.max_layout_depth) return;
     const GravityNodeKind kind = gravity_dom_node_kind(doc, dom_node);
 
@@ -1201,7 +1977,7 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
         for (GravityNodeId ch = gravity_dom_node_first_child(doc, dom_node);
              ch != GRAVITY_NODE_INVALID;
              ch = gravity_dom_node_next_sibling(doc, ch)) {
-            build_boxes_from_dom(tree, doc, styles, ch, parent_box, depth + 1U);
+            build_boxes_from_dom(tree, doc, styles, ch, parent_box, depth + 1U, state);
         }
         return;
     }
@@ -1232,8 +2008,26 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
             const BoxRecord& pb = tree->boxes[parent_box];
             const GravityBoxKind pk = pb.kind;
             const bool keep_ws = ws_preserves_spaces(st->white_space, wsc);
+            auto is_inline_or_text_or_contents_sib = [&](GravityNodeId s) -> bool {
+                if (s == GRAVITY_NODE_INVALID) return false;
+                const GravityNodeKind sk = gravity_dom_node_kind(doc, s);
+                if (sk == GRAVITY_NODE_TEXT) return true;
+                if (sk == GRAVITY_NODE_ELEMENT) {
+                    const GravityComputedStyle* sst = gravity_css_style_for_node(styles, s);
+                    return sst != nullptr &&
+                           (is_inline_display(sst->display) || sst->display == GRAVITY_DISPLAY_CONTENTS);
+                }
+                return false;
+            };
+            const GravityNodeId prev_s = gravity_dom_node_prev_sibling(doc, dom_node);
+            const GravityNodeId next_s = gravity_dom_node_next_sibling(doc, dom_node);
             if (!keep_ws && (pk == GRAVITY_BOX_FLEX || pk == GRAVITY_BOX_GRID)) {
-                return;
+                /* CSS Flexbox §4 / Grid §4: keep inter-inline whitespace inside contiguous text/contents runs;
+                 * wrap_mixed_inline_runs drops pure whitespace runs between block flex/grid items. */
+                if (!is_inline_or_text_or_contents_sib(prev_s) ||
+                    !is_inline_or_text_or_contents_sib(next_s)) {
+                    return;
+                }
             }
             const bool in_table_container =
                 (pk == GRAVITY_BOX_TABLE || pk == GRAVITY_BOX_TABLE_ROW ||
@@ -1241,32 +2035,29 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
                  pb.style.display == GRAVITY_DISPLAY_TABLE_HEADER_GROUP ||
                  pb.style.display == GRAVITY_DISPLAY_TABLE_FOOTER_GROUP);
             if (!keep_ws && !in_table_container && pk == GRAVITY_BOX_BLOCK) {
-                /* Collapse stray inter-block whitespace in pure block parents when neither side is inline */
-                auto is_inline_or_text_sib = [&](GravityNodeId s) -> bool {
-                    if (s == GRAVITY_NODE_INVALID) return false;
-                    const GravityNodeKind sk = gravity_dom_node_kind(doc, s);
-                    if (sk == GRAVITY_NODE_TEXT) return true;
-                    if (sk == GRAVITY_NODE_ELEMENT) {
-                        const GravityComputedStyle* sst = gravity_css_style_for_node(styles, s);
-                        return sst != nullptr && is_inline_display(sst->display);
-                    }
-                    return false;
-                };
-                const GravityNodeId prev_s = gravity_dom_node_prev_sibling(doc, dom_node);
-                const GravityNodeId next_s = gravity_dom_node_next_sibling(doc, dom_node);
-                if (!is_inline_or_text_sib(prev_s) && !is_inline_or_text_sib(next_s)) return;
+                /* Collapse stray inter-block whitespace in pure block parents when neither side is inline/contents */
+                if (!is_inline_or_text_or_contents_sib(prev_s) &&
+                    !is_inline_or_text_or_contents_sib(next_s)) {
+                    return;
+                }
             }
         }
         const GravityBoxId b = create_box(tree, GRAVITY_BOX_TEXT, dom_node);
         tree->boxes[b].style = *st;
+        const bool dom_parent_is_contents =
+            (dom_parent != GRAVITY_NODE_INVALID &&
+             gravity_css_style_for_node(styles, dom_parent)->display == GRAVITY_DISPLAY_CONTENTS);
         if (tex != nullptr &&
-            (tex->white_space_collapse != GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND ||
+            (dom_parent_is_contents ||
+             tex->white_space_collapse != GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND ||
              tex->word_break != GRAVITY_WORD_BREAK_NORMAL ||
              tex->overflow_wrap != GRAVITY_OVERFLOW_WRAP_NORMAL ||
              tex->hyphens != GRAVITY_HYPHENS_MANUAL ||
              tex->has_tab_size ||
              tex->text_align_last != GRAVITY_TEXT_ALIGN_LAST_AUTO ||
-             tex->hanging_punctuation_flags != GRAVITY_HANGING_PUNCT_NONE)) {
+             tex->hanging_punctuation_flags != GRAVITY_HANGING_PUNCT_NONE ||
+             tex->letter_spacing_px != 0.0F ||
+             tex->word_spacing_px != 0.0F)) {
             const GravityComputedStyleExt* base_tex = gravity_css_style_ext_for_node(styles, dom_node);
             GravityComputedStyleExt& syn_tex = tree->synthetic_exts[b];
             if (base_tex != nullptr) syn_tex = *base_tex;
@@ -1280,6 +2071,17 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
             syn_tex.tab_size_value = tex->tab_size_value;
             syn_tex.text_align_last = tex->text_align_last;
             syn_tex.hanging_punctuation_flags = tex->hanging_punctuation_flags;
+            syn_tex.letter_spacing_px = tex->letter_spacing_px;
+            syn_tex.word_spacing_px = tex->word_spacing_px;
+            syn_tex.font_italic = tex->font_italic;
+            std::memcpy(syn_tex.font_family, tex->font_family, sizeof(syn_tex.font_family));
+            syn_tex.text_wrap = tex->text_wrap;
+            syn_tex.text_transform = tex->text_transform;
+            syn_tex.line_height_number = tex->line_height_number;
+            syn_tex.loaded_font_ch_ratio = tex->loaded_font_ch_ratio;
+            syn_tex.unicode_bidi_override = tex->unicode_bidi_override;
+            syn_tex.writing_mode = tex->writing_mode;
+            syn_tex.text_orientation = tex->text_orientation;
         }
         if (tex != nullptr && tex->text_transform != GRAVITY_TEXT_TRANSFORM_NONE) {
             text = apply_css_text_transform(text, tex->text_transform);
@@ -1293,15 +2095,63 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     const GravityComputedStyle* st = gravity_css_style_for_node(styles, dom_node);
     GravityComputedStyle eff_st = *st;
     if (eff_st.display == GRAVITY_DISPLAY_CONTENTS) {
+        /* CSS Display 3 Appendix B: replaced/unboxable elements with display: contents behave as display: none. */
+        const GravityStrSpan ctsp = gravity_dom_node_tag_name(doc, dom_node);
+        const std::string ctag = ascii_lower_str(
+            ctsp.data != nullptr ? std::string_view{ctsp.data, ctsp.length} : std::string_view{});
+        const bool is_unboxable_contents =
+            (ctag == "br" || ctag == "wbr" || ctag == "meter" || ctag == "progress" ||
+             ctag == "canvas" || ctag == "embed" || ctag == "object" || ctag == "audio" ||
+             ctag == "iframe" || ctag == "img" || ctag == "video" || ctag == "frame" ||
+             ctag == "frameset" || ctag == "input" || ctag == "textarea" || ctag == "select" ||
+             ctag == "svg");
+        if (is_unboxable_contents) return;
+
+        if (parent_box != GRAVITY_BOX_INVALID) {
+            GravityStrSpan cb_text{};
+            const GravityComputedStyle* cb_style =
+                gravity_css_before_style_for_node(styles, dom_node, &cb_text);
+            if (cb_style != nullptr) {
+                const auto oit = state.scoped_pseudo_text.find(
+                    make_scoped_pseudo_key(dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE)));
+                if (oit != state.scoped_pseudo_text.end()) {
+                    cb_text = GravityStrSpan{oit->second.data(), oit->second.size()};
+                }
+                append_pseudo_box(tree, parent_box, dom_node,
+                                  static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE), cb_style, cb_text);
+            } else {
+                maybe_append_quote_pseudo_box(tree, doc, styles, dom_node, parent_box,
+                                              static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE),
+                                              eff_st, state.quote_depth);
+            }
+        }
         GravityNodeId* flat_kids = nullptr;
         size_t flat_cnt = 0U;
         if (gravity_dom_flat_children(doc, dom_node, tree->allocator, &flat_kids, &flat_cnt) ==
                 GRAVITY_OK &&
             flat_kids != nullptr) {
             for (size_t fi = 0U; fi < flat_cnt; ++fi) {
-                build_boxes_from_dom(tree, doc, styles, flat_kids[fi], parent_box, depth + 1U);
+                build_boxes_from_dom(tree, doc, styles, flat_kids[fi], parent_box, depth + 1U, state);
             }
             gravity_dom_flat_children_free(tree->allocator, flat_kids);
+        }
+        if (parent_box != GRAVITY_BOX_INVALID) {
+            GravityStrSpan ca_text{};
+            const GravityComputedStyle* ca_style =
+                gravity_css_after_style_for_node(styles, dom_node, &ca_text);
+            if (ca_style != nullptr) {
+                const auto oit = state.scoped_pseudo_text.find(
+                    make_scoped_pseudo_key(dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER)));
+                if (oit != state.scoped_pseudo_text.end()) {
+                    ca_text = GravityStrSpan{oit->second.data(), oit->second.size()};
+                }
+                append_pseudo_box(tree, parent_box, dom_node,
+                                  static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER), ca_style, ca_text);
+            } else {
+                maybe_append_quote_pseudo_box(tree, doc, styles, dom_node, parent_box,
+                                              static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER),
+                                              eff_st, state.quote_depth);
+            }
         }
         return;
     }
@@ -1333,6 +2183,20 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     if (self_ex != nullptr && eff_st.display != GRAVITY_DISPLAY_NONE) {
         const bool c_size = (self_ex->contain_flags & GRAVITY_CONTAIN_SIZE) != 0U;
         const bool c_inline = (self_ex->contain_flags & (GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE)) != 0U;
+        const bool c_vert = is_vertical_writing_mode(self_ex->writing_mode);
+        if (c_size) {
+            /* CSS Containment 2 §3.1: size-contained replaced elements have 0 intrinsic dimensions
+             * and no intrinsic aspect ratio unless contain-intrinsic-size overrides them. */
+            intr_w = 0.0F;
+            intr_h = 0.0F;
+            has_intr_ratio = false;
+            has_intr_ratio_only = false;
+        } else if (c_inline) {
+            if (c_vert) intr_h = 0.0F;
+            else intr_w = 0.0F;
+            has_intr_ratio = false;
+            has_intr_ratio_only = false;
+        }
         if (c_inline && self_ex->contain_intrinsic_width.unit == GRAVITY_LEN_PX) {
             intr_w = self_ex->contain_intrinsic_width.value;
             has_intr_size = true;
@@ -1342,7 +2206,8 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
             has_intr_size = true;
         }
     }
-    if (has_intr_size) {
+    if (has_intr_size && !(self_ex != nullptr &&
+                           (self_ex->contain_flags & (GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE)) != 0U)) {
         const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, dom_node);
         const std::string tag = ascii_lower_str(
             tsp.data != nullptr ? std::string_view{tsp.data, tsp.length} : std::string_view{});
@@ -1396,10 +2261,12 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     if (has_intr_size && eff_st.display != GRAVITY_DISPLAY_NONE) {
         if (eff_st.display == GRAVITY_DISPLAY_INLINE) eff_st.display = GRAVITY_DISPLAY_INLINE_BLOCK;
     }
-    /* HTML Living Standard §15.5.4: <button> with display:inline still forms an atomic inline-level box
-       so vertical padding, border, margin-bottom, and vertical-align contribute to the enclosing line box. */
+    /* HTML Living Standard §15.5.4 / §15.5.5: <button> and <fieldset> with display:inline still form
+       atomic inline-level boxes so dimensions, padding, border, and vertical-align apply. */
+    const GravityAtom inline_block_host_atom = gravity_dom_node_local_name(doc, dom_node);
     if (eff_st.display == GRAVITY_DISPLAY_INLINE &&
-        gravity_dom_node_local_name(doc, dom_node) == GRAVITY_ATOM_BUTTON) {
+        (inline_block_host_atom == GRAVITY_ATOM_BUTTON ||
+         inline_block_host_atom == GRAVITY_ATOM_FIELDSET)) {
         eff_st.display = GRAVITY_DISPLAY_INLINE_BLOCK;
     }
     if (eff_st.display == GRAVITY_DISPLAY_INLINE && parent_box != GRAVITY_BOX_INVALID &&
@@ -1435,13 +2302,32 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
             eff_st.display = GRAVITY_DISPLAY_TABLE;
         }
     }
+    const bool is_list_item_elem = (eff_st.display == GRAVITY_DISPLAY_LIST_ITEM);
+    const bool is_inline_li =
+        is_list_item_elem && gravity_css_display_is_inline_list_item(styles, dom_node);
+    const bool is_flow_root_li =
+        is_list_item_elem && gravity_css_display_is_flow_root_list_item(styles, dom_node);
+    if (is_inline_li) {
+        eff_st.display = is_flow_root_li ? GRAVITY_DISPLAY_INLINE_BLOCK : GRAVITY_DISPLAY_INLINE;
+    }
     const GravityBoxKind bkind = kind_for_display(eff_st.display);
     if (bkind == GRAVITY_BOX_NONE) return;
 
     const GravityAtom local_atom = gravity_dom_node_local_name(doc, dom_node);
     std::string_view multi_attr_sv;
-    const bool is_single_select =
-        (local_atom == GRAVITY_ATOM_SELECT && !get_dom_attr_ci(doc, dom_node, "multiple", multi_attr_sv));
+    std::string_view sel_size_sv;
+    bool select_is_listbox = false;
+    if (local_atom == GRAVITY_ATOM_SELECT) {
+        if (get_dom_attr_ci(doc, dom_node, "multiple", multi_attr_sv)) {
+            select_is_listbox = true;
+        } else if (get_dom_attr_ci(doc, dom_node, "size", sel_size_sv) && !sel_size_sv.empty()) {
+            float sz_val = 0.0F;
+            if (parse_nonneg_uint_attr(sel_size_sv, sz_val) && sz_val > 1.0F) {
+                select_is_listbox = true;
+            }
+        }
+    }
+    const bool is_single_select = (local_atom == GRAVITY_ATOM_SELECT && !select_is_listbox);
     if (local_atom == GRAVITY_ATOM_INPUT) {
         if (eff_st.overflow_x == GRAVITY_OVERFLOW_VISIBLE) eff_st.overflow_x = GRAVITY_OVERFLOW_HIDDEN;
         if (eff_st.overflow_y == GRAVITY_OVERFLOW_VISIBLE) eff_st.overflow_y = GRAVITY_OVERFLOW_HIDDEN;
@@ -1454,18 +2340,17 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     tree->boxes[box].has_intrinsic_ratio_only = has_intr_ratio_only;
     tree->boxes[box].intrinsic_hint_w = intr_w;
     tree->boxes[box].intrinsic_hint_h = intr_h;
+    if (local_atom == GRAVITY_ATOM_SVG && self_ex != nullptr &&
+        self_ex->content_visibility == GRAVITY_CONTENT_VISIBILITY_HIDDEN &&
+        (self_ex->contain_flags & GRAVITY_CONTAIN_SIZE) != 0U) {
+        /* CSS Contain 2 §4: root <svg> with content-visibility: hidden skips painting SVG contents. */
+        tree->boxes[box].pseudo_kind = kSyntheticHiddenSvgPseudoKind;
+        tree->boxes[box].pseudo_host_node = GRAVITY_NODE_INVALID;
+    }
     if (parent_box == GRAVITY_BOX_INVALID) {
         tree->root_box = box;
     } else {
         append_box_child(tree, parent_box, box);
-    }
-
-    GravityStrSpan before_text{};
-    const GravityComputedStyle* before_style =
-        gravity_css_before_style_for_node(styles, dom_node, &before_text);
-    if (before_style != nullptr) {
-        append_pseudo_box(tree, box, dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE),
-                          before_style, before_text);
     }
 
     const GravityStrSpan skip_tsp = gravity_dom_node_tag_name(doc, dom_node);
@@ -1473,19 +2358,127 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
         (skip_tsp.data != nullptr)
             ? ascii_lower_str(std::string_view{skip_tsp.data, skip_tsp.length})
             : std::string{};
+
+    /* CSS Lists 3 §4 / HTML §4.4.5: maintain list-item counter scope & contain: style scoping. */
+    const GravityComputedStyleExt* self_build_ext = gravity_css_style_ext_for_node(styles, dom_node);
+    const bool has_style_contain =
+        (self_build_ext != nullptr && (self_build_ext->contain_flags & GRAVITY_CONTAIN_STYLE) != 0U);
+    if (is_list_item_elem) {
+        if (state.list_scopes.empty()) state.list_scopes.push_back(ListCounterScope{0, 1});
+        std::string_view val_sv;
+        int32_t expl_val = 0;
+        if (skip_tag_l == "li" && get_dom_attr_ci(doc, dom_node, "value", val_sv) &&
+            parse_signed_int_attr(val_sv, expl_val)) {
+            state.list_scopes.back().value = expl_val;
+        } else {
+            state.list_scopes.back().value += state.list_scopes.back().step;
+        }
+        append_marker_box_for_list_item(tree, styles, dom_node, box, is_inline_li, eff_st,
+                                        state.list_scopes);
+    }
+
+    const int saved_quote_depth = state.quote_depth;
+    const size_t saved_list_depth = state.list_scopes.size();
+    const bool pushed_list_container = (skip_tag_l == "ol" || skip_tag_l == "ul" || skip_tag_l == "menu");
+    if (has_style_contain) {
+        /* CSS Contain 2 §3.3: quotes inherit enclosing depth inside contain: style and restore on exit;
+         * list-item counter scopes to the contained subtree without mutating outer scopes. */
+        if (!pushed_list_container) {
+            state.list_scopes.push_back(ListCounterScope{0, 1});
+        }
+    }
+    if (pushed_list_container) {
+        int32_t init_v = 0;
+        int32_t step = 1;
+        if (skip_tag_l == "ol") {
+            std::string_view rev_sv;
+            const bool is_rev = get_dom_attr_ci(doc, dom_node, "reversed", rev_sv);
+            step = is_rev ? -1 : 1;
+            std::string_view start_sv;
+            int32_t start_v = 0;
+            if (get_dom_attr_ci(doc, dom_node, "start", start_sv) &&
+                parse_signed_int_attr(start_sv, start_v)) {
+                init_v = start_v - step;
+            } else if (is_rev) {
+                int32_t li_cnt = 0;
+                for (GravityNodeId c = gravity_dom_node_first_child(doc, dom_node);
+                     c != GRAVITY_NODE_INVALID;
+                     c = gravity_dom_node_next_sibling(doc, c)) {
+                    if (gravity_dom_node_kind(doc, c) != GRAVITY_NODE_ELEMENT) continue;
+                    const GravityComputedStyle* cst = gravity_css_style_for_node(styles, c);
+                    if (cst != nullptr && cst->display == GRAVITY_DISPLAY_LIST_ITEM) ++li_cnt;
+                }
+                init_v = li_cnt + 1;
+            }
+        }
+        state.list_scopes.push_back(ListCounterScope{init_v, step});
+    }
+
+    GravityStrSpan before_text{};
+    const GravityComputedStyle* before_style =
+        gravity_css_before_style_for_node(styles, dom_node, &before_text);
+    if (before_style != nullptr) {
+        const auto oit = state.scoped_pseudo_text.find(
+            make_scoped_pseudo_key(dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE)));
+        if (oit != state.scoped_pseudo_text.end()) {
+            before_text = GravityStrSpan{oit->second.data(), oit->second.size()};
+        }
+        append_pseudo_box(tree, box, dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE),
+                          before_style, before_text);
+    } else {
+        maybe_append_quote_pseudo_box(tree, doc, styles, dom_node, box,
+                                      static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE),
+                                      eff_st, state.quote_depth);
+    }
+
     /* WHATWG HTML §4.8.11: <iframe>, <video>, and <audio> children are fallback content, not rendered boxes. */
     const bool is_replaced_fallback_host =
         (skip_tag_l == "iframe" || skip_tag_l == "video" || skip_tag_l == "audio");
-    if (local_atom != GRAVITY_ATOM_SVG && !is_replaced_fallback_host && !is_single_select) {
-        GravityNodeId* flat_kids = nullptr;
-        size_t flat_cnt = 0U;
-        if (gravity_dom_flat_children(doc, dom_node, tree->allocator, &flat_kids, &flat_cnt) ==
-                GRAVITY_OK &&
-            flat_kids != nullptr) {
-            for (size_t fi = 0U; fi < flat_cnt; ++fi) {
-                build_boxes_from_dom(tree, doc, styles, flat_kids[fi], box, depth + 1U);
+    std::string_view details_open_sv;
+    const bool is_closed_details =
+        (skip_tag_l == "details" && !get_dom_attr_ci(doc, dom_node, "open", details_open_sv));
+    if (local_atom != GRAVITY_ATOM_SVG && !is_replaced_fallback_host && !is_single_select &&
+        !select_is_listbox) {
+        if (is_closed_details) {
+            /* HTML Living Standard §15.5.11: a closed <details> only renders its first direct <summary>
+             * element child; non-summary children (even with display: contents) remain suppressed. */
+            for (GravityNodeId c = gravity_dom_node_first_child(doc, dom_node);
+                 c != GRAVITY_NODE_INVALID;
+                 c = gravity_dom_node_next_sibling(doc, c)) {
+                if (gravity_dom_node_kind(doc, c) != GRAVITY_NODE_ELEMENT) continue;
+                const GravityStrSpan ctsp = gravity_dom_node_tag_name(doc, c);
+                const std::string ctag =
+                    (ctsp.data != nullptr)
+                        ? ascii_lower_str(std::string_view{ctsp.data, ctsp.length})
+                        : std::string{};
+                if (ctag == "summary") {
+                    build_boxes_from_dom(tree, doc, styles, c, box, depth + 1U, state);
+                    break;
+                }
             }
-            gravity_dom_flat_children_free(tree->allocator, flat_kids);
+        } else {
+            GravityNodeId* flat_kids = nullptr;
+            size_t flat_cnt = 0U;
+            if (gravity_dom_flat_children(doc, dom_node, tree->allocator, &flat_kids, &flat_cnt) ==
+                    GRAVITY_OK &&
+                flat_kids != nullptr) {
+                for (size_t fi = 0U; fi < flat_cnt; ++fi) {
+                    build_boxes_from_dom(tree, doc, styles, flat_kids[fi], box, depth + 1U, state);
+                }
+                gravity_dom_flat_children_free(tree->allocator, flat_kids);
+            }
+        }
+    } else if (select_is_listbox) {
+        /* HTML §4.10.7: listbox <select> only renders non-display:none <option>/<optgroup> children. */
+        for (GravityNodeId c = gravity_dom_node_first_child(doc, dom_node);
+             c != GRAVITY_NODE_INVALID;
+             c = gravity_dom_node_next_sibling(doc, c)) {
+            if (gravity_dom_node_kind(doc, c) != GRAVITY_NODE_ELEMENT) continue;
+            const GravityAtom ca = gravity_dom_node_local_name(doc, c);
+            if (ca != GRAVITY_ATOM_OPTION && ca != GRAVITY_ATOM_OPTGROUP) continue;
+            const GravityComputedStyle* cst = gravity_css_style_for_node(styles, c);
+            if (cst == nullptr || cst->display == GRAVITY_DISPLAY_NONE) continue;
+            build_boxes_from_dom(tree, doc, styles, c, box, depth + 1U, state);
         }
     }
 
@@ -1504,6 +2497,8 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
             const GravityNodeId on = opt_stk.back();
             opt_stk.pop_back();
             if (gravity_dom_node_kind(doc, on) != GRAVITY_NODE_ELEMENT) continue;
+            const GravityComputedStyle* ost = gravity_css_style_for_node(styles, on);
+            if (ost != nullptr && ost->display == GRAVITY_DISPLAY_NONE) continue;
             const GravityAtom oa = gravity_dom_node_local_name(doc, on);
             if (oa == GRAVITY_ATOM_OPTGROUP) {
                 std::vector<GravityNodeId> sub;
@@ -1601,21 +2596,184 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
         }
     }
 
+    GravityStrSpan after_text{};
+    const GravityComputedStyle* after_style =
+        gravity_css_after_style_for_node(styles, dom_node, &after_text);
+    if (after_style != nullptr) {
+        const auto oit = state.scoped_pseudo_text.find(
+            make_scoped_pseudo_key(dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER)));
+        if (oit != state.scoped_pseudo_text.end()) {
+            after_text = GravityStrSpan{oit->second.data(), oit->second.size()};
+        }
+        append_pseudo_box(tree, box, dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER),
+                          after_style, after_text);
+    } else {
+        maybe_append_quote_pseudo_box(tree, doc, styles, dom_node, box,
+                                      static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER),
+                                      eff_st, state.quote_depth);
+    }
+
     if (bkind == GRAVITY_BOX_BLOCK || bkind == GRAVITY_BOX_INLINE_BLOCK ||
         bkind == GRAVITY_BOX_TABLE_CELL) {
         const GravityComputedStyle* flet_style =
             gravity_css_first_letter_style_for_node(styles, dom_node);
         if (flet_style != nullptr) {
-            apply_first_letter_pseudo(tree, box, flet_style);
+            apply_first_letter_pseudo(tree, styles, dom_node, box, flet_style);
         }
     }
 
-    GravityStrSpan after_text{};
-    const GravityComputedStyle* after_style =
-        gravity_css_after_style_for_node(styles, dom_node, &after_text);
-    if (after_style != nullptr) {
-        append_pseudo_box(tree, box, dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER),
-                          after_style, after_text);
+    if (state.list_scopes.size() > saved_list_depth) {
+        state.list_scopes.resize(saved_list_depth);
+    }
+    if (has_style_contain) {
+        state.quote_depth = saved_quote_depth;
+    }
+}
+
+void resolve_run_in_boxes(GravityLayoutTree* tree, GravityBoxId root_box) {
+    /* CSS 2.1 §9.2.3 / CSS Display 3 §2.2: iteratively resolve display: run-in boxes bottom-up.
+     * A run-in box containing no in-flow block-level boxes runs into a following in-flow block
+     * sibling (skipping floats, out-of-flow boxes, and collapsible whitespace) as its first inline
+     * child, propagating clear onto the target block while retaining DOM-inherited computed styles. */
+    if (tree == nullptr || root_box == GRAVITY_BOX_INVALID) return;
+    std::vector<GravityBoxId> post_order;
+    {
+        std::vector<std::pair<GravityBoxId, bool>> stk{{root_box, false}};
+        while (!stk.empty()) {
+            const auto [cur, expanded] = stk.back();
+            stk.pop_back();
+            if (cur == GRAVITY_BOX_INVALID || cur >= tree->boxes.size()) continue;
+            if (expanded) {
+                post_order.push_back(cur);
+                continue;
+            }
+            stk.emplace_back(cur, true);
+            for (GravityBoxId ch = tree->boxes[cur].first_child;
+                 ch != GRAVITY_BOX_INVALID;
+                 ch = tree->boxes[ch].next_sibling) {
+                stk.emplace_back(ch, false);
+            }
+        }
+    }
+
+    auto is_ws_only_text = [&](GravityBoxId cid) noexcept -> bool {
+        const BoxRecord& cb = tree->boxes[cid];
+        if (cb.kind != GRAVITY_BOX_TEXT) return false;
+        if (cb.style.white_space == GRAVITY_WHITE_SPACE_PRE ||
+            cb.style.white_space == GRAVITY_WHITE_SPACE_PRE_WRAP) {
+            return false;
+        }
+        for (const char c : cb.text) {
+            if (!is_ascii_space(c)) return false;
+        }
+        return true;
+    };
+
+    auto contains_in_flow_block = [&](GravityBoxId run_in_id) -> bool {
+        std::vector<GravityBoxId> sub;
+        for (GravityBoxId ch = tree->boxes[run_in_id].first_child;
+             ch != GRAVITY_BOX_INVALID;
+             ch = tree->boxes[ch].next_sibling) {
+            sub.push_back(ch);
+        }
+        while (!sub.empty()) {
+            const GravityBoxId cur = sub.back();
+            sub.pop_back();
+            const BoxRecord& cb = tree->boxes[cur];
+            if (is_out_of_flow(cb) || cb.style.float_mode != GRAVITY_FLOAT_NONE) continue;
+            if (cb.kind == GRAVITY_BOX_TEXT || is_inline_display(cb.style.display) ||
+                is_table_internal_box_record(cb)) {
+                for (GravityBoxId gch = cb.first_child; gch != GRAVITY_BOX_INVALID;
+                     gch = tree->boxes[gch].next_sibling) {
+                    sub.push_back(gch);
+                }
+                continue;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    auto merge_clear = [](GravityCssClear a, GravityCssClear b) noexcept -> GravityCssClear {
+        if (a == GRAVITY_CLEAR_NONE) return b;
+        if (b == GRAVITY_CLEAR_NONE) return a;
+        if (a == b) return a;
+        return GRAVITY_CLEAR_BOTH;
+    };
+
+    for (const GravityBoxId parent : post_order) {
+        std::vector<GravityBoxId> kids;
+        for (GravityBoxId ch = tree->boxes[parent].first_child;
+             ch != GRAVITY_BOX_INVALID;
+             ch = tree->boxes[ch].next_sibling) {
+            kids.push_back(ch);
+        }
+        if (kids.size() < 2U) continue;
+        bool any_run_in = false;
+        for (const GravityBoxId k : kids) {
+            const GravityComputedStyleExt* kex = box_ext(tree, k);
+            if (kex != nullptr && kex->display_run_in) {
+                any_run_in = true;
+                break;
+            }
+        }
+        if (!any_run_in) continue;
+
+        std::unordered_set<GravityBoxId> received_run_in;
+        std::vector<bool> removed(kids.size(), false);
+        for (size_t idx = kids.size(); idx > 0U; --idx) {
+            const size_t i = idx - 1U;
+            const GravityBoxId r = kids[i];
+            const BoxRecord& rb = tree->boxes[r];
+            const GravityComputedStyleExt* rex = box_ext(tree, r);
+            if (rex == nullptr || !rex->display_run_in) continue;
+            if (is_out_of_flow(rb) || rb.style.float_mode != GRAVITY_FLOAT_NONE) continue;
+            if (rb.kind != GRAVITY_BOX_BLOCK) continue;
+            if (contains_in_flow_block(r)) continue;
+
+            size_t target_idx = kids.size();
+            for (size_t j = i + 1U; j < kids.size(); ++j) {
+                if (removed[j]) continue;
+                const GravityBoxId cand = kids[j];
+                const BoxRecord& cb = tree->boxes[cand];
+                if (is_out_of_flow(cb) || cb.style.float_mode != GRAVITY_FLOAT_NONE ||
+                    is_ws_only_text(cand)) {
+                    continue;
+                }
+                const GravityComputedStyleExt* cex = box_ext(tree, cand);
+                if (cb.kind == GRAVITY_BOX_BLOCK &&
+                    !is_inline_display(cb.style.display) &&
+                    (cex == nullptr || !cex->display_run_in) &&
+                    !received_run_in.contains(cand)) {
+                    target_idx = j;
+                }
+                break;
+            }
+            if (target_idx >= kids.size()) continue;
+
+            const GravityBoxId target = kids[target_idx];
+            remove_box_from_parent(tree, parent, r);
+            removed[i] = true;
+            for (size_t w = i + 1U; w < target_idx; ++w) {
+                if (!removed[w] && is_ws_only_text(kids[w])) {
+                    remove_box_from_parent(tree, parent, kids[w]);
+                    removed[w] = true;
+                }
+            }
+            BoxRecord& rmut = tree->boxes[r];
+            const bool is_replaced_run_in = rmut.has_intrinsic_hint;
+            rmut.kind = is_replaced_run_in ? GRAVITY_BOX_INLINE_BLOCK : GRAVITY_BOX_INLINE;
+            rmut.style.display =
+                is_replaced_run_in ? GRAVITY_DISPLAY_INLINE_BLOCK : GRAVITY_DISPLAY_INLINE;
+            if (rmut.style.clear_mode != GRAVITY_CLEAR_NONE) {
+                tree->boxes[target].style.clear_mode =
+                    merge_clear(tree->boxes[target].style.clear_mode, rmut.style.clear_mode);
+                rmut.style.clear_mode = GRAVITY_CLEAR_NONE;
+            }
+            const GravityBoxId first_ch = tree->boxes[target].first_child;
+            insert_box_before(tree, target, first_ch, r);
+            received_run_in.insert(target);
+        }
     }
 }
 
@@ -1984,7 +3142,10 @@ void wrap_mixed_inline_runs(GravityLayoutTree* tree, GravityBoxId box) {
          ch != GRAVITY_BOX_INVALID;
          ch = tree->boxes[ch].next_sibling) {
         const BoxRecord& cb = tree->boxes[ch];
-        if (is_out_of_flow(cb) || cb.style.float_mode != GRAVITY_FLOAT_NONE) continue;
+        if (is_out_of_flow(cb) || cb.style.float_mode != GRAVITY_FLOAT_NONE ||
+            cb.pseudo_kind == kSyntheticOutsideMarkerPseudoKind) {
+            continue;
+        }
         if (cb.kind == GRAVITY_BOX_TEXT || is_inline_display(cb.style.display)) {
             if (!is_collapsible_ws_box(ch)) has_inline = true;
         } else {
@@ -2032,6 +3193,10 @@ void wrap_mixed_inline_runs(GravityLayoutTree* tree, GravityBoxId box) {
     for (const GravityBoxId ch : old_children) {
         tree->boxes[ch].next_sibling = GRAVITY_BOX_INVALID;
         const BoxRecord& cb = tree->boxes[ch];
+        if (cb.pseudo_kind == kSyntheticOutsideMarkerPseudoKind) {
+            append_box_child(tree, box, ch);
+            continue;
+        }
         const bool is_block_level =
             !is_out_of_flow(cb) && cb.style.float_mode == GRAVITY_FLOAT_NONE &&
             cb.kind != GRAVITY_BOX_TEXT && !is_inline_display(cb.style.display);
@@ -2463,6 +3628,23 @@ bool establishes_bfc(const GravityLayoutTree* tree, const BoxRecord& b) noexcept
             : ((tree != nullptr && tree->styles != nullptr && b.dom_node != GRAVITY_NODE_INVALID)
                    ? gravity_css_style_ext_for_node(tree->styles, b.dom_node)
                    : nullptr);
+    /* CSS Contain 2 §3.2 / §3.4: layout and paint containment establish an independent BFC. */
+    if (ex != nullptr &&
+        (ex->contain_flags & (GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_PAINT)) != 0U) {
+        return true;
+    }
+    /* CSS Display 3 §2: display: flow-root list-item establishes an independent BFC. */
+    if (b.style.display == GRAVITY_DISPLAY_LIST_ITEM && tree != nullptr && tree->styles != nullptr &&
+        b.dom_node != GRAVITY_NODE_INVALID &&
+        gravity_css_display_is_flow_root_list_item(tree->styles, b.dom_node)) {
+        return true;
+    }
+    /* CSS Box Alignment 3 §5.1: non-normal align-content establishes a BFC on block containers. */
+    if (ex != nullptr && b.dom_node != GRAVITY_NODE_INVALID &&
+        (b.kind == GRAVITY_BOX_BLOCK || b.kind == GRAVITY_BOX_INLINE_BLOCK) &&
+        (ex->align_content_flags & GRAVITY_ALIGN_FLAG_NORMAL) == 0U) {
+        return true;
+    }
     /* CSS Multicol 1 §2 & §6.1: multi-column containers and column-span: all elements establish BFCs. */
     if (ex != nullptr &&
         (ex->column_count > 0U ||
@@ -4025,14 +5207,35 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
             }
         }
     } else if (b.kind == GRAVITY_BOX_INLINE) {
+        /* CSS 2.2 §9.2.1.1: block-level children inside an inline box (IB split) and <br>
+           elements break the inline line, contributing as separate max-content lines rather than
+           summing onto the same line. */
+        float cur_line_max = 0.0F;
         for (GravityBoxId ch = b.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
             const BoxRecord& cb = tree->boxes[ch];
-            if (is_out_of_flow(cb)) continue;
+            if (is_out_of_flow(cb) || cb.pseudo_kind == kSyntheticOutsideMarkerPseudoKind) continue;
+            if (cb.dom_node != GRAVITY_NODE_INVALID && tree->document != nullptr &&
+                gravity_dom_node_local_name(tree->document, cb.dom_node) == GRAVITY_ATOM_BR) {
+                res.max_content_width = std::max(res.max_content_width, cur_line_max);
+                cur_line_max = 0.0F;
+                continue;
+            }
             const IntrinsicSizes cs = compute_intrinsic_sizes(tree, ch, opts);
             const float mh = (cb.kind != GRAVITY_BOX_TEXT) ? eval_nonpct_margin_h(cb) : 0.0F;
-            res.min_content_width = std::max(res.min_content_width, std::max(0.0F, cs.min_content_width + mh));
-            res.max_content_width += std::max(0.0F, cs.max_content_width + mh);
+            const float c_min = std::max(0.0F, cs.min_content_width + mh);
+            const float c_max = std::max(0.0F, cs.max_content_width + mh);
+            res.min_content_width = std::max(res.min_content_width, c_min);
+            const bool is_ib_split_block =
+                cb.kind != GRAVITY_BOX_TEXT && cb.kind != GRAVITY_BOX_INLINE &&
+                !is_inline_display(cb.style.display) && cb.style.float_mode == GRAVITY_FLOAT_NONE;
+            if (is_ib_split_block) {
+                res.max_content_width = std::max({res.max_content_width, cur_line_max, c_max});
+                cur_line_max = 0.0F;
+            } else {
+                cur_line_max += c_max;
+            }
         }
+        res.max_content_width = std::max(res.max_content_width, cur_line_max);
     } else if (ex != nullptr && is_vertical_writing_mode(ex->writing_mode)) {
         /* CSS Writing Modes §7.3: vertical blocks stack along physical horizontal X axis */
         float col_w_sum = 0.0F;
@@ -4040,7 +5243,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
         const float col_lh = std::max(0.0F, b.style.line_height_px);
         for (GravityBoxId ch = b.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
             const BoxRecord& cb = tree->boxes[ch];
-            if (is_out_of_flow(cb)) continue;
+            if (is_out_of_flow(cb) || cb.pseudo_kind == kSyntheticOutsideMarkerPseudoKind) continue;
             if (cb.dom_node != GRAVITY_NODE_INVALID &&
                 gravity_dom_node_local_name(tree->document, cb.dom_node) == GRAVITY_ATOM_BR) {
                 if (!open_inline_col) {
@@ -4329,7 +5532,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
         };
         for (GravityBoxId ch = b.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
             const BoxRecord& cb = tree->boxes[ch];
-            if (is_out_of_flow(cb)) continue;
+            if (is_out_of_flow(cb) || cb.pseudo_kind == kSyntheticOutsideMarkerPseudoKind) continue;
             if (cb.dom_node != GRAVITY_NODE_INVALID &&
                 gravity_dom_node_local_name(tree->document, cb.dom_node) == GRAVITY_ATOM_BR) {
                 res.max_content_width = std::max(res.max_content_width, run_max);
@@ -4671,7 +5874,32 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
     tree->boxes.emplace_back(); /* Index 0 reserved for GRAVITY_BOX_INVALID */
     tree->node_to_box.assign(gravity_document_node_count(doc) + 1U, GRAVITY_BOX_INVALID);
 
-    gravity::layout_internal::build_boxes_from_dom(tree, doc, styles, root_dom, GRAVITY_BOX_INVALID, 0U);
+    gravity::layout_internal::DomBuildState build_state{};
+    {
+        bool any_style_contain = false;
+        const size_t n_dom = gravity_document_node_count(doc);
+        for (size_t ni = 1U; ni <= n_dom; ++ni) {
+            const GravityComputedStyleExt* nex =
+                gravity_css_style_ext_for_node(styles, static_cast<GravityNodeId>(ni));
+            if (nex != nullptr && (nex->contain_flags & GRAVITY_CONTAIN_STYLE) != 0U) {
+                any_style_contain = true;
+                break;
+            }
+        }
+        if (any_style_contain) {
+            auto collect_ctr_cb = [](void* ctx, GravityNodeId node, uint8_t pkind,
+                                     const char* txt, size_t len) {
+                auto* dst = static_cast<std::unordered_map<uint64_t, std::string>*>(ctx);
+                if (dst == nullptr) return;
+                (*dst)[gravity::layout_internal::make_scoped_pseudo_key(node, pkind)] =
+                    (txt != nullptr && len > 0U) ? std::string(txt, len) : std::string{};
+            };
+            gravity_css_eval_scoped_counters_for_doc(styles, doc, collect_ctr_cb,
+                                                     &build_state.scoped_pseudo_text);
+        }
+    }
+    gravity::layout_internal::build_boxes_from_dom(tree, doc, styles, root_dom, GRAVITY_BOX_INVALID, 0U,
+                                                   build_state);
     if (tree->root_box != GRAVITY_BOX_INVALID) {
         /* CSS Writing Modes 4 §8: propagate principal writing-mode & direction from HTML <body>
          * to the Initial Containing Block / root layout box without mutating StyleTree computed styles. */
@@ -4718,6 +5946,7 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
                 }
             }
         }
+        gravity::layout_internal::resolve_run_in_boxes(tree, tree->root_box);
         gravity::layout_internal::wrap_mixed_inline_runs(tree, tree->root_box);
         if (gravity::layout_internal::is_out_of_flow(tree->boxes[tree->root_box])) {
             tree->boxes[tree->root_box].oof_queued = true;
@@ -4739,6 +5968,34 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
         }
         gravity::layout_internal::position_all_out_of_flow(tree, styles, opts, 0U);
         gravity::layout_internal::apply_sticky_offsets_pass(tree, opts);
+        /* CSS Contain 2 §2 / CSS Backgrounds 3 §2.11.2: any containment (including size,
+         * inline-size, or style) on <html> or <body> blocks canvas background propagation.
+         * Applied post-layout on root/body synthetic ext so layout & CSSOM remain untouched. */
+        {
+            static constexpr uint8_t kContainNonLayoutBgBlockMask = static_cast<uint8_t>(
+                GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE | GRAVITY_CONTAIN_STYLE);
+            auto mark_root_or_body_bg_block = [&](GravityBoxId bid) {
+                if (bid == GRAVITY_BOX_INVALID || bid >= tree->boxes.size()) return;
+                const GravityComputedStyleExt* cur_ex = gravity::layout_internal::box_ext(tree, bid);
+                if (cur_ex != nullptr && (cur_ex->contain_flags & kContainNonLayoutBgBlockMask) != 0U &&
+                    (cur_ex->contain_flags & GRAVITY_CONTAIN_LAYOUT) == 0U) {
+                    GravityComputedStyleExt ov = *cur_ex;
+                    ov.contain_flags = static_cast<uint8_t>(ov.contain_flags | GRAVITY_CONTAIN_LAYOUT);
+                    tree->synthetic_exts[bid] = ov;
+                }
+            };
+            mark_root_or_body_bg_block(tree->root_box);
+            for (GravityBoxId ch = tree->boxes[tree->root_box].first_child;
+                 ch != GRAVITY_BOX_INVALID;
+                 ch = tree->boxes[ch].next_sibling) {
+                const GravityNodeId cn = tree->boxes[ch].dom_node;
+                if (cn != GRAVITY_NODE_INVALID &&
+                    gravity_dom_node_local_name(doc, cn) == GRAVITY_ATOM_BODY) {
+                    mark_root_or_body_bg_block(ch);
+                    break;
+                }
+            }
+        }
     }
 
     *out_layout = tree;

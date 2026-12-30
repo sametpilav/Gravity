@@ -1318,6 +1318,7 @@ void apply_text_writing_inherited_and_logical(CascadeApplyContext& ctx) {
             ext.white_space_collapse = initial_ext.white_space_collapse;
             extra_vals.extra_ser_props.erase("white-space");
         } else {
+            extra_vals.extra_ser_props["explicit-ws"] = "1";
             winning_ws_decl = w;
             std::string kw = ident_lower(w->tokens);
             std::string canon;
@@ -1990,9 +1991,19 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
         const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
         const int mode = eval_keyword("tab-size", true, w);
         if (mode == 1) {
-            extra_vals.has_tab_size = parent_extra_vals.has_tab_size;
-            extra_vals.tab_size_is_len = parent_extra_vals.tab_size_is_len;
-            extra_vals.tab_size_val = parent_extra_vals.tab_size_val;
+            if (parent_extra_vals.has_tab_size) {
+                extra_vals.has_tab_size = true;
+                extra_vals.tab_size_is_len = parent_extra_vals.tab_size_is_len;
+                extra_vals.tab_size_val = parent_extra_vals.tab_size_val;
+            } else if (parent_ext.has_tab_size) {
+                extra_vals.has_tab_size = true;
+                extra_vals.tab_size_is_len = parent_ext.tab_size_is_px;
+                extra_vals.tab_size_val = parent_ext.tab_size_value;
+            } else {
+                extra_vals.has_tab_size = false;
+                extra_vals.tab_size_is_len = false;
+                extra_vals.tab_size_val = static_cast<float>(GRAVITY_CSS_TAB_SIZE_DEFAULT);
+            }
         } else if (mode == 2) {
             extra_vals.has_tab_size = false;
             extra_vals.tab_size_is_len = false;
@@ -2021,6 +2032,11 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
         ext.tab_size_value = extra_vals.has_tab_size
                                  ? extra_vals.tab_size_val
                                  : static_cast<float>(GRAVITY_CSS_TAB_SIZE_DEFAULT);
+    }
+    /* CSS Text Decoration 3 §4: text-shadow is an inherited property (including onto ::marker). */
+    if (prop_map.find("text-shadow") == prop_map.end() &&
+        !ext.text_shadow.has_shadow && parent_ext.text_shadow.has_shadow) {
+        ext.text_shadow = parent_ext.text_shadow;
     }
     if (auto it = prop_map.find("orphans"); it != prop_map.end()) {
         const CandidateDecl* w = select_winning_candidate(it->second);
@@ -2233,19 +2249,128 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
         auto it = prop_map.find("list-style-type");
         const CandidateDecl* w = (it != prop_map.end()) ? select_winning_candidate(it->second) : nullptr;
         const int mode = eval_keyword("list-style-type", true, w);
-        if (mode == 1) ext.list_style_type = parent_ext.list_style_type;
-        else if (mode == 2) ext.list_style_type = initial_ext.list_style_type;
-        else {
-            const std::string lw = ident_lower(w->tokens);
-            if (lw == "none") ext.list_style_type = GRAVITY_LIST_NONE;
-            else if (lw == "disc") ext.list_style_type = GRAVITY_LIST_DISC;
-            else if (lw == "circle") ext.list_style_type = GRAVITY_LIST_CIRCLE;
-            else if (lw == "square") ext.list_style_type = GRAVITY_LIST_SQUARE;
-            else if (lw == "decimal") ext.list_style_type = GRAVITY_LIST_DECIMAL;
-            else if (lw == "lower-alpha" || lw == "lower-latin") ext.list_style_type = GRAVITY_LIST_LOWER_ALPHA;
-            else if (lw == "upper-alpha" || lw == "upper-latin") ext.list_style_type = GRAVITY_LIST_UPPER_ALPHA;
-            else if (lw == "lower-roman") ext.list_style_type = GRAVITY_LIST_LOWER_ROMAN;
-            else if (lw == "upper-roman") ext.list_style_type = GRAVITY_LIST_UPPER_ROMAN;
+        if (mode == 1) {
+            ext.list_style_type = parent_ext.list_style_type;
+            if (auto pit = parent_extra_vals.extra_ser_props.find("list-style-type-str");
+                pit != parent_extra_vals.extra_ser_props.end()) {
+                extra_vals.extra_ser_props["list-style-type-str"] = pit->second;
+            } else {
+                extra_vals.extra_ser_props.erase("list-style-type-str");
+            }
+        } else if (mode == 2) {
+            ext.list_style_type = initial_ext.list_style_type;
+            extra_vals.extra_ser_props.erase("list-style-type-str");
+        } else {
+            const auto parts = split_tokens_by_space(w->tokens);
+            if (parts.size() == 1U && parts[0].size() == 1U && parts[0][0].kind == TokenKind::String) {
+                /* CSS Lists 3 §4.1: string <list-style-type> value overrides counter formatting. */
+                ext.list_style_type = GRAVITY_LIST_DECIMAL;
+                extra_vals.extra_ser_props["list-style-type-str"] = parts[0][0].text;
+            } else {
+                const std::string lw = ident_lower(w->tokens);
+                bool matched_kw = true;
+                if (lw == "none") ext.list_style_type = GRAVITY_LIST_NONE;
+                else if (lw == "disc") ext.list_style_type = GRAVITY_LIST_DISC;
+                else if (lw == "circle") ext.list_style_type = GRAVITY_LIST_CIRCLE;
+                else if (lw == "square") ext.list_style_type = GRAVITY_LIST_SQUARE;
+                else if (lw == "decimal") ext.list_style_type = GRAVITY_LIST_DECIMAL;
+                else if (lw == "lower-alpha" || lw == "lower-latin") ext.list_style_type = GRAVITY_LIST_LOWER_ALPHA;
+                else if (lw == "upper-alpha" || lw == "upper-latin") ext.list_style_type = GRAVITY_LIST_UPPER_ALPHA;
+                else if (lw == "lower-roman") ext.list_style_type = GRAVITY_LIST_LOWER_ROMAN;
+                else if (lw == "upper-roman") ext.list_style_type = GRAVITY_LIST_UPPER_ROMAN;
+                else matched_kw = false;
+                if (matched_kw) extra_vals.extra_ser_props.erase("list-style-type-str");
+            }
+        }
+    }
+    if (auto cit = prop_map.find("content"); cit != prop_map.end()) {
+        const CandidateDecl* cw = select_winning_candidate(cit->second);
+        if (cw != nullptr && !cw->tokens.empty()) {
+            const std::string clw = ident_lower(cw->tokens);
+            if (clw == "none") {
+                extra_vals.extra_ser_props["pseudo-content-mode"] = "none";
+            } else if (clw == "normal" || clw == "initial" || clw == "unset") {
+                extra_vals.extra_ser_props["pseudo-content-mode"] = "normal";
+            } else {
+                extra_vals.extra_ser_props["pseudo-content-mode"] = "explicit";
+                /* Record built-in list-item counter/counters occurrence for layout-time substitution. */
+                size_t prefix_lit_bytes = 0U;
+                bool saw_other_fn = false;
+                for (size_t ti = 0U; ti < cw->tokens.size(); ++ti) {
+                    const Token& tk = cw->tokens[ti];
+                    if (tk.kind == TokenKind::String) {
+                        if (!saw_other_fn) prefix_lit_bytes += tk.text.size();
+                        continue;
+                    }
+                    if (tk.kind == TokenKind::Url) {
+                        extra_vals.extra_ser_props["pseudo-content-url"] = "1";
+                        continue;
+                    }
+                    if (tk.kind == TokenKind::Function) {
+                        const std::string fn = ascii_lower(tk.text);
+                        size_t close_idx = ti + 1U;
+                        size_t pd = 1U;
+                        while (close_idx < cw->tokens.size() && pd > 0U) {
+                            if (cw->tokens[close_idx].kind == TokenKind::Function ||
+                                cw->tokens[close_idx].kind == TokenKind::LeftParen) {
+                                ++pd;
+                            } else if (cw->tokens[close_idx].kind == TokenKind::RightParen) {
+                                --pd;
+                                if (pd == 0U) break;
+                            }
+                            ++close_idx;
+                        }
+                        if (fn == "url") {
+                            extra_vals.extra_ser_props["pseudo-content-url"] = "1";
+                        } else if ((fn == "counter" || fn == "counters") && close_idx < cw->tokens.size()) {
+                            std::vector<Token> arg_toks(
+                                cw->tokens.begin() + static_cast<ptrdiff_t>(ti + 1U),
+                                cw->tokens.begin() + static_cast<ptrdiff_t>(close_idx));
+                            const auto cargs = split_tokens_by_comma(arg_toks);
+                            std::string cname;
+                            if (!cargs.empty()) cname = ident_lower(cargs[0]);
+                            if (cname == "list-item" && !saw_other_fn &&
+                                extra_vals.extra_ser_props.find("marker-li-spec") ==
+                                    extra_vals.extra_ser_props.end()) {
+                                std::string sep;
+                                std::string style_kw = "decimal";
+                                if (fn == "counters") {
+                                    if (cargs.size() >= 2U) {
+                                        for (const Token& st : cargs[1]) {
+                                            if (st.kind == TokenKind::String) { sep = st.text; break; }
+                                        }
+                                    }
+                                    static constexpr size_t kCountersStyleArgCount = 3U;
+                                    if (cargs.size() >= kCountersStyleArgCount) {
+                                        const std::string sk = ident_lower(cargs[2]);
+                                        if (!sk.empty()) style_kw = sk;
+                                    }
+                                } else if (cargs.size() >= 2U) {
+                                    const std::string sk = ident_lower(cargs[1]);
+                                    if (!sk.empty()) style_kw = sk;
+                                }
+                                std::string spec;
+                                spec.push_back(fn == "counters" ? 'S' : 'C');
+                                spec.push_back('|');
+                                spec.append(std::to_string(prefix_lit_bytes));
+                                spec.push_back('|');
+                                spec.append(style_kw);
+                                spec.push_back('|');
+                                spec.append(sep);
+                                extra_vals.extra_ser_props["marker-li-spec"] = std::move(spec);
+                            } else if (saw_other_fn && cname != "list-item" && cargs.size() >= 2U &&
+                                       ident_lower(cargs[1]) == "decimal-leading-zero") {
+                                if (auto sit = extra_vals.extra_ser_props.find("marker-li-spec");
+                                    sit != extra_vals.extra_ser_props.end()) {
+                                    sit->second.append("|dlz");
+                                }
+                            }
+                            saw_other_fn = true;
+                        }
+                        if (close_idx < cw->tokens.size()) ti = close_idx;
+                    }
+                }
+            }
         }
     }
     {
@@ -2363,6 +2488,7 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
                 (parent_style.display == GRAVITY_DISPLAY_INLINE && parent_ext.unicode_bidi_override);
             extra_vals.extra_ser_props.erase("unicode-bidi");
         } else {
+            extra_vals.extra_ser_props["explicit-ub"] = "1";
             const std::string lw = ident_lower(w->tokens);
             ext.unicode_bidi_override = (lw == "bidi-override" || lw == "isolate-override");
             if (lw == "plaintext") {
@@ -3277,6 +3403,120 @@ bool gravity_css_continue_is_discard(const GravityStyleTree* tree,
     const auto cit = xit->second.extra_ser_props.find("continue");
     return cit != xit->second.extra_ser_props.end() &&
            (cit->second == "discard" || cit->second == "collapse");
+}
+
+const GravityComputedStyleExt* gravity_css_marker_ext_for_node(const GravityStyleTree* tree,
+                                                               GravityNodeId node) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return nullptr;
+    const auto it = tree->marker_ext_styles.find(node);
+    return (it != tree->marker_ext_styles.end()) ? &it->second : nullptr;
+}
+
+const GravityComputedStyleExt* gravity_css_first_line_ext_for_node(const GravityStyleTree* tree,
+                                                                   GravityNodeId node) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return nullptr;
+    const auto it = tree->first_line_ext_styles.find(node);
+    return (it != tree->first_line_ext_styles.end()) ? &it->second : nullptr;
+}
+
+const GravityComputedStyleExt* gravity_css_first_letter_ext_for_node(const GravityStyleTree* tree,
+                                                                     GravityNodeId node) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return nullptr;
+    const auto it = tree->first_letter_ext_styles.find(node);
+    return (it != tree->first_letter_ext_styles.end()) ? &it->second : nullptr;
+}
+
+const char* gravity_css_list_style_type_string_for_node(const GravityStyleTree* tree,
+                                                        GravityNodeId node,
+                                                        size_t* out_len) {
+    if (out_len != nullptr) *out_len = 0U;
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return nullptr;
+    const auto xit = tree->extra_css_values.find(node);
+    if (xit == tree->extra_css_values.end()) return nullptr;
+    const auto lit = xit->second.extra_ser_props.find("list-style-type-str");
+    if (lit == xit->second.extra_ser_props.end()) return nullptr;
+    if (out_len != nullptr) *out_len = lit->second.size();
+    return lit->second.c_str();
+}
+
+bool gravity_css_marker_meta_for_node(const GravityStyleTree* tree,
+                                      GravityNodeId node,
+                                      uint8_t* out_content_mode,
+                                      const char** out_text,
+                                      size_t* out_text_len,
+                                      const char** out_li_spec,
+                                      size_t* out_li_spec_len,
+                                      bool* out_explicit_ws,
+                                      bool* out_explicit_ub,
+                                      bool* out_has_url) {
+    static constexpr uint8_t kMarkerContentNormal = 0U;
+    static constexpr uint8_t kMarkerContentNone = 1U;
+    static constexpr uint8_t kMarkerContentExplicit = 2U;
+    if (out_content_mode != nullptr) *out_content_mode = kMarkerContentNormal;
+    if (out_text != nullptr) *out_text = nullptr;
+    if (out_text_len != nullptr) *out_text_len = 0U;
+    if (out_li_spec != nullptr) *out_li_spec = nullptr;
+    if (out_li_spec_len != nullptr) *out_li_spec_len = 0U;
+    if (out_explicit_ws != nullptr) *out_explicit_ws = false;
+    if (out_explicit_ub != nullptr) *out_explicit_ub = false;
+    if (out_has_url != nullptr) *out_has_url = false;
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return false;
+    const auto mit = tree->marker_styles.find(node);
+    if (mit == tree->marker_styles.end()) return false;
+    if (const auto tit = tree->marker_texts.find(node); tit != tree->marker_texts.end()) {
+        if (out_text != nullptr) *out_text = tit->second.c_str();
+        if (out_text_len != nullptr) *out_text_len = tit->second.size();
+    }
+    if (const auto xit = tree->marker_extra_values.find(node); xit != tree->marker_extra_values.end()) {
+        const auto& sp = xit->second.extra_ser_props;
+        if (const auto cm = sp.find("pseudo-content-mode"); cm != sp.end()) {
+            if (cm->second == "none" && out_content_mode != nullptr) {
+                *out_content_mode = kMarkerContentNone;
+            } else if (cm->second == "explicit" && out_content_mode != nullptr) {
+                *out_content_mode = kMarkerContentExplicit;
+            }
+        }
+        if (const auto ls = sp.find("marker-li-spec"); ls != sp.end()) {
+            if (out_li_spec != nullptr) *out_li_spec = ls->second.c_str();
+            if (out_li_spec_len != nullptr) *out_li_spec_len = ls->second.size();
+        }
+        if (sp.find("explicit-ws") != sp.end() && out_explicit_ws != nullptr) {
+            *out_explicit_ws = true;
+        }
+        if (sp.find("explicit-ub") != sp.end() && out_explicit_ub != nullptr) {
+            *out_explicit_ub = true;
+        }
+        if (sp.find("pseudo-content-url") != sp.end() && out_has_url != nullptr) {
+            *out_has_url = true;
+        }
+    }
+    return true;
+}
+
+uint8_t gravity_css_marker_line_break_mode_for_node(const GravityStyleTree* tree,
+                                                    GravityNodeId node) {
+    /* Must match layout_flow.cpp kLineBreakNormal/Strict/Loose/Anywhere encoding. */
+    static constexpr uint8_t kLbNormal = 0U;
+    static constexpr uint8_t kLbStrict = 1U;
+    static constexpr uint8_t kLbLoose = 2U;
+    static constexpr uint8_t kLbAnywhere = 3U;
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return kLbNormal;
+    if (const auto mit = tree->marker_extra_values.find(node);
+        mit != tree->marker_extra_values.end()) {
+        if (const auto lit = mit->second.extra_inh_props.find("line-break");
+            lit != mit->second.extra_inh_props.end() && !lit->second.empty()) {
+            if (lit->second == "strict") return kLbStrict;
+            if (lit->second == "loose") return kLbLoose;
+            if (lit->second == "anywhere") return kLbAnywhere;
+            return kLbNormal;
+        }
+    }
+    return gravity_css_line_break_mode_for_node(tree, node);
+}
+
+const GravityComputedStyleExt* gravity_css_fallback_style_ext(const GravityStyleTree* tree) {
+    if (tree == nullptr) return nullptr;
+    return &tree->fallback_ext;
 }
 
 } /* extern "C" */
