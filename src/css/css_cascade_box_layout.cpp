@@ -15,6 +15,7 @@ namespace {
 
 /* CSS Contain 2 / CSS Display 3 / WHATWG Compat named helpers */
 constexpr uint8_t kBreakInsideAvoidBit = 1U;
+constexpr size_t kAspectRatioFmtBufCap = 48U;
 
 bool parse_display_kw(std::string_view kw, GravityCssDisplay& out) noexcept {
     if (kw == "none") { out = GRAVITY_DISPLAY_NONE; return true; }
@@ -1803,12 +1804,12 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
             const int mode = eval_keyword("display", false, &cand);
             if (mode == 1) {
                 style.display = parent_style.display;
-                ext.display_run_in = parent_ext.display_run_in;
+                is_run_in_display = parent_ext.display_run_in;
                 break;
             }
             if (mode == 2) {
                 style.display = initial_style.display;
-                ext.display_run_in = false;
+                is_run_in_display = false;
                 break;
             }
             GravityCssDisplay parsed = style.display;
@@ -1994,6 +1995,7 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
 
     /* CSS Contain 2 §3 / §4: apply content-visibility implied containment, display-type applicability,
      * BFC / stacking-context / paint-clipping side effects while preserving CSSOM computed values. */
+    const GravityCssColor orig_text_color = style.color;
     {
         if (ext.content_visibility == GRAVITY_CONTENT_VISIBILITY_AUTO) {
             ext.contain_flags = static_cast<uint8_t>(
@@ -2077,7 +2079,7 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
             !is_contents_or_none) {
             ext.break_flags = static_cast<uint8_t>(ext.break_flags | kBreakInsideAvoidBit);
             if (!extra_vals.extra_ser_props.contains("color")) {
-                extra_vals.extra_ser_props["color"] = format_css_color_srgb(style.color);
+                extra_vals.extra_ser_props["color"] = format_css_color_srgb(orig_text_color);
             }
             style.color.a = 0U;
         }
@@ -2119,10 +2121,10 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
         } else if (w != nullptr) {
             if (is_keyword_token(w->tokens, "currentcolor")) {
                 ext.has_text_fill_color = false;
-                ext.text_fill_color = style.color;
+                ext.text_fill_color = orig_text_color;
             } else {
                 GravityCssColor parsed_tfc{};
-                if (parse_color_with_scheme(w->tokens, style.color, ctx.elem_prefers_dark, parsed_tfc,
+                if (parse_color_with_scheme(w->tokens, orig_text_color, ctx.elem_prefers_dark, parsed_tfc,
                                             &elem_ctx)) {
                     ext.has_text_fill_color = true;
                     ext.text_fill_color = parsed_tfc;
@@ -2134,7 +2136,7 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
         }
         if (ext.has_text_fill_color) {
             if (!extra_vals.extra_ser_props.contains("color")) {
-                extra_vals.extra_ser_props["color"] = format_css_color_srgb(style.color);
+                extra_vals.extra_ser_props["color"] = format_css_color_srgb(orig_text_color);
             }
             extra_vals.extra_ser_props["-webkit-text-fill-color"] =
                 format_css_color_srgb(ext.text_fill_color);
@@ -2179,7 +2181,7 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
             ext.text_stroke_color = GravityCssColor{};
         } else if (w != nullptr) {
             GravityCssColor parsed_tsc{};
-            if (parse_color_with_scheme(w->tokens, style.color, ctx.elem_prefers_dark, parsed_tsc,
+            if (parse_color_with_scheme(w->tokens, orig_text_color, ctx.elem_prefers_dark, parsed_tsc,
                                         &elem_ctx)) {
                 ext.has_text_stroke_color = true;
                 ext.text_stroke_color = parsed_tsc;
@@ -2225,8 +2227,15 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
                         (ar_toks.size() > num_start && ar_toks.back().kind == TokenKind::Ident &&
                          ascii_lower(ar_toks.back().text) == "auto") ? (ar_toks.size() - 1U) : ar_toks.size();
                     size_t slash_pos = num_end;
+                    int paren_depth = 0;
                     for (size_t k = num_start; k < num_end; ++k) {
-                        if (ar_toks[k].kind == TokenKind::Delim && ar_toks[k].delim == '/') {
+                        if (ar_toks[k].kind == TokenKind::Function ||
+                            ar_toks[k].kind == TokenKind::LeftParen) {
+                            ++paren_depth;
+                        } else if (ar_toks[k].kind == TokenKind::RightParen) {
+                            if (paren_depth > 0) --paren_depth;
+                        } else if (paren_depth == 0 && ar_toks[k].kind == TokenKind::Delim &&
+                                   ar_toks[k].delim == '/') {
                             slash_pos = k;
                             break;
                         }
@@ -2235,7 +2244,7 @@ void apply_box_layout_display_position_flex_grid(CascadeApplyContext& ctx) {
                         if (std::abs(v - std::round(v)) < kSerIntEps) {
                             return std::to_string(static_cast<long long>(std::llround(v)));
                         }
-                        char buf[kNumFmtBufCap + 16U];
+                        char buf[kAspectRatioFmtBufCap];
                         std::snprintf(buf, sizeof(buf), "%.6g", v);
                         return std::string(buf);
                     };

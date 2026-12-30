@@ -199,11 +199,14 @@ int test_css_sizing4_aspect_ratio_and_math_edge_cases() {
     const GravityComputedStyleExt* ex_plain = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_plain"));
     const GravityComputedStyleExt* ex_af = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_auto_first"));
     const GravityComputedStyleExt* ex_al = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_auto_last"));
-    const GravityComputedStyleExt* ex_calc = gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ar_calc"));
+    const GravityNodeId n_ar_calc = find_element_by_id(doc, "ar_calc");
+    const GravityComputedStyleExt* ex_calc = gravity_css_style_ext_for_node(styles, n_ar_calc);
     GRAVITY_TEST_CHECK(ex_plain != nullptr && ex_plain->has_aspect_ratio && !ex_plain->aspect_ratio_auto && near_f(ex_plain->aspect_ratio, kArTwo));
     GRAVITY_TEST_CHECK(ex_af != nullptr && ex_af->has_aspect_ratio && ex_af->aspect_ratio_auto && near_f(ex_af->aspect_ratio, kArThree));
     GRAVITY_TEST_CHECK(ex_al != nullptr && ex_al->has_aspect_ratio && ex_al->aspect_ratio_auto && near_f(ex_al->aspect_ratio, kArFour));
     GRAVITY_TEST_CHECK(ex_calc != nullptr && ex_calc->has_aspect_ratio && !ex_calc->aspect_ratio_auto && near_f(ex_calc->aspect_ratio, kArTwo));
+    const std::string ser_ar_calc = serialize_computed_style(styles, n_ar_calc);
+    GRAVITY_TEST_CHECK(ser_ar_calc.find("aspect-ratio: 2 / 1;") != std::string::npos);
 
     constexpr float kArPlainH = 50.0F;
     constexpr float kArAutoFirstH = 40.0F;
@@ -343,7 +346,7 @@ int test_css_contain2_display3_pseudo4() {
       <ruby id="cv_ruby" style="content-visibility:hidden">base<rt id="cv_rt">ann</rt></ruby>
 
       <div id="d_flow_root" style="display:flow-root"></div>
-      <div id="d_run_in" style="display:run-in"></div>
+      <div id="d_run_in" style="display:run-in"><span id="d_run_in_inh" style="display:inherit"></span></div>
       <div id="d_li_fr" style="display:flow-root list-item"></div>
       <button id="d_btn_cell" style="display:table-cell">btn</button>
       <fieldset id="d_fs_row" style="display:table-row"></fieldset>
@@ -437,7 +440,10 @@ int test_css_contain2_display3_pseudo4() {
     GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_flow_root"))->display == GRAVITY_DISPLAY_FLOW_ROOT);
     const GravityComputedStyleExt* ex_ri =
         gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "d_run_in"));
+    const GravityComputedStyleExt* ex_ri_inh =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "d_run_in_inh"));
     GRAVITY_TEST_CHECK(ex_ri != nullptr && ex_ri->display_run_in);
+    GRAVITY_TEST_CHECK(ex_ri_inh != nullptr && ex_ri_inh->display_run_in);
     GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_li_fr"))->display == GRAVITY_DISPLAY_LIST_ITEM);
     GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_btn_cell"))->display == GRAVITY_DISPLAY_INLINE_BLOCK);
     GRAVITY_TEST_CHECK(gravity_css_style_for_node(styles, find_element_by_id(doc, "d_fs_row"))->display == GRAVITY_DISPLAY_BLOCK);
@@ -570,6 +576,7 @@ int test_whatwg_compat_webkit_aliases() {
       <div id="wk_tfc_par" style="color:rgb(255, 0, 0); -webkit-text-fill-color:rgb(0, 128, 0); -webkit-text-stroke:2px rgb(0, 0, 255)">
         <span id="wk_tfc_child">text</span>
       </div>
+      <div id="wk_stroke_cc" style="color:rgb(255, 0, 0); -webkit-text-fill-color:rgb(0, 128, 0); -webkit-text-stroke:2px">stroke</div>
     </body></html>)HTML";
 
     auto page = create_test_page(kHtml);
@@ -615,6 +622,15 @@ int test_whatwg_compat_webkit_aliases() {
                        near_f(ex_ch->text_stroke_width_px, kStrokeWidthPx));
     const std::string ser_tfc = serialize_computed_style(styles, n_tfc);
     GRAVITY_TEST_CHECK(ser_tfc.find("color: rgb(255, 0, 0);") != std::string::npos);
+
+    /* -webkit-text-stroke: 2px resolves currentcolor against original color (red), not text-fill-color (green) */
+    const GravityComputedStyleExt* ex_scc =
+        gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "wk_stroke_cc"));
+    GRAVITY_TEST_CHECK(ex_scc != nullptr && ex_scc->has_text_stroke_color &&
+                       ex_scc->text_stroke_color.r == kMaxChannel &&
+                       ex_scc->text_stroke_color.g == 0U &&
+                       ex_scc->text_stroke_color.b == 0U &&
+                       near_f(ex_scc->text_stroke_width_px, kStrokeWidthPx));
     return 0;
 }
 
