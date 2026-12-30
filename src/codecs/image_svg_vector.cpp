@@ -58,7 +58,53 @@ constexpr float kDefaultSansStrokeRatio = 0.09F;
 constexpr float kDefaultLineHeightFactor = 1.2F;
 constexpr float kTypoAscentRatio = 0.8F;
 constexpr float kTypoDescentRatio = 0.2F;
+constexpr double kVerticalCentralBaselineShiftRatio = 0.3; /* (kTypoAscentRatio - kTypoDescentRatio) / 2 */
 constexpr float kQuarterTurnDeg = 90.0F;
+constexpr size_t kMaxOpaqueRectCoverTrack = 8U;
+
+/* UAX #50 Vertical Orientation upright script code point bounds (CSS Writing Modes 3 §5.1). */
+constexpr uint32_t kUax50CjkRadicalsMin = 0x2E80U;
+constexpr uint32_t kUax50CjkSymbolsMax = 0x33FFU;
+constexpr uint32_t kUax50CjkUnifiedMin = 0x3400U;
+constexpr uint32_t kUax50CjkUnifiedMax = 0x9FFFU;
+constexpr uint32_t kUax50HangulMin = 0xAC00U;
+constexpr uint32_t kUax50HangulMax = 0xD7AFU;
+constexpr uint32_t kUax50CjkCompatMin = 0xF900U;
+constexpr uint32_t kUax50CjkCompatMax = 0xFAFFU;
+constexpr uint32_t kUax50VertFormsMin = 0xFE10U;
+constexpr uint32_t kUax50VertFormsMax = 0xFE6FU;
+constexpr uint32_t kUax50FullwidthMin = 0xFF00U;
+constexpr uint32_t kUax50FullwidthMax = 0xFFEFU;
+constexpr uint32_t kUax50EmojiAndExtMin = 0x1F000U;
+
+/* UAX #9 strong RTL script bounds (Hebrew, Arabic, Syriac, Thaana, NKo, Presentation Forms). */
+constexpr uint32_t kUax9RtlPrimaryMin = 0x0590U;
+constexpr uint32_t kUax9RtlPrimaryMax = 0x08FFU;
+constexpr uint32_t kUax9RtlPresMin = 0xFB1DU;
+constexpr uint32_t kUax9RtlPresMax = 0xFEFCU;
+
+static bool is_vertical_upright_cp(uint32_t cp) noexcept {
+    return (cp >= kUax50CjkRadicalsMin && cp <= kUax50CjkSymbolsMax) ||
+           (cp >= kUax50CjkUnifiedMin && cp <= kUax50CjkUnifiedMax) ||
+           (cp >= kUax50HangulMin && cp <= kUax50HangulMax) ||
+           (cp >= kUax50CjkCompatMin && cp <= kUax50CjkCompatMax) ||
+           (cp >= kUax50VertFormsMin && cp <= kUax50VertFormsMax) ||
+           (cp >= kUax50FullwidthMin && cp <= kUax50FullwidthMax) ||
+           (cp >= kUax50EmojiAndExtMin);
+}
+
+static bool is_uax9_strong_rtl(uint32_t cp) noexcept {
+    return (cp >= kUax9RtlPrimaryMin && cp <= kUax9RtlPrimaryMax) ||
+           (cp >= kUax9RtlPresMin && cp <= kUax9RtlPresMax);
+}
+
+static bool is_uax9_neutral(uint32_t cp) noexcept {
+    return cp == ' ' || cp == '\t' || cp == 0x00A0U ||
+           (cp >= 0x0021U && cp <= 0x002FU) ||
+           (cp >= 0x003AU && cp <= 0x0040U) ||
+           (cp >= 0x005BU && cp <= 0x0060U) ||
+           (cp >= 0x007BU && cp <= 0x007EU);
+}
 constexpr float kTextShadowSigmaFactor =
     static_cast<float>(GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_NUM) /
     static_cast<float>(GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_DEN);
@@ -1853,6 +1899,12 @@ enum class TextAnchor : uint8_t {
     End
 };
 
+enum class TextOrientation : uint8_t {
+    Mixed = 0,
+    Upright,
+    Sideways
+};
+
 struct PaintState {
     PaintSpec fill{PaintKind::Color, {0U, 0U, 0U, kChannelMaxU8}, {}, false, false, {0U, 0U, 0U, 0U}};
     PaintSpec stroke{PaintKind::None, {0U, 0U, 0U, 0U}, {}, false, false, {0U, 0U, 0U, 0U}};
@@ -1884,7 +1936,7 @@ struct PaintState {
     bool bidi_override = false;
     bool vertical_writing = false;
     bool vertical_rl = false;
-    bool text_sideways = false;
+    TextOrientation text_orientation = TextOrientation::Mixed;
     bool ws_pre_line = false;
     bool has_line_height = false;
     bool line_height_is_len = false;
@@ -2375,12 +2427,20 @@ PaintState derive_state(const SvgDom& dom,
                               eq_ci(wm_s, "sideways-rl") || eq_ci(wm_s, "sideways-lr");
         st.vertical_rl = eq_ci(wm_s, "vertical-rl") || eq_ci(wm_s, "tb") ||
                          eq_ci(wm_s, "tb-rl") || eq_ci(wm_s, "sideways-rl");
-        if (eq_ci(wm_s, "sideways-rl") || eq_ci(wm_s, "sideways-lr")) st.text_sideways = true;
+        if (eq_ci(wm_s, "sideways-rl") || eq_ci(wm_s, "sideways-lr")) {
+            st.text_orientation = TextOrientation::Sideways;
+        }
     }
     const std::string to_ori_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "text-orientation");
     const std::string_view to_ori_s = trim_ws(to_ori_raw);
     if (!to_ori_s.empty() && !eq_ci(to_ori_s, "inherit")) {
-        st.text_sideways = eq_ci(to_ori_s, "sideways") || eq_ci(to_ori_s, "sideways-right");
+        if (eq_ci(to_ori_s, "sideways") || eq_ci(to_ori_s, "sideways-right")) {
+            st.text_orientation = TextOrientation::Sideways;
+        } else if (eq_ci(to_ori_s, "upright")) {
+            st.text_orientation = TextOrientation::Upright;
+        } else if (eq_ci(to_ori_s, "mixed")) {
+            st.text_orientation = TextOrientation::Mixed;
+        }
     }
     const std::string ws_raw = get_styled_or_attr_resolved(dom, node_idx, props, st, "white-space");
     const std::string_view ws_s = trim_ws(ws_raw);
@@ -4007,6 +4067,182 @@ struct RenderContext {
         }
     }
 
+    struct OpaqueRectCover {
+        RectF rect{};
+        GravityCssColor color{};
+    };
+
+    static bool rect_contains(const RectF& outer, const RectF& inner) noexcept {
+        return outer.valid && inner.valid &&
+               inner.x >= outer.x - kEdgeYEps &&
+               inner.y >= outer.y - kEdgeYEps &&
+               inner.x + inner.w <= outer.x + outer.w + kEdgeYEps &&
+               inner.y + inner.h <= outer.y + outer.h + kEdgeYEps;
+    }
+
+    static bool rect_intersect(const RectF& a, const RectF& b, RectF& out) noexcept {
+        if (!a.valid || !b.valid) return false;
+        const float x0 = std::max(a.x, b.x);
+        const float y0 = std::max(a.y, b.y);
+        const float x1 = std::min(a.x + a.w, b.x + b.w);
+        const float y1 = std::min(a.y + a.h, b.y + b.h);
+        if (x1 <= x0 + kEps || y1 <= y0 + kEps) {
+            out = RectF{x0, y0, 0.0F, 0.0F, false};
+            return false;
+        }
+        out = RectF{x0, y0, x1 - x0, y1 - y0, true};
+        return true;
+    }
+
+    bool try_extract_plain_rect(int node_idx,
+                                const PropLookup& props,
+                                const PaintState& st,
+                                float rw,
+                                float rh,
+                                RectF& out_rect) const {
+        if (node_idx < 0 || static_cast<size_t>(node_idx) >= dom.nodes.size()) return false;
+        const SvgNode& nd = dom.nodes[static_cast<size_t>(node_idx)];
+        if (nd.tag_lower != "rect") return false;
+        auto len_r = [&](std::string_view key, LenAxis ax, float fb) -> float {
+            const std::string s = get_styled_or_attr_resolved(dom, node_idx, props, st, key);
+            return s.empty() ? fb : parse_svg_length(s, rw, rh, st.font_size, ax, fb);
+        };
+        const float rx = len_r("rx", LenAxis::X, 0.0F);
+        const float ry = len_r("ry", LenAxis::Y, 0.0F);
+        if (rx > kEps || ry > kEps) return false;
+        const float x = len_r("x", LenAxis::X, 0.0F);
+        const float y = len_r("y", LenAxis::Y, 0.0F);
+        const float width = len_r("width", LenAxis::X, 0.0F);
+        const float height = len_r("height", LenAxis::Y, 0.0F);
+        if (width <= kEps || height <= kEps) return false;
+        out_rect = RectF{x, y, width, height, true};
+        return true;
+    }
+
+    static bool is_redundant_opaque_rect_cover(std::vector<OpaqueRectCover>& covers,
+                                               const OpaqueRectCover& cov) {
+        if (!covers.empty() &&
+            (covers.front().color.r != cov.color.r ||
+             covers.front().color.g != cov.color.g ||
+             covers.front().color.b != cov.color.b ||
+             covers.front().color.a != cov.color.a)) {
+            covers.clear();
+        }
+        for (const OpaqueRectCover& prev : covers) {
+            if (rect_contains(prev.rect, cov.rect)) return true;
+        }
+        if (covers.size() < kMaxOpaqueRectCoverTrack) {
+            covers.push_back(cov);
+        }
+        return false;
+    }
+
+    /* Theorem: a <clipPath> with no transform whose sole rendered child is an untransformed
+       plain <rect> defines an exact axis-aligned half-space intersection in user space. */
+    bool try_extract_single_rect_clip(int clip_node,
+                                      float rw,
+                                      float rh,
+                                      float font_px,
+                                      const RectF& obb,
+                                      RectF& out_clip_rect) const {
+        if (clip_node < 0 || static_cast<size_t>(clip_node) >= dom.nodes.size()) return false;
+        const SvgNode& cn = dom.nodes[static_cast<size_t>(clip_node)];
+        if (cn.tag_lower != "clippath") return false;
+        if (!trim_ws(dom.attr_str(clip_node, "transform")).empty()) return false;
+        const std::string ccp = dom.attr_str(clip_node, "clip-path");
+        if (!trim_ws(ccp).empty() && !eq_ci(trim_ws(ccp), "none")) return false;
+        const bool is_obb = eq_ci(trim_ws(dom.attr_str(clip_node, "clippathunits")), "objectBoundingBox");
+        if (is_obb && !obb.valid) return false;
+        int rect_child = -1;
+        for (const int ch : cn.children) {
+            const SvgNode& chn = dom.nodes[static_cast<size_t>(ch)];
+            if (chn.tag_lower == "#text" || is_non_rendered_tag(chn.tag_lower)) continue;
+            const std::string sl = dom.attr_str(ch, "systemlanguage");
+            if (!trim_ws(sl).empty() && !eq_ci(trim_ws(sl), "en") && !eq_ci(trim_ws(sl), "en-us")) continue;
+            if (dom.find_attr(ch, "requiredextensions") != nullptr &&
+                trim_ws(dom.attr_str(ch, "requiredextensions")).empty()) {
+                continue;
+            }
+            const PropLookup tmp_p = compute_node_props(dom, rules, ch);
+            if (eq_ci(trim_ws(get_styled_or_attr(dom, ch, tmp_p, "display")), "none")) continue;
+            if (rect_child >= 0 || chn.tag_lower != "rect") return false;
+            rect_child = ch;
+        }
+        if (rect_child < 0) return false;
+        const PropLookup chp = compute_node_props(dom, rules, rect_child);
+        if (!trim_ws(get_styled_or_attr(dom, rect_child, chp, "transform")).empty()) return false;
+        const std::string rcp = get_styled_or_attr(dom, rect_child, chp, "clip-path");
+        if (!trim_ws(rcp).empty() && !eq_ci(trim_ws(rcp), "none")) return false;
+        PaintState ch_st;
+        ch_st.font_size = font_px;
+        for (const auto& kv : chp.css_props) {
+            if (kv.first.size() >= 2U && kv.first[0] == '-' && kv.first[1] == '-') {
+                ch_st.custom_vars[kv.first] = kv.second;
+            }
+        }
+        RectF cr{};
+        if (!try_extract_plain_rect(rect_child, chp, ch_st, is_obb ? 1.0F : rw, is_obb ? 1.0F : rh, cr)) {
+            return false;
+        }
+        if (is_obb) {
+            cr.x = obb.x + cr.x * obb.w;
+            cr.y = obb.y + cr.y * obb.h;
+            cr.w *= obb.w;
+            cr.h *= obb.h;
+        }
+        out_clip_rect = cr;
+        return true;
+    }
+
+    bool try_eval_opaque_solid_rect_child(int node_idx,
+                                          const PaintState& parent_st,
+                                          float rw,
+                                          float rh,
+                                          int shadow_stop,
+                                          OpaqueRectCover& out_cov) const {
+        if (node_idx < 0 || static_cast<size_t>(node_idx) >= dom.nodes.size()) return false;
+        const SvgNode& nd = dom.nodes[static_cast<size_t>(node_idx)];
+        if (nd.tag_lower != "rect") return false;
+        for (const int ch : nd.children) {
+            if (dom.nodes[static_cast<size_t>(ch)].tag_lower == "animatemotion") return false;
+        }
+        const PropLookup props = compute_node_props(dom, rules, node_idx, shadow_stop);
+        float group_op = 1.0F;
+        bool disp_none = false;
+        const PaintState st = derive_state(dom, node_idx, props, parent_st, rw, rh, group_op, disp_none);
+        if (disp_none || !st.visible || group_op < kOpaqueAlphaThresh) return false;
+        if (st.fill_opacity < kOpaqueAlphaThresh || st.stroke.kind != PaintKind::None) return false;
+        if (st.blend_mode != BlendMode::Normal) return false;
+        if (!st.marker_start_id.empty() || !st.marker_mid_id.empty() || !st.marker_end_id.empty()) return false;
+        const std::string xf_s = get_styled_or_attr_resolved(dom, node_idx, props, st, "transform");
+        if (!xf_s.empty() && !eq_ci(trim_ws(xf_s), "none")) return false;
+        const std::string mk_s = get_styled_or_attr(dom, node_idx, props, "mask");
+        if (!mk_s.empty() && !eq_ci(trim_ws(mk_s), "none")) return false;
+        const std::string flt_s = get_styled_or_attr_resolved(dom, node_idx, props, st, "filter");
+        if (!flt_s.empty() && !eq_ci(trim_ws(flt_s), "none")) return false;
+        const std::string iso_s = get_styled_or_attr_resolved(dom, node_idx, props, st, "isolation");
+        if (eq_ci(trim_ws(iso_s), "isolate")) return false;
+        const std::string ol_s = get_styled_or_attr_resolved(dom, node_idx, props, st, "outline-style");
+        if (!ol_s.empty() && !eq_ci(trim_ws(ol_s), "none")) return false;
+        RectF r{};
+        if (!try_extract_plain_rect(node_idx, props, st, rw, rh, r)) return false;
+        const std::string cp_s = get_styled_or_attr(dom, node_idx, props, "clip-path");
+        if (!cp_s.empty() && !eq_ci(trim_ws(cp_s), "none")) {
+            const int cp_node = dom.find_id(extract_url_id(cp_s));
+            RectF cr{};
+            if (!try_extract_single_rect_clip(cp_node, rw, rh, st.font_size, r, cr)) return false;
+            RectF clipped{};
+            if (!rect_intersect(r, cr, clipped)) return false;
+            r = clipped;
+        }
+        GravityCssColor solid{};
+        GradSampler grad{};
+        if (!resolve_paint(st.fill, st.fill_opacity, r, Mat2D::identity(), st, solid, grad, rw, rh)) return false;
+        if (grad.active || solid.a < kChannelMaxU8) return false;
+        out_cov = OpaqueRectCover{r, solid};
+        return true;
+    }
+
     void render_subtree_flat(int root_node,
                              std::vector<uint8_t>& rgba,
                              const Mat2D& base_ctm,
@@ -4022,7 +4258,8 @@ struct RenderContext {
                              bool has_use_h = false,
                              float use_h = 0.0F,
                              bool is_use_target = false,
-                             int init_shadow_stop = -1) {
+                             int init_shadow_stop = -1,
+                             const RectF* root_user_clip_rect = nullptr) {
         struct WorkItem {
             int node = -1;
             Mat2D ctm;
@@ -4113,11 +4350,47 @@ struct RenderContext {
                 eff_clip = &combined_clip;
             };
 
+            bool has_exact_geom_rect = false;
+            RectF exact_geom_rect{};
+            if (it.node == root_node && root_user_clip_rect != nullptr && root_user_clip_rect->valid) {
+                RectF plain_r{};
+                if (try_extract_plain_rect(it.node, props, st, it.rw, it.rh, plain_r)) {
+                    if (!rect_intersect(plain_r, *root_user_clip_rect, exact_geom_rect)) {
+                        continue;
+                    }
+                    has_exact_geom_rect = true;
+                }
+            }
             const std::string cp_s = get_styled_or_attr(dom, it.node, props, "clip-path");
             if (!cp_s.empty() && !eq_ci(trim_ws(cp_s), "none") && clip_depth < kMaxClipDepth) {
                 const int cp_node = dom.find_id(extract_url_id(cp_s));
                 if (cp_node >= 0 && dom.nodes[static_cast<size_t>(cp_node)].tag_lower == "clippath") {
                     RectF obb{};
+                    RectF plain_r{};
+                    const std::string ol_s = get_styled_or_attr_resolved(dom, it.node, props, st, "outline-style");
+                    const bool no_outline = ol_s.empty() || eq_ci(trim_ws(ol_s), "none");
+                    bool has_am = false;
+                    if (node.tag_lower == "rect") {
+                        for (const int ch : node.children) {
+                            if (dom.nodes[static_cast<size_t>(ch)].tag_lower == "animatemotion") {
+                                has_am = true;
+                                break;
+                            }
+                        }
+                    }
+                    RectF clip_r{};
+                    if (!has_am && no_outline &&
+                        st.stroke.kind == PaintKind::None &&
+                        st.marker_start_id.empty() && st.marker_mid_id.empty() && st.marker_end_id.empty() &&
+                        try_extract_plain_rect(it.node, props, st, it.rw, it.rh, plain_r) &&
+                        try_extract_single_rect_clip(cp_node, it.rw, it.rh, st.font_size, plain_r, clip_r)) {
+                        /* Exact geometric intersection eliminates cov^2 clip-mask AA darkening and saves mask rasterization. */
+                        const RectF base_r = has_exact_geom_rect ? exact_geom_rect : plain_r;
+                        if (!rect_intersect(base_r, clip_r, exact_geom_rect)) {
+                            continue;
+                        }
+                        has_exact_geom_rect = true;
+                    } else {
                     if (node.tag_lower == "foreignobject" || node.tag_lower == "image") {
                         const float fx = parse_svg_length(dom.attr_str(it.node, "x"), it.rw, it.rh, st.font_size, LenAxis::X, 0.0F);
                         const float fy = parse_svg_length(dom.attr_str(it.node, "y"), it.rw, it.rh, st.font_size, LenAxis::Y, 0.0F);
@@ -4157,6 +4430,7 @@ struct RenderContext {
                     std::vector<uint8_t> cm;
                     build_clip_mask(cp_node, ctm, it.rw, it.rh, st.font_size, obb, cm, clip_depth + 1U);
                     intersect_mask(cm);
+                    }
                 }
             }
             const std::string mk_s = get_styled_or_attr(dom, it.node, props, "mask");
@@ -4969,6 +5243,18 @@ struct RenderContext {
             }
             if (!build_shape_subpaths(it.node, props, st, it.rw, it.rh, st.font_size, subs, ctm.avg_scale())) continue;
             const RectF obb = compute_bbox(subs);
+            if (has_exact_geom_rect) {
+                subs.clear();
+                Subpath clipped_sp;
+                clipped_sp.closed = true;
+                clipped_sp.pts = {
+                    {exact_geom_rect.x, exact_geom_rect.y},
+                    {exact_geom_rect.x + exact_geom_rect.w, exact_geom_rect.y},
+                    {exact_geom_rect.x + exact_geom_rect.w, exact_geom_rect.y + exact_geom_rect.h},
+                    {exact_geom_rect.x, exact_geom_rect.y + exact_geom_rect.h},
+                };
+                subs.push_back(std::move(clipped_sp));
+            }
 
             auto do_fill = [&]() {
                 GravityCssColor fill_col{};
@@ -5179,6 +5465,8 @@ struct RenderContext {
                                         mw > 0.0F && mh > 0.0F && clip_depth < kMaxClipDepth;
                     std::vector<uint8_t> m_clip_mask;
                     const std::vector<uint8_t>* eff_m_clip = eff_clip;
+                    RectF m_geom_clip{};
+                    const RectF* eff_m_geom_clip = nullptr;
                     if (m_clip) {
                         const std::string mvb_s = dom.attr_str(mnode, "viewbox");
                         float cx0 = 0.0F, cy0 = 0.0F, cw0 = mw, ch0 = mh;
@@ -5187,44 +5475,77 @@ struct RenderContext {
                         } else {
                             cx0 = 0.0F; cy0 = 0.0F; cw0 = mw; ch0 = mh;
                         }
-                        /* Theorem: if all child geometry lies within the marker viewport rectangle V (S <= V),
-                           S intersect V = S identically; skip the AA mask to avoid cov^2 darkening on coincident edges. */
+                        /* Theorem: (1) if all child geometry lies within marker viewport V (S <= V),
+                           S intersect V = S identically; (2) if all children are untransformed plain
+                           fill-only <rect> elements, exact analytic intersection R intersect V avoids
+                           allocating a raster clip mask and eliminates cov^2 edge darkening. */
                         bool all_inside_vp = !dom.nodes[static_cast<size_t>(mnode)].children.empty();
+                        bool all_analytic_rects = !dom.nodes[static_cast<size_t>(mnode)].children.empty();
                         for (const int mch : dom.nodes[static_cast<size_t>(mnode)].children) {
                             const SvgNode& mc = dom.nodes[static_cast<size_t>(mch)];
-                            if (mc.tag_lower.empty()) continue;
-                            if (mc.tag_lower == "text" || !mc.children.empty()) { all_inside_vp = false; break; }
+                            if (mc.tag_lower.empty() || mc.tag_lower == "#text" || is_non_rendered_tag(mc.tag_lower)) continue;
+                            if (mc.tag_lower == "text" || !mc.children.empty()) {
+                                all_inside_vp = false;
+                                all_analytic_rects = false;
+                                break;
+                            }
                             if (mc.tag_lower != "rect" && mc.tag_lower != "circle" &&
                                 mc.tag_lower != "ellipse" && mc.tag_lower != "path" &&
                                 mc.tag_lower != "polygon" && mc.tag_lower != "polyline") {
                                 all_inside_vp = false;
+                                all_analytic_rects = false;
                                 break;
                             }
                             const PropLookup mcp = compute_node_props(dom, rules, mch);
-                            if (!get_styled_or_attr(dom, mch, mcp, "transform").empty() ||
-                                !get_styled_or_attr(dom, mch, mcp, "clip-path").empty()) {
-                                all_inside_vp = false;
-                                break;
-                            }
+                            const bool has_xf = !trim_ws(get_styled_or_attr(dom, mch, mcp, "transform")).empty();
+                            const std::string mcp_s = get_styled_or_attr(dom, mch, mcp, "clip-path");
+                            const bool has_cp = !mcp_s.empty() && !eq_ci(trim_ws(mcp_s), "none");
+                            const std::string mmk_s = get_styled_or_attr(dom, mch, mcp, "mask");
+                            const std::string mfl_s = get_styled_or_attr(dom, mch, mcp, "filter");
+                            const bool has_fx = (!mmk_s.empty() && !eq_ci(trim_ws(mmk_s), "none")) ||
+                                                (!mfl_s.empty() && !eq_ci(trim_ws(mfl_s), "none"));
+                            if (has_xf || has_cp) all_inside_vp = false;
                             float dop = 1.0F;
                             bool dnone = false;
                             const PaintState mcst = derive_state(dom, mch, mcp, m_st, cw0, ch0, dop, dnone);
-                            if (dnone || mcst.stroke.kind != PaintKind::None) { all_inside_vp = false; break; }
-                            std::vector<Subpath> mcsubs;
-                            if (!build_shape_subpaths(mch, mcp, mcst, cw0, ch0, mcst.font_size, mcsubs)) {
+                            const std::string mol_s = get_styled_or_attr_resolved(dom, mch, mcp, mcst, "outline-style");
+                            const bool has_ol = !mol_s.empty() && !eq_ci(trim_ws(mol_s), "none");
+                            if (dnone || mcst.stroke.kind != PaintKind::None) {
                                 all_inside_vp = false;
+                                all_analytic_rects = false;
                                 break;
                             }
-                            const RectF mbb = compute_bbox(mcsubs);
-                            if (!mbb.valid ||
-                                mbb.x < cx0 - kEdgeYEps || mbb.y < cy0 - kEdgeYEps ||
-                                mbb.x + mbb.w > cx0 + cw0 + kEdgeYEps ||
-                                mbb.y + mbb.h > cy0 + ch0 + kEdgeYEps) {
-                                all_inside_vp = false;
-                                break;
+                            RectF plain_r{};
+                            if (mc.tag_lower != "rect" || has_xf || has_fx || has_ol ||
+                                !mcst.marker_start_id.empty() || !mcst.marker_mid_id.empty() || !mcst.marker_end_id.empty() ||
+                                !try_extract_plain_rect(mch, mcp, mcst, cw0, ch0, plain_r)) {
+                                all_analytic_rects = false;
+                            } else if (has_cp) {
+                                const int cpn = dom.find_id(extract_url_id(mcp_s));
+                                RectF cpr{};
+                                if (!try_extract_single_rect_clip(cpn, cw0, ch0, mcst.font_size, plain_r, cpr)) {
+                                    all_analytic_rects = false;
+                                }
+                            }
+                            if (all_inside_vp) {
+                                std::vector<Subpath> mcsubs;
+                                if (!build_shape_subpaths(mch, mcp, mcst, cw0, ch0, mcst.font_size, mcsubs)) {
+                                    all_inside_vp = false;
+                                } else {
+                                    const RectF mbb = compute_bbox(mcsubs);
+                                    if (!mbb.valid ||
+                                        mbb.x < cx0 - kEdgeYEps || mbb.y < cy0 - kEdgeYEps ||
+                                        mbb.x + mbb.w > cx0 + cw0 + kEdgeYEps ||
+                                        mbb.y + mbb.h > cy0 + ch0 + kEdgeYEps) {
+                                        all_inside_vp = false;
+                                    }
+                                }
                             }
                         }
-                        if (!all_inside_vp) {
+                        if (!all_inside_vp && all_analytic_rects) {
+                            m_geom_clip = RectF{cx0, cy0, cw0, ch0, true};
+                            eff_m_geom_clip = &m_geom_clip;
+                        } else if (!all_inside_vp) {
                             Subpath mr;
                             mr.pts = {{cx0, cy0}, {cx0 + cw0, cy0}, {cx0 + cw0, cy0 + ch0}, {cx0, cy0 + ch0}};
                             mr.closed = true;
@@ -5246,10 +5567,27 @@ struct RenderContext {
                             eff_m_clip = &m_clip_mask;
                         }
                     }
+                    /* Idempotent union (B <= A => A U B = A): skip contiguous opaque same-color subset
+                       rectangles so coincident fractional AA edges are never double-composited. */
+                    std::vector<OpaqueRectCover> opaque_covers;
                     for (const int ch : dom.nodes[static_cast<size_t>(mnode)].children) {
+                        const SvgNode& chn = dom.nodes[static_cast<size_t>(ch)];
+                        if (chn.tag_lower == "#text" || is_non_rendered_tag(chn.tag_lower)) continue;
+                        OpaqueRectCover cov{};
+                        if (try_eval_opaque_solid_rect_child(ch, m_st, mw, mh, -1, cov)) {
+                            if (eff_m_geom_clip != nullptr) {
+                                RectF clipped{};
+                                if (!rect_intersect(cov.rect, *eff_m_geom_clip, clipped)) continue;
+                                cov.rect = clipped;
+                            }
+                            if (is_redundant_opaque_rect_cover(opaque_covers, cov)) continue;
+                        } else {
+                            opaque_covers.clear();
+                        }
                         render_subtree_flat(ch, rgba, mxf, m_st, mw, mh, eff_m_clip,
                                             it.udepth + 1U, m_clip ? clip_depth + 1U : next_cd,
-                                            layer_depth + 1U);
+                                            layer_depth + 1U,
+                                            false, 0.0F, false, 0.0F, false, -1, eff_m_geom_clip);
                     }
                 };
                 for (size_t si = 0U; si < subs.size(); ++si) {
@@ -5619,7 +5957,12 @@ struct RenderContext {
             }
             out.push_back(std::move(sp));
         } else {
-            append_rect_subpath(out, sw * kHalf, top, adv - sw * kHalf, bot + em * kDefaultSansDescentRatio * kQuarter);
+            if (vertical) {
+                const float half_w = std::max(sw, (em - sw * 2.0F) * kHalf);
+                append_rect_subpath(out, -half_w, sw, half_w, em - sw);
+            } else {
+                append_rect_subpath(out, sw * kHalf, top, adv - sw * kHalf, bot + em * kDefaultSansDescentRatio * kQuarter);
+            }
         }
     }
 
@@ -5782,7 +6125,13 @@ struct RenderContext {
             }
         }
         const bool is_wrapped_layout = has_inline_size || text_st.ws_pre_line;
-        const bool is_vert_sideways = is_wrapped_layout && text_st.vertical_writing;
+        auto is_glyph_sideways = [](const PaintState& gs, uint32_t gcp, bool ahem) noexcept -> bool {
+            if (!gs.vertical_writing) return false;
+            if (gs.text_orientation == TextOrientation::Sideways) return true;
+            if (gs.text_orientation == TextOrientation::Upright) return false;
+            if (ahem) return false;
+            return !is_vertical_upright_cp(gcp);
+        };
 
         bool prev_ws = true; /* Trim leading whitespace by default. */
         bool rlo_active = false;
@@ -5873,7 +6222,8 @@ struct RenderContext {
                     g.is_ahem = ahem;
                     g.tp_idx = cur_tp_idx;
                     g.bidi_run = cur_bidi_run;
-                    g.sideways_rot = is_vert_sideways;
+                    const bool g_sideways = is_glyph_sideways(cur_st, cp, ahem);
+                    g.sideways_rot = g_sideways;
                     float adv_em = kDefaultSansAdvanceRatio;
 #ifdef GRAVITY_HAVE_CODEC_FONT
                     const bool have_font_adv = (!ahem && svg_font != nullptr &&
@@ -5882,8 +6232,9 @@ struct RenderContext {
                     const bool have_font_adv = false;
 #endif
                     if (ahem) g.nat_adv = em;
+                    else if (cur_st.vertical_writing && !g_sideways) g.nat_adv = em;
                     else if (have_font_adv) g.nat_adv = em * adv_em;
-                    else g.nat_adv = (cur_st.vertical_writing && !is_vert_sideways) ? em : (em * kDefaultSansAdvanceRatio);
+                    else g.nat_adv = em * kDefaultSansAdvanceRatio;
                     const size_t xi = (*x_cur)++;
                     const size_t yi = (*y_cur)++;
                     const size_t dxi = (*dx_cur)++;
@@ -6161,19 +6512,62 @@ struct RenderContext {
                 }
             }
         }
-        /* UAX #9 Rule L2 / CSS Writing Modes 3 §2.2: reverse contiguous strong-RTL runs unless bidi-override is active. */
-        {
-            auto is_strong_rtl = [](uint32_t c) noexcept -> bool {
-                return (c >= 0x0590U && c <= 0x08FFU) || (c >= 0xFB1DU && c <= 0xFEFCU);
-            };
-            size_t ri = 0U;
-            while (ri < glyphs.size()) {
-                if (!is_strong_rtl(glyphs[ri].cp) || glyphs[ri].st.bidi_override) { ++ri; continue; }
-                const size_t rs = ri;
-                while (ri < glyphs.size() && is_strong_rtl(glyphs[ri].cp) && !glyphs[ri].st.bidi_override) ++ri;
-                if (ri > rs + 1U) reverse_rlo_slice(rs, ri);
+        /* UAX #9 Rules N1, N2 & L2: per-line/per-chunk bidirectional visual reordering. */
+        auto reorder_uax9_line_idxs = [&](std::vector<size_t>& idxs, bool base_rtl) {
+            const size_t n = idxs.size();
+            if (n <= 1U || saw_bidi_ctrl) return;
+            bool has_rtl = false;
+            bool has_neutral = false;
+            for (const size_t k : idxs) {
+                if (glyphs[k].st.bidi_override) return;
+                if (is_uax9_strong_rtl(glyphs[k].cp)) has_rtl = true;
+                else if (is_uax9_neutral(glyphs[k].cp)) has_neutral = true;
             }
-        }
+            if (!has_rtl && !(base_rtl && has_neutral)) return;
+            constexpr uint8_t kBidiL = 0U;
+            constexpr uint8_t kBidiR = 1U;
+            constexpr uint8_t kBidiN = 2U;
+            const uint8_t base_dir = base_rtl ? kBidiR : kBidiL;
+            std::vector<uint8_t> cls(n, kBidiL);
+            for (size_t i = 0U; i < n; ++i) {
+                const uint32_t c = glyphs[idxs[i]].cp;
+                if (is_uax9_strong_rtl(c)) cls[i] = kBidiR;
+                else if (is_uax9_neutral(c)) cls[i] = kBidiN;
+            }
+            /* Rules N1 & N2: resolve contiguous neutral/whitespace runs. */
+            size_t ni = 0U;
+            while (ni < n) {
+                if (cls[ni] != kBidiN) { ++ni; continue; }
+                const size_t ns = ni;
+                while (ni < n && cls[ni] == kBidiN) ++ni;
+                const uint8_t lt = (ns > 0U) ? cls[ns - 1U] : base_dir;
+                const uint8_t rt = (ni < n) ? cls[ni] : base_dir;
+                const uint8_t resolved = (lt == rt) ? lt : base_dir;
+                for (size_t k = ns; k < ni; ++k) cls[k] = resolved;
+            }
+            /* Assign embedding levels (LTR base=0: L=0, R=1; RTL base=1: R=1, L=2). */
+            std::vector<uint8_t> lvl(n, 0U);
+            uint8_t max_lvl = 0U;
+            for (size_t i = 0U; i < n; ++i) {
+                lvl[i] = base_rtl ? ((cls[i] == kBidiR) ? 1U : 2U)
+                                  : ((cls[i] == kBidiR) ? 1U : 0U);
+                max_lvl = std::max(max_lvl, lvl[i]);
+            }
+            /* Rule L2: reverse contiguous runs from highest level down to level 1. */
+            for (uint8_t lv = max_lvl; lv >= 1U; --lv) {
+                size_t s = 0U;
+                while (s < n) {
+                    if (lvl[s] < lv) { ++s; continue; }
+                    size_t e = s + 1U;
+                    while (e < n && lvl[e] >= lv) ++e;
+                    std::reverse(idxs.begin() + static_cast<ptrdiff_t>(s),
+                                 idxs.begin() + static_cast<ptrdiff_t>(e));
+                    std::reverse(lvl.begin() + static_cast<ptrdiff_t>(s),
+                                 lvl.begin() + static_cast<ptrdiff_t>(e));
+                    s = e;
+                }
+            }
+        };
 
         /* textLength & lengthAdjust (SVG 2 §11.4.2). */
         float total_nat_adv = 0.0F;
@@ -6200,12 +6594,10 @@ struct RenderContext {
         if (is_wrapped_layout) {
             float anchor_x = 0.0F;
             float anchor_y = 0.0F;
-            float em0 = text_st.font_size;
             for (const GlyphItem& g : glyphs) {
                 if (g.hard_break) continue;
                 if (g.has_x) anchor_x = g.abs_x;
                 if (g.has_y) anchor_y = g.abs_y;
-                em0 = g.em;
                 break;
             }
             struct WrappedLine {
@@ -6324,16 +6716,15 @@ struct RenderContext {
                 if (anc == TextAnchor::Start) anc = TextAnchor::End;
                 else if (anc == TextAnchor::End) anc = TextAnchor::Start;
             }
-            constexpr double kVerticalSidewaysDescRatioD = 0.3;
+            const bool is_vert_wrapped = text_st.vertical_writing;
             double base_y = static_cast<double>(anchor_y);
-            double base_x = is_vert_sideways
-                                ? (static_cast<double>(anchor_x) - static_cast<double>(em0) * kVerticalSidewaysDescRatioD)
-                                : static_cast<double>(anchor_x);
+            double col_x = static_cast<double>(anchor_x);
             for (size_t li = 0U; li < lines.size(); ++li) {
-                const WrappedLine& ln = lines[li];
+                WrappedLine& ln = lines[li];
+                reorder_uax9_line_idxs(ln.idxs, text_st.rtl_dir);
                 if (li > 0U) {
                     const double step = lines[li - 1U].desc + ln.asc;
-                    if (is_vert_sideways) base_x += text_st.vertical_rl ? -step : step;
+                    if (is_vert_wrapped) col_x += text_st.vertical_rl ? -step : step;
                     else base_y += step;
                 }
                 const double anc_shift = (anc == TextAnchor::Middle) ? (-ln.width * 0.5)
@@ -6341,12 +6732,18 @@ struct RenderContext {
                 double pen = 0.0;
                 for (const size_t idx : ln.idxs) {
                     GlyphItem& g = glyphs[idx];
-                    if (is_vert_sideways) {
-                        g.pos_x_d = base_x;
+                    if (is_vert_wrapped) {
+                        /* CSS Writing Modes 3 §4.2: text-orientation: sideways uses alphabetic baseline;
+                           mixed uses central baseline shifted by -0.3*em for sideways runs. */
+                        const double central_shift =
+                            (g.sideways_rot && g.st.text_orientation != TextOrientation::Sideways)
+                                ? (-static_cast<double>(g.em) * kVerticalCentralBaselineShiftRatio)
+                                : 0.0;
+                        g.pos_x_d = col_x + central_shift;
                         g.pos_y_d = static_cast<double>(anchor_y) + pen + anc_shift;
                         g.pos_x = static_cast<float>(g.pos_x_d);
                         g.pos_y = static_cast<float>(g.pos_y_d);
-                        g.rot_deg += kQuarterTurnDeg;
+                        if (g.sideways_rot) g.rot_deg += kQuarterTurnDeg;
                     } else {
                         g.pos_x_d = static_cast<double>(anchor_x) + pen + anc_shift;
                         g.pos_y_d = base_y;
@@ -6364,6 +6761,52 @@ struct RenderContext {
                 if (placed[idx] == 0U) glyphs[idx].hidden_by_path = true;
             }
         } else {
+            /* UAX #9 per-chunk visual reordering prior to pen placement (preserving positional attribute slots). */
+            {
+                size_t bcs = 0U;
+                while (bcs < glyphs.size()) {
+                    size_t bce = bcs + 1U;
+                    while (bce < glyphs.size() && glyphs[bce].tp_idx == glyphs[bcs].tp_idx &&
+                           !glyphs[bce].has_x && !glyphs[bce].has_y) {
+                        ++bce;
+                    }
+                    if (bce > bcs + 1U) {
+                        std::vector<size_t> order(bce - bcs);
+                        for (size_t k = 0U; k < order.size(); ++k) order[k] = bcs + k;
+                        reorder_uax9_line_idxs(order, glyphs[bcs].st.rtl_dir);
+                        bool changed = false;
+                        for (size_t k = 0U; k < order.size(); ++k) {
+                            if (order[k] != bcs + k) { changed = true; break; }
+                        }
+                        if (changed) {
+                            struct SavedBidiPayload {
+                                uint32_t cp; PaintState st; float em; bool is_ahem;
+                                int tp_idx; float nat_adv; int bidi_run; bool sideways_rot;
+                            };
+                            std::vector<SavedBidiPayload> saved;
+                            saved.reserve(order.size());
+                            for (const size_t src_i : order) {
+                                const GlyphItem& sg = glyphs[src_i];
+                                saved.push_back(SavedBidiPayload{
+                                    sg.cp, sg.st, sg.em, sg.is_ahem,
+                                    sg.tp_idx, sg.nat_adv, sg.bidi_run, sg.sideways_rot});
+                            }
+                            for (size_t k = 0U; k < order.size(); ++k) {
+                                GlyphItem& dg = glyphs[bcs + k];
+                                dg.cp = saved[k].cp;
+                                dg.st = std::move(saved[k].st);
+                                dg.em = saved[k].em;
+                                dg.is_ahem = saved[k].is_ahem;
+                                dg.tp_idx = saved[k].tp_idx;
+                                dg.nat_adv = saved[k].nat_adv;
+                                dg.bidi_run = saved[k].bidi_run;
+                                dg.sideways_rot = saved[k].sideways_rot;
+                            }
+                        }
+                    }
+                    bcs = bce;
+                }
+            }
             double pen_x = 0.0;
             double pen_y = 0.0;
             int cur_tp = -1;
@@ -6408,6 +6851,9 @@ struct RenderContext {
                 pen_y += static_cast<double>(g.dy);
                 double raw_px = pen_x;
                 double raw_py = pen_y;
+                if (g.sideways_rot && g.st.text_orientation != TextOrientation::Sideways) {
+                    raw_px -= static_cast<double>(g.em) * kVerticalCentralBaselineShiftRatio;
+                }
                 g.pos_x = static_cast<float>(raw_px);
                 g.pos_y = static_cast<float>(raw_py);
                 g.pos_x_d = raw_px;
@@ -6468,9 +6914,18 @@ struct RenderContext {
                 append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing && !g.sideways_rot, gsubs);
                 if (gsubs.empty()) continue;
                 const float bshift = (g.st.vertical_writing || g.sideways_rot) ? 0.0F : dominant_baseline_shift(g.st.dominant_baseline, g.em);
-                Mat2D gxf = mul(sh_ctm, Mat2D::translate(g.pos_x, g.pos_y + bshift));
+                Mat2D gxf{};
+                if (g.sideways_rot) {
+                    constexpr double kHalfPiD = 1.57079632679489661923;
+                    const Mat2D rc = mul(sh_ctm, Mat2D::rotate_rad(kHalfPiD));
+                    gxf = rc;
+                    gxf.e = rc.a * g.pos_y_d - rc.c * g.pos_x_d + rc.e;
+                    gxf.f = rc.b * g.pos_y_d - rc.d * g.pos_x_d + rc.f;
+                } else {
+                    gxf = mul(sh_ctm, Mat2D::translate(g.pos_x, g.pos_y + bshift));
+                }
                 if (g.on_path) gxf = mul(gxf, Mat2D::rotate_rad(g.path_angle_rad));
-                if (std::fabs(g.rot_deg) > kEps) gxf = mul(gxf, Mat2D::rotate_rad(g.rot_deg * kDegToRad));
+                if (!g.sideways_rot && std::fabs(g.rot_deg) > kEps) gxf = mul(gxf, Mat2D::rotate_rad(g.rot_deg * kDegToRad));
                 if (std::fabs(glyph_scale - 1.0F) > kEps) {
                     gxf = mul(gxf, g.st.vertical_writing ? Mat2D::scale(1.0F, glyph_scale)
                                                          : Mat2D::scale(glyph_scale, 1.0F));

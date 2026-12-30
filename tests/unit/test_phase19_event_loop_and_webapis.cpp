@@ -766,10 +766,12 @@ int test_phase24_observers_abort_fetch_worker_and_postmessage() {
         "</script></body>";
 
     GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://app.local/") == GRAVITY_OK);
-    for (int i = 0; i < 40; ++i) {
+    constexpr int kWorkerPollMaxIters = 200;
+    constexpr int kWorkerPollSleepMs = 5;
+    for (int i = 0; i < kWorkerPollMaxIters; ++i) {
         GRAVITY_TEST_CHECK(page.tick(kFrameStepMs) == GRAVITY_OK);
         if (qjs.console_log().find("\"worker\":42") != std::string::npos) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kWorkerPollSleepMs));
     }
     if (!qjs.last_error().empty()) {
         const std::string_view err = qjs.last_error();

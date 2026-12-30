@@ -1,7 +1,7 @@
 # Gravity — Spesifikasyon & WPT İlerleme Panosu
 
-- **Son Güncelleme (UTC):** `2026-12-30 09:30`
-- **Gravity Commit:** `a23a480`  |  **WPT Commit (pinli):** `55076cd3`
+- **Son Güncelleme (UTC):** `2026-12-30 10:56`
+- **Gravity Commit:** `35b6f69`  |  **WPT Commit (pinli):** `55076cd3`
 - **İndirilen WPT Suitesi:** `34 / 34` (`100.0%`)  |  **Runner Bağlı Suite:** `34 / 34` (`100.0%`)
 - **Toplam Test Dosyası:** `21899` (`reftest=12602`, `testharness=7491`, `diğer=1806`)
 
@@ -12,10 +12,10 @@
 | Çekirdek (Tokenizer + Tree + URL/IDNA) | `31888 / 31888` | **`100.00%`** | `██████████` |
 | CSS Layout Reftest (çekirdek 7-suite kapısı) | `1330 / 1330` | **`100.00%`** | `██████████` |
 | CSS Layout Reftest (genişletilmiş 20-suite havuzu) | `2343 / 5519` | **`42.45%`** | `████░░░░░░` |
-| SVG 2 WPT Reftest (dürüst: non-blank + spec-blank) | `704 / 712` (non_blank=685, spec_blank=19, real_blank=0) | **`98.88%`** | `██████████` |
-| SVG 2 WPT Reftest (ham toplam) | `704 / 712` | **`98.88%`** | `██████████` |
-| WPT Testharness (dosya) | `4111 / 6708` | **`61.29%`** | `██████░░░░` |
-| WPT Testharness (alt-test) | `177608 / 199975` | **`88.82%`** | `█████████░` |
+| SVG 2 WPT Reftest (dürüst: non-blank + spec-blank) | `705 / 712` (non_blank=686, spec_blank=19, real_blank=0) | **`99.02%`** | `██████████` |
+| SVG 2 WPT Reftest (ham toplam) | `705 / 712` | **`99.02%`** | `██████████` |
+| WPT Testharness (dosya) | `4105 / 6708` | **`61.20%`** | `██████░░░░` |
+| WPT Testharness (alt-test) | `177105 / 199410` | **`88.81%`** | `█████████░` |
 | İndirilen WPT Havuzu Otomatik Kapsamı | `14269 / 21899` | **`65.16%`** | `███████░░░` |
 | Gerçek Dünya Benzerliği (Mean SSIM) | `0.9052` (10/10 site) | **`90.52%`** | `█████████░` |
 
@@ -76,7 +76,7 @@
 | SVG 2 Reftest | `svg:interact` | `1 / 1` | **`100.00%`** | `██████████` | PASS 100% |
 | SVG 2 Reftest | `svg:layout` | `10 / 10` | **`100.00%`** | `██████████` | PASS 100% |
 | SVG 2 Reftest | `svg:linking` | `71 / 71` | **`100.00%`** | `██████████` | PASS 100% |
-| SVG 2 Reftest | `svg:painting` | `134 / 138` | **`97.10%`** | `██████████` | PARTIAL |
+| SVG 2 Reftest | `svg:painting` | `135 / 138` | **`97.83%`** | `██████████` | PARTIAL |
 | SVG 2 Reftest | `svg:path` | `24 / 24` | **`100.00%`** | `██████████` | PASS 100% |
 | SVG 2 Reftest | `svg:pservers` | `41 / 41` | **`100.00%`** | `██████████` | PASS 100% |
 | SVG 2 Reftest | `svg:render` | `27 / 27` | **`100.00%`** | `██████████` | PASS 100% |
@@ -86,17 +86,17 @@
 | SVG 2 Reftest | `svg:styling` | `94 / 94` | **`100.00%`** | `██████████` | PASS 100% |
 | SVG 2 Reftest | `svg:text` | `84 / 88` | **`95.45%`** | `██████████` | PARTIAL |
 | SVG 2 Reftest | `svg:top-level-document` | `1 / 1` | **`100.00%`** | `██████████` | PASS 100% |
-| SVG 2 Reftest | `wpt-svg-reftests (honest)` | `704 / 712` | **`98.88%`** | `██████████` | PARTIAL |
-| SVG 2 Reftest | `wpt-svg-reftests (non-blank)` | `685 / 712` | **`96.21%`** | `██████████` | PARTIAL |
-| SVG 2 Reftest | `wpt-svg-reftests (raw)` | `704 / 712` | **`98.88%`** | `██████████` | PARTIAL |
+| SVG 2 Reftest | `wpt-svg-reftests (honest)` | `705 / 712` | **`99.02%`** | `██████████` | PARTIAL |
+| SVG 2 Reftest | `wpt-svg-reftests (non-blank)` | `686 / 712` | **`96.35%`** | `██████████` | PARTIAL |
+| SVG 2 Reftest | `wpt-svg-reftests (raw)` | `705 / 712` | **`99.02%`** | `██████████` | PARTIAL |
 | WPT Testharness | `dom (files)` | `514 / 514` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Testharness | `dom (subtests)` | `58072 / 58072` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Testharness | `html (files)` | `65 / 66` | **`98.48%`** | `██████████` | PARTIAL |
 | WPT Testharness | `html (subtests)` | `2821 / 2822` | **`99.96%`** | `██████████` | PARTIAL |
 | WPT Testharness | `fetch (files)` | `4 / 4` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Testharness | `fetch (subtests)` | `10 / 10` | **`100.00%`** | `██████████` | PASS 100% |
-| WPT Testharness | `css (files)` | `3017 / 4408` | **`68.44%`** | `███████░░░` | PARTIAL |
-| WPT Testharness | `css (subtests)` | `107874 / 117481` | **`91.82%`** | `█████████░` | PARTIAL |
+| WPT Testharness | `css (files)` | `3011 / 4408` | **`68.31%`** | `███████░░░` | PARTIAL |
+| WPT Testharness | `css (subtests)` | `107371 / 116916` | **`91.84%`** | `█████████░` | PARTIAL |
 | WPT Testharness | `url (files)` | `0 / 4` | **`0.00%`** | `░░░░░░░░░░` | PARTIAL |
 | WPT Testharness | `url (subtests)` | `536 / 1775` | **`30.20%`** | `███░░░░░░░` | PARTIAL |
 | WPT Testharness | `compat (files)` | `5 / 13` | **`38.46%`** | `████░░░░░░` | PARTIAL |
@@ -107,14 +107,15 @@
 | WPT Testharness | `html-forms (subtests)` | `1853 / 4418` | **`41.94%`** | `████░░░░░░` | PARTIAL |
 | WPT Testharness | `svg (files)` | `76 / 597` | **`12.73%`** | `█░░░░░░░░░` | PARTIAL |
 | WPT Testharness | `svg (subtests)` | `5285 / 12379` | **`42.69%`** | `████░░░░░░` | PARTIAL |
-| WPT Testharness | `TOTAL (files)` | `4111 / 6708` | **`61.29%`** | `██████░░░░` | PARTIAL |
-| WPT Testharness | `TOTAL (subtests)` | `177608 / 199975` | **`88.82%`** | `█████████░` | PARTIAL |
+| WPT Testharness | `TOTAL (files)` | `4105 / 6708` | **`61.20%`** | `██████░░░░` | PARTIAL |
+| WPT Testharness | `TOTAL (subtests)` | `177105 / 199410` | **`88.81%`** | `█████████░` | PARTIAL |
 
 ### Doğrulanmış Pinli WPT Upstream Kusurları (Spek Bozulmadan Şeffaf Raporlanır)
 
 - `html/syntax/parsing/DOMContentLoaded-defer-task-order.tentative.html`: `tentative` test; WHATWG HTML §13.2.7 ile çelişen ertelenmiş görev sırası varsayımı (`norm` 64/64 = %100.0).
-- `svg/painting/reftests/marker-005.svg`: Referans dosyası (`marker-005-ref.svg`) kırmızı yerine siyah dolgu içeriyor (bilinen WPT referans hatası).
-- `svg/text/reftests/text-inline-size-{005,006,007,201}.svg`: Eksik/bozuk `inline-size` referans veya harici font varsayımı; spek matematiği korunmuştur.
+- `svg/painting/reftests/text-shadow-{01,02,03}.html`: Upstream WPT geometri kusuru (`01`: `x=20` vs `margin-left:21px` 1px kayma; `02`/`03`: `<rect x=22 y=8>` ile 15px Ahem 1px kontur iç sınırı arasında `0.5px` boşluk). Canlı Google Chrome 159'da dahi üçü birden başarısızdır (`diff_px=494/554/73`).
+- `svg/text/reftests/text-inline-size-{005,006,007}.svg`: Paket içi `FreeSans.woff` ile 3. satırın gerçek genişliği kerning dahil `324.22px` (Chrome 159: `323.40px`) > `inline-size:320px`; spek gereği `Ut` alt satıra sarılmalıdır.
+- `svg/text/reftests/text-inline-size-201.svg`: Upstream referans `201-ref.svg` 1. sütunda `!` karakterini eksik bırakır ve 4. sütunda testte olmayan `text-anchor:end` ekler (Gravity 2. ve 3. sütunda 0 piksel farkla eşleşir; Chrome 159: `diff_px=5758`).
 
 ## 2. İndirilen Tüm WPT Test Havuzu Envanteri
 
@@ -203,6 +204,7 @@
 | `2026-12-30 04:22` | `a3d1f8e` | `55076cd3` | Faz A-E (Master Plan) | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 98.88% (98.88% raw) · th 62.02% (88.81% alt)` | `76.48%` (10/10) | `Δsvg +4.08% · Δth -7.41% · ΔSSIM +7.93%` |
 | `2026-12-30 07:14` | `2baa681` | `55076cd3` | Visual Parity >= 85% SSIM | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 98.88% (98.88% raw) · th 61.31% (88.82% alt)` | `85.84%` (10/10) | `Δsvg -0.00% · Δth -0.71% · ΔSSIM +9.36%` |
 | `2026-12-30 09:30` | `a23a480` | `55076cd3` | Visual Parity >= 90% SSIM (90.52% Mean SSIM) | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 98.88% (98.88% raw) · th 61.29% (88.82% alt)` | `90.52%` (10/10) | `Δsvg -0.00% · Δth -0.02% · ΔSSIM +4.68%` |
+| `2026-12-30 10:56` | `35b6f69` | `55076cd3` | SVG 2 analytic rect-clip, vertical orientation & UAX #9 bidi (705/712) | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 99.02% (99.02% raw) · th 61.20% (88.81% alt)` | `90.52%` (10/10) | `Δsvg +0.14% · Δth -0.09% · ΔSSIM -0.00%` |
 <!-- HISTORY:END -->
 
 ## 5. Güncelleme Komutları

@@ -3665,6 +3665,210 @@ int test_visual_parity_90_gvar_iup_os2_xheight_capheight() {
     return 0;
 }
 
+int test_svg2_analytic_rect_clip_vertical_orientation_and_bidi() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    const GravityImageDecoderPort img = codecs.image_port();
+
+    constexpr uint32_t kCanvasW = 240U;
+    constexpr uint32_t kCanvasH = 240U;
+    constexpr size_t kRgbaStride = 4U;
+    constexpr uint8_t kPurpleR = 128U;
+    constexpr uint8_t kPurpleG = 0U;
+    constexpr uint8_t kPurpleB = 128U;
+    constexpr uint8_t kInkThresh = 128U;
+
+    auto decode_svg = [&](std::string_view svg_src, uint32_t& ow, uint32_t& oh,
+                          std::vector<uint8_t>& out_rgba) -> bool {
+        uint8_t* ptr = nullptr;
+        size_t len = 0U;
+        if (img.decode_image(reinterpret_cast<const uint8_t*>(svg_src.data()), svg_src.size(),
+                             &ow, &oh, &ptr, &len, img.user_ctx) != GRAVITY_OK ||
+            ptr == nullptr || len != static_cast<size_t>(ow) * oh * kRgbaStride) {
+            if (ptr != nullptr) img.free_image(ptr, len, img.user_ctx);
+            return false;
+        }
+        out_rgba.assign(ptr, ptr + len);
+        img.free_image(ptr, len, img.user_ctx);
+        return true;
+    };
+
+    /* 1. Exact analytic rect-clip & marker viewport intersection + idempotent opaque subset union (B <= A => A U B = A). */
+    {
+        static constexpr std::string_view kMarkerVisibleSingle =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<defs><marker id='m' viewBox='0 0 10 10' markerWidth='2' markerHeight='2' "
+            "refX='7.5' refY='7.5' markerUnits='strokeWidth' overflow='visible'>"
+            "<rect width='15' height='15' fill='purple' stroke='none'/>"
+            "</marker></defs>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<path d='M 40.3 40.3 L 140.3 40.3' fill='none' stroke='black' stroke-width='8' marker-start='url(#m)'/>"
+            "</svg>";
+        static constexpr std::string_view kMarkerVisibleSubset =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<defs>"
+            "<clipPath id='c10'><rect width='10' height='10'/></clipPath>"
+            "<marker id='m' viewBox='0 0 10 10' markerWidth='2' markerHeight='2' "
+            "refX='7.5' refY='7.5' markerUnits='strokeWidth' overflow='visible'>"
+            "<rect width='15' height='15' fill='purple' stroke='none'/>"
+            "<rect width='100' height='100' fill='purple' stroke='none' clip-path='url(#c10)'/>"
+            "</marker></defs>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<path d='M 40.3 40.3 L 140.3 40.3' fill='none' stroke='black' stroke-width='8' marker-start='url(#m)'/>"
+            "</svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        std::vector<uint8_t> rgba1, rgba2;
+        GRAVITY_TEST_CHECK(decode_svg(kMarkerVisibleSingle, w1, h1, rgba1));
+        GRAVITY_TEST_CHECK(decode_svg(kMarkerVisibleSubset, w2, h2, rgba2));
+        GRAVITY_TEST_CHECK(w1 == kCanvasW && h1 == kCanvasH && w1 == w2 && h1 == h2);
+        GRAVITY_TEST_CHECK(rgba1 == rgba2);
+
+        /* Overflow=hidden analytic viewport intersection must match overflow=visible + single-rect clipPath identically. */
+        static constexpr std::string_view kMarkerHiddenVp =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<defs><marker id='m' viewBox='0 0 10 10' markerWidth='2' markerHeight='2' "
+            "refX='7.5' refY='7.5' markerUnits='strokeWidth' overflow='hidden'>"
+            "<rect width='15' height='15' fill='purple' stroke='none'/>"
+            "</marker></defs>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<path d='M 40.3 40.3 L 140.3 40.3' fill='none' stroke='black' stroke-width='8' marker-start='url(#m)'/>"
+            "</svg>";
+        static constexpr std::string_view kMarkerClipPath =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<defs>"
+            "<clipPath id='c10'><rect width='10' height='10'/></clipPath>"
+            "<marker id='m' viewBox='0 0 10 10' markerWidth='2' markerHeight='2' "
+            "refX='7.5' refY='7.5' markerUnits='strokeWidth' overflow='visible'>"
+            "<rect width='15' height='15' fill='purple' stroke='none' clip-path='url(#c10)'/>"
+            "</marker></defs>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<path d='M 40.3 40.3 L 140.3 40.3' fill='none' stroke='black' stroke-width='8' marker-start='url(#m)'/>"
+            "</svg>";
+        std::vector<uint8_t> rgba3, rgba4;
+        GRAVITY_TEST_CHECK(decode_svg(kMarkerHiddenVp, w1, h1, rgba3));
+        GRAVITY_TEST_CHECK(decode_svg(kMarkerClipPath, w2, h2, rgba4));
+        GRAVITY_TEST_CHECK(rgba3 == rgba4);
+
+        /* Soundness: an intervening different-color rect invalidates same-color subset suppression. */
+        static constexpr std::string_view kMarkerSandwich =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<defs><marker id='m' viewBox='0 0 20 20' markerWidth='20' markerHeight='20' "
+            "refX='10' refY='10' markerUnits='userSpaceOnUse' overflow='visible'>"
+            "<rect x='0' y='0' width='20' height='20' fill='purple' stroke='none'/>"
+            "<rect x='2' y='2' width='16' height='16' fill='red' stroke='none'/>"
+            "<rect x='6' y='6' width='8' height='8' fill='purple' stroke='none'/>"
+            "</marker></defs>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<path d='M 100 100 L 180 100' fill='none' stroke='black' stroke-width='2' marker-start='url(#m)'/>"
+            "</svg>";
+        std::vector<uint8_t> rgba5;
+        GRAVITY_TEST_CHECK(decode_svg(kMarkerSandwich, w1, h1, rgba5));
+        const size_t center_off = (static_cast<size_t>(100U) * kCanvasW + 100U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(rgba5[center_off + 0U] == kPurpleR &&
+                           rgba5[center_off + 1U] == kPurpleG &&
+                           rgba5[center_off + 2U] == kPurpleB);
+    }
+
+    /* 2. CSS Writing Modes 3 §5.1 text-orientation: sideways (alphabetic baseline) & UAX #9 LTR bidi parity. */
+    {
+        static constexpr std::string_view kVertSidewaysWrapped =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<g style='font-size:16px;line-height:1.25;writing-mode:tb-rl;text-orientation:sideways'>"
+            "<text x='140' y='40' style='inline-size:200px'>\xE6\xBC\xA2\xE5\xAD\x97!ABC\xE6\xBC\xA2\xE5\xAD\x97</text>"
+            "</g></svg>";
+        static constexpr std::string_view kVertSidewaysRef =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<g style='font-size:16px'>"
+            "<text transform='translate(250,-100) rotate(90)'>"
+            "<tspan x='140' y='110'>\xE6\xBC\xA2\xE5\xAD\x97!ABC\xE6\xBC\xA2\xE5\xAD\x97</tspan>"
+            "</text></g></svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        std::vector<uint8_t> rgba1, rgba2;
+        GRAVITY_TEST_CHECK(decode_svg(kVertSidewaysWrapped, w1, h1, rgba1));
+        GRAVITY_TEST_CHECK(decode_svg(kVertSidewaysRef, w2, h2, rgba2));
+        GRAVITY_TEST_CHECK(rgba1 == rgba2);
+    }
+
+    /* 3. CSS Writing Modes 3 §5.1 text-orientation: mixed keeps CJK upright while rotating Latin sideways. */
+    {
+        static constexpr std::string_view kMixedSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<text x='120' y='40' font-size='20' style='writing-mode:tb-rl;text-orientation:mixed;'>"
+            "\xE6\xBC\xA2" "A</text></svg>";
+        static constexpr std::string_view kSidewaysSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<text x='120' y='40' font-size='20' style='writing-mode:tb-rl;text-orientation:sideways;'>"
+            "\xE6\xBC\xA2" "A</text></svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        std::vector<uint8_t> rgba_mix, rgba_sw;
+        GRAVITY_TEST_CHECK(decode_svg(kMixedSvg, w1, h1, rgba_mix));
+        GRAVITY_TEST_CHECK(decode_svg(kSidewaysSvg, w2, h2, rgba_sw));
+        GRAVITY_TEST_CHECK(rgba_mix != rgba_sw);
+
+        /* Under mixed orientation, upright CJK glyph is centered on x=120 (ink on both sides of x=120 at y=50). */
+        const size_t left_cjk = (static_cast<size_t>(50U) * kCanvasW + 116U) * kRgbaStride;
+        const size_t right_cjk = (static_cast<size_t>(50U) * kCanvasW + 124U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(rgba_mix[left_cjk] < kInkThresh && rgba_mix[right_cjk] < kInkThresh);
+    }
+
+    /* 4. UAX #9 Rules N1/N2/L2: neutral '/' resolves to RTL under direction:rtl vs LTR under direction:ltr. */
+    {
+        static constexpr std::string_view kBidiLtr =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<text x='20' y='80' font-size='20' style='direction:ltr;'>"
+            "A/\xD9\x84\xD9\x83\xD9\x86" "A</text></svg>";
+        static constexpr std::string_view kBidiRtl =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<text x='20' y='80' font-size='20' style='direction:rtl;text-anchor:end;'>"
+            "A/\xD9\x84\xD9\x83\xD9\x86" "A</text></svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        std::vector<uint8_t> rgba_ltr, rgba_rtl;
+        GRAVITY_TEST_CHECK(decode_svg(kBidiLtr, w1, h1, rgba_ltr));
+        GRAVITY_TEST_CHECK(decode_svg(kBidiRtl, w2, h2, rgba_rtl));
+        /* Under direction:rtl, '/' moves to the right of the Arabic run (distinct visual glyph order from LTR). */
+        GRAVITY_TEST_CHECK(rgba_ltr != rgba_rtl);
+    }
+
+    /* 5. SVG 2 §11.5 inline-size wrapping with line-height:0 on oversized tspan preserves compact vertical rhythm. */
+    {
+        static constexpr std::string_view kCompactLh =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<text x='10' y='40' font-size='16' style='inline-size:90px;line-height:1.25;'>"
+            "one <tspan style='font-size:32px;line-height:0;'>BIG</tspan> two three</text></svg>";
+        static constexpr std::string_view kNormalLh =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'>"
+            "<rect width='240' height='240' fill='white'/>"
+            "<text x='10' y='40' font-size='16' style='inline-size:90px;line-height:1.25;'>"
+            "one <tspan style='font-size:32px;'>BIG</tspan> two three</text></svg>";
+        uint32_t w1 = 0U, h1 = 0U, w2 = 0U, h2 = 0U;
+        std::vector<uint8_t> rgba_compact, rgba_normal;
+        GRAVITY_TEST_CHECK(decode_svg(kCompactLh, w1, h1, rgba_compact));
+        GRAVITY_TEST_CHECK(decode_svg(kNormalLh, w2, h2, rgba_normal));
+        auto max_ink_y = [&](const std::vector<uint8_t>& buf) -> uint32_t {
+            uint32_t my = 0U;
+            for (uint32_t y = 0U; y < kCanvasH; ++y) {
+                for (uint32_t x = 0U; x < kCanvasW; ++x) {
+                    const size_t o = (static_cast<size_t>(y) * kCanvasW + x) * kRgbaStride;
+                    if (buf[o] < kInkThresh) { my = y; break; }
+                }
+            }
+            return my;
+        };
+        const uint32_t y_compact = max_ink_y(rgba_compact);
+        const uint32_t y_normal = max_ink_y(rgba_normal);
+        GRAVITY_TEST_CHECK(y_compact > 0U && y_normal > y_compact);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3690,5 +3894,6 @@ int main() {
     GRAVITY_RUN_TEST(test_faz_b_lang_font_svg_text_shadow_paint_order_and_xml_utf8);
     GRAVITY_RUN_TEST(test_visual_parity_hvar_gpos_ext_missing_glyph_svg_mask_and_poster);
     GRAVITY_RUN_TEST(test_visual_parity_90_gvar_iup_os2_xheight_capheight);
+    GRAVITY_RUN_TEST(test_svg2_analytic_rect_clip_vertical_orientation_and_bidi);
     GRAVITY_TEST_SUMMARY();
 }
