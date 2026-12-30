@@ -1805,25 +1805,30 @@ struct ShapedGlyphSlot {
    integer-rounded font metrics (asc + floor(gap/2) vs desc + ceil(gap/2)) relative to the rasterizer's
    GRAVITY_LAYOUT_ASCENT_NUM/DEN (0.80) baseline convention. Zero-shift invariant for Ahem. */
 int32_t compute_rasterizer_baseline_adj_px(const ParsedTrueTypeFont& pf, float fs) noexcept {
-    if (pf.units_per_em == 0U || pf.metric_ascent <= 0 || fs <= 0.0F) {
+    if (pf.units_per_em == 0U || pf.metric_ascent <= 0 || !std::isfinite(fs) || !(fs > 0.0F)) {
         return 0;
     }
+    constexpr float kMaxMetricFontSizePx = 65536.0F;
+    const float clamped_fs = std::min(fs, kMaxMetricFontSizePx);
     constexpr float kRasterizerAscentRatio =
         static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
         static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
     const float inv_upem = 1.0F / static_cast<float>(pf.units_per_em);
-    const float asc_px = std::round(static_cast<float>(pf.metric_ascent) * inv_upem * fs);
+    const float asc_px = std::round(static_cast<float>(pf.metric_ascent) * inv_upem * clamped_fs);
     const float desc_px =
-        std::round(std::fabs(static_cast<float>(pf.metric_descent)) * inv_upem * fs);
-    const float gap_px = std::round(static_cast<float>(pf.metric_line_gap) * inv_upem * fs);
+        std::round(std::fabs(static_cast<float>(pf.metric_descent)) * inv_upem * clamped_fs);
+    const float gap_px = std::round(static_cast<float>(pf.metric_line_gap) * inv_upem * clamped_fs);
     const float top_gap_px = std::floor(gap_px * kHalf);
     const float bot_gap_px = gap_px - top_gap_px;
     const float blink_mid_px = ((asc_px + top_gap_px) - (desc_px + bot_gap_px)) * kHalf;
-    const float raster_mid_px = (kRasterizerAscentRatio - kHalf) * fs;
+    const float raster_mid_px = (kRasterizerAscentRatio - kHalf) * clamped_fs;
     /* Paired with std::floor(baseline_y) in rasterizer.cpp so even/odd line-box heights preserve
        exact Blink integer half-leading parity without double-rounding (+0px across Segoe UI, Verdana,
        Arial, Times, Noto Sans, Open Sauce One, and Ahem). */
-    return static_cast<int32_t>(std::floor(blink_mid_px) - std::floor(raster_mid_px));
+    const float delta = std::floor(blink_mid_px) - std::floor(raster_mid_px);
+    constexpr float kMaxBaselineAdjPx = 1048576.0F;
+    if (!std::isfinite(delta)) return 0;
+    return static_cast<int32_t>(std::clamp(delta, -kMaxBaselineAdjPx, kMaxBaselineAdjPx));
 }
 
 struct ShapedRunToken {
@@ -2170,7 +2175,16 @@ bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
             q_raw & static_cast<int>(GRAVITY_FONT_SUBPIXEL_PHASE_MASK));
         const int32_t carry_px =
             (q_raw >= static_cast<int>(GRAVITY_FONT_SUBPIXEL_PHASE_COUNT)) ? 1 : 0;
-        const int32_t int_dx = static_cast<int32_t>(exact_floor - draw_floor);
+        constexpr float kMaxGlyphOffsetPx = 1048576.0F;
+        const float raw_dx = exact_floor - draw_floor;
+        const int32_t int_dx =
+            std::isfinite(raw_dx)
+                ? static_cast<int32_t>(std::clamp(raw_dx, -kMaxGlyphOffsetPx, kMaxGlyphOffsetPx))
+                : 0;
+        const int32_t int_gpos_dy =
+            std::isfinite(gpos_dy)
+                ? static_cast<int32_t>(std::lround(std::clamp(gpos_dy, -kMaxGlyphOffsetPx, kMaxGlyphOffsetPx)))
+                : 0;
 
         const CachedGlyph& cg = get_or_rasterize_gid(
             *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight, phase);
@@ -2182,7 +2196,7 @@ bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
         }
         GravityShapedGlyph sg{};
         sg.bearing_x = cg.bearing_x + carry_px + int_dx;
-        sg.bearing_y = cg.bearing_y - baseline_adj + static_cast<int32_t>(std::lround(gpos_dy));
+        sg.bearing_y = cg.bearing_y - baseline_adj + int_gpos_dy;
         sg.width = cg.width;
         sg.height = cg.height;
         sg.advance_px = sl.advance_px;
@@ -2332,10 +2346,13 @@ void font_engine_shape_run_family(const GravityLoadedFont* f,
         uint64_t h = kShapeWidthFnvOffset;
         h = fnv1a_mix_u64(h, f->instance_id);
         h = fnv1a_mix_u64(h, f->faces_version);
+        constexpr unsigned int kStylePackFontSizeShift = 32U;
+        constexpr unsigned int kStylePackWeightShift = 16U;
+        constexpr unsigned int kStylePackDirShift = 8U;
         const uint64_t style_packed =
-            (static_cast<uint64_t>(fs_bits) << 32U) |
-            (static_cast<uint64_t>(eff_w) << 16U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(dir)) << 8U) |
+            (static_cast<uint64_t>(fs_bits) << kStylePackFontSizeShift) |
+            (static_cast<uint64_t>(eff_w) << kStylePackWeightShift) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(dir)) << kStylePackDirShift) |
             static_cast<uint64_t>(italic ? 1U : 0U);
         h = fnv1a_mix_u64(h, style_packed);
         h = fnv1a_mix_bytes(h, utf8, len);

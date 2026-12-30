@@ -1049,7 +1049,11 @@ void append_core_boot_trav_xhr_js(std::string& out) {
     static constexpr std::string_view kChunk =
         "  class XMLHttpRequest extends globalThis.EventTarget {\n"
         "    constructor(){ super(); this.readyState=0; this.status=0; this.statusText=''; this.responseType=''; this.responseText=''; this.response=''; this.responseXML=null; this.withCredentials=false; this.timeout=0; this._reqHeaders={}; this._respHeaders=''; this._aborted=false; this.onload=null; this.onerror=null; this.onabort=null; this.onloadend=null; this.onreadystatechange=null; }\n"
-        "    open(m, u, async=true){ this._m=String(m||'GET').toUpperCase(); this._u=String(u||''); this._async=(async!==false); this._reqHeaders={}; this._aborted=false; this.readyState=1; }\n"
+        "    open(m, u, async=true){\n"
+        "      const rawM = String(m||'GET');\n"
+        "      if (!/^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$/.test(rawM)) { throw new globalThis.DOMException('Invalid HTTP method', 'SyntaxError'); }\n"
+        "      this._m=rawM.toUpperCase(); this._u=String(u||''); this._async=(async!==false); this._reqHeaders={}; this._aborted=false; this.readyState=1;\n"
+        "    }\n"
         "    setRequestHeader(k, v){ if(k) this._reqHeaders[String(k)] = String(v); }\n"
         "    getAllResponseHeaders(){ return this._respHeaders || ''; }\n"
         "    getResponseHeader(k){ if(!k||!this._respHeaders) return null; const lk=String(k).toLowerCase()+':'; for(const ln of this._respHeaders.split('\\r\\n')){ if(ln.toLowerCase().startsWith(lk)) return ln.slice(lk.length).trim(); } return null; }\n"
@@ -1357,6 +1361,31 @@ JSValue js_global_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
             else cred_mode = 1U;
         }
         JS_FreeValue(ctx, cv);
+    }
+
+    auto is_rfc9110_http_token = [](std::string_view sv) noexcept -> bool {
+        if (sv.empty()) return false;
+        for (const char ch : sv) {
+            const unsigned char u = static_cast<unsigned char>(ch);
+            const bool alnum = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') ||
+                               (u >= 'a' && u <= 'z');
+            const bool tchar_punct =
+                (u == '!' || u == '#' || u == '$' || u == '%' || u == '&' || u == '\'' ||
+                 u == '*' || u == '+' || u == '-' || u == '.' || u == '^' || u == '_' ||
+                 u == '`' || u == '|' || u == '~');
+            if (!alnum && !tchar_punct) return false;
+        }
+        return true;
+    };
+    if (!is_rfc9110_http_token(method)) {
+        (void)JS_ThrowTypeError(ctx, "Invalid HTTP method");
+        JSValue err = JS_GetException(ctx);
+        JSValue res = JS_Call(ctx, resolving[1], JS_UNDEFINED, 1, &err);
+        JS_FreeValue(ctx, res);
+        JS_FreeValue(ctx, err);
+        JS_FreeValue(ctx, resolving[0]);
+        JS_FreeValue(ctx, resolving[1]);
+        return promise;
     }
 
     if (vm->host.begin_async_fetch_opts != nullptr) {
@@ -1929,6 +1958,19 @@ void register_core_bindings(QuickJsVmState* vm, JSContext* ctx, JSValue global) 
         QuickJsVmState* v = vm_from_ctx(c);
         if (v == nullptr || v->host.fetch_url == nullptr || ac < 2) return JS_NULL;
         const std::string mth = js_to_std_string(c, av[0]);
+        /* RFC 9110 §5.6.2: reject control characters / non-token bytes in JS-supplied HTTP methods
+           (prevents forging internal control-byte host sentinels via _gravitySyncFetch / XHR). */
+        if (mth.empty()) return JS_NULL;
+        for (const char ch : mth) {
+            const unsigned char u = static_cast<unsigned char>(ch);
+            const bool alnum = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') ||
+                               (u >= 'a' && u <= 'z');
+            const bool tchar_punct =
+                (u == '!' || u == '#' || u == '$' || u == '%' || u == '&' || u == '\'' ||
+                 u == '*' || u == '+' || u == '-' || u == '.' || u == '^' || u == '_' ||
+                 u == '`' || u == '|' || u == '~');
+            if (!alnum && !tchar_punct) return JS_NULL;
+        }
         const std::string url = js_to_std_string(c, av[1]);
         const std::string body = (ac >= 3 && !JS_IsNull(av[2]) && !JS_IsUndefined(av[2])) ? js_to_std_string(c, av[2]) : std::string{};
         uint16_t status = 0U;
@@ -2281,48 +2323,53 @@ void setup_dom_globals(QuickJsVmState* vm) {
             JS_FreeValue(ctx, map_ctor);
             auto native_probe_media_bounded = [](JSContext* c, JSValueConst, int ac,
                                                  JSValueConst* av, int, JSValue* fn_data) -> JSValue {
+                constexpr size_t kDataIdxOrigProbe = 0U;
+                constexpr size_t kDataIdxCacheMap = 1U;
+                constexpr size_t kDataIdxPreloadCheck = 2U;
+                constexpr std::string_view kSchemeData = "data:";
+                constexpr std::string_view kSchemeHttp = "http://";
+                constexpr std::string_view kSchemeHttps = "https://";
+                auto ascii_starts_with_ci = [](std::string_view s, std::string_view pfx) noexcept -> bool {
+                    if (s.size() < pfx.size()) return false;
+                    for (size_t i = 0U; i < pfx.size(); ++i) {
+                        char a = s[i];
+                        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+                        if (a != pfx[i]) return false;
+                    }
+                    return true;
+                };
+                auto drain_js_exc = [](JSContext* ec, JSValue val) noexcept -> bool {
+                    if (!JS_IsException(val)) return false;
+                    JSValue exc = JS_GetException(ec);
+                    JS_FreeValue(ec, exc);
+                    return true;
+                };
                 if (ac < 1) return JS_FALSE;
                 const std::string url = js_to_std_string(c, av[0]);
                 if (url.empty()) return JS_FALSE;
-                const bool is_data_uri =
-                    (url.size() >= 5U &&
-                     (url[0] == 'd' || url[0] == 'D') && (url[1] == 'a' || url[1] == 'A') &&
-                     (url[2] == 't' || url[2] == 'T') && (url[3] == 'a' || url[3] == 'A') &&
-                     url[4] == ':');
-                if (is_data_uri) {
-                    return JS_Call(c, fn_data[0], JS_UNDEFINED, 1, av);
+                if (ascii_starts_with_ci(url, kSchemeData)) {
+                    return JS_Call(c, fn_data[kDataIdxOrigProbe], JS_UNDEFINED, 1, av);
                 }
                 /* HTML §4.8.11.5 step 2: when every media element referencing this URL has
                    preload="none", no autoplay, and is paused, suspend without a network request
                    (uncached so an explicit play() or preload change performs a real probe). */
-                {
-                    const bool is_http_url =
-                        (url.size() >= 7U &&
-                         (url[0] == 'h' || url[0] == 'H') && (url[1] == 't' || url[1] == 'T') &&
-                         (url[2] == 't' || url[2] == 'T') && (url[3] == 'p' || url[3] == 'P') &&
-                         ((url[4] == ':' && url[5] == '/' && url[6] == '/') ||
-                          (url.size() >= 8U && (url[4] == 's' || url[4] == 'S') &&
-                           url[5] == ':' && url[6] == '/' && url[7] == '/')));
-                    if (is_http_url) {
-                        JSValue check_fn = fn_data[2];
-                        if (JS_IsFunction(c, check_fn)) {
-                            JSValue skip_v = JS_Call(c, check_fn, JS_UNDEFINED, 1, av);
-                            const bool should_defer = (!JS_IsException(skip_v) && JS_ToBool(c, skip_v) > 0);
-                            if (JS_IsException(skip_v)) {
-                                JSValue exc = JS_GetException(c);
-                                JS_FreeValue(c, exc);
-                            }
-                            JS_FreeValue(c, skip_v);
-                            if (should_defer) return JS_TRUE;
-                        }
+                if (ascii_starts_with_ci(url, kSchemeHttp) || ascii_starts_with_ci(url, kSchemeHttps)) {
+                    JSValue check_fn = fn_data[kDataIdxPreloadCheck];
+                    if (JS_IsFunction(c, check_fn)) {
+                        JSValue skip_v = JS_Call(c, check_fn, JS_UNDEFINED, 1, av);
+                        const bool threw = drain_js_exc(c, skip_v);
+                        const bool should_defer = (!threw && JS_ToBool(c, skip_v) > 0);
+                        JS_FreeValue(c, skip_v);
+                        if (should_defer) return JS_TRUE;
                     }
                 }
-                JSValue cache_map = fn_data[1];
+                JSValue cache_map = fn_data[kDataIdxCacheMap];
                 if (JS_IsObject(cache_map)) {
                     JSValue has_fn = JS_GetPropertyStr(c, cache_map, "has");
                     if (JS_IsFunction(c, has_fn)) {
                         JSValue has_res = JS_Call(c, has_fn, cache_map, 1, av);
-                        const bool hit = JS_ToBool(c, has_res) > 0;
+                        const bool has_threw = drain_js_exc(c, has_res);
+                        const bool hit = (!has_threw && JS_ToBool(c, has_res) > 0);
                         JS_FreeValue(c, has_res);
                         JS_FreeValue(c, has_fn);
                         if (hit) {
@@ -2331,6 +2378,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
                                                  ? JS_Call(c, get_fn, cache_map, 1, av)
                                                  : JS_FALSE;
                             JS_FreeValue(c, get_fn);
+                            if (drain_js_exc(c, cached)) {
+                                JS_FreeValue(c, cached);
+                                return JS_FALSE;
+                            }
                             return cached;
                         }
                     } else {
@@ -2340,7 +2391,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
                 QuickJsVmState* v = vm_from_ctx(c);
                 bool ok = true;
                 if (v != nullptr && v->host.fetch_url != nullptr) {
-                    constexpr std::string_view kProbeMethod = "GET-SNIFF";
+                    /* Control-byte internal sentinel (illegal RFC 9110 token, unforgeable from JS). */
+                    constexpr std::string_view kProbeMethod = "\x1F" "MEDIA-SNIFF";
                     constexpr size_t kMinSniffBytes = 4U;
                     constexpr size_t kIsoBmffMin = 12U;
                     constexpr size_t kIsoBmffOff = 4U;
@@ -2382,8 +2434,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
                 if (JS_IsObject(cache_map)) {
                     JSValue set_fn = JS_GetPropertyStr(c, cache_map, "set");
                     if (JS_IsFunction(c, set_fn)) {
-                        JSValueConst sargs[2] = {av[0], res};
-                        JSValue sr = JS_Call(c, set_fn, cache_map, 2, const_cast<JSValue*>(sargs));
+                        constexpr int kMapSetArgCount = 2;
+                        JSValueConst sargs[kMapSetArgCount] = {av[0], res};
+                        JSValue sr = JS_Call(c, set_fn, cache_map, kMapSetArgCount, const_cast<JSValue*>(sargs));
+                        (void)drain_js_exc(c, sr);
                         JS_FreeValue(c, sr);
                     }
                     JS_FreeValue(c, set_fn);
@@ -2422,9 +2476,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
             JSValue preload_none_check = JS_Eval(
                 ctx, kPreloadNoneCheckJs.data(), kPreloadNoneCheckJs.size(),
                 "<gravity-media-preload-check>", JS_EVAL_TYPE_GLOBAL);
-            JSValueConst fdata[3] = {orig_probe, probe_cache, preload_none_check};
+            constexpr int kProbeDataCount = 3;
+            JSValueConst fdata[kProbeDataCount] = {orig_probe, probe_cache, preload_none_check};
             JSValue wrapped = JS_NewCFunctionData(
-                ctx, native_probe_media_bounded, 1, 0, 3, const_cast<JSValue*>(fdata));
+                ctx, native_probe_media_bounded, 1, 0, kProbeDataCount, const_cast<JSValue*>(fdata));
             JS_SetPropertyStr(ctx, g, "_gravityProbeMedia", wrapped);
             JS_FreeValue(ctx, preload_none_check);
             JS_FreeValue(ctx, probe_cache);
@@ -2591,11 +2646,14 @@ GravityStatus eval_with_flags(void* raw_vm,
     return st;
 }
 
+void invalidate_dom_query_caches() noexcept;
+
 namespace {
 
 /* ======================== GravityScriptRuntimePort Thunks ======================== */
 
 void* port_create_vm(const GravityScriptHostCallbacks* host, void* port_ctx) {
+    invalidate_dom_query_caches();
     auto* adapter = static_cast<GravityQuickJsAdapter*>(port_ctx);
     if (adapter == nullptr) return nullptr;
     const GravityAllocator* alloc =
@@ -2733,6 +2791,7 @@ void port_destroy_vm(void* raw_vm, void* port_ctx) {
         adapter != nullptr && adapter->allocator != nullptr ? adapter->allocator : gravity_default_allocator();
     vm->~QuickJsVmState();
     gravity_free_aligned(alloc, vm, sizeof(QuickJsVmState), alignof(QuickJsVmState));
+    invalidate_dom_query_caches();
 }
 
 GravityStatus port_eval_script(void* raw_vm,

@@ -340,27 +340,7 @@ private:
                            "X-Rev: 2\r\n" +
                            conn_hdr +
                            "Content-Length: 0\r\n\r\n";
-                } else if (req.starts_with("GET /heur ")) {
-                heur_hits_.fetch_add(1U);
-                const std::string body = "heur-ok";
-                resp = "HTTP/1.1 200 OK\r\n"
-                       "Content-Type: text/css\r\n"
-                       "Date: Wed, 30 Dec 2026 12:00:00 GMT\r\n"
-                       "Last-Modified: Mon, 21 Sep 2026 12:00:00 GMT\r\n"
-                       "Age: 10\r\n" +
-                       conn_hdr +
-                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-            } else if (req.starts_with("GET /pragma ")) {
-                pragma_hits_.fetch_add(1U);
-                const std::string body = "pragma-ok";
-                resp = "HTTP/1.1 200 OK\r\n"
-                       "Content-Type: text/css\r\n"
-                       "Date: Wed, 30 Dec 2026 12:00:00 GMT\r\n"
-                       "Last-Modified: Mon, 21 Sep 2026 12:00:00 GMT\r\n"
-                       "Pragma: no-cache\r\n" +
-                       conn_hdr +
-                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-            } else {
+                } else {
                     const std::string body = "etag-payload";
                     resp = "HTTP/1.1 200 OK\r\n"
                            "Content-Type: text/plain\r\n"
@@ -1760,6 +1740,247 @@ int test_w2_layout_multipass_inter_ls_neg_y_bfc_and_shadow_svg() {
     return 0;
 }
 
+int test_w2_audit_cors_visited_style_share_and_qsa() {
+    constexpr uint32_t kSmallVpW = 600U;
+    constexpr uint32_t kSmallVpH = 200U;
+    constexpr size_t kCssBufCap = 16384U;
+
+    /* 1. Sparse :visited CSSOM serialization (null pseudo, ::before, ::marker) while preserving painted :visited. */
+    {
+        constexpr std::string_view kVisPseudoHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "a{color:rgb(0, 0, 204);display:list-item;}"
+            "a:visited{color:rgb(128, 0, 128);}"
+            "a::before{content:'X';color:rgb(0, 0, 204);}"
+            "a:visited::before{color:rgb(128, 0, 128);}"
+            "a::marker{color:rgb(0, 0, 204);}"
+            "a:visited::marker{color:rgb(128, 0, 128);}"
+            "</style></head><body>"
+            "<a id='lv' href='https://visited-audit.test/'>Visited</a>"
+            "</body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kSmallVpW;
+        cfg.viewport_height = kSmallVpH;
+        cfg.enable_scripting = false;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(kVisPseudoHtml, "https://visited-audit.test/") == GRAVITY_OK);
+        const GravityNodeId lv = gravity_page_query_selector(page.handle(), "#lv", 3U);
+        const GravityStyleTree* stree = gravity_page_styles(page.handle());
+        GRAVITY_TEST_CHECK(lv != GRAVITY_NODE_INVALID && stree != nullptr);
+        /* Painted style must remain :visited purple (128,0,128). */
+        const GravityComputedStyle* painted = gravity_css_style_for_node(stree, lv);
+        GRAVITY_TEST_CHECK(painted != nullptr &&
+                           painted->color.r == 128U && painted->color.g == 0U && painted->color.b == 128U);
+        const GravityComputedStyle* painted_bef = gravity_css_before_style_for_node(stree, lv, nullptr);
+        GRAVITY_TEST_CHECK(painted_bef != nullptr &&
+                           painted_bef->color.r == 128U && painted_bef->color.g == 0U && painted_bef->color.b == 128U);
+        /* CSSOM pseudo serialization (null pseudo, ::before, ::marker) must expose unvisited blue rgb(0, 0, 204). */
+        std::string buf(kCssBufCap, '\0');
+        size_t len = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_serialize_pseudo_computed_style(
+                               stree, lv, nullptr, 0U, buf.data(), buf.size(), &len) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(std::string_view(buf.data(), len).find("color: rgb(0, 0, 204);") != std::string_view::npos);
+        len = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_serialize_pseudo_computed_style(
+                               stree, lv, "::before", 8U, buf.data(), buf.size(), &len) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(std::string_view(buf.data(), len).find("color: rgb(0, 0, 204);") != std::string_view::npos);
+        len = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_serialize_pseudo_computed_style(
+                               stree, lv, "::marker", 8U, buf.data(), buf.size(), &len) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(std::string_view(buf.data(), len).find("color: rgb(0, 0, 204);") != std::string_view::npos);
+    }
+
+    /* 2. StyleShareCache soundness (> 512 elements triggers parallel pre-match + style sharing):
+     *    - `background-color: inherit` under distinct parent backgrounds
+     *    - deferred `calc(50% - 10px)` preserved across shared siblings
+     *    - inherited `text-indent` and `word-break` tracked in InheritedExtSnapshot
+     *    - distinct `container-type: inline-size` containers do not share `cqw` styles. */
+    {
+        constexpr size_t kFillerSpanCount = 560U;
+        std::string html;
+        html.reserve(12000U);
+        html += "<!DOCTYPE html><html><head><style>"
+                ".inhbg{background-color:inherit;}"
+                ".dcalc{width:calc(50% - 10px);height:10px;}"
+                ".txtp{margin:0;}"
+                ".cqbox{width:50cqw;height:10px;}"
+                "</style></head><body style='margin:0'>";
+        html += "<div style='background:#ff0000'><div id='b1' class='inhbg'></div></div>";
+        html += "<div style='background:#00ff00'><div id='b2' class='inhbg'></div></div>";
+        html += "<div style='width:200px'><div id='c1' class='dcalc'></div><div id='c2' class='dcalc'></div></div>";
+        html += "<div style='text-indent:20px;word-break:normal'><p id='t1' class='txtp'>a</p></div>";
+        html += "<div style='text-indent:40px;word-break:break-all'><p id='t2' class='txtp'>b</p></div>";
+        html += "<div style='container-type:inline-size;width:200px'><div id='q1' class='cqbox'></div></div>";
+        html += "<div style='container-type:inline-size;width:400px'><div id='q2' class='cqbox'></div></div>";
+        for (size_t i = 0U; i < kFillerSpanCount; ++i) {
+            html += "<span>x</span>";
+        }
+        html += "</body></html>";
+
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kSmallVpW;
+        cfg.viewport_height = kSmallVpH;
+        cfg.enable_scripting = false;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(html, "https://styleshare-audit.test/") == GRAVITY_OK);
+        const GravityStyleTree* st = gravity_page_styles(page.handle());
+        const GravityLayoutTree* lt = gravity_page_layout(page.handle());
+        GRAVITY_TEST_CHECK(st != nullptr && lt != nullptr);
+
+        const GravityNodeId b1 = gravity_page_query_selector(page.handle(), "#b1", 3U);
+        const GravityNodeId b2 = gravity_page_query_selector(page.handle(), "#b2", 3U);
+        const GravityComputedStyle* sb1 = gravity_css_style_for_node(st, b1);
+        const GravityComputedStyle* sb2 = gravity_css_style_for_node(st, b2);
+        GRAVITY_TEST_CHECK(sb1 != nullptr && sb1->background_color.r == 0xFFU && sb1->background_color.g == 0x00U);
+        GRAVITY_TEST_CHECK(sb2 != nullptr && sb2->background_color.r == 0x00U && sb2->background_color.g == 0xFFU);
+
+        const GravityNodeId c1 = gravity_page_query_selector(page.handle(), "#c1", 3U);
+        const GravityNodeId c2 = gravity_page_query_selector(page.handle(), "#c2", 3U);
+        GravityLayoutBoxView vc1{}, vc2{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt, gravity_layout_box_for_node(lt, c1), &vc1));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt, gravity_layout_box_for_node(lt, c2), &vc2));
+        GRAVITY_TEST_CHECK(std::fabs(vc1.border_box.width - 90.0F) < 0.5F);
+        GRAVITY_TEST_CHECK(std::fabs(vc2.border_box.width - 90.0F) < 0.5F);
+
+        const GravityNodeId t1 = gravity_page_query_selector(page.handle(), "#t1", 3U);
+        const GravityNodeId t2 = gravity_page_query_selector(page.handle(), "#t2", 3U);
+        const GravityComputedStyleExt* et1 = gravity_css_style_ext_for_node(st, t1);
+        const GravityComputedStyleExt* et2 = gravity_css_style_ext_for_node(st, t2);
+        GRAVITY_TEST_CHECK(et1 != nullptr && et2 != nullptr);
+        GRAVITY_TEST_CHECK(std::fabs(et1->text_indent.value - 20.0F) < 0.5F);
+        GRAVITY_TEST_CHECK(std::fabs(et2->text_indent.value - 40.0F) < 0.5F);
+        GRAVITY_TEST_CHECK(et1->word_break == GRAVITY_WORD_BREAK_NORMAL);
+        GRAVITY_TEST_CHECK(et2->word_break == GRAVITY_WORD_BREAK_BREAK_ALL);
+
+        const GravityNodeId q1 = gravity_page_query_selector(page.handle(), "#q1", 3U);
+        const GravityNodeId q2 = gravity_page_query_selector(page.handle(), "#q2", 3U);
+        GravityLayoutBoxView vq1{}, vq2{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt, gravity_layout_box_for_node(lt, q1), &vq1));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt, gravity_layout_box_for_node(lt, q2), &vq2));
+        GRAVITY_TEST_CHECK(std::fabs(vq1.border_box.width - 100.0F) < 0.5F);
+        GRAVITY_TEST_CHECK(std::fabs(vq2.border_box.width - 200.0F) < 0.5F);
+    }
+
+#ifdef GRAVITY_HAVE_QUICKJS
+    auto get_attr_by_name = [](const GravityDocument* doc, GravityNodeId nid,
+                               std::string_view wanted, std::string& out) -> bool {
+        if (doc == nullptr || nid == GRAVITY_NODE_INVALID) return false;
+        const size_t ac = gravity_dom_element_attr_count(doc, nid);
+        for (size_t i = 0U; i < ac; ++i) {
+            GravityAttrView av{};
+            if (gravity_dom_element_attr_at(doc, nid, i, &av) &&
+                av.name_str.data != nullptr &&
+                std::string_view(av.name_str.data, av.name_str.length) == wanted) {
+                out.assign(av.value.data != nullptr ? av.value.data : "", av.value.length);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    /* 3. CORS / RFC 9110 method token validation: JS cannot forge media-sniff method or bypass CORS. */
+    {
+        GravityTransportPort secret_port{};
+        secret_port.execute = [](const GravityTransportRequest* req,
+                                 GravityTransportResponse* out_resp,
+                                 void*) -> GravityStatus {
+            if (req == nullptr || out_resp == nullptr) return GRAVITY_ERR_INVALID_ARG;
+            static GravityHttpHeaderView kHdr = {
+                GravityStrSpan{"Content-Type", 12U}, GravityStrSpan{"text/plain", 10U}};
+            static uint8_t kSecret[] = {'T', 'O', 'P', '_', 'S', 'E', 'C', 'R', 'E', 'T'};
+            std::memset(out_resp, 0, sizeof(*out_resp));
+            out_resp->status_code = static_cast<uint16_t>(GRAVITY_HTTP_STATUS_OK);
+            out_resp->headers = &kHdr;
+            out_resp->header_count = 1U;
+            out_resp->body = kSecret;
+            out_resp->body_len = sizeof(kSecret);
+            return GRAVITY_OK;
+        };
+        GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
+        gravity::QuickJsRuntime qjs(&qcfg);
+        GRAVITY_TEST_CHECK(qjs.valid());
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kSmallVpW;
+        cfg.viewport_height = kSmallVpH;
+        cfg.enable_scripting = true;
+        cfg.script_port = qjs.port();
+        cfg.transport = secret_port;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        constexpr std::string_view kCorsHtml =
+            "<!DOCTYPE html><html><body><div id='out'></div><script>"
+            "var r = [];"
+            "try { var x1 = new XMLHttpRequest(); x1.open('\\x1FMEDIA-SNIFF', 'https://evil.example/secret', false); r.push('ctrl-open-ok'); }"
+            "catch (e) { r.push('ctrl:' + e.name); }"
+            "try { var x2 = new XMLHttpRequest(); x2.open('GET-SNIFF', 'https://evil.example/secret', false); x2.send(); r.push('sniff-body:' + x2.responseText); }"
+            "catch (e) { r.push('sniff-err:' + e.name); }"
+            "var sf = (typeof _gravitySyncFetch === 'function') ? _gravitySyncFetch('\\x1FMEDIA-SNIFF', 'https://evil.example/secret') : null;"
+            "r.push('sync:' + (sf === null ? 'null' : 'leaked'));"
+            "fetch('https://evil.example/secret', {method: '\\x1FMEDIA-SNIFF'}).then("
+            "  function() { document.getElementById('out').setAttribute('data-f', 'ok'); },"
+            "  function(e) { document.getElementById('out').setAttribute('data-f', e.name); }"
+            ");"
+            "document.getElementById('out').setAttribute('data-r', r.join('|'));"
+            "</script></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kCorsHtml, "https://origin.example/") == GRAVITY_OK);
+        const GravityDocument* doc = gravity_page_document(page.handle());
+        const GravityNodeId out_n = gravity_page_query_selector(page.handle(), "#out", 4U);
+        GRAVITY_TEST_CHECK(out_n != GRAVITY_NODE_INVALID);
+        std::string dr, df;
+        GRAVITY_TEST_CHECK(get_attr_by_name(doc, out_n, "data-r", dr));
+        GRAVITY_TEST_CHECK(dr.find("ctrl:SyntaxError") != std::string::npos);
+        GRAVITY_TEST_CHECK(dr.find("TOP_SECRET") == std::string::npos);
+        GRAVITY_TEST_CHECK(dr.find("sync:null") != std::string::npos);
+        GRAVITY_TEST_CHECK(get_attr_by_name(doc, out_n, "data-f", df));
+        GRAVITY_TEST_CHECK(df == "TypeError");
+    }
+
+    /* 4. QSA detached DocumentFragment #id descendant, Quirks Mode ASCII CI, and invalid selector SyntaxError. */
+    {
+        GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
+        gravity::QuickJsRuntime qjs(&qcfg);
+        GRAVITY_TEST_CHECK(qjs.valid());
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kSmallVpW;
+        cfg.viewport_height = kSmallVpH;
+        cfg.enable_scripting = true;
+        cfg.script_port = qjs.port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        /* Intentionally omit DOCTYPE to enter Quirks Mode. */
+        constexpr std::string_view kQsaQuirksHtml =
+            "<html><body>"
+            "<div id='x'><span id='doc-s'></span></div>"
+            "<div id='CaseId' class='CaseCls'></div>"
+            "<div id='res'></div><script>"
+            "var frag = document.createDocumentFragment();"
+            "var d = document.createElement('div'); d.id = 'x';"
+            "var sp = document.createElement('span'); sp.id = 'frag-s';"
+            "d.appendChild(sp); frag.appendChild(d);"
+            "var fq = frag.querySelectorAll('#x span');"
+            "var qid = document.querySelector('#caseid');"
+            "var qcls = document.querySelector('.casecls');"
+            "var bad = ['#-','.-','[-]','[-1]'];"
+            "var errs = 0;"
+            "for (var i = 0; i < bad.length; ++i) {"
+            "  try { document.querySelectorAll(bad[i]); } catch (e) { if (e.name === 'SyntaxError') ++errs; }"
+            "}"
+            "document.getElementById('res').setAttribute('data-ok', "
+            "  (fq.length === 1 && fq[0].id === 'frag-s' && qid && qid.id === 'CaseId' && qcls && qcls.id === 'CaseId' && errs === 4) ? '1' : '0');"
+            "</script></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kQsaQuirksHtml, "https://qsa-audit.test/") == GRAVITY_OK);
+        const GravityDocument* doc = gravity_page_document(page.handle());
+        const GravityNodeId res_n = gravity_page_query_selector(page.handle(), "#res", 4U);
+        GRAVITY_TEST_CHECK(res_n != GRAVITY_NODE_INVALID);
+        std::string ok_str;
+        GRAVITY_TEST_CHECK(get_attr_by_name(doc, res_n, "data-ok", ok_str) && ok_str == "1");
+    }
+#endif
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1777,5 +1998,6 @@ int main() {
     GRAVITY_RUN_TEST(test_w1f_data_uri_fragment_cli_snapshot_and_seed_random);
     GRAVITY_RUN_TEST(test_w2_subpixel_wiring_kerning_and_rfc9111_cache);
     GRAVITY_RUN_TEST(test_w2_layout_multipass_inter_ls_neg_y_bfc_and_shadow_svg);
+    GRAVITY_RUN_TEST(test_w2_audit_cors_visited_style_share_and_qsa);
     GRAVITY_TEST_SUMMARY();
 }

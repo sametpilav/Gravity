@@ -5014,6 +5014,7 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
             by_box[fr.bid].push_back(std::move(fr));
         }
     }
+    constexpr size_t kSentinelFragReserve = 2U;
     for (const GravityBoxId tbid : touched_text_boxes) {
         tree->boxes[tbid].text_line_frags.clear();
         auto bit = by_box.find(tbid);
@@ -5027,7 +5028,7 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
              * multi-pass flex/grid relayout!) while display_list paints each per-line /
              * justified / tab-aligned / trimmed fragment. */
             auto& dst = tree->boxes[tbid].text_line_frags;
-            dst.reserve(std::max<size_t>(2U, bit->second.size()));
+            dst.reserve(std::max<size_t>(kSentinelFragReserve, bit->second.size()));
             for (auto& fr : bit->second) {
                 dst.push_back(BoxRecord::TextLineFragment{fr.rect, std::move(fr.text)});
             }
@@ -5038,7 +5039,7 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
             /* Promote single-line trimmed/collapsed text into text_line_frags with empty
              * sentinel so b.text stays immutable across multi-pass flex/grid relayout. */
             auto& dst = tree->boxes[tbid].text_line_frags;
-            dst.reserve(2U);
+            dst.reserve(kSentinelFragReserve);
             dst.push_back(BoxRecord::TextLineFragment{
                 tree->boxes[tbid].content_box, std::move(text_rebuilt[tbid])});
             dst.push_back(BoxRecord::TextLineFragment{});

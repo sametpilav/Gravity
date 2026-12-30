@@ -1,6 +1,15 @@
 #include "quickjs_internal.hpp"
+#include <atomic>
 
 namespace gravity::qjs {
+
+namespace {
+std::atomic<uint64_t> g_qjs_dom_cache_gen{1ULL};
+} /* namespace */
+
+void invalidate_dom_query_caches() noexcept {
+    g_qjs_dom_cache_gen.fetch_add(1ULL, std::memory_order_acq_rel);
+}
 
 bool is_cdata_node(const QuickJsVmState* vm, const GravityDocument* doc, GravityNodeId node) noexcept {
     return vm != nullptr && doc != nullptr && node != GRAVITY_NODE_INVALID &&
@@ -1117,14 +1126,19 @@ thread_local QuickJsSelectorCache g_qjs_selector_cache;
 
 struct QuickJsDocIdCache {
     static constexpr size_t kMinNodesToIndex = 64U;
+    uint64_t gen = 0ULL;
+    uint64_t doc_uid = 0ULL;
     const GravityDocument* doc = nullptr;
     uint64_t version = 0ULL;
     std::unordered_map<std::string, GravityNodeId> id_map;
     std::unordered_set<std::string> dup_ids;
 
-    void ensure_built(const GravityDocument* target_doc) {
+    void ensure_built(const GravityDocument* target_doc, uint64_t target_uid) {
+        const uint64_t cur_gen = g_qjs_dom_cache_gen.load(std::memory_order_acquire);
         const uint64_t ver = gravity_dom_style_epoch(target_doc);
-        if (doc == target_doc && version == ver) return;
+        if (gen == cur_gen && doc_uid == target_uid && doc == target_doc && version == ver) return;
+        gen = cur_gen;
+        doc_uid = target_uid;
         doc = target_doc;
         version = ver;
         id_map.clear();
@@ -1152,7 +1166,9 @@ struct QuickJsDocIdCache {
         }
     }
 
-    GravityNodeId find_in_document(const GravityDocument* target_doc, std::string_view target_id) {
+    GravityNodeId find_in_document(const GravityDocument* target_doc,
+                                   uint64_t target_uid,
+                                   std::string_view target_id) {
         if (target_doc == nullptr || target_id.empty()) return GRAVITY_NODE_INVALID;
         const size_t n_nodes = gravity_document_node_count(target_doc);
         const GravityNodeId doc_root = gravity_document_root(target_doc);
@@ -1176,12 +1192,13 @@ struct QuickJsDocIdCache {
             }
             return GRAVITY_NODE_INVALID;
         }
-        ensure_built(target_doc);
+        ensure_built(target_doc, target_uid);
         const auto it = id_map.find(std::string(target_id));
         return (it != id_map.end()) ? it->second : GRAVITY_NODE_INVALID;
     }
 
     bool lookup_unique_large(const GravityDocument* target_doc,
+                             uint64_t target_uid,
                              std::string_view target_id,
                              GravityNodeId& out_node) {
         out_node = GRAVITY_NODE_INVALID;
@@ -1189,7 +1206,7 @@ struct QuickJsDocIdCache {
             gravity_document_node_count(target_doc) <= kMinNodesToIndex) {
             return false;
         }
-        ensure_built(target_doc);
+        ensure_built(target_doc, target_uid);
         const std::string key(target_id);
         if (dup_ids.contains(key)) return false;
         const auto it = id_map.find(key);
@@ -1202,6 +1219,8 @@ struct QuickJsQsaResultCache {
     static constexpr size_t kMaxEntries = 32U;
     static constexpr size_t kMinNodesToCache = 128U;
     struct Entry {
+        uint64_t gen = 0ULL;
+        uint64_t doc_uid = 0ULL;
         const GravityDocument* doc = nullptr;
         uint64_t version = 0ULL;
         GravityNodeId root = GRAVITY_NODE_INVALID;
@@ -1212,12 +1231,15 @@ struct QuickJsQsaResultCache {
     std::vector<Entry> entries;
     uint64_t clock = 0ULL;
 
-    const std::vector<GravityNodeId>* find(const GravityDocument* doc,
+    const std::vector<GravityNodeId>* find(uint64_t doc_uid,
+                                           const GravityDocument* doc,
                                            uint64_t ver,
                                            GravityNodeId root,
                                            std::string_view sel) {
+        const uint64_t cur_gen = g_qjs_dom_cache_gen.load(std::memory_order_acquire);
         for (Entry& e : entries) {
-            if (e.doc == doc && e.version == ver && e.root == root && e.sel == sel) {
+            if (e.gen == cur_gen && e.doc_uid == doc_uid && e.doc == doc && e.version == ver &&
+                e.root == root && e.sel == sel) {
                 e.stamp = ++clock;
                 return &e.nodes;
             }
@@ -1225,20 +1247,22 @@ struct QuickJsQsaResultCache {
         return nullptr;
     }
 
-    void put(const GravityDocument* doc,
+    void put(uint64_t doc_uid,
+             const GravityDocument* doc,
              uint64_t ver,
              GravityNodeId root,
              std::string_view sel,
              std::vector<GravityNodeId> nodes) {
+        const uint64_t cur_gen = g_qjs_dom_cache_gen.load(std::memory_order_acquire);
         if (entries.size() < kMaxEntries) {
-            entries.push_back(Entry{doc, ver, root, std::string(sel), std::move(nodes), ++clock});
+            entries.push_back(Entry{cur_gen, doc_uid, doc, ver, root, std::string(sel), std::move(nodes), ++clock});
             return;
         }
         size_t victim = 0U;
         for (size_t i = 1U; i < entries.size(); ++i) {
             if (entries[i].stamp < entries[victim].stamp) victim = i;
         }
-        entries[victim] = Entry{doc, ver, root, std::string(sel), std::move(nodes), ++clock};
+        entries[victim] = Entry{cur_gen, doc_uid, doc, ver, root, std::string(sel), std::move(nodes), ++clock};
     }
 };
 
@@ -1293,13 +1317,38 @@ bool parse_simple_tag_list_selector(std::string_view trimmed,
     return !out_raw_tags.empty();
 }
 
+bool is_simple_ascii_ident_selector(std::string_view sv) noexcept {
+    if (sv.empty()) return false;
+    const unsigned char c0 = static_cast<unsigned char>(sv[0]);
+    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '-')) {
+        return false;
+    }
+    /* CSS Syntax 3 §4.3.10: bare "-" and "-<digit>" are NOT valid CSS identifiers. */
+    constexpr size_t kMinNegIdentLen = 2U;
+    if (c0 == '-' && (sv.size() < kMinNegIdentLen || (sv[1] >= '0' && sv[1] <= '9'))) {
+        return false;
+    }
+    for (size_t i = 1U; i < sv.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(sv[i]);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool parse_simple_attr_presence_selector(std::string_view trimmed,
                                          std::string& out_raw_attr,
                                          std::string& out_lower_attr) {
     out_raw_attr.clear();
     out_lower_attr.clear();
-    if (trimmed.size() < 3U || trimmed.front() != '[' || trimmed.back() != ']') return false;
-    std::string_view inner = trimmed.substr(1U, trimmed.size() - 2U);
+    constexpr size_t kMinBracketAttrLen = 3U;
+    constexpr size_t kBracketOverhead = 2U;
+    if (trimmed.size() < kMinBracketAttrLen || trimmed.front() != '[' || trimmed.back() != ']') {
+        return false;
+    }
+    std::string_view inner = trimmed.substr(1U, trimmed.size() - kBracketOverhead);
     while (!inner.empty() && (inner.front() == ' ' || inner.front() == '\t' ||
                               inner.front() == '\n' || inner.front() == '\r' || inner.front() == '\f')) {
         inner.remove_prefix(1U);
@@ -1308,18 +1357,7 @@ bool parse_simple_attr_presence_selector(std::string_view trimmed,
                               inner.back() == '\n' || inner.back() == '\r' || inner.back() == '\f')) {
         inner.remove_suffix(1U);
     }
-    if (inner.empty()) return false;
-    const unsigned char c0 = static_cast<unsigned char>(inner[0]);
-    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '-')) {
-        return false;
-    }
-    for (size_t i = 1U; i < inner.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(inner[i]);
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-')) {
-            return false;
-        }
-    }
+    if (!is_simple_ascii_ident_selector(inner)) return false;
     out_raw_attr.assign(inner);
     out_lower_attr = out_raw_attr;
     for (char& ch : out_lower_attr) {
@@ -1329,11 +1367,22 @@ bool parse_simple_attr_presence_selector(std::string_view trimmed,
 }
 
 bool extract_leading_descendant_id(std::string_view trimmed, std::string_view& out_id) noexcept {
-    if (trimmed.size() < 4U || trimmed[0] != '#') return false;
+    constexpr size_t kMinLeadingIdDescLen = 4U;
+    if (trimmed.size() < kMinLeadingIdDescLen || trimmed[0] != '#') return false;
     if (trimmed.find(',') != std::string_view::npos) return false;
-    if (trimmed.find(":scope") != std::string_view::npos ||
-        trimmed.find(":SCOPE") != std::string_view::npos) {
-        return false;
+    constexpr std::string_view kScopePseudo = ":scope";
+    if (trimmed.size() >= kScopePseudo.size()) {
+        for (size_t sp = 0U; sp + kScopePseudo.size() <= trimmed.size(); ++sp) {
+            if (trimmed[sp] == ':') {
+                bool eq = true;
+                for (size_t k = 1U; k < kScopePseudo.size(); ++k) {
+                    char c = trimmed[sp + k];
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+                    if (c != kScopePseudo[k]) { eq = false; break; }
+                }
+                if (eq) return false;
+            }
+        }
     }
     size_t i = 1U;
     while (i < trimmed.size()) {
@@ -1356,28 +1405,13 @@ bool extract_leading_descendant_id(std::string_view trimmed, std::string_view& o
         ++j;
     }
     if (j >= trimmed.size() || trimmed[j] == '+' || trimmed[j] == '~') return false;
-    out_id = trimmed.substr(1U, i - 1U);
+    const std::string_view cand_id = trimmed.substr(1U, i - 1U);
+    if (!is_simple_ascii_ident_selector(cand_id)) return false;
+    out_id = cand_id;
     return true;
 }
 
 thread_local QuickJsDocIdCache g_qjs_doc_id_cache;
-
-bool is_simple_ascii_ident_selector(std::string_view sv) noexcept {
-    if (sv.empty()) return false;
-    const unsigned char c0 = static_cast<unsigned char>(sv[0]);
-    if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '-')) {
-        return false;
-    }
-    if (c0 == '-' && sv.size() >= 2U && sv[1] >= '0' && sv[1] <= '9') return false;
-    for (size_t i = 1U; i < sv.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(sv[i]);
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-              c == '_' || c == '-')) {
-            return false;
-        }
-    }
-    return true;
-}
 
 std::string_view trim_sel_ws(std::string_view s) noexcept {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n' || s.front() == '\f')) {
@@ -4169,12 +4203,15 @@ JSValue js_elem_query_selector(JSContext* ctx, JSValueConst this_val, int argc, 
     if (doc == nullptr || root == GRAVITY_NODE_INVALID) return JS_NULL;
     const std::string sel_str = js_to_std_string(ctx, argv[0]);
     const std::string_view trimmed = trim_sel_ws(sel_str);
-    if (trimmed.size() >= 2U && trimmed[0] == '#' &&
+    const bool is_quirks = (gravity_document_quirks_mode(doc) == GRAVITY_QUIRKS_YES);
+    constexpr size_t kMinPrefixSelLen = 2U;
+    const uint64_t doc_uid = (rc != nullptr) ? rc->cache_id : 0ULL;
+    if (!is_quirks && trimmed.size() >= kMinPrefixSelLen && trimmed[0] == '#' &&
         is_simple_ascii_ident_selector(trimmed.substr(1U))) {
         const std::string_view want_id = trimmed.substr(1U);
         const GravityNodeId doc_root = gravity_document_root(doc);
         if (root == doc_root) {
-            return make_doc_node_js(ctx, doc, rc, g_qjs_doc_id_cache.find_in_document(doc, want_id));
+            return make_doc_node_js(ctx, doc, rc, g_qjs_doc_id_cache.find_in_document(doc, doc_uid, want_id));
         }
         std::vector<GravityNodeId> stk;
         for (GravityNodeId ch = gravity_dom_node_last_child(doc, root);
@@ -4221,13 +4258,15 @@ JSValue query_all_to_js_array(JSContext* ctx,
     const std::string_view trimmed = trim_sel_ws(sel_str);
     const GravityNodeId doc_root = gravity_document_root(doc);
     const GravityNodeId eff_root = (root == GRAVITY_NODE_INVALID) ? doc_root : root;
+    const uint64_t doc_uid = (rc != nullptr) ? rc->cache_id : 0ULL;
+    const bool is_quirks = (gravity_document_quirks_mode(doc) == GRAVITY_QUIRKS_YES);
     const bool cacheable =
         (gravity_document_node_count(doc) >= QuickJsQsaResultCache::kMinNodesToCache &&
          trimmed.find(':') == std::string_view::npos);
     const uint64_t cur_ver = cacheable ? gravity_dom_style_epoch(doc) : 0ULL;
     if (cacheable) {
         if (const std::vector<GravityNodeId>* cached =
-                g_qjs_qsa_cache.find(doc, cur_ver, eff_root, trimmed)) {
+                g_qjs_qsa_cache.find(doc_uid, doc, cur_ver, eff_root, trimmed)) {
             JSValue arr = JS_NewArray(ctx);
             for (size_t i = 0U; i < cached->size(); ++i) {
                 JS_SetPropertyUint32(
@@ -4237,16 +4276,18 @@ JSValue query_all_to_js_array(JSContext* ctx,
             return arr;
         }
     }
-    if (trimmed.size() >= 2U && trimmed[0] == '.' &&
+    constexpr size_t kMinPrefixSelLen = 2U;
+    if (!is_quirks && trimmed.size() >= kMinPrefixSelLen && trimmed[0] == '.' &&
         is_simple_ascii_ident_selector(trimmed.substr(1U))) {
         return collect_by_class_js(ctx, const_cast<GravityDocument*>(doc), rc, eff_root,
                                    trimmed.substr(1U));
     }
-    if (trimmed.size() >= 2U && trimmed[0] == '#' &&
+    if (!is_quirks && trimmed.size() >= kMinPrefixSelLen && trimmed[0] == '#' &&
         is_simple_ascii_ident_selector(trimmed.substr(1U))) {
         const std::string_view want_id = trimmed.substr(1U);
         GravityNodeId uniq_id_node = GRAVITY_NODE_INVALID;
-        if (eff_root == doc_root && g_qjs_doc_id_cache.lookup_unique_large(doc, want_id, uniq_id_node)) {
+        if (eff_root == doc_root &&
+            g_qjs_doc_id_cache.lookup_unique_large(doc, doc_uid, want_id, uniq_id_node)) {
             JSValue arr = JS_NewArray(ctx);
             if (uniq_id_node != GRAVITY_NODE_INVALID) {
                 JS_SetPropertyUint32(
@@ -4346,7 +4387,7 @@ JSValue query_all_to_js_array(JSContext* ctx,
                     ctx, arr, static_cast<uint32_t>(i),
                     make_doc_node_js(ctx, const_cast<GravityDocument*>(doc), rc, found_nodes[i]));
             }
-            if (cacheable) g_qjs_qsa_cache.put(doc, cur_ver, eff_root, trimmed, std::move(found_nodes));
+            if (cacheable) g_qjs_qsa_cache.put(doc_uid, doc, cur_ver, eff_root, trimmed, std::move(found_nodes));
             return arr;
         }
     }
@@ -4420,7 +4461,7 @@ JSValue query_all_to_js_array(JSContext* ctx,
                     ctx, arr, static_cast<uint32_t>(i),
                     make_doc_node_js(ctx, const_cast<GravityDocument*>(doc), rc, found_nodes[i]));
             }
-            if (cacheable) g_qjs_qsa_cache.put(doc, cur_ver, eff_root, trimmed, std::move(found_nodes));
+            if (cacheable) g_qjs_qsa_cache.put(doc_uid, doc, cur_ver, eff_root, trimmed, std::move(found_nodes));
             return arr;
         }
     }
@@ -4430,15 +4471,17 @@ JSValue query_all_to_js_array(JSContext* ctx,
         return throw_dom_exception(ctx, "SyntaxError", "Invalid selector");
     }
 
-    /* Fast ID-anchored subtree narrowing for `#id <descendant>` selectors. */
+    /* Fast ID-anchored subtree narrowing for `#id <descendant>` selectors on connected trees. */
     GravityNodeId query_root = root;
-    {
+    const bool root_connected_to_doc =
+        (eff_root == doc_root || gravity_dom_tree_root(doc, eff_root) == doc_root);
+    if (!is_quirks && root_connected_to_doc) {
         std::string_view anchor_id;
         GravityNodeId anchor_node = GRAVITY_NODE_INVALID;
         if (extract_leading_descendant_id(trimmed, anchor_id) &&
-            g_qjs_doc_id_cache.lookup_unique_large(doc, anchor_id, anchor_node)) {
+            g_qjs_doc_id_cache.lookup_unique_large(doc, doc_uid, anchor_id, anchor_node)) {
             if (anchor_node == GRAVITY_NODE_INVALID) {
-                if (cacheable) g_qjs_qsa_cache.put(doc, cur_ver, eff_root, trimmed, {});
+                if (cacheable) g_qjs_qsa_cache.put(doc_uid, doc, cur_ver, eff_root, trimmed, {});
                 return JS_NewArray(ctx);
             }
             bool anchor_under_root = (eff_root == doc_root);
@@ -4478,7 +4521,7 @@ JSValue query_all_to_js_array(JSContext* ctx,
             gravity_css_node_list_free(nullptr, nodes);
         }
     }
-    if (cacheable) g_qjs_qsa_cache.put(doc, cur_ver, eff_root, trimmed, std::move(cached_vec));
+    if (cacheable) g_qjs_qsa_cache.put(doc_uid, doc, cur_ver, eff_root, trimmed, std::move(cached_vec));
     return arr;
 }
 
@@ -4626,10 +4669,13 @@ JSValue js_native_scan_dom_sync(JSContext* ctx, JSValueConst, int argc, JSValueC
                                              JS_NewStringLen(ctx, aval.data(), aval.size()));
                     }
                 }
-                if (event_ns && av.ns == GRAVITY_NS_NONE && aname.size() >= 3U &&
+                constexpr size_t kMinInlineEventAttrLen = 3U;
+                constexpr size_t kEventAttrCharIdx2 = 2U;
+                if (event_ns && av.ns == GRAVITY_NS_NONE && aname.size() >= kMinInlineEventAttrLen &&
                     (aname[0] == 'o' || aname[0] == 'O') &&
                     (aname[1] == 'n' || aname[1] == 'N') &&
-                    ((aname[2] >= 'a' && aname[2] <= 'z') || (aname[2] >= 'A' && aname[2] <= 'Z'))) {
+                    ((aname[kEventAttrCharIdx2] >= 'a' && aname[kEventAttrCharIdx2] <= 'z') ||
+                     (aname[kEventAttrCharIdx2] >= 'A' && aname[kEventAttrCharIdx2] <= 'Z'))) {
                     std::string low(aname);
                     for (char& ch : low) {
                         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
@@ -4653,11 +4699,15 @@ JSValue js_native_scan_dom_sync(JSContext* ctx, JSValueConst, int argc, JSValueC
         }
     }
 
+    constexpr uint32_t kResIdxFrameCnt = 0U;
+    constexpr uint32_t kResIdxIds = 1U;
+    constexpr uint32_t kResIdxNames = 2U;
+    constexpr uint32_t kResIdxHandlers = 3U;
     JSValue out = JS_NewArray(ctx);
-    JS_SetPropertyUint32(ctx, out, 0U, JS_NewUint32(ctx, frame_cnt));
-    JS_SetPropertyUint32(ctx, out, 1U, ids_arr);
-    JS_SetPropertyUint32(ctx, out, 2U, names_arr);
-    JS_SetPropertyUint32(ctx, out, 3U, handlers_arr);
+    JS_SetPropertyUint32(ctx, out, kResIdxFrameCnt, JS_NewUint32(ctx, frame_cnt));
+    JS_SetPropertyUint32(ctx, out, kResIdxIds, ids_arr);
+    JS_SetPropertyUint32(ctx, out, kResIdxNames, names_arr);
+    JS_SetPropertyUint32(ctx, out, kResIdxHandlers, handlers_arr);
     return out;
 }
 
@@ -4671,14 +4721,16 @@ JSValue js_native_subtree_meta(JSContext* ctx, JSValueConst, int argc, JSValueCo
     std::shared_ptr<DetachedDocRc> rc;
     const GravityNodeId root = resolve_doc_node(vm, argv[0], &doc, &rc);
     if (doc == nullptr || root == GRAVITY_NODE_INVALID) return JS_NULL;
-    const bool want_ids = (argc >= 2 && JS_ToBool(ctx, argv[1]) > 0);
+    constexpr int kWantIdsArgCount = 2;
+    constexpr uint32_t kSubtreeMetaFirstIdIdx = 2U;
+    const bool want_ids = (argc >= kWantIdsArgCount && JS_ToBool(ctx, argv[1]) > 0);
     const GravityNodeKind rk = gravity_dom_node_kind(doc, root);
     if (rk == GRAVITY_NODE_TEXT || rk == GRAVITY_NODE_COMMENT) return JS_NULL;
 
     bool has_style = (rk == GRAVITY_NODE_DOCUMENT_FRAGMENT);
     bool has_frame = false;
     JSValue out = JS_NewArray(ctx);
-    uint32_t out_i = 2U;
+    uint32_t out_i = kSubtreeMetaFirstIdIdx;
 
     std::vector<GravityNodeId> stk{root};
     while (!stk.empty()) {
@@ -5995,6 +6047,7 @@ JSValue js_doc_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueCon
 JSValue js_doc_open(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_UNDEFINED;
+    invalidate_dom_query_caches();
     if (auto* dw = static_cast<JsDetachedDocWrap*>(JS_GetOpaque(this_val, vm->detached_doc_class_id))) {
         if (dw->iframe_node != GRAVITY_NODE_INVALID && vm->host.iframe_doc_open != nullptr) {
             (void)vm->host.iframe_doc_open(dw->iframe_node, vm->host.host_ctx);
@@ -6008,6 +6061,7 @@ JSValue js_doc_open(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
 JSValue js_doc_close(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_UNDEFINED;
+    invalidate_dom_query_caches();
     if (auto* dw = static_cast<JsDetachedDocWrap*>(JS_GetOpaque(this_val, vm->detached_doc_class_id))) {
         if (dw->iframe_node != GRAVITY_NODE_INVALID && vm->host.iframe_doc_close != nullptr) {
             (void)vm->host.iframe_doc_close(dw->iframe_node, vm->host.host_ctx);
@@ -6035,10 +6089,13 @@ JSValue js_doc_query_selector(JSContext* ctx, JSValueConst this_val, int argc, J
     GravityDocument* doc = resolve_this_doc(vm, this_val, &rc);
     if (doc == nullptr) return JS_NULL;
     const std::string_view trimmed = trim_sel_ws(sel);
-    if (trimmed.size() >= 2U && trimmed[0] == '#' &&
+    const bool is_quirks = (gravity_document_quirks_mode(doc) == GRAVITY_QUIRKS_YES);
+    constexpr size_t kMinIdSelLen = 2U;
+    const uint64_t doc_uid = (rc != nullptr) ? rc->cache_id : 0ULL;
+    if (!is_quirks && trimmed.size() >= kMinIdSelLen && trimmed[0] == '#' &&
         is_simple_ascii_ident_selector(trimmed.substr(1U))) {
         return make_doc_node_js(ctx, doc, rc,
-                                g_qjs_doc_id_cache.find_in_document(doc, trimmed.substr(1U)));
+                                g_qjs_doc_id_cache.find_in_document(doc, doc_uid, trimmed.substr(1U)));
     }
     const GravityCssSelectorList* list = g_qjs_selector_cache.get_or_parse(sel);
     if (list == nullptr) {
@@ -6069,7 +6126,8 @@ JSValue js_doc_get_element_by_id(JSContext* ctx, JSValueConst this_val, int argc
     if (doc == nullptr) return JS_NULL;
     const std::string target_id = js_to_std_string(ctx, argv[0]);
     if (target_id.empty()) return JS_NULL;
-    return make_doc_node_js(ctx, doc, rc, g_qjs_doc_id_cache.find_in_document(doc, target_id));
+    const uint64_t doc_uid = (rc != nullptr) ? rc->cache_id : 0ULL;
+    return make_doc_node_js(ctx, doc, rc, g_qjs_doc_id_cache.find_in_document(doc, doc_uid, target_id));
 }
 
 JSValue js_doc_create_element(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -8935,7 +8993,7 @@ void append_dom_boot_extras_doc_ids_js(std::string& out) {
         "        const fk = e.fam.toLowerCase() + '|' + e.wt + '|' + e.st;\n"
         "        const prev = winners.get(fk);\n"
         "        if (!prev) { order.push(fk); winners.set(fk, e); }\n"
-        "        else if (e.rk >= prev.rk) { winners.set(fk, e); }\n"
+        "        else if (e.rk >= prev.rk) { if (prev.loaded && !e.loaded) e.loaded = true; winners.set(fk, e); }\n"
         "      }\n"
         "      const keptManual = _ffList.filter(f => !f._cssRule);\n"
         "      _ffList.length = 0;\n"

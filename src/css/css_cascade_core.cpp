@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -3089,8 +3090,11 @@ void collect_expanded_declaration(PropMap& map,
                        fn_low == "repeating-radial-gradient" || fn_low == "conic-gradient" ||
                        fn_low == "repeating-conic-gradient";
             };
+            constexpr GravityCssColor kProbeBlack{
+                0U, 0U, 0U, static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)};
+            constexpr size_t kMinLightDarkTokens = 4U;
             auto group_is_color_light_dark = [&](const std::vector<Token>& grp) -> bool {
-                if (grp.size() < 4U || grp.front().kind != TokenKind::Function ||
+                if (grp.size() < kMinLightDarkTokens || grp.front().kind != TokenKind::Function ||
                     grp.back().kind != TokenKind::RightParen ||
                     ascii_lower(grp.front().text) != "light-dark") {
                     return false;
@@ -3102,8 +3106,6 @@ void collect_expanded_declaration(PropMap& map,
                         return false;
                     }
                 }
-                constexpr GravityCssColor kProbeBlack{
-                    0U, 0U, 0U, static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)};
                 CssColorValue probe_cv{};
                 return parse_css_color_value(grp, css_color_from_u8(kProbeBlack), false, probe_cv);
             };
@@ -3115,6 +3117,14 @@ void collect_expanded_declaration(PropMap& map,
                 }
             }
             if (ld_idx < last_parts.size()) {
+                /* CSS Backgrounds 3 §3.10: reject duplicate <color> in the final background layer. */
+                for (size_t pi = 0U; pi < last_parts.size(); ++pi) {
+                    if (pi == ld_idx) continue;
+                    CssColorValue dup_cv{};
+                    if (parse_css_color_value(last_parts[pi], css_color_from_u8(kProbeBlack), false, dup_cv)) {
+                        return;
+                    }
+                }
                 std::vector<Token> stripped;
                 const Token comma_tok{TokenKind::Comma, ",", {}, 0.0, false, false, '\0'};
                 const Token sp_tok{TokenKind::Whitespace, " ", {}, 0.0, false, false, '\0'};
@@ -3134,8 +3144,10 @@ void collect_expanded_declaration(PropMap& map,
                 }
                 const size_t bgc_before = map["background-color"].size();
                 (void)expand_visual_fx_shorthand(map, name_lower, stripped, key);
-                map["background-color"].resize(bgc_before);
-                push_candidate(map, "background-color", key, last_parts[ld_idx]);
+                if (map["background-color"].size() > bgc_before) {
+                    map["background-color"].resize(bgc_before);
+                    push_candidate(map, "background-color", key, last_parts[ld_idx]);
+                }
                 return;
             }
         }
@@ -5019,10 +5031,14 @@ void apply_counter_ops(PropMap& prop_map,
         return out;
     };
 
+    constexpr uint32_t kCounterOpTagReset = 1U;
+    constexpr uint32_t kCounterOpTagSet = 2U;
+    constexpr uint32_t kCounterOpTagIncrement = 3U;
+
     if (auto it = prop_map.find("counter-reset"); it != prop_map.end()) {
         if (const CandidateDecl* w = select_winning_candidate(it->second)) {
             for (const auto& [name, val] : parse_counter_pairs(w->tokens, 0)) {
-                mix_pair(1U, name, val);
+                mix_pair(kCounterOpTagReset, name, val);
                 counters[name].push_back(val);
                 scope_created_names.push_back(name);
             }
@@ -5031,7 +5047,7 @@ void apply_counter_ops(PropMap& prop_map,
     if (auto it = prop_map.find("counter-set"); it != prop_map.end()) {
         if (const CandidateDecl* w = select_winning_candidate(it->second)) {
             for (const auto& [name, val] : parse_counter_pairs(w->tokens, 0)) {
-                mix_pair(2U, name, val);
+                mix_pair(kCounterOpTagSet, name, val);
                 auto& vec = counters[name];
                 if (vec.empty()) {
                     vec.push_back(val);
@@ -5047,7 +5063,7 @@ void apply_counter_ops(PropMap& prop_map,
             const auto pairs = parse_counter_pairs(w->tokens, 1);
             for (size_t pi = 0U; pi < pairs.size(); ++pi) {
                 const auto& [name, inc] = pairs[pi];
-                mix_pair(3U, name, inc);
+                mix_pair(kCounterOpTagIncrement, name, inc);
                 auto& vec = counters[name];
                 if (vec.empty()) {
                     vec.push_back(inc);
@@ -6233,6 +6249,7 @@ struct CombinedSheetRuleIndex {
     float built_vp_h = 0.0F;
     float built_root_font_px = 0.0F;
     bool built_prefers_dark = false;
+    bool built_prefers_reduced_motion = false;
     bool has_has_selector = false;
     bool has_has_sibling_rel = false;
     bool has_complex_non_subj_has = false;
@@ -6248,6 +6265,9 @@ struct CombinedSheetRuleIndex {
     bool has_visited_selector = false;
     bool visited_has_sibling_comb = false;
     bool visited_has_pseudo = false;
+    bool any_var_has_dynamic_fn = false;
+    static constexpr uint8_t kRuleShareFlagUnshareable = 1U << 0U;
+    static constexpr uint8_t kRuleShareFlagUsesVar = 1U << 1U;
     std::vector<std::vector<uint8_t>> rule_unshareable;
 
     uint64_t eval_non_subj_has_mask(const GravityDocument* doc,
@@ -6308,7 +6328,8 @@ struct CombinedSheetRuleIndex {
                built_vp_w == opts.viewport_width_px &&
                built_vp_h == opts.viewport_height_px &&
                built_root_font_px == opts.root_font_px &&
-               built_prefers_dark == opts.prefers_dark_color_scheme;
+               built_prefers_dark == opts.prefers_dark_color_scheme &&
+               built_prefers_reduced_motion == opts.prefers_reduced_motion;
     }
 
     void build(const std::vector<const GravityCssStylesheet*>& sheets,
@@ -6322,6 +6343,7 @@ struct CombinedSheetRuleIndex {
         }
         if (total_rules <= kCssRuleIndexMinRules) return;
         std::unordered_map<std::string_view, bool> mq_cache;
+        any_var_has_dynamic_fn = false;
         rule_unshareable.clear();
         rule_unshareable.resize(sheets.size());
         for (size_t si = 0U; si < sheets.size(); ++si) {
@@ -6343,7 +6365,10 @@ struct CombinedSheetRuleIndex {
                 }
                 if (!rule.scopes.empty()) has_scope_rule = true;
                 bool unshareable = rule.is_starting_style || !rule.container_queries.empty();
+                bool uses_var = false;
                 for (const Declaration& d : rule.declarations) {
+                    const bool is_custom_prop =
+                        d.name_lower.size() >= 2U && d.name_lower[0] == '-' && d.name_lower[1] == '-';
                     if (d.name_lower == "counter-reset" ||
                         d.name_lower == "counter-increment" ||
                         d.name_lower == "counter-set") {
@@ -6351,29 +6376,43 @@ struct CombinedSheetRuleIndex {
                         unshareable = true;
                     }
                     if (!unshareable &&
-                        (d.name_lower == "content" || d.name_lower == "grid-template-columns" ||
+                        (d.name_lower == "all" || d.name_lower == "content" ||
+                         d.name_lower == "grid-template-columns" ||
                          d.name_lower == "grid-template-rows" || d.name_lower == "grid-template" ||
                          d.name_lower == "grid" || d.name_lower == "grid-auto-columns" ||
                          d.name_lower == "grid-auto-rows")) {
                         unshareable = true;
                     }
-                    if (!has_sibling_count_fn || !unshareable) {
-                        for (const Token& tk : d.value_tokens) {
-                            if (tk.kind == TokenKind::Function || tk.kind == TokenKind::Ident) {
-                                const std::string tl = ascii_lower(tk.text);
-                                if (tl.find("sibling-count") != std::string::npos) {
-                                    has_sibling_count_fn = true;
-                                    unshareable = true;
-                                } else if (tl == "attr" || tl == "counter" || tl == "counters" ||
-                                           tl == "sibling-index" || tl == "anchor" ||
-                                           tl == "anchor-size" || tl == "env" || tl == "subgrid") {
-                                    unshareable = true;
-                                }
+                    for (const Token& tk : d.value_tokens) {
+                        if (tk.kind == TokenKind::Function) {
+                            const std::string tl = ascii_lower(tk.text);
+                            if (tl.find("sibling-count") != std::string::npos) {
+                                has_sibling_count_fn = true;
+                                unshareable = true;
+                                if (is_custom_prop) any_var_has_dynamic_fn = true;
+                            } else if (tl == "attr" || tl == "counter" || tl == "counters" ||
+                                       tl == "sibling-index" || tl == "anchor" ||
+                                       tl == "anchor-size" || tl == "env" || tl == "random") {
+                                unshareable = true;
+                                if (is_custom_prop) any_var_has_dynamic_fn = true;
+                            } else if (tl == "var") {
+                                uses_var = true;
+                            }
+                        } else if (tk.kind == TokenKind::Ident) {
+                            const std::string tl = ascii_lower(tk.text);
+                            if (tl == "inherit" || tl == "subgrid") {
+                                unshareable = true;
+                            } else if (tl.find("sibling-count") != std::string::npos) {
+                                has_sibling_count_fn = true;
+                                unshareable = true;
+                                if (is_custom_prop) any_var_has_dynamic_fn = true;
                             }
                         }
                     }
                 }
-                if (unshareable) rule_unshareable[si][ri] = 1U;
+                rule_unshareable[si][ri] = static_cast<uint8_t>(
+                    (unshareable ? kRuleShareFlagUnshareable : 0U) |
+                    (uses_var ? kRuleShareFlagUsesVar : 0U));
                 const uint64_t packed = pack(si, ri);
                 auto record_vis_flags = [&](const ComplexSelector& vsel) {
                     if (!selector_contains_visited(vsel)) return;
@@ -6426,6 +6465,7 @@ struct CombinedSheetRuleIndex {
         built_vp_h = opts.viewport_height_px;
         built_root_font_px = opts.root_font_px;
         built_prefers_dark = opts.prefers_dark_color_scheme;
+        built_prefers_reduced_motion = opts.prefers_reduced_motion;
         media_filtered = true;
         built = true;
     }
@@ -9277,6 +9317,16 @@ bool is_dynamic_interactive_tag(const GravityDocument* doc, GravityNodeId node) 
 }
 
 struct InheritedExtSnapshot {
+    static constexpr uint32_t kRgbaShiftR = 24U;
+    static constexpr uint32_t kRgbaShiftG = 16U;
+    static constexpr uint32_t kRgbaShiftB = 8U;
+    static uint32_t pack_rgba(GravityCssColor c) noexcept {
+        return (static_cast<uint32_t>(c.r) << kRgbaShiftR) |
+               (static_cast<uint32_t>(c.g) << kRgbaShiftG) |
+               (static_cast<uint32_t>(c.b) << kRgbaShiftB) |
+               static_cast<uint32_t>(c.a);
+    }
+
     float letter_spacing_px = 0.0F;
     float word_spacing_px = 0.0F;
     float font_style_oblique_deg = 0.0F;
@@ -9285,6 +9335,18 @@ struct InheritedExtSnapshot {
     float line_height_number = -1.0F;
     float zoom = 1.0F;
     float effective_zoom = 1.0F;
+    float text_stroke_width_px = 0.0F;
+    float tab_size_value = 0.0F;
+    float text_shadow_ox = 0.0F;
+    float text_shadow_oy = 0.0F;
+    float text_shadow_blur = 0.0F;
+    float text_indent_value = 0.0F;
+    float text_indent_percent = 0.0F;
+    uint32_t text_fill_color_rgba = 0U;
+    uint32_t text_stroke_color_rgba = 0U;
+    uint32_t text_shadow_color_rgba = 0U;
+    uint32_t accent_color_rgba = 0U;
+    uint32_t svg_fill_rgba = 0U;
     uint8_t font_italic = 0U;
     uint8_t has_font_style_oblique = 0U;
     uint8_t has_font_style_oblique_angle = 0U;
@@ -9299,7 +9361,29 @@ struct InheritedExtSnapshot {
     uint8_t text_transform = 0U;
     uint8_t color_scheme_flags = 0U;
     uint8_t container_type = 0U;
+    uint8_t caption_side_bottom = 0U;
+    uint8_t empty_cells_hide = 0U;
+    uint8_t interpolate_size = 0U;
+    uint8_t has_text_fill_color = 0U;
+    uint8_t has_text_stroke_color = 0U;
+    uint8_t word_break = 0U;
+    uint8_t overflow_wrap = 0U;
+    uint8_t hyphens = 0U;
+    uint8_t text_align_last = 0U;
+    uint8_t hanging_punctuation_flags = 0U;
+    uint8_t white_space_collapse = 0U;
+    uint8_t has_tab_size = 0U;
+    uint8_t tab_size_is_px = 0U;
+    uint8_t has_text_shadow = 0U;
+    uint8_t text_indent_unit = 0U;
+    uint8_t text_indent_hanging = 0U;
+    uint8_t text_indent_each_line = 0U;
+    uint8_t has_accent_color = 0U;
+    uint8_t has_svg_fill = 0U;
+    uint8_t content_visibility = 0U;
+    uint8_t contain_flags = 0U;
     char font_family[GRAVITY_CSS_FONT_FAMILY_MAX]{};
+    char position_anchor[GRAVITY_CSS_ANCHOR_NAME_MAX]{};
 
     static InheritedExtSnapshot capture(const GravityComputedStyleExt& e) noexcept {
         InheritedExtSnapshot s{};
@@ -9311,6 +9395,18 @@ struct InheritedExtSnapshot {
         s.line_height_number = e.line_height_number;
         s.zoom = e.zoom;
         s.effective_zoom = e.effective_zoom;
+        s.text_stroke_width_px = e.text_stroke_width_px;
+        s.tab_size_value = e.tab_size_value;
+        s.text_shadow_ox = e.text_shadow.offset_x_px;
+        s.text_shadow_oy = e.text_shadow.offset_y_px;
+        s.text_shadow_blur = e.text_shadow.blur_px;
+        s.text_indent_value = e.text_indent.value;
+        s.text_indent_percent = e.text_indent.percent;
+        s.text_fill_color_rgba = pack_rgba(e.text_fill_color);
+        s.text_stroke_color_rgba = pack_rgba(e.text_stroke_color);
+        s.text_shadow_color_rgba = pack_rgba(e.text_shadow.color);
+        s.accent_color_rgba = pack_rgba(e.accent_color);
+        s.svg_fill_rgba = pack_rgba(e.svg_fill);
         s.font_italic = e.font_italic ? 1U : 0U;
         s.has_font_style_oblique = e.has_font_style_oblique ? 1U : 0U;
         s.has_font_style_oblique_angle = e.has_font_style_oblique_angle ? 1U : 0U;
@@ -9325,7 +9421,29 @@ struct InheritedExtSnapshot {
         s.text_transform = static_cast<uint8_t>(e.text_transform);
         s.color_scheme_flags = e.color_scheme_flags;
         s.container_type = static_cast<uint8_t>(e.container_type);
+        s.caption_side_bottom = e.caption_side_bottom ? 1U : 0U;
+        s.empty_cells_hide = e.empty_cells_hide ? 1U : 0U;
+        s.interpolate_size = e.interpolate_size;
+        s.has_text_fill_color = e.has_text_fill_color ? 1U : 0U;
+        s.has_text_stroke_color = e.has_text_stroke_color ? 1U : 0U;
+        s.word_break = static_cast<uint8_t>(e.word_break);
+        s.overflow_wrap = static_cast<uint8_t>(e.overflow_wrap);
+        s.hyphens = static_cast<uint8_t>(e.hyphens);
+        s.text_align_last = static_cast<uint8_t>(e.text_align_last);
+        s.hanging_punctuation_flags = e.hanging_punctuation_flags;
+        s.white_space_collapse = static_cast<uint8_t>(e.white_space_collapse);
+        s.has_tab_size = e.has_tab_size ? 1U : 0U;
+        s.tab_size_is_px = e.tab_size_is_px ? 1U : 0U;
+        s.has_text_shadow = e.text_shadow.has_shadow ? 1U : 0U;
+        s.text_indent_unit = static_cast<uint8_t>(e.text_indent.unit);
+        s.text_indent_hanging = e.text_indent_hanging ? 1U : 0U;
+        s.text_indent_each_line = e.text_indent_each_line ? 1U : 0U;
+        s.has_accent_color = e.has_accent_color ? 1U : 0U;
+        s.has_svg_fill = e.has_svg_fill ? 1U : 0U;
+        s.content_visibility = static_cast<uint8_t>(e.content_visibility);
+        s.contain_flags = e.contain_flags;
         std::memcpy(s.font_family, e.font_family, sizeof(s.font_family));
+        std::memcpy(s.position_anchor, e.position_anchor, sizeof(s.position_anchor));
         return s;
     }
 
@@ -9337,6 +9455,18 @@ struct InheritedExtSnapshot {
                loaded_font_ch_ratio == o.loaded_font_ch_ratio &&
                line_height_number == o.line_height_number &&
                zoom == o.zoom && effective_zoom == o.effective_zoom &&
+               text_stroke_width_px == o.text_stroke_width_px &&
+               tab_size_value == o.tab_size_value &&
+               text_shadow_ox == o.text_shadow_ox &&
+               text_shadow_oy == o.text_shadow_oy &&
+               text_shadow_blur == o.text_shadow_blur &&
+               text_indent_value == o.text_indent_value &&
+               text_indent_percent == o.text_indent_percent &&
+               text_fill_color_rgba == o.text_fill_color_rgba &&
+               text_stroke_color_rgba == o.text_stroke_color_rgba &&
+               text_shadow_color_rgba == o.text_shadow_color_rgba &&
+               accent_color_rgba == o.accent_color_rgba &&
+               svg_fill_rgba == o.svg_fill_rgba &&
                font_italic == o.font_italic &&
                has_font_style_oblique == o.has_font_style_oblique &&
                has_font_style_oblique_angle == o.has_font_style_oblique_angle &&
@@ -9351,7 +9481,29 @@ struct InheritedExtSnapshot {
                text_transform == o.text_transform &&
                color_scheme_flags == o.color_scheme_flags &&
                container_type == o.container_type &&
-               std::memcmp(font_family, o.font_family, sizeof(font_family)) == 0;
+               caption_side_bottom == o.caption_side_bottom &&
+               empty_cells_hide == o.empty_cells_hide &&
+               interpolate_size == o.interpolate_size &&
+               has_text_fill_color == o.has_text_fill_color &&
+               has_text_stroke_color == o.has_text_stroke_color &&
+               word_break == o.word_break &&
+               overflow_wrap == o.overflow_wrap &&
+               hyphens == o.hyphens &&
+               text_align_last == o.text_align_last &&
+               hanging_punctuation_flags == o.hanging_punctuation_flags &&
+               white_space_collapse == o.white_space_collapse &&
+               has_tab_size == o.has_tab_size &&
+               tab_size_is_px == o.tab_size_is_px &&
+               has_text_shadow == o.has_text_shadow &&
+               text_indent_unit == o.text_indent_unit &&
+               text_indent_hanging == o.text_indent_hanging &&
+               text_indent_each_line == o.text_indent_each_line &&
+               has_accent_color == o.has_accent_color &&
+               has_svg_fill == o.has_svg_fill &&
+               content_visibility == o.content_visibility &&
+               contain_flags == o.contain_flags &&
+               std::memcmp(font_family, o.font_family, sizeof(font_family)) == 0 &&
+               std::memcmp(position_anchor, o.position_anchor, sizeof(position_anchor)) == 0;
     }
 };
 
@@ -9506,6 +9658,12 @@ void resolve_node_iterative(const GravityDocument* doc,
     constexpr size_t kMinElemsForParallelMatch = 512U;
     constexpr size_t kMaxCascadeMatchThreads = 8U;
     constexpr size_t kStyleShareCacheMaxEntries = 2048U;
+    constexpr size_t kWorkItemsInitDivisor = 2U;
+    constexpr size_t kWorkItemsInitPad = 16U;
+    constexpr size_t kBloomWalkInitCap = 256U;
+    constexpr size_t kWorkerRefsInitCap = 128U;
+    constexpr size_t kInhInternInitCap = 256U;
+    constexpr size_t kStyleShareInitCap = 512U;
     constexpr uint64_t kStyleShareFnvOffset = 14695981039346656037ULL;
     constexpr uint64_t kStyleShareFnvPrime = 1099511628211ULL;
 
@@ -9521,7 +9679,7 @@ void resolve_node_iterative(const GravityDocument* doc,
             uint64_t self_bloom = 0ULL;
         };
         std::vector<PreMatchWorkItem> work_items;
-        work_items.reserve(out_tree->styles.size() / 2U + 16U);
+        work_items.reserve(out_tree->styles.size() / kWorkItemsInitDivisor + kWorkItemsInitPad);
         const GravityNodeId doc_root_pm = gravity_document_root(doc);
         {
             struct BloomWalk {
@@ -9529,7 +9687,7 @@ void resolve_node_iterative(const GravityDocument* doc,
                 uint64_t parent_bloom = 0ULL;
             };
             std::vector<BloomWalk> bstk;
-            bstk.reserve(256U);
+            bstk.reserve(kBloomWalkInitCap);
             bstk.push_back(BloomWalk{root_node, 0ULL});
             std::string bk_buf;
             while (!bstk.empty()) {
@@ -9660,11 +9818,17 @@ void resolve_node_iterative(const GravityDocument* doc,
                        gravity_str_eq_ascii_ci(av.name_str, GravityStrSpan{"itemtype", 8U});
             };
 
+            const uint8_t req_share_flag_mask =
+                active_combined_idx->any_var_has_dynamic_fn
+                    ? static_cast<uint8_t>(CombinedSheetRuleIndex::kRuleShareFlagUnshareable |
+                                           CombinedSheetRuleIndex::kRuleShareFlagUsesVar)
+                    : CombinedSheetRuleIndex::kRuleShareFlagUnshareable;
+
             auto worker_fn = [&](size_t beg, size_t end) {
                 HasEvalCache local_has;
                 ElemMatchKeys local_keys;
                 std::vector<uint64_t> local_refs;
-                local_refs.reserve(128U);
+                local_refs.reserve(kWorkerRefsInitCap);
                 for (size_t wi = beg; wi < end; ++wi) {
                     const PreMatchWorkItem& item = work_items[wi];
                     const GravityNodeId nid = item.node;
@@ -9697,7 +9861,7 @@ void resolve_node_iterative(const GravityDocument* doc,
                             if (all_rules_shareable &&
                                 (si >= active_combined_idx->rule_unshareable.size() ||
                                  ri >= active_combined_idx->rule_unshareable[si].size() ||
-                                 active_combined_idx->rule_unshareable[si][ri] != 0U)) {
+                                 (active_combined_idx->rule_unshareable[si][ri] & req_share_flag_mask) != 0U)) {
                                 all_rules_shareable = false;
                             }
                         }
@@ -9809,6 +9973,10 @@ void resolve_node_iterative(const GravityDocument* doc,
         }
     }
 
+    constexpr uint32_t kCtxShiftTableRules = 1U;
+    constexpr uint32_t kCtxBitDisplayNone = 1U << 5U;
+    constexpr uint32_t kCtxBitFlexOrGrid = 1U << 6U;
+    constexpr uint32_t kCtxBitSizeContainer = 1U << 7U;
     struct InheritedStateKey {
         uint8_t visibility = 0U;
         uint8_t direction = 0U;
@@ -9816,6 +9984,9 @@ void resolve_node_iterative(const GravityDocument* doc,
         uint8_t text_align = 0U;
         uint8_t white_space = 0U;
         uint8_t cb_dir = 0U;
+        uint8_t parent_display = 0U;
+        uint8_t parent_position = 0U;
+        uint8_t parent_flex_dir = 0U;
         uint16_t font_weight = 0U;
         uint32_t color_rgba = 0U;
         uint32_t font_size_bits = 0U;
@@ -9832,6 +10003,8 @@ void resolve_node_iterative(const GravityDocument* doc,
             return visibility == o.visibility && direction == o.direction &&
                    border_collapse == o.border_collapse && text_align == o.text_align &&
                    white_space == o.white_space && cb_dir == o.cb_dir &&
+                   parent_display == o.parent_display && parent_position == o.parent_position &&
+                   parent_flex_dir == o.parent_flex_dir &&
                    font_weight == o.font_weight && color_rgba == o.color_rgba &&
                    font_size_bits == o.font_size_bits && line_height_bits == o.line_height_bits &&
                    border_sp_x_bits == o.border_sp_x_bits && border_sp_y_bits == o.border_sp_y_bits &&
@@ -9853,25 +10026,40 @@ void resolve_node_iterative(const GravityDocument* doc,
             mix((static_cast<uint64_t>(k.ctx_bits) << 32U) | k.root_font_bits);
             mix((static_cast<uint64_t>(k.text_align) << 24U) | (static_cast<uint64_t>(k.white_space) << 16U) |
                 (static_cast<uint64_t>(k.ext_snap.writing_mode) << 8U) | k.ext_snap.font_italic);
+            mix((static_cast<uint64_t>(k.parent_display) << 16U) |
+                (static_cast<uint64_t>(k.parent_position) << 8U) |
+                static_cast<uint64_t>(k.parent_flex_dir));
+            mix((static_cast<uint64_t>(k.ext_snap.word_break) << 24U) |
+                (static_cast<uint64_t>(k.ext_snap.overflow_wrap) << 16U) |
+                (static_cast<uint64_t>(k.ext_snap.has_text_shadow) << 8U) |
+                static_cast<uint64_t>(k.ext_snap.text_indent_unit));
             mix(static_cast<uint64_t>(k.vars_ptr));
             mix(static_cast<uint64_t>(k.areas_ptr));
-            const size_t flen = strnlen(k.ext_snap.font_family, sizeof(k.ext_snap.font_family));
+            const void* fnul = std::memchr(k.ext_snap.font_family, '\0', sizeof(k.ext_snap.font_family));
+            const size_t flen = (fnul != nullptr)
+                                    ? static_cast<size_t>(static_cast<const char*>(fnul) - k.ext_snap.font_family)
+                                    : sizeof(k.ext_snap.font_family);
             for (size_t i = 0U; i < flen; ++i) mix(static_cast<uint8_t>(k.ext_snap.font_family[i]));
             return static_cast<size_t>(h);
         }
     };
     std::unordered_map<InheritedStateKey, uint32_t, InheritedStateKeyHash> inh_intern;
-    if (!parallel_matches.empty()) inh_intern.reserve(256U);
+    /* Pin shared_ptr instances whose raw addresses are keyed in inh_intern to prevent ABA reuse. */
+    std::vector<SharedVarMap> pinned_var_maps;
+    std::vector<SharedGridAreaMap> pinned_grid_maps;
+    if (!parallel_matches.empty()) inh_intern.reserve(kInhInternInitCap);
     uint32_t next_inh_id = 1U;
     auto intern_child_inh_id = [&](GravityNodeId nid, const ResolveStackFrame& rf) -> uint32_t {
         if (parallel_matches.empty() || out_tree == nullptr || nid >= out_tree->styles.size()) return 0U;
         const GravityComputedStyle& st = out_tree->styles[nid];
         if (st.display == GRAVITY_DISPLAY_GRID || st.display == GRAVITY_DISPLAY_INLINE_GRID) return 0U;
+        /* Size containers can have distinct dimensions (cqw/cqh); isolate per container ancestor. */
+        if (rf.child_in_size_container) return next_inh_id++;
         if (const auto xit = out_tree->extra_css_values.find(nid); xit != out_tree->extra_css_values.end()) {
             const auto& xv = xit->second;
             if (xv.has_tab_size || xv.has_letter_spacing || xv.has_word_spacing ||
-                xv.orphans != 2 || xv.widows != 2 || xv.has_image_resolution ||
-                !xv.extra_inh_props.empty()) {
+                xv.orphans != kDefaultOrphansWidows || xv.widows != kDefaultOrphansWidows ||
+                xv.has_image_resolution || !xv.extra_inh_props.empty()) {
                 return next_inh_id++;
             }
         }
@@ -9882,21 +10070,21 @@ void resolve_node_iterative(const GravityDocument* doc,
         ik.text_align = static_cast<uint8_t>(st.text_align);
         ik.white_space = static_cast<uint8_t>(st.white_space);
         ik.cb_dir = rf.child_cb_dir;
+        ik.parent_display = static_cast<uint8_t>(st.display);
+        ik.parent_position = static_cast<uint8_t>(st.position);
+        ik.parent_flex_dir = static_cast<uint8_t>(st.flex_direction);
         ik.font_weight = st.font_weight;
-        ik.color_rgba = (static_cast<uint32_t>(st.color.r) << 24U) |
-                        (static_cast<uint32_t>(st.color.g) << 16U) |
-                        (static_cast<uint32_t>(st.color.b) << 8U) |
-                        static_cast<uint32_t>(st.color.a);
+        ik.color_rgba = InheritedExtSnapshot::pack_rgba(st.color);
         std::memcpy(&ik.font_size_bits, &st.font_size_px, sizeof(uint32_t));
         std::memcpy(&ik.line_height_bits, &st.line_height_px, sizeof(uint32_t));
         std::memcpy(&ik.border_sp_x_bits, &st.border_spacing_x_px, sizeof(uint32_t));
         std::memcpy(&ik.border_sp_y_bits, &st.border_spacing_y_px, sizeof(uint32_t));
         ik.ctx_bits =
             (rf.child_in_html_border_table ? 1U : 0U) |
-            (static_cast<uint32_t>(rf.child_table_rules) << 1U) |
-            (rf.child_in_display_none ? (1U << 5U) : 0U) |
-            (rf.child_in_flex_or_grid_fc ? (1U << 6U) : 0U) |
-            (rf.child_in_size_container ? (1U << 7U) : 0U);
+            (static_cast<uint32_t>(rf.child_table_rules) << kCtxShiftTableRules) |
+            (rf.child_in_display_none ? kCtxBitDisplayNone : 0U) |
+            (rf.child_in_flex_or_grid_fc ? kCtxBitFlexOrGrid : 0U) |
+            (rf.child_in_size_container ? kCtxBitSizeContainer : 0U);
         std::memcpy(&ik.root_font_bits, &rf.child_root_font_px, sizeof(uint32_t));
         std::memcpy(&ik.cellpad_bits, &rf.child_table_cellpadding_px, sizeof(uint32_t));
         ik.vars_ptr = reinterpret_cast<uintptr_t>(rf.node_vars.get());
@@ -9907,6 +10095,8 @@ void resolve_node_iterative(const GravityDocument* doc,
         }
         const uint32_t id = next_inh_id++;
         if (inh_intern.size() < kStyleShareCacheMaxEntries) {
+            if (rf.node_vars) pinned_var_maps.push_back(rf.node_vars);
+            if (rf.own_grid_areas) pinned_grid_maps.push_back(rf.own_grid_areas);
             inh_intern.emplace(std::move(ik), id);
         }
         return id;
@@ -9938,7 +10128,7 @@ void resolve_node_iterative(const GravityDocument* doc,
         GravityNodeId tmpl_node = GRAVITY_NODE_INVALID;
         uint32_t child_inh_id = 0U;
         uint8_t child_cb_dir = 0U;
-        uint8_t side_mask = 0U;
+        uint16_t side_mask = 0U;
         SharedVarMap out_vars = empty_shared_var_map();
         SharedGridAreaMap out_areas = empty_shared_grid_area_map();
         bool child_bt = false;
@@ -9949,15 +10139,18 @@ void resolve_node_iterative(const GravityDocument* doc,
         bool child_fg = false;
         bool child_sc = false;
     };
-    constexpr uint8_t kSideBitExtra = 1U << 0U;
-    constexpr uint8_t kSideBitVars = 1U << 1U;
-    constexpr uint8_t kSideBitGrid = 1U << 2U;
-    constexpr uint8_t kSideBitBorderRadius = 1U << 3U;
-    constexpr uint8_t kSideBitContent = 1U << 4U;
-    constexpr uint8_t kSideBitObjPos = 1U << 5U;
-    constexpr uint8_t kSideBitPreAnim = 1U << 6U;
+    constexpr uint16_t kSideBitExtra = 1U << 0U;
+    constexpr uint16_t kSideBitVars = 1U << 1U;
+    constexpr uint16_t kSideBitGrid = 1U << 2U;
+    constexpr uint16_t kSideBitBorderRadius = 1U << 3U;
+    constexpr uint16_t kSideBitContent = 1U << 4U;
+    constexpr uint16_t kSideBitObjPos = 1U << 5U;
+    constexpr uint16_t kSideBitPreAnim = 1U << 6U;
+    constexpr uint16_t kSideBitDeferredCalc = 1U << 7U;
+    constexpr uint16_t kSideBitCalcSize = 1U << 8U;
+    constexpr uint16_t kSideBitCounterInc = 1U << 9U;
     std::unordered_map<StyleShareKey, StyleShareEntry, StyleShareKeyHash> style_share_cache;
-    if (!parallel_matches.empty()) style_share_cache.reserve(512U);
+    if (!parallel_matches.empty()) style_share_cache.reserve(kStyleShareInitCap);
 
     std::vector<ResolveStackFrame> stk;
     ResolveStackFrame root_f;
@@ -10048,6 +10241,24 @@ void resolve_node_iterative(const GravityDocument* doc,
                             out_tree->pre_anim_styles[f.node] = it->second;
                         }
                     }
+                    if ((se.side_mask & kSideBitDeferredCalc) != 0U) {
+                        if (const auto it = out_tree->deferred_calcs.find(se.tmpl_node);
+                            it != out_tree->deferred_calcs.end()) {
+                            out_tree->deferred_calcs[f.node] = it->second;
+                        }
+                    }
+                    if ((se.side_mask & kSideBitCalcSize) != 0U) {
+                        if (const auto it = out_tree->calc_size_extras.find(se.tmpl_node);
+                            it != out_tree->calc_size_extras.end()) {
+                            out_tree->calc_size_extras[f.node] = it->second;
+                        }
+                    }
+                    if ((se.side_mask & kSideBitCounterInc) != 0U) {
+                        if (const auto it = out_tree->counter_increment_texts.find(se.tmpl_node);
+                            it != out_tree->counter_increment_texts.end()) {
+                            out_tree->counter_increment_texts[f.node] = it->second;
+                        }
+                    }
                 }
                 f.node_vars = se.out_vars;
                 f.own_grid_areas = se.out_areas;
@@ -10114,7 +10325,7 @@ void resolve_node_iterative(const GravityDocument* doc,
                 out_tree->styles[f.node].display != GRAVITY_DISPLAY_GRID &&
                 out_tree->styles[f.node].display != GRAVITY_DISPLAY_INLINE_GRID &&
                 !out_tree->has_before[f.node] && !out_tree->has_after[f.node]) {
-                uint8_t sm = 0U;
+                uint16_t sm = 0U;
                 if (out_tree->extra_css_values.contains(f.node)) sm |= kSideBitExtra;
                 if (out_tree->custom_vars.contains(f.node)) sm |= kSideBitVars;
                 if (out_tree->node_grid_extras.contains(f.node)) sm |= kSideBitGrid;
@@ -10122,6 +10333,9 @@ void resolve_node_iterative(const GravityDocument* doc,
                 if (out_tree->content_values.contains(f.node)) sm |= kSideBitContent;
                 if (out_tree->node_object_position_canon.contains(f.node)) sm |= kSideBitObjPos;
                 if (out_tree->pre_anim_styles.contains(f.node)) sm |= kSideBitPreAnim;
+                if (out_tree->deferred_calcs.contains(f.node)) sm |= kSideBitDeferredCalc;
+                if (out_tree->calc_size_extras.contains(f.node)) sm |= kSideBitCalcSize;
+                if (out_tree->counter_increment_texts.contains(f.node)) sm |= kSideBitCounterInc;
                 style_share_cache.emplace(
                     std::move(share_key),
                     StyleShareEntry{f.node, f.child_inh_id, f.child_cb_dir, sm, f.node_vars,
@@ -10336,17 +10550,17 @@ void rebuild_sparse_cssom_unvisited_overlay(
     bool has_visited_selector,
     bool visited_has_sibling_comb,
     bool visited_has_pseudo) {
-    static thread_local bool in_cssom_unvisited_pass = false;
+    (void)visited_has_pseudo;
     if (tree == nullptr) return;
     if (tree->cssom_unvisited_tree != nullptr) {
         gravity_css_style_tree_destroy(tree->cssom_unvisited_tree);
         tree->cssom_unvisited_tree = nullptr;
     }
-    if (in_cssom_unvisited_pass || !has_visited_selector || opts.interaction_states == nullptr) {
+    if (!has_visited_selector || opts.interaction_states == nullptr) {
         return;
     }
     const GravityComputedStyle initial = tree->fallback_style;
-    const GravityComputedStyleExt initial_ext = tree->fallback_ext;
+    const GravityComputedStyleExt& initial_ext = tree->fallback_ext;
     std::vector<GravityNodeId> vis_node_ids;
     std::unordered_set<GravityNodeId> vis_set;
     for (size_t i = 0U; i < opts.interaction_state_count; ++i) {
@@ -10413,24 +10627,82 @@ void rebuild_sparse_cssom_unvisited_overlay(
         GravityNodeId node = GRAVITY_NODE_INVALID;
         GravityComputedStyle style{};
         std::unique_ptr<GravityComputedStyleExt> ext;
-        bool had_pre_anim = false;
-        GravityComputedStyle pre_anim{};
-        bool had_extra = false;
-        GravityStyleTree::ExtraCssValues extra{};
-        bool had_vars = false;
-        std::unordered_map<std::string, std::string> vars;
+        std::optional<GravityComputedStyle> pre_anim;
+        std::optional<GravityStyleTree::ExtraCssValues> extra;
+        std::optional<std::unordered_map<std::string, std::string>> vars;
+        std::optional<GravityStyleTree::NodeGridExtras> grid_extras;
+        std::optional<std::array<GravityStyleTree::BorderRadiusPair, 4>> border_radii;
+        std::optional<std::string> content_val;
+        std::optional<std::string> obj_pos_canon;
+        std::optional<std::string> counter_inc_text;
+        std::optional<std::unordered_map<std::string, DeferredCalcEntry>> deferred_calcs;
+        std::optional<GravityStyleTree::NodeCalcSizeExtras> calc_size_extras;
+        std::optional<GravityComputedStyle> starting_style;
+        std::unique_ptr<GravityComputedStyleExt> starting_ext;
+
         bool had_before = false;
         GravityComputedStyle before_style{};
         std::string before_text;
         std::string before_url;
-        bool had_before_ext = false;
         std::unique_ptr<GravityComputedStyleExt> before_ext;
+
         bool had_after = false;
         GravityComputedStyle after_style{};
         std::string after_text;
         std::string after_url;
-        bool had_after_ext = false;
         std::unique_ptr<GravityComputedStyleExt> after_ext;
+
+        std::optional<GravityComputedStyle> before_marker;
+        std::optional<GravityComputedStyle> after_marker;
+        std::optional<GravityComputedStyle> marker_style;
+        std::optional<std::string> marker_text;
+        std::unique_ptr<GravityComputedStyleExt> marker_ext;
+        std::optional<GravityStyleTree::ExtraCssValues> marker_extra;
+        std::optional<GravityComputedStyle> placeholder_style;
+        std::optional<GravityComputedStyle> file_sel_style;
+        std::optional<GravityComputedStyle> details_content_style;
+        std::optional<GravityComputedStyle> first_line_style;
+        std::unique_ptr<GravityComputedStyleExt> first_line_ext;
+        std::optional<GravityStyleTree::ExtraCssValues> first_line_extra;
+        std::optional<GravityComputedStyle> first_letter_style;
+        std::unique_ptr<GravityComputedStyleExt> first_letter_ext;
+        std::optional<GravityStyleTree::ExtraCssValues> first_letter_extra;
+        std::optional<GravityComputedStyle> backdrop_style;
+        std::unique_ptr<GravityComputedStyleExt> backdrop_ext;
+        std::optional<std::unordered_map<std::string, std::string>> backdrop_vars;
+    };
+    auto save_and_erase_opt = [](auto& map, GravityNodeId nid, auto& out_opt) {
+        if (auto it = map.find(nid); it != map.end()) {
+            out_opt = std::move(it->second);
+            map.erase(it);
+        }
+    };
+    auto save_and_erase_ext = [](auto& map, GravityNodeId nid,
+                                 std::unique_ptr<GravityComputedStyleExt>& out_ptr) {
+        if (auto it = map.find(nid); it != map.end()) {
+            out_ptr = std::make_unique<GravityComputedStyleExt>(std::move(it->second));
+            map.erase(it);
+        }
+    };
+    auto copy_map_entry = [](const auto& src, GravityNodeId nid, auto& dst) {
+        if (const auto it = src.find(nid); it != src.end()) {
+            dst[nid] = it->second;
+        }
+    };
+    auto restore_opt_entry = [](auto& map, GravityNodeId nid, const auto& saved_opt) {
+        if (saved_opt.has_value()) {
+            map[nid] = *saved_opt;
+        } else {
+            map.erase(nid);
+        }
+    };
+    auto restore_ext_entry = [](auto& map, GravityNodeId nid,
+                                const std::unique_ptr<GravityComputedStyleExt>& saved_ptr) {
+        if (saved_ptr) {
+            map[nid] = *saved_ptr;
+        } else {
+            map.erase(nid);
+        }
     };
     std::vector<SavedVisNode> saved;
     std::unordered_set<GravityNodeId> processed;
@@ -10532,6 +10804,9 @@ void rebuild_sparse_cssom_unvisited_overlay(
                 for (const auto& [vk, vv] : *cv_map) {
                     std::vector<Token> vtoks;
                     tokenize_css(vv, vtoks);
+                    while (!vtoks.empty() && vtoks.back().kind == TokenKind::Eof) {
+                        vtoks.pop_back();
+                    }
                     (*rv)[vk] = std::move(vtoks);
                 }
                 root_in_vars = std::move(rv);
@@ -10555,45 +10830,59 @@ void rebuild_sparse_cssom_unvisited_overlay(
             snap.node = cur.node;
             snap.style = tree->styles[cur.node];
             snap.ext = std::make_unique<GravityComputedStyleExt>(tree->ext_styles[cur.node]);
-            if (auto pit = tree->pre_anim_styles.find(cur.node); pit != tree->pre_anim_styles.end()) {
-                snap.had_pre_anim = true;
-                snap.pre_anim = pit->second;
+            save_and_erase_opt(tree->pre_anim_styles, cur.node, snap.pre_anim);
+            save_and_erase_opt(tree->extra_css_values, cur.node, snap.extra);
+            save_and_erase_opt(tree->custom_vars, cur.node, snap.vars);
+            save_and_erase_opt(tree->node_grid_extras, cur.node, snap.grid_extras);
+            save_and_erase_opt(tree->border_radius_pairs, cur.node, snap.border_radii);
+            save_and_erase_opt(tree->content_values, cur.node, snap.content_val);
+            save_and_erase_opt(tree->node_object_position_canon, cur.node, snap.obj_pos_canon);
+            save_and_erase_opt(tree->counter_increment_texts, cur.node, snap.counter_inc_text);
+            save_and_erase_opt(tree->deferred_calcs, cur.node, snap.deferred_calcs);
+            save_and_erase_opt(tree->calc_size_extras, cur.node, snap.calc_size_extras);
+            save_and_erase_opt(tree->starting_styles, cur.node, snap.starting_style);
+            save_and_erase_ext(tree->starting_ext_styles, cur.node, snap.starting_ext);
+
+            if (cur.node < tree->has_before.size() && tree->has_before[cur.node]) {
+                snap.had_before = true;
+                if (cur.node < tree->before_styles.size()) snap.before_style = tree->before_styles[cur.node];
+                if (cur.node < tree->before_texts.size()) snap.before_text = tree->before_texts[cur.node];
+                if (cur.node < tree->before_content_urls.size()) snap.before_url = tree->before_content_urls[cur.node];
+                tree->has_before[cur.node] = false;
+                if (cur.node < tree->before_texts.size()) tree->before_texts[cur.node].clear();
+                if (cur.node < tree->before_content_urls.size()) tree->before_content_urls[cur.node].clear();
             }
-            if (auto xit = tree->extra_css_values.find(cur.node); xit != tree->extra_css_values.end()) {
-                snap.had_extra = true;
-                snap.extra = xit->second;
+            save_and_erase_ext(tree->before_ext_styles, cur.node, snap.before_ext);
+            if (cur.node < tree->has_after.size() && tree->has_after[cur.node]) {
+                snap.had_after = true;
+                if (cur.node < tree->after_styles.size()) snap.after_style = tree->after_styles[cur.node];
+                if (cur.node < tree->after_texts.size()) snap.after_text = tree->after_texts[cur.node];
+                if (cur.node < tree->after_content_urls.size()) snap.after_url = tree->after_content_urls[cur.node];
+                tree->has_after[cur.node] = false;
+                if (cur.node < tree->after_texts.size()) tree->after_texts[cur.node].clear();
+                if (cur.node < tree->after_content_urls.size()) tree->after_content_urls[cur.node].clear();
             }
-            if (auto vit = tree->custom_vars.find(cur.node); vit != tree->custom_vars.end()) {
-                snap.had_vars = true;
-                snap.vars = vit->second;
-            }
-            if (visited_has_pseudo) {
-                if (cur.node < tree->has_before.size() && tree->has_before[cur.node]) {
-                    snap.had_before = true;
-                    if (cur.node < tree->before_styles.size()) snap.before_style = tree->before_styles[cur.node];
-                    if (cur.node < tree->before_texts.size()) snap.before_text = tree->before_texts[cur.node];
-                    if (cur.node < tree->before_content_urls.size()) snap.before_url = tree->before_content_urls[cur.node];
-                    tree->has_before[cur.node] = false;
-                }
-                if (auto beit = tree->before_ext_styles.find(cur.node); beit != tree->before_ext_styles.end()) {
-                    snap.had_before_ext = true;
-                    snap.before_ext = std::make_unique<GravityComputedStyleExt>(beit->second);
-                    tree->before_ext_styles.erase(beit);
-                }
-                if (cur.node < tree->has_after.size() && tree->has_after[cur.node]) {
-                    snap.had_after = true;
-                    if (cur.node < tree->after_styles.size()) snap.after_style = tree->after_styles[cur.node];
-                    if (cur.node < tree->after_texts.size()) snap.after_text = tree->after_texts[cur.node];
-                    if (cur.node < tree->after_content_urls.size()) snap.after_url = tree->after_content_urls[cur.node];
-                    tree->has_after[cur.node] = false;
-                }
-                if (auto aeit = tree->after_ext_styles.find(cur.node); aeit != tree->after_ext_styles.end()) {
-                    snap.had_after_ext = true;
-                    snap.after_ext = std::make_unique<GravityComputedStyleExt>(aeit->second);
-                    tree->after_ext_styles.erase(aeit);
-                }
-            }
-            const bool orig_had_vars = snap.had_vars;
+            save_and_erase_ext(tree->after_ext_styles, cur.node, snap.after_ext);
+            save_and_erase_opt(tree->before_marker_styles, cur.node, snap.before_marker);
+            save_and_erase_opt(tree->after_marker_styles, cur.node, snap.after_marker);
+            save_and_erase_opt(tree->marker_styles, cur.node, snap.marker_style);
+            save_and_erase_opt(tree->marker_texts, cur.node, snap.marker_text);
+            save_and_erase_ext(tree->marker_ext_styles, cur.node, snap.marker_ext);
+            save_and_erase_opt(tree->marker_extra_values, cur.node, snap.marker_extra);
+            save_and_erase_opt(tree->placeholder_styles, cur.node, snap.placeholder_style);
+            save_and_erase_opt(tree->file_selector_button_styles, cur.node, snap.file_sel_style);
+            save_and_erase_opt(tree->details_content_styles, cur.node, snap.details_content_style);
+            save_and_erase_opt(tree->first_line_styles, cur.node, snap.first_line_style);
+            save_and_erase_ext(tree->first_line_ext_styles, cur.node, snap.first_line_ext);
+            save_and_erase_opt(tree->first_line_extra_values, cur.node, snap.first_line_extra);
+            save_and_erase_opt(tree->first_letter_styles, cur.node, snap.first_letter_style);
+            save_and_erase_ext(tree->first_letter_ext_styles, cur.node, snap.first_letter_ext);
+            save_and_erase_opt(tree->first_letter_extra_values, cur.node, snap.first_letter_extra);
+            save_and_erase_opt(tree->backdrop_styles, cur.node, snap.backdrop_style);
+            save_and_erase_ext(tree->backdrop_ext_styles, cur.node, snap.backdrop_ext);
+            save_and_erase_opt(tree->backdrop_vars, cur.node, snap.backdrop_vars);
+
+            const bool orig_had_vars = snap.vars.has_value();
             saved.push_back(std::move(snap));
 
             const GravityComputedStyle& pstyle =
@@ -10635,58 +10924,70 @@ void rebuild_sparse_cssom_unvisited_overlay(
 
             unvis_tree->starting_styles[cur.node] = tree->styles[cur.node];
             unvis_tree->starting_ext_styles[cur.node] = tree->ext_styles[cur.node];
-            if (visited_has_pseudo) {
-                if (cur.node < tree->has_before.size() && tree->has_before[cur.node]) {
-                    if (unvis_tree->has_before.empty()) {
-                        const size_t nc = tree->styles.size();
-                        unvis_tree->has_before.assign(nc, false);
-                        unvis_tree->before_styles.assign(nc, unvis_tree->fallback_style);
-                        unvis_tree->before_texts.resize(nc);
-                        unvis_tree->before_content_urls.resize(nc);
-                    }
-                    unvis_tree->has_before[cur.node] = true;
-                    if (cur.node < tree->before_styles.size()) {
-                        unvis_tree->before_styles[cur.node] = tree->before_styles[cur.node];
-                    }
-                    if (cur.node < tree->before_texts.size()) {
-                        unvis_tree->before_texts[cur.node] = tree->before_texts[cur.node];
-                    }
-                    if (cur.node < tree->before_content_urls.size()) {
-                        unvis_tree->before_content_urls[cur.node] = tree->before_content_urls[cur.node];
-                    }
+
+            if (cur.node < tree->has_before.size() && tree->has_before[cur.node]) {
+                if (unvis_tree->has_before.empty()) {
+                    const size_t nc = tree->styles.size();
+                    unvis_tree->has_before.assign(nc, false);
+                    unvis_tree->before_styles.assign(nc, unvis_tree->fallback_style);
+                    unvis_tree->before_texts.resize(nc);
+                    unvis_tree->before_content_urls.resize(nc);
                 }
-                if (auto beit = tree->before_ext_styles.find(cur.node); beit != tree->before_ext_styles.end()) {
-                    unvis_tree->before_ext_styles[cur.node] = beit->second;
+                unvis_tree->has_before[cur.node] = true;
+                if (cur.node < tree->before_styles.size()) {
+                    unvis_tree->before_styles[cur.node] = tree->before_styles[cur.node];
                 }
-                if (cur.node < tree->has_after.size() && tree->has_after[cur.node]) {
-                    if (unvis_tree->has_after.empty()) {
-                        const size_t nc = tree->styles.size();
-                        unvis_tree->has_after.assign(nc, false);
-                        unvis_tree->after_styles.assign(nc, unvis_tree->fallback_style);
-                        unvis_tree->after_texts.resize(nc);
-                        unvis_tree->after_content_urls.resize(nc);
-                    }
-                    unvis_tree->has_after[cur.node] = true;
-                    if (cur.node < tree->after_styles.size()) {
-                        unvis_tree->after_styles[cur.node] = tree->after_styles[cur.node];
-                    }
-                    if (cur.node < tree->after_texts.size()) {
-                        unvis_tree->after_texts[cur.node] = tree->after_texts[cur.node];
-                    }
-                    if (cur.node < tree->after_content_urls.size()) {
-                        unvis_tree->after_content_urls[cur.node] = tree->after_content_urls[cur.node];
-                    }
+                if (cur.node < tree->before_texts.size()) {
+                    unvis_tree->before_texts[cur.node] = tree->before_texts[cur.node];
                 }
-                if (auto aeit = tree->after_ext_styles.find(cur.node); aeit != tree->after_ext_styles.end()) {
-                    unvis_tree->after_ext_styles[cur.node] = aeit->second;
+                if (cur.node < tree->before_content_urls.size()) {
+                    unvis_tree->before_content_urls[cur.node] = tree->before_content_urls[cur.node];
                 }
             }
-            if (auto pit = tree->pre_anim_styles.find(cur.node); pit != tree->pre_anim_styles.end()) {
-                unvis_tree->pre_anim_styles[cur.node] = pit->second;
+            copy_map_entry(tree->before_ext_styles, cur.node, unvis_tree->before_ext_styles);
+            if (cur.node < tree->has_after.size() && tree->has_after[cur.node]) {
+                if (unvis_tree->has_after.empty()) {
+                    const size_t nc = tree->styles.size();
+                    unvis_tree->has_after.assign(nc, false);
+                    unvis_tree->after_styles.assign(nc, unvis_tree->fallback_style);
+                    unvis_tree->after_texts.resize(nc);
+                    unvis_tree->after_content_urls.resize(nc);
+                }
+                unvis_tree->has_after[cur.node] = true;
+                if (cur.node < tree->after_styles.size()) {
+                    unvis_tree->after_styles[cur.node] = tree->after_styles[cur.node];
+                }
+                if (cur.node < tree->after_texts.size()) {
+                    unvis_tree->after_texts[cur.node] = tree->after_texts[cur.node];
+                }
+                if (cur.node < tree->after_content_urls.size()) {
+                    unvis_tree->after_content_urls[cur.node] = tree->after_content_urls[cur.node];
+                }
             }
-            if (auto xit = tree->extra_css_values.find(cur.node); xit != tree->extra_css_values.end()) {
-                unvis_tree->extra_css_values[cur.node] = xit->second;
-            }
+            copy_map_entry(tree->after_ext_styles, cur.node, unvis_tree->after_ext_styles);
+            copy_map_entry(tree->before_marker_styles, cur.node, unvis_tree->before_marker_styles);
+            copy_map_entry(tree->after_marker_styles, cur.node, unvis_tree->after_marker_styles);
+            copy_map_entry(tree->marker_styles, cur.node, unvis_tree->marker_styles);
+            copy_map_entry(tree->marker_texts, cur.node, unvis_tree->marker_texts);
+            copy_map_entry(tree->marker_ext_styles, cur.node, unvis_tree->marker_ext_styles);
+            copy_map_entry(tree->marker_extra_values, cur.node, unvis_tree->marker_extra_values);
+            copy_map_entry(tree->placeholder_styles, cur.node, unvis_tree->placeholder_styles);
+            copy_map_entry(tree->file_selector_button_styles, cur.node,
+                           unvis_tree->file_selector_button_styles);
+            copy_map_entry(tree->details_content_styles, cur.node, unvis_tree->details_content_styles);
+            copy_map_entry(tree->first_line_styles, cur.node, unvis_tree->first_line_styles);
+            copy_map_entry(tree->first_line_ext_styles, cur.node, unvis_tree->first_line_ext_styles);
+            copy_map_entry(tree->first_line_extra_values, cur.node, unvis_tree->first_line_extra_values);
+            copy_map_entry(tree->first_letter_styles, cur.node, unvis_tree->first_letter_styles);
+            copy_map_entry(tree->first_letter_ext_styles, cur.node, unvis_tree->first_letter_ext_styles);
+            copy_map_entry(tree->first_letter_extra_values, cur.node,
+                           unvis_tree->first_letter_extra_values);
+            copy_map_entry(tree->backdrop_styles, cur.node, unvis_tree->backdrop_styles);
+            copy_map_entry(tree->backdrop_ext_styles, cur.node, unvis_tree->backdrop_ext_styles);
+            copy_map_entry(tree->backdrop_vars, cur.node, unvis_tree->backdrop_vars);
+
+            copy_map_entry(tree->pre_anim_styles, cur.node, unvis_tree->pre_anim_styles);
+            copy_map_entry(tree->extra_css_values, cur.node, unvis_tree->extra_css_values);
             if (auto vit = tree->custom_vars.find(cur.node); vit != tree->custom_vars.end()) {
                 unvis_tree->custom_vars[cur.node] = vit->second;
             } else if (orig_had_vars) {
@@ -10700,23 +11001,14 @@ void rebuild_sparse_cssom_unvisited_overlay(
                     }
                 }
             }
-            if (auto git = tree->node_grid_extras.find(cur.node); git != tree->node_grid_extras.end()) {
-                unvis_tree->node_grid_extras[cur.node] = git->second;
-            }
-            if (auto bit = tree->border_radius_pairs.find(cur.node); bit != tree->border_radius_pairs.end()) {
-                unvis_tree->border_radius_pairs[cur.node] = bit->second;
-            }
-            if (auto cit = tree->content_values.find(cur.node); cit != tree->content_values.end()) {
-                unvis_tree->content_values[cur.node] = cit->second;
-            }
-            if (auto oit = tree->node_object_position_canon.find(cur.node);
-                oit != tree->node_object_position_canon.end()) {
-                unvis_tree->node_object_position_canon[cur.node] = oit->second;
-            }
-            if (auto cntit = tree->counter_increment_texts.find(cur.node);
-                cntit != tree->counter_increment_texts.end()) {
-                unvis_tree->counter_increment_texts[cur.node] = cntit->second;
-            }
+            copy_map_entry(tree->node_grid_extras, cur.node, unvis_tree->node_grid_extras);
+            copy_map_entry(tree->border_radius_pairs, cur.node, unvis_tree->border_radius_pairs);
+            copy_map_entry(tree->content_values, cur.node, unvis_tree->content_values);
+            copy_map_entry(tree->node_object_position_canon, cur.node,
+                           unvis_tree->node_object_position_canon);
+            copy_map_entry(tree->counter_increment_texts, cur.node, unvis_tree->counter_increment_texts);
+            copy_map_entry(tree->deferred_calcs, cur.node, unvis_tree->deferred_calcs);
+            copy_map_entry(tree->calc_size_extras, cur.node, unvis_tree->calc_size_extras);
 
             std::vector<GravityNodeId> kids;
             uint32_t elem_total = 0U;
@@ -10741,40 +11033,65 @@ void rebuild_sparse_cssom_unvisited_overlay(
     for (const SavedVisNode& snap : saved) {
         tree->styles[snap.node] = snap.style;
         if (snap.ext) tree->ext_styles[snap.node] = *snap.ext;
-        if (snap.had_pre_anim) tree->pre_anim_styles[snap.node] = snap.pre_anim;
-        else tree->pre_anim_styles.erase(snap.node);
-        if (snap.had_extra) tree->extra_css_values[snap.node] = snap.extra;
-        else tree->extra_css_values.erase(snap.node);
-        if (snap.had_vars) tree->custom_vars[snap.node] = snap.vars;
-        else tree->custom_vars.erase(snap.node);
-        if (visited_has_pseudo) {
-            if (snap.node < tree->has_before.size()) {
-                tree->has_before[snap.node] = snap.had_before;
-                if (snap.had_before && snap.node < tree->before_styles.size()) {
-                    tree->before_styles[snap.node] = snap.before_style;
-                    tree->before_texts[snap.node] = snap.before_text;
+        restore_opt_entry(tree->pre_anim_styles, snap.node, snap.pre_anim);
+        restore_opt_entry(tree->extra_css_values, snap.node, snap.extra);
+        restore_opt_entry(tree->custom_vars, snap.node, snap.vars);
+        restore_opt_entry(tree->node_grid_extras, snap.node, snap.grid_extras);
+        restore_opt_entry(tree->border_radius_pairs, snap.node, snap.border_radii);
+        restore_opt_entry(tree->content_values, snap.node, snap.content_val);
+        restore_opt_entry(tree->node_object_position_canon, snap.node, snap.obj_pos_canon);
+        restore_opt_entry(tree->counter_increment_texts, snap.node, snap.counter_inc_text);
+        restore_opt_entry(tree->deferred_calcs, snap.node, snap.deferred_calcs);
+        restore_opt_entry(tree->calc_size_extras, snap.node, snap.calc_size_extras);
+        restore_opt_entry(tree->starting_styles, snap.node, snap.starting_style);
+        restore_ext_entry(tree->starting_ext_styles, snap.node, snap.starting_ext);
+
+        if (snap.node < tree->has_before.size()) {
+            tree->has_before[snap.node] = snap.had_before;
+            if (snap.had_before && snap.node < tree->before_styles.size()) {
+                tree->before_styles[snap.node] = snap.before_style;
+                if (snap.node < tree->before_texts.size()) tree->before_texts[snap.node] = snap.before_text;
+                if (snap.node < tree->before_content_urls.size()) {
                     tree->before_content_urls[snap.node] = snap.before_url;
                 }
-            }
-            if (snap.had_before_ext && snap.before_ext) {
-                tree->before_ext_styles[snap.node] = *snap.before_ext;
             } else {
-                tree->before_ext_styles.erase(snap.node);
-            }
-            if (snap.node < tree->has_after.size()) {
-                tree->has_after[snap.node] = snap.had_after;
-                if (snap.had_after && snap.node < tree->after_styles.size()) {
-                    tree->after_styles[snap.node] = snap.after_style;
-                    tree->after_texts[snap.node] = snap.after_text;
-                    tree->after_content_urls[snap.node] = snap.after_url;
-                }
-            }
-            if (snap.had_after_ext && snap.after_ext) {
-                tree->after_ext_styles[snap.node] = *snap.after_ext;
-            } else {
-                tree->after_ext_styles.erase(snap.node);
+                if (snap.node < tree->before_texts.size()) tree->before_texts[snap.node].clear();
+                if (snap.node < tree->before_content_urls.size()) tree->before_content_urls[snap.node].clear();
             }
         }
+        restore_ext_entry(tree->before_ext_styles, snap.node, snap.before_ext);
+        if (snap.node < tree->has_after.size()) {
+            tree->has_after[snap.node] = snap.had_after;
+            if (snap.had_after && snap.node < tree->after_styles.size()) {
+                tree->after_styles[snap.node] = snap.after_style;
+                if (snap.node < tree->after_texts.size()) tree->after_texts[snap.node] = snap.after_text;
+                if (snap.node < tree->after_content_urls.size()) {
+                    tree->after_content_urls[snap.node] = snap.after_url;
+                }
+            } else {
+                if (snap.node < tree->after_texts.size()) tree->after_texts[snap.node].clear();
+                if (snap.node < tree->after_content_urls.size()) tree->after_content_urls[snap.node].clear();
+            }
+        }
+        restore_ext_entry(tree->after_ext_styles, snap.node, snap.after_ext);
+        restore_opt_entry(tree->before_marker_styles, snap.node, snap.before_marker);
+        restore_opt_entry(tree->after_marker_styles, snap.node, snap.after_marker);
+        restore_opt_entry(tree->marker_styles, snap.node, snap.marker_style);
+        restore_opt_entry(tree->marker_texts, snap.node, snap.marker_text);
+        restore_ext_entry(tree->marker_ext_styles, snap.node, snap.marker_ext);
+        restore_opt_entry(tree->marker_extra_values, snap.node, snap.marker_extra);
+        restore_opt_entry(tree->placeholder_styles, snap.node, snap.placeholder_style);
+        restore_opt_entry(tree->file_selector_button_styles, snap.node, snap.file_sel_style);
+        restore_opt_entry(tree->details_content_styles, snap.node, snap.details_content_style);
+        restore_opt_entry(tree->first_line_styles, snap.node, snap.first_line_style);
+        restore_ext_entry(tree->first_line_ext_styles, snap.node, snap.first_line_ext);
+        restore_opt_entry(tree->first_line_extra_values, snap.node, snap.first_line_extra);
+        restore_opt_entry(tree->first_letter_styles, snap.node, snap.first_letter_style);
+        restore_ext_entry(tree->first_letter_ext_styles, snap.node, snap.first_letter_ext);
+        restore_opt_entry(tree->first_letter_extra_values, snap.node, snap.first_letter_extra);
+        restore_opt_entry(tree->backdrop_styles, snap.node, snap.backdrop_style);
+        restore_ext_entry(tree->backdrop_ext_styles, snap.node, snap.backdrop_ext);
+        restore_opt_entry(tree->backdrop_vars, snap.node, snap.backdrop_vars);
     }
     tree->visited_nodes.resize(saved_vis_nodes_len);
 
@@ -10782,6 +11099,794 @@ void rebuild_sparse_cssom_unvisited_overlay(
         tree->cssom_unvisited_tree = unvis_tree;
     } else {
         gravity_css_style_tree_destroy(unvis_tree);
+    }
+}
+
+/* CSS Masking 1 §6.1: resolve inline SVG `clip-path: url("#clip")` references into ext.clip_path
+   while preserving the original serialized `url(...)` string in extra_ser_props for CSSOM. */
+void resolve_inline_svg_clip_path_urls(const GravityDocument* doc,
+                                       GravityStyleTree* tree,
+                                       const GravityCssResolveOptions& opts) {
+    if (doc == nullptr || tree == nullptr) return;
+    auto trim_sv = [](std::string_view sv) noexcept -> std::string_view {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                               sv.front() == '\n' || sv.front() == '\r')) {
+            sv.remove_prefix(1U);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                               sv.back() == '\n' || sv.back() == '\r')) {
+            sv.remove_suffix(1U);
+        }
+        return sv;
+    };
+    auto extract_clip_frag_id = [&](std::string_view raw) -> std::string {
+        constexpr size_t kUrlPrefixLen = 4U;
+        constexpr size_t kMinUrlFragLen = 6U;
+        const std::string_view s = trim_sv(raw);
+        if (s.size() < kMinUrlFragLen) return {};
+        if (ascii_lower(s.substr(0U, kUrlPrefixLen)) != "url(") return {};
+        const size_t rp = s.find(')', kUrlPrefixLen);
+        if (rp == std::string_view::npos) return {};
+        std::string_view inner = trim_sv(s.substr(kUrlPrefixLen, rp - kUrlPrefixLen));
+        if (inner.size() >= 2U &&
+            ((inner.front() == '"' && inner.back() == '"') ||
+             (inner.front() == '\'' && inner.back() == '\''))) {
+            inner = trim_sv(inner.substr(1U, inner.size() - 2U));
+        }
+        /* CSS Masking 1 §6.1: only local same-document fragment "#id" resolves to inline DOM. */
+        if (inner.size() < 2U || inner.front() != '#') return {};
+        return std::string(inner.substr(1U));
+    };
+
+    std::vector<std::pair<GravityNodeId, std::string>> url_clip_nodes;
+    for (const auto& [nid, xval] : tree->extra_css_values) {
+        if (nid >= tree->ext_styles.size()) continue;
+        const auto cpit = xval.extra_ser_props.find("clip-path");
+        if (cpit == xval.extra_ser_props.end()) continue;
+        std::string fid = extract_clip_frag_id(cpit->second);
+        if (!fid.empty()) {
+            url_clip_nodes.emplace_back(nid, std::move(fid));
+        }
+    }
+    if (url_clip_nodes.empty()) return;
+
+    constexpr uint8_t kClipPathObjectBBoxTag = 0xFAU;
+    constexpr uint8_t kClipPathEmptyTag = 0xFBU;
+    constexpr uint8_t kClipExtParamsTagLocal = 0xFFU;
+    constexpr size_t kClipIdxCxPct = 0U;
+    constexpr size_t kClipIdxCxPx = 1U;
+    constexpr size_t kClipIdxCyPct = 2U;
+    constexpr size_t kClipIdxCyPx = 3U;
+    constexpr size_t kClipIdxRxMode = 4U;
+    constexpr size_t kClipIdxRxPct = 5U;
+    constexpr size_t kClipIdxRxPx = 6U;
+    constexpr size_t kClipIdxRyMode = 7U;
+    constexpr size_t kClipIdxRyPct = 8U;
+    constexpr size_t kClipIdxRyPx = 9U;
+    constexpr int kCircleFallbackSegs = 24;
+    constexpr int kQuadSteps = 6;
+    constexpr int kCubicSteps = 8;
+    constexpr double kPiD = 3.14159265358979323846;
+    constexpr double kDegToRad = kPiD / 180.0;
+    constexpr float kDedupEps = 1.0e-3F;
+    constexpr int kMaxUseDepth = 4;
+    constexpr double kDpiBase = static_cast<double>(GRAVITY_CSS_DPI_BASE);
+    constexpr double kPtPerIn = static_cast<double>(GRAVITY_CSS_POINTS_PER_INCH);
+    constexpr double kCmPerIn = static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM) /
+                                static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN);
+    constexpr double kMmPerIn = static_cast<double>(GRAVITY_CSS_MM_PER_INCH_NUM) /
+                                static_cast<double>(GRAVITY_CSS_MM_PER_INCH_DEN);
+    constexpr double kMaxFloatD = static_cast<double>(std::numeric_limits<float>::max());
+
+    auto safe_double_to_float = [&](double d, float& out) noexcept -> bool {
+        if (!std::isfinite(d) || std::fabs(d) > kMaxFloatD) return false;
+        out = static_cast<float>(d);
+        return true;
+    };
+
+    const GravityNodeId doc_root = gravity_document_root(doc);
+    std::unordered_map<std::string, GravityNodeId> clip_by_id;
+    std::unordered_map<std::string, GravityNodeId> elem_by_id;
+    const size_t doc_n = gravity_document_node_count(doc);
+    for (size_t id_s = 1U; id_s <= doc_n; ++id_s) {
+        const GravityNodeId nid = static_cast<GravityNodeId>(id_s);
+        if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
+        if (gravity_dom_tree_root(doc, nid) != doc_root) continue;
+        GravityStrSpan id_sp{};
+        if (!gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_ID, &id_sp) ||
+            id_sp.data == nullptr || id_sp.length == 0U) {
+            continue;
+        }
+        const std::string id_str(id_sp.data, id_sp.length);
+        elem_by_id.try_emplace(id_str, nid);
+        const GravityStrSpan t_sp = gravity_dom_node_tag_name(doc, nid);
+        if (t_sp.data != nullptr &&
+            ascii_lower(std::string_view(t_sp.data, t_sp.length)) == "clippath") {
+            clip_by_id.try_emplace(id_str, nid);
+        }
+    }
+
+    auto get_attr_ci = [&](GravityNodeId el, std::string_view wanted_low) -> std::string {
+        const size_t ac = gravity_dom_element_attr_count(doc, el);
+        for (size_t ai = 0U; ai < ac; ++ai) {
+            GravityAttrView av{};
+            if (gravity_dom_element_attr_at(doc, el, ai, &av) &&
+                av.name_str.data != nullptr && av.value.data != nullptr &&
+                ascii_lower(std::string_view(av.name_str.data, av.name_str.length)) == wanted_low) {
+                return std::string(av.value.data, av.value.length);
+            }
+        }
+        return {};
+    };
+    auto apply_inline_style_clip_rule = [&](std::string_view style_raw, bool& out_evenodd) {
+        size_t pos = 0U;
+        while (pos < style_raw.size()) {
+            const size_t semi = style_raw.find(';', pos);
+            const std::string_view decl =
+                (semi == std::string_view::npos) ? style_raw.substr(pos)
+                                                 : style_raw.substr(pos, semi - pos);
+            pos = (semi == std::string_view::npos) ? style_raw.size() : (semi + 1U);
+            const size_t colon = decl.find(':');
+            if (colon == std::string_view::npos) continue;
+            const std::string prop = ascii_lower(trim_sv(decl.substr(0U, colon)));
+            if (prop != "clip-rule") continue;
+            std::string_view val_sv = trim_sv(decl.substr(colon + 1U));
+            if (const size_t bang = val_sv.find('!'); bang != std::string_view::npos) {
+                val_sv = trim_sv(val_sv.substr(0U, bang));
+            }
+            const std::string val = ascii_lower(val_sv);
+            if (val == "evenodd") out_evenodd = true;
+            else if (val == "nonzero") out_evenodd = false;
+        }
+    };
+
+    struct Mat2D {
+        float a = 1.0F, b = 0.0F, c = 0.0F, d = 1.0F, e = 0.0F, f = 0.0F;
+        bool is_identity() const noexcept {
+            constexpr float kEps = 1.0e-6F;
+            return std::fabs(a - 1.0F) < kEps && std::fabs(b) < kEps &&
+                   std::fabs(c) < kEps && std::fabs(d - 1.0F) < kEps &&
+                   std::fabs(e) < kEps && std::fabs(f) < kEps;
+        }
+    };
+    auto mat_mul = [](const Mat2D& m1, const Mat2D& m2) noexcept -> Mat2D {
+        return Mat2D{
+            m1.a * m2.a + m1.c * m2.b,
+            m1.b * m2.a + m1.d * m2.b,
+            m1.a * m2.c + m1.c * m2.d,
+            m1.b * m2.c + m1.d * m2.d,
+            m1.a * m2.e + m1.c * m2.f + m1.e,
+            m1.b * m2.e + m1.d * m2.f + m1.f};
+    };
+    auto parse_svg_transform = [&](std::string_view s) -> Mat2D {
+        Mat2D acc{};
+        size_t p = 0U;
+        while (p < s.size()) {
+            while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' ||
+                                    s[p] == '\r' || s[p] == ',')) {
+                ++p;
+            }
+            const size_t fn_s = p;
+            while (p < s.size() && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z'))) ++p;
+            if (p == fn_s) break;
+            const std::string fn = ascii_lower(s.substr(fn_s, p - fn_s));
+            while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+            if (p >= s.size() || s[p] != '(') break;
+            ++p;
+            const size_t rp = s.find(')', p);
+            if (rp == std::string_view::npos) break;
+            const std::string_view args_sv = s.substr(p, rp - p);
+            p = rp + 1U;
+            std::vector<float> vals;
+            size_t ap = 0U;
+            while (ap < args_sv.size()) {
+                while (ap < args_sv.size() && (args_sv[ap] == ' ' || args_sv[ap] == '\t' ||
+                                              args_sv[ap] == '\n' || args_sv[ap] == '\r' ||
+                                              args_sv[ap] == ',')) {
+                    ++ap;
+                }
+                if (ap >= args_sv.size()) break;
+                const size_t ns = ap;
+                if (args_sv[ap] == '+' || args_sv[ap] == '-') ++ap;
+                while (ap < args_sv.size() && args_sv[ap] >= '0' && args_sv[ap] <= '9') ++ap;
+                if (ap < args_sv.size() && args_sv[ap] == '.') {
+                    ++ap;
+                    while (ap < args_sv.size() && args_sv[ap] >= '0' && args_sv[ap] <= '9') ++ap;
+                }
+                if (ap < args_sv.size() && (args_sv[ap] == 'e' || args_sv[ap] == 'E')) {
+                    const size_t ep = ap++;
+                    if (ap < args_sv.size() && (args_sv[ap] == '+' || args_sv[ap] == '-')) ++ap;
+                    const size_t d0 = ap;
+                    while (ap < args_sv.size() && args_sv[ap] >= '0' && args_sv[ap] <= '9') ++ap;
+                    if (ap == d0) ap = ep;
+                }
+                if (ap == ns) break;
+                const std::string nb(args_sv.substr(ns, ap - ns));
+                float fv = 0.0F;
+                if (safe_double_to_float(std::strtod(nb.c_str(), nullptr), fv)) vals.push_back(fv);
+            }
+            Mat2D m{};
+            if (fn == "translate" && !vals.empty()) {
+                m.e = vals[0];
+                m.f = (vals.size() >= 2U) ? vals[1] : 0.0F;
+            } else if (fn == "scale" && !vals.empty()) {
+                m.a = vals[0];
+                m.d = (vals.size() >= 2U) ? vals[1] : vals[0];
+            } else if (fn == "rotate" && !vals.empty()) {
+                const double rad = static_cast<double>(vals[0]) * kDegToRad;
+                const float cs = static_cast<float>(std::cos(rad));
+                const float sn = static_cast<float>(std::sin(rad));
+                if (vals.size() >= 3U) {
+                    const Mat2D t1{1.0F, 0.0F, 0.0F, 1.0F, vals[1], vals[2]};
+                    const Mat2D r{cs, sn, -sn, cs, 0.0F, 0.0F};
+                    const Mat2D t2{1.0F, 0.0F, 0.0F, 1.0F, -vals[1], -vals[2]};
+                    m = mat_mul(mat_mul(t1, r), t2);
+                } else {
+                    m = Mat2D{cs, sn, -sn, cs, 0.0F, 0.0F};
+                }
+            } else if (fn == "skewx" && !vals.empty()) {
+                float sk = 0.0F;
+                if (!safe_double_to_float(std::tan(static_cast<double>(vals[0]) * kDegToRad), sk)) continue;
+                m.c = sk;
+            } else if (fn == "skewy" && !vals.empty()) {
+                float sk = 0.0F;
+                if (!safe_double_to_float(std::tan(static_cast<double>(vals[0]) * kDegToRad), sk)) continue;
+                m.b = sk;
+            } else if (fn == "matrix" && vals.size() >= 6U) {
+                m = Mat2D{vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]};
+            } else {
+                continue;
+            }
+            acc = mat_mul(acc, m);
+        }
+        return acc;
+    };
+
+    auto parse_svg_len = [&](std::string_view raw, float basis_px, float font_px, bool& ok_out) -> float {
+        ok_out = false;
+        raw = trim_sv(raw);
+        if (raw.empty()) return 0.0F;
+        char* ep = nullptr;
+        const std::string buf(raw);
+        const double v = std::strtod(buf.c_str(), &ep);
+        if (ep == buf.c_str() || !std::isfinite(v)) return 0.0F;
+        const std::string unit = ascii_lower(std::string_view(ep));
+        double scaled = v;
+        if (unit.empty() || unit == "px") {
+            scaled = v;
+        } else if (unit == "%") {
+            scaled = (v / static_cast<double>(GRAVITY_CSS_PERCENT_FULL)) * static_cast<double>(basis_px);
+        } else if (unit == "em") {
+            scaled = v * static_cast<double>(font_px);
+        } else if (unit == "rem") {
+            scaled = v * static_cast<double>(opts.root_font_px);
+        } else if (unit == "pt") {
+            scaled = v * kDpiBase / kPtPerIn;
+        } else if (unit == "in") {
+            scaled = v * kDpiBase;
+        } else if (unit == "cm") {
+            scaled = v * kDpiBase / kCmPerIn;
+        } else if (unit == "mm") {
+            scaled = v * kDpiBase / kMmPerIn;
+        }
+        float out = 0.0F;
+        if (!safe_double_to_float(scaled, out)) return 0.0F;
+        ok_out = true;
+        return out;
+    };
+
+    struct SvgClipPathBuilder {
+        GravityCssClipPath& cp;
+        Mat2D mat{};
+        float cur_x = 0.0F;
+        float cur_y = 0.0F;
+        float start_x = 0.0F;
+        float start_y = 0.0F;
+        uint16_t sub_start = 0U;
+        bool has_open_sub = false;
+
+        void add_pt(float x, float y) noexcept {
+            const float tx = mat.a * x + mat.c * y + mat.e;
+            const float ty = mat.b * x + mat.d * y + mat.f;
+            if (!std::isfinite(tx) || !std::isfinite(ty)) return;
+            if (cp.path_point_count >= static_cast<uint16_t>(GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS)) return;
+            if (cp.path_point_count > sub_start) {
+                const float px = cp.path_xy[(cp.path_point_count - 1U) * 2U + 0U];
+                const float py = cp.path_xy[(cp.path_point_count - 1U) * 2U + 1U];
+                if (std::fabs(px - tx) < kDedupEps && std::fabs(py - ty) < kDedupEps) return;
+            }
+            cp.path_xy[cp.path_point_count * 2U + 0U] = tx;
+            cp.path_xy[cp.path_point_count * 2U + 1U] = ty;
+            ++cp.path_point_count;
+        }
+        void finish_subpath() noexcept {
+            if (!has_open_sub) return;
+            if (cp.path_point_count > sub_start + 2U &&
+                cp.path_subpath_count < static_cast<uint8_t>(GRAVITY_CSS_CLIP_PATH_MAX_SUBPATHS)) {
+                cp.path_subpath_ends[cp.path_subpath_count++] = cp.path_point_count;
+            } else {
+                cp.path_point_count = sub_start;
+            }
+            has_open_sub = false;
+        }
+        void move_to(float x, float y) noexcept {
+            finish_subpath();
+            sub_start = cp.path_point_count;
+            has_open_sub = true;
+            cur_x = start_x = x;
+            cur_y = start_y = y;
+            add_pt(x, y);
+        }
+        void line_to(float x, float y) noexcept {
+            if (!has_open_sub) move_to(cur_x, cur_y);
+            cur_x = x; cur_y = y;
+            add_pt(x, y);
+        }
+        void quad_to(float cx, float cy, float x, float y) noexcept {
+            if (!has_open_sub) move_to(cur_x, cur_y);
+            const float x0 = cur_x, y0 = cur_y;
+            for (int s = 1; s <= kQuadSteps; ++s) {
+                const float t = static_cast<float>(s) / static_cast<float>(kQuadSteps);
+                const float mt = 1.0F - t;
+                add_pt(mt * mt * x0 + 2.0F * mt * t * cx + t * t * x,
+                       mt * mt * y0 + 2.0F * mt * t * cy + t * t * y);
+            }
+            cur_x = x; cur_y = y;
+        }
+        void cubic_to(float c1x, float c1y, float c2x, float c2y, float x, float y) noexcept {
+            if (!has_open_sub) move_to(cur_x, cur_y);
+            const float x0 = cur_x, y0 = cur_y;
+            for (int s = 1; s <= kCubicSteps; ++s) {
+                const float t = static_cast<float>(s) / static_cast<float>(kCubicSteps);
+                const float mt = 1.0F - t;
+                const float mt2 = mt * mt;
+                const float t2 = t * t;
+                add_pt(mt2 * mt * x0 + 3.0F * mt2 * t * c1x + 3.0F * mt * t2 * c2x + t2 * t * x,
+                       mt2 * mt * y0 + 3.0F * mt2 * t * c1y + 3.0F * mt * t2 * c2y + t2 * t * y);
+            }
+            cur_x = x; cur_y = y;
+        }
+        void arc_to(float rx_in, float ry_in, float x_rot_deg, bool large_arc, bool sweep,
+                    float x2, float y2) noexcept {
+            if (!has_open_sub) move_to(cur_x, cur_y);
+            const double x1 = static_cast<double>(cur_x), y1 = static_cast<double>(cur_y);
+            const double ex = static_cast<double>(x2), ey = static_cast<double>(y2);
+            constexpr double kMinChord = 1.0e-4;
+            constexpr double kMinRad = 1.0e-5;
+            constexpr double kDenEps = 1.0e-12;
+            constexpr double kStepDiv = 8.0;
+            constexpr int kArcMin = 2;
+            constexpr int kArcMax = 16;
+            if (std::hypot(ex - x1, ey - y1) < kMinChord) return;
+            double rx = std::fabs(static_cast<double>(rx_in));
+            double ry = std::fabs(static_cast<double>(ry_in));
+            if (rx < kMinRad || ry < kMinRad) { line_to(x2, y2); return; }
+            const double phi = static_cast<double>(x_rot_deg) * kDegToRad;
+            const double cphi = std::cos(phi), sphi = std::sin(phi);
+            const double dx2 = 0.5 * (x1 - ex), dy2 = 0.5 * (y1 - ey);
+            const double x1p = cphi * dx2 + sphi * dy2;
+            const double y1p = -sphi * dx2 + cphi * dy2;
+            const double lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+            if (!std::isfinite(lam)) return;
+            if (lam > 1.0) { const double sc = std::sqrt(lam); rx *= sc; ry *= sc; }
+            const double rx2 = rx * rx, ry2 = ry * ry, x1p2 = x1p * x1p, y1p2 = y1p * y1p;
+            const double num = std::max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
+            const double den = std::max(kDenEps, rx2 * y1p2 + ry2 * x1p2);
+            const double coef = ((large_arc == sweep) ? -1.0 : 1.0) * std::sqrt(num / den);
+            const double cxp = coef * (rx * y1p / ry);
+            const double cyp = coef * (-ry * x1p / rx);
+            const double cx = cphi * cxp - sphi * cyp + 0.5 * (x1 + ex);
+            const double cy = sphi * cxp + cphi * cyp + 0.5 * (y1 + ey);
+            auto vec_ang = [&](double ux, double uy, double vx, double vy) noexcept -> double {
+                const double dot = ux * vx + uy * vy;
+                const double len = std::max(kDenEps, std::hypot(ux, uy) * std::hypot(vx, vy));
+                const double a = std::acos(std::clamp(dot / len, -1.0, 1.0));
+                return (ux * vy - uy * vx < 0.0) ? -a : a;
+            };
+            const double vx1 = (x1p - cxp) / rx, vy1 = (y1p - cyp) / ry;
+            const double vx2 = (-x1p - cxp) / rx, vy2 = (-y1p - cyp) / ry;
+            const double theta1 = vec_ang(1.0, 0.0, vx1, vy1);
+            double dtheta = vec_ang(vx1, vy1, vx2, vy2);
+            if (!sweep && dtheta > 0.0) dtheta -= 2.0 * kPiD;
+            else if (sweep && dtheta < 0.0) dtheta += 2.0 * kPiD;
+            if (!std::isfinite(theta1) || !std::isfinite(dtheta)) return;
+            const double raw_steps = std::ceil(std::fabs(dtheta) / (kPiD / kStepDiv));
+            if (!std::isfinite(raw_steps)) return;
+            const int steps = static_cast<int>(std::clamp(
+                raw_steps, static_cast<double>(kArcMin), static_cast<double>(kArcMax)));
+            for (int s = 1; s <= steps; ++s) {
+                const double ang = theta1 + dtheta * (static_cast<double>(s) / static_cast<double>(steps));
+                const double ca = std::cos(ang), sa = std::sin(ang);
+                const double pxd = cphi * (rx * ca) - sphi * (ry * sa) + cx;
+                const double pyd = sphi * (rx * ca) + cphi * (ry * sa) + cy;
+                if (std::isfinite(pxd) && std::isfinite(pyd) &&
+                    std::fabs(pxd) <= kMaxFloatD && std::fabs(pyd) <= kMaxFloatD) {
+                    add_pt(static_cast<float>(pxd), static_cast<float>(pyd));
+                }
+            }
+            cur_x = x2; cur_y = y2;
+        }
+        void close_subpath() noexcept {
+            cur_x = start_x; cur_y = start_y;
+            finish_subpath();
+        }
+    };
+
+    auto append_svg_path_d = [&](std::string_view d, SvgClipPathBuilder& b) {
+        size_t i = 0U;
+        const size_t n = d.size();
+        auto skip_sep = [&]() noexcept {
+            while (i < n && (d[i] == ' ' || d[i] == '\t' || d[i] == '\n' ||
+                             d[i] == '\r' || d[i] == ',')) {
+                ++i;
+            }
+        };
+        auto read_num = [&](float& out_v) noexcept -> bool {
+            skip_sep();
+            if (i >= n) return false;
+            const size_t st = i;
+            if (d[i] == '+' || d[i] == '-') ++i;
+            bool dig = false;
+            while (i < n && d[i] >= '0' && d[i] <= '9') { dig = true; ++i; }
+            if (i < n && d[i] == '.') {
+                ++i;
+                while (i < n && d[i] >= '0' && d[i] <= '9') { dig = true; ++i; }
+            }
+            if (!dig) { i = st; return false; }
+            if (i < n && (d[i] == 'e' || d[i] == 'E')) {
+                const size_t ep = i++;
+                if (i < n && (d[i] == '+' || d[i] == '-')) ++i;
+                bool ed = false;
+                while (i < n && d[i] >= '0' && d[i] <= '9') { ed = true; ++i; }
+                if (!ed) i = ep;
+            }
+            constexpr size_t kBufCap = 64U;
+            char buf[kBufCap]{};
+            const size_t len = std::min(i - st, sizeof(buf) - 1U);
+            std::memcpy(buf, d.data() + st, len);
+            return safe_double_to_float(std::strtod(buf, nullptr), out_v);
+        };
+        auto read_flag = [&](bool& out_f) noexcept -> bool {
+            skip_sep();
+            if (i >= n || (d[i] != '0' && d[i] != '1')) return false;
+            out_f = (d[i++] == '1');
+            return true;
+        };
+        char cmd = '\0';
+        char last_cmd = '\0';
+        float last_cx = 0.0F, last_cy = 0.0F;
+        while (true) {
+            skip_sep();
+            if (i >= n) break;
+            const char ch = d[i];
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+                cmd = ch;
+                ++i;
+            } else if (cmd == '\0') {
+                break;
+            }
+            const bool rel = (cmd >= 'a' && cmd <= 'z');
+            const char up = rel ? static_cast<char>(cmd - 'a' + 'A') : cmd;
+            if (up == 'Z') {
+                b.close_subpath();
+                last_cmd = up;
+                cmd = '\0';
+            } else if (up == 'M' || up == 'L' || up == 'T') {
+                float x = 0.0F, y = 0.0F;
+                if (!read_num(x) || !read_num(y)) break;
+                if (rel) { x += b.cur_x; y += b.cur_y; }
+                if (up == 'M') { b.move_to(x, y); cmd = rel ? 'l' : 'L'; }
+                else if (up == 'L') { b.line_to(x, y); }
+                else {
+                    const float qx = (last_cmd == 'Q' || last_cmd == 'T') ? (2.0F * b.cur_x - last_cx) : b.cur_x;
+                    const float qy = (last_cmd == 'Q' || last_cmd == 'T') ? (2.0F * b.cur_y - last_cy) : b.cur_y;
+                    b.quad_to(qx, qy, x, y);
+                    last_cx = qx; last_cy = qy;
+                }
+                last_cmd = up;
+            } else if (up == 'H' || up == 'V') {
+                float v = 0.0F;
+                if (!read_num(v)) break;
+                if (up == 'H') b.line_to(rel ? (b.cur_x + v) : v, b.cur_y);
+                else b.line_to(b.cur_x, rel ? (b.cur_y + v) : v);
+                last_cmd = up;
+            } else if (up == 'Q') {
+                float qx = 0.0F, qy = 0.0F, x = 0.0F, y = 0.0F;
+                if (!read_num(qx) || !read_num(qy) || !read_num(x) || !read_num(y)) break;
+                if (rel) { qx += b.cur_x; qy += b.cur_y; x += b.cur_x; y += b.cur_y; }
+                b.quad_to(qx, qy, x, y);
+                last_cx = qx; last_cy = qy; last_cmd = up;
+            } else if (up == 'C') {
+                float c1x = 0.0F, c1y = 0.0F, c2x = 0.0F, c2y = 0.0F, x = 0.0F, y = 0.0F;
+                if (!read_num(c1x) || !read_num(c1y) || !read_num(c2x) || !read_num(c2y) ||
+                    !read_num(x) || !read_num(y)) break;
+                if (rel) { c1x += b.cur_x; c1y += b.cur_y; c2x += b.cur_x; c2y += b.cur_y; x += b.cur_x; y += b.cur_y; }
+                b.cubic_to(c1x, c1y, c2x, c2y, x, y);
+                last_cx = c2x; last_cy = c2y; last_cmd = up;
+            } else if (up == 'S') {
+                float c2x = 0.0F, c2y = 0.0F, x = 0.0F, y = 0.0F;
+                if (!read_num(c2x) || !read_num(c2y) || !read_num(x) || !read_num(y)) break;
+                if (rel) { c2x += b.cur_x; c2y += b.cur_y; x += b.cur_x; y += b.cur_y; }
+                const float c1x = (last_cmd == 'C' || last_cmd == 'S') ? (2.0F * b.cur_x - last_cx) : b.cur_x;
+                const float c1y = (last_cmd == 'C' || last_cmd == 'S') ? (2.0F * b.cur_y - last_cy) : b.cur_y;
+                b.cubic_to(c1x, c1y, c2x, c2y, x, y);
+                last_cx = c2x; last_cy = c2y; last_cmd = up;
+            } else if (up == 'A') {
+                float rx = 0.0F, ry = 0.0F, rot = 0.0F, x = 0.0F, y = 0.0F;
+                bool la = false, sw = false;
+                if (!read_num(rx) || !read_num(ry) || !read_num(rot) ||
+                    !read_flag(la) || !read_flag(sw) || !read_num(x) || !read_num(y)) break;
+                if (rel) { x += b.cur_x; y += b.cur_y; }
+                b.arc_to(rx, ry, rot, la, sw, x, y);
+                last_cmd = up;
+            } else {
+                break;
+            }
+        }
+        b.finish_subpath();
+    };
+
+    auto add_shape_into_cp = [&](auto& self_fn,
+                                 GravityNodeId shape_node,
+                                 const Mat2D& base_mat,
+                                 float basis_w,
+                                 float basis_h,
+                                 float font_px,
+                                 int depth,
+                                 GravityCssClipPath& cp,
+                                 bool& out_evenodd) -> void {
+        if (depth > kMaxUseDepth || shape_node == GRAVITY_NODE_INVALID ||
+            gravity_dom_node_kind(doc, shape_node) != GRAVITY_NODE_ELEMENT) {
+            return;
+        }
+        if (shape_node < tree->styles.size() &&
+            tree->styles[shape_node].display == GRAVITY_DISPLAY_NONE) {
+            return;
+        }
+        const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, shape_node);
+        if (tsp.data == nullptr || tsp.length == 0U) return;
+        const std::string tag = ascii_lower(std::string_view(tsp.data, tsp.length));
+
+        const std::string cr = ascii_lower(trim_sv(get_attr_ci(shape_node, "clip-rule")));
+        if (cr == "evenodd") out_evenodd = true;
+        else if (cr == "nonzero") out_evenodd = false;
+        const std::string st_attr = get_attr_ci(shape_node, "style");
+        if (!st_attr.empty()) apply_inline_style_clip_rule(st_attr, out_evenodd);
+
+        const std::string xf_s = get_attr_ci(shape_node, "transform");
+        const Mat2D cur_mat = xf_s.empty() ? base_mat : mat_mul(base_mat, parse_svg_transform(xf_s));
+
+        if (tag == "use") {
+            std::string href = get_attr_ci(shape_node, "href");
+            if (href.empty()) href = get_attr_ci(shape_node, "xlink:href");
+            const std::string_view href_sv = trim_sv(href);
+            if (href_sv.size() >= 2U && href_sv.front() == '#') {
+                const auto eit = elem_by_id.find(std::string(href_sv.substr(1U)));
+                if (eit != elem_by_id.end()) {
+                    bool ok = false;
+                    const float ux = parse_svg_len(get_attr_ci(shape_node, "x"), basis_w, font_px, ok);
+                    const float uy = parse_svg_len(get_attr_ci(shape_node, "y"), basis_h, font_px, ok);
+                    const Mat2D use_mat = mat_mul(cur_mat, Mat2D{1.0F, 0.0F, 0.0F, 1.0F, ux, uy});
+                    self_fn(self_fn, eit->second, use_mat, basis_w, basis_h, font_px, depth + 1, cp, out_evenodd);
+                }
+            }
+            return;
+        }
+
+        SvgClipPathBuilder b{cp, cur_mat};
+        if (tag == "rect") {
+            bool ok_x = false, ok_y = false, ok_w = false, ok_h = false, ok_rx = false, ok_ry = false;
+            const float x = parse_svg_len(get_attr_ci(shape_node, "x"), basis_w, font_px, ok_x);
+            const float y = parse_svg_len(get_attr_ci(shape_node, "y"), basis_h, font_px, ok_y);
+            const float w = parse_svg_len(get_attr_ci(shape_node, "width"), basis_w, font_px, ok_w);
+            const float h = parse_svg_len(get_attr_ci(shape_node, "height"), basis_h, font_px, ok_h);
+            if (!ok_w || !ok_h || w <= 0.0F || h <= 0.0F) return;
+            float rx = parse_svg_len(get_attr_ci(shape_node, "rx"), basis_w, font_px, ok_rx);
+            float ry = parse_svg_len(get_attr_ci(shape_node, "ry"), basis_h, font_px, ok_ry);
+            if (ok_rx && !ok_ry) ry = rx;
+            else if (!ok_rx && ok_ry) rx = ry;
+            rx = std::clamp(rx, 0.0F, w * 0.5F);
+            ry = std::clamp(ry, 0.0F, h * 0.5F);
+            if (rx <= 0.0F && ry <= 0.0F) {
+                b.move_to(x, y);
+                b.line_to(x + w, y);
+                b.line_to(x + w, y + h);
+                b.line_to(x, y + h);
+                b.close_subpath();
+            } else {
+                b.move_to(x + rx, y);
+                b.line_to(x + w - rx, y);
+                b.arc_to(rx, ry, 0.0F, false, true, x + w, y + ry);
+                b.line_to(x + w, y + h - ry);
+                b.arc_to(rx, ry, 0.0F, false, true, x + w - rx, y + h);
+                b.line_to(x + rx, y + h);
+                b.arc_to(rx, ry, 0.0F, false, true, x, y + h - ry);
+                b.line_to(x, y + ry);
+                b.arc_to(rx, ry, 0.0F, false, true, x + rx, y);
+                b.close_subpath();
+            }
+        } else if (tag == "circle" || tag == "ellipse") {
+            bool ok_cx = false, ok_cy = false, ok_r = false, ok_rx = false, ok_ry = false;
+            const float cx = parse_svg_len(get_attr_ci(shape_node, "cx"), basis_w, font_px, ok_cx);
+            const float cy = parse_svg_len(get_attr_ci(shape_node, "cy"), basis_h, font_px, ok_cy);
+            float rx = 0.0F, ry = 0.0F;
+            if (tag == "circle") {
+                const float diag = std::hypot(basis_w, basis_h) / std::sqrt(2.0F);
+                rx = ry = parse_svg_len(get_attr_ci(shape_node, "r"), diag, font_px, ok_r);
+            } else {
+                rx = parse_svg_len(get_attr_ci(shape_node, "rx"), basis_w, font_px, ok_rx);
+                ry = parse_svg_len(get_attr_ci(shape_node, "ry"), basis_h, font_px, ok_ry);
+            }
+            if (rx <= 0.0F || ry <= 0.0F) return;
+            for (int si = 0; si < kCircleFallbackSegs; ++si) {
+                const double ang = (2.0 * kPiD * static_cast<double>(si)) / static_cast<double>(kCircleFallbackSegs);
+                const float px = cx + rx * static_cast<float>(std::cos(ang));
+                const float py = cy + ry * static_cast<float>(std::sin(ang));
+                if (si == 0) b.move_to(px, py);
+                else b.line_to(px, py);
+            }
+            b.close_subpath();
+        } else if (tag == "polygon" || tag == "polyline") {
+            const std::string pts = get_attr_ci(shape_node, "points");
+            std::vector<float> coords;
+            size_t pi = 0U;
+            while (pi < pts.size()) {
+                while (pi < pts.size() && (pts[pi] == ' ' || pts[pi] == '\t' ||
+                                           pts[pi] == '\n' || pts[pi] == '\r' || pts[pi] == ',')) {
+                    ++pi;
+                }
+                if (pi >= pts.size()) break;
+                const size_t ns = pi;
+                if (pts[pi] == '+' || pts[pi] == '-') ++pi;
+                while (pi < pts.size() && pts[pi] >= '0' && pts[pi] <= '9') ++pi;
+                if (pi < pts.size() && pts[pi] == '.') {
+                    ++pi;
+                    while (pi < pts.size() && pts[pi] >= '0' && pts[pi] <= '9') ++pi;
+                }
+                if (pi < pts.size() && (pts[pi] == 'e' || pts[pi] == 'E')) {
+                    const size_t ep = pi++;
+                    if (pi < pts.size() && (pts[pi] == '+' || pts[pi] == '-')) ++pi;
+                    const size_t d0 = pi;
+                    while (pi < pts.size() && pts[pi] >= '0' && pts[pi] <= '9') ++pi;
+                    if (pi == d0) pi = ep;
+                }
+                if (pi == ns) break;
+                const std::string nb(pts.substr(ns, pi - ns));
+                float fv = 0.0F;
+                if (safe_double_to_float(std::strtod(nb.c_str(), nullptr), fv)) coords.push_back(fv);
+            }
+            for (size_t ci = 0U; ci + 1U < coords.size(); ci += 2U) {
+                if (ci == 0U) b.move_to(coords[ci], coords[ci + 1U]);
+                else b.line_to(coords[ci], coords[ci + 1U]);
+            }
+            b.close_subpath();
+        } else if (tag == "path") {
+            const std::string d = get_attr_ci(shape_node, "d");
+            if (!d.empty()) append_svg_path_d(d, b);
+        }
+    };
+
+    for (const auto& [target_nid, frag_id] : url_clip_nodes) {
+        const auto cpit = clip_by_id.find(frag_id);
+        if (cpit == clip_by_id.end()) {
+            tree->ext_styles[target_nid].clip_path = GravityCssClipPath{};
+            continue;
+        }
+        const GravityNodeId cp_el = cpit->second;
+        const bool is_obb =
+            (ascii_lower(trim_sv(get_attr_ci(cp_el, "clippathunits"))) == "objectboundingbox");
+        const float zoom_sc =
+            (tree->ext_styles[target_nid].effective_zoom > 0.0F)
+                ? tree->ext_styles[target_nid].effective_zoom
+                : 1.0F;
+        const float font_px =
+            (target_nid < tree->styles.size() && tree->styles[target_nid].font_size_px > 0.0F)
+                ? tree->styles[target_nid].font_size_px
+                : opts.root_font_px;
+        const std::string cp_xf_s = get_attr_ci(cp_el, "transform");
+        const Mat2D cp_xf = cp_xf_s.empty() ? Mat2D{} : parse_svg_transform(cp_xf_s);
+
+        std::vector<GravityNodeId> clip_kids;
+        for (GravityNodeId ch = gravity_dom_node_first_child(doc, cp_el);
+             ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(doc, ch)) {
+            if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) {
+                clip_kids.push_back(ch);
+            }
+        }
+
+        GravityCssClipPath out_cp{};
+        out_cp.reference_box = GRAVITY_BOX_AREA_BORDER_BOX;
+        bool handled_analytic = false;
+        if (clip_kids.size() == 1U && cp_xf.is_identity() &&
+            get_attr_ci(clip_kids[0], "transform").empty()) {
+            const GravityNodeId k0 = clip_kids[0];
+            if (k0 >= tree->styles.size() || tree->styles[k0].display != GRAVITY_DISPLAY_NONE) {
+                const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, k0);
+                const std::string kt = (tsp.data != nullptr)
+                                           ? ascii_lower(std::string_view(tsp.data, tsp.length))
+                                           : std::string{};
+                if (kt == "circle" || kt == "ellipse") {
+                    bool ok_cx = false, ok_cy = false, ok_r = false, ok_rx = false, ok_ry = false;
+                    const float bw = is_obb ? 1.0F : opts.viewport_width_px;
+                    const float bh = is_obb ? 1.0F : opts.viewport_height_px;
+                    const float cx = parse_svg_len(get_attr_ci(k0, "cx"), bw, font_px, ok_cx);
+                    const float cy = parse_svg_len(get_attr_ci(k0, "cy"), bh, font_px, ok_cy);
+                    if (kt == "circle") {
+                        const float diag = is_obb ? 1.0F : (std::hypot(bw, bh) / std::sqrt(2.0F));
+                        const float rad = parse_svg_len(get_attr_ci(k0, "r"), diag, font_px, ok_r);
+                        if (ok_r && rad > 0.0F) {
+                            /* CSS Masking 1 §7.1: objectBoundingBox scales <circle> anisotropically
+                               by (bbox.w, bbox.h), producing an ellipse with rx=rad*w, ry=rad*h. */
+                            out_cp.kind = is_obb ? GRAVITY_CLIP_PATH_ELLIPSE : GRAVITY_CLIP_PATH_CIRCLE;
+                            out_cp.point_count = kClipExtParamsTagLocal;
+                            out_cp.poly_xy[kClipIdxCxPct] = is_obb ? cx : 0.0F;
+                            out_cp.poly_xy[kClipIdxCxPx] = is_obb ? 0.0F : (cx * zoom_sc);
+                            out_cp.poly_xy[kClipIdxCyPct] = is_obb ? cy : 0.0F;
+                            out_cp.poly_xy[kClipIdxCyPx] = is_obb ? 0.0F : (cy * zoom_sc);
+                            out_cp.poly_xy[kClipIdxRxMode] = 0.0F;
+                            out_cp.poly_xy[kClipIdxRxPct] = is_obb ? rad : 0.0F;
+                            out_cp.poly_xy[kClipIdxRxPx] = is_obb ? 0.0F : (rad * zoom_sc);
+                            if (is_obb) {
+                                out_cp.poly_xy[kClipIdxRyMode] = 0.0F;
+                                out_cp.poly_xy[kClipIdxRyPct] = rad;
+                                out_cp.poly_xy[kClipIdxRyPx] = 0.0F;
+                            }
+                            handled_analytic = true;
+                        }
+                    } else {
+                        const float rx = parse_svg_len(get_attr_ci(k0, "rx"), bw, font_px, ok_rx);
+                        const float ry = parse_svg_len(get_attr_ci(k0, "ry"), bh, font_px, ok_ry);
+                        if (ok_rx && ok_ry && rx > 0.0F && ry > 0.0F) {
+                            out_cp.kind = GRAVITY_CLIP_PATH_ELLIPSE;
+                            out_cp.point_count = kClipExtParamsTagLocal;
+                            out_cp.poly_xy[kClipIdxCxPct] = is_obb ? cx : 0.0F;
+                            out_cp.poly_xy[kClipIdxCxPx] = is_obb ? 0.0F : (cx * zoom_sc);
+                            out_cp.poly_xy[kClipIdxCyPct] = is_obb ? cy : 0.0F;
+                            out_cp.poly_xy[kClipIdxCyPx] = is_obb ? 0.0F : (cy * zoom_sc);
+                            out_cp.poly_xy[kClipIdxRxMode] = 0.0F;
+                            out_cp.poly_xy[kClipIdxRxPct] = is_obb ? rx : 0.0F;
+                            out_cp.poly_xy[kClipIdxRxPx] = is_obb ? 0.0F : (rx * zoom_sc);
+                            out_cp.poly_xy[kClipIdxRyMode] = 0.0F;
+                            out_cp.poly_xy[kClipIdxRyPct] = is_obb ? ry : 0.0F;
+                            out_cp.poly_xy[kClipIdxRyPx] = is_obb ? 0.0F : (ry * zoom_sc);
+                            handled_analytic = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!handled_analytic) {
+            out_cp.kind = GRAVITY_CLIP_PATH_PATH;
+            bool evenodd = (ascii_lower(trim_sv(get_attr_ci(cp_el, "clip-rule"))) == "evenodd");
+            const std::string cp_style = get_attr_ci(cp_el, "style");
+            if (!cp_style.empty()) apply_inline_style_clip_rule(cp_style, evenodd);
+            const Mat2D zoom_mat{zoom_sc, 0.0F, 0.0F, zoom_sc, 0.0F, 0.0F};
+            const Mat2D child_base = is_obb ? Mat2D{} : mat_mul(zoom_mat, cp_xf);
+            const float basis_w = is_obb ? 1.0F : opts.viewport_width_px;
+            const float basis_h = is_obb ? 1.0F : opts.viewport_height_px;
+            for (const GravityNodeId ch : clip_kids) {
+                add_shape_into_cp(add_shape_into_cp, ch, child_base, basis_w, basis_h,
+                                  font_px, 0, out_cp, evenodd);
+            }
+            out_cp.evenodd = evenodd;
+            if (out_cp.path_subpath_count == 0U) {
+                out_cp.point_count = kClipPathEmptyTag;
+            } else if (is_obb) {
+                out_cp.point_count = kClipPathObjectBBoxTag;
+                if (!cp_xf.is_identity()) {
+                    out_cp.inset_radius = 1.0F;
+                    out_cp.params[0] = cp_xf.a;
+                    out_cp.params[1] = cp_xf.b;
+                    out_cp.params[2] = cp_xf.c;
+                    out_cp.params[3] = cp_xf.d;
+                    out_cp.inset_radii[0] = cp_xf.e * zoom_sc;
+                    out_cp.inset_radii[1] = cp_xf.f * zoom_sc;
+                }
+            }
+        }
+        tree->ext_styles[target_nid].clip_path = out_cp;
     }
 }
 
@@ -11201,7 +12306,7 @@ GravityStatus resolve_styles_core(
     }
 
     const GravityComputedStyle initial = tree->fallback_style;
-    const GravityComputedStyleExt initial_ext = tree->fallback_ext;
+    const GravityComputedStyleExt& initial_ext = tree->fallback_ext;
     CounterTable counters;
     std::vector<std::string> root_counters;
     std::unordered_map<GravityNodeId, SharedVarMap> slot_var_map;
@@ -11242,724 +12347,7 @@ GravityStatus resolve_styles_core(
         doc, tree, merged_sheets, merged_scopes, layer_reg, prop_rules, cq_map, opts, alloc,
         prebuilt_combined_idx, has_visited_selector, visited_has_sibling_comb, visited_has_pseudo);
 
-    /* CSS Masking 1 §6.1: resolve inline SVG `clip-path: url("#clip")` references into ext.clip_path
-       while preserving the original serialized `url(...)` string in extra_ser_props for CSSOM. */
-    {
-        auto extract_clip_frag_id = [](std::string_view raw) -> std::string {
-            auto trim_sv = [](std::string_view sv) noexcept -> std::string_view {
-                while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                                       sv.front() == '\n' || sv.front() == '\r')) {
-                    sv.remove_prefix(1U);
-                }
-                while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                                       sv.back() == '\n' || sv.back() == '\r')) {
-                    sv.remove_suffix(1U);
-                }
-                return sv;
-            };
-            const std::string_view s = trim_sv(raw);
-            if (s.size() < 6U) return {};
-            const std::string pref = ascii_lower(s.substr(0U, 4U));
-            if (pref != "url(") return {};
-            const size_t rp = s.find(')', 4U);
-            if (rp == std::string_view::npos) return {};
-            std::string_view inner = trim_sv(s.substr(4U, rp - 4U));
-            if (inner.size() >= 2U &&
-                ((inner.front() == '"' && inner.back() == '"') ||
-                 (inner.front() == '\'' && inner.back() == '\''))) {
-                inner = trim_sv(inner.substr(1U, inner.size() - 2U));
-            }
-            const size_t hash = inner.find('#');
-            if (hash == std::string_view::npos || hash + 1U >= inner.size()) return {};
-            return std::string(inner.substr(hash + 1U));
-        };
-
-        std::vector<std::pair<GravityNodeId, std::string>> url_clip_nodes;
-        for (const auto& [nid, xval] : tree->extra_css_values) {
-            if (nid >= tree->ext_styles.size()) continue;
-            if (tree->ext_styles[nid].clip_path.kind != GRAVITY_CLIP_PATH_NONE) continue;
-            const auto cpit = xval.extra_ser_props.find("clip-path");
-            if (cpit == xval.extra_ser_props.end()) continue;
-            std::string fid = extract_clip_frag_id(cpit->second);
-            if (!fid.empty()) {
-                url_clip_nodes.emplace_back(nid, std::move(fid));
-            }
-        }
-
-        if (!url_clip_nodes.empty()) {
-            constexpr uint8_t kClipPathObjectBBoxTag = 0xFAU;
-            constexpr uint8_t kClipPathEmptyTag = 0xFBU;
-            constexpr uint8_t kClipExtParamsTagLocal = 0xFFU;
-            constexpr int kCircleFallbackSegs = 24;
-            constexpr int kQuadSteps = 6;
-            constexpr int kCubicSteps = 8;
-            constexpr double kPiD = 3.14159265358979323846;
-            constexpr double kDegToRad = kPiD / 180.0;
-            constexpr float kDedupEps = 1.0e-3F;
-            constexpr int kMaxUseDepth = 4;
-
-            std::unordered_map<std::string, GravityNodeId> clip_by_id;
-            std::unordered_map<std::string, GravityNodeId> elem_by_id;
-            const size_t doc_n = gravity_document_node_count(doc);
-            for (size_t id_s = 1U; id_s <= doc_n; ++id_s) {
-                const GravityNodeId nid = static_cast<GravityNodeId>(id_s);
-                if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
-                GravityStrSpan id_sp{};
-                if (!gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_ID, &id_sp) ||
-                    id_sp.data == nullptr || id_sp.length == 0U) {
-                    continue;
-                }
-                const std::string id_str(id_sp.data, id_sp.length);
-                elem_by_id.try_emplace(id_str, nid);
-                const GravityStrSpan t_sp = gravity_dom_node_tag_name(doc, nid);
-                if (t_sp.data != nullptr &&
-                    ascii_lower(std::string_view(t_sp.data, t_sp.length)) == "clippath") {
-                    clip_by_id.try_emplace(id_str, nid);
-                }
-            }
-
-            auto get_attr_ci = [&](GravityNodeId el, std::string_view wanted_low) -> std::string {
-                const size_t ac = gravity_dom_element_attr_count(doc, el);
-                for (size_t ai = 0U; ai < ac; ++ai) {
-                    GravityAttrView av{};
-                    if (gravity_dom_element_attr_at(doc, el, ai, &av) &&
-                        av.name_str.data != nullptr && av.value.data != nullptr &&
-                        ascii_lower(std::string_view(av.name_str.data, av.name_str.length)) == wanted_low) {
-                        return std::string(av.value.data, av.value.length);
-                    }
-                }
-                return {};
-            };
-
-            struct Mat2D {
-                float a = 1.0F, b = 0.0F, c = 0.0F, d = 1.0F, e = 0.0F, f = 0.0F;
-                bool is_identity() const noexcept {
-                    constexpr float kEps = 1.0e-6F;
-                    return std::fabs(a - 1.0F) < kEps && std::fabs(b) < kEps &&
-                           std::fabs(c) < kEps && std::fabs(d - 1.0F) < kEps &&
-                           std::fabs(e) < kEps && std::fabs(f) < kEps;
-                }
-            };
-            auto mat_mul = [](const Mat2D& m1, const Mat2D& m2) noexcept -> Mat2D {
-                return Mat2D{
-                    m1.a * m2.a + m1.c * m2.b,
-                    m1.b * m2.a + m1.d * m2.b,
-                    m1.a * m2.c + m1.c * m2.d,
-                    m1.b * m2.c + m1.d * m2.d,
-                    m1.a * m2.e + m1.c * m2.f + m1.e,
-                    m1.b * m2.e + m1.d * m2.f + m1.f};
-            };
-            auto parse_svg_transform = [&](std::string_view s) -> Mat2D {
-                Mat2D acc{};
-                size_t p = 0U;
-                while (p < s.size()) {
-                    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' ||
-                                            s[p] == '\r' || s[p] == ',')) {
-                        ++p;
-                    }
-                    const size_t fn_s = p;
-                    while (p < s.size() && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z'))) ++p;
-                    if (p == fn_s) break;
-                    const std::string fn = ascii_lower(s.substr(fn_s, p - fn_s));
-                    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
-                    if (p >= s.size() || s[p] != '(') break;
-                    ++p;
-                    const size_t rp = s.find(')', p);
-                    if (rp == std::string_view::npos) break;
-                    const std::string_view args_sv = s.substr(p, rp - p);
-                    p = rp + 1U;
-                    std::vector<float> vals;
-                    size_t ap = 0U;
-                    while (ap < args_sv.size()) {
-                        while (ap < args_sv.size() && (args_sv[ap] == ' ' || args_sv[ap] == '\t' ||
-                                                      args_sv[ap] == '\n' || args_sv[ap] == '\r' ||
-                                                      args_sv[ap] == ',')) {
-                            ++ap;
-                        }
-                        if (ap >= args_sv.size()) break;
-                        const size_t ns = ap;
-                        if (args_sv[ap] == '+' || args_sv[ap] == '-') ++ap;
-                        while (ap < args_sv.size() && args_sv[ap] >= '0' && args_sv[ap] <= '9') ++ap;
-                        if (ap < args_sv.size() && args_sv[ap] == '.') {
-                            ++ap;
-                            while (ap < args_sv.size() && args_sv[ap] >= '0' && args_sv[ap] <= '9') ++ap;
-                        }
-                        if (ap < args_sv.size() && (args_sv[ap] == 'e' || args_sv[ap] == 'E')) {
-                            const size_t ep = ap++;
-                            if (ap < args_sv.size() && (args_sv[ap] == '+' || args_sv[ap] == '-')) ++ap;
-                            const size_t d0 = ap;
-                            while (ap < args_sv.size() && args_sv[ap] >= '0' && args_sv[ap] <= '9') ++ap;
-                            if (ap == d0) ap = ep;
-                        }
-                        if (ap == ns) break;
-                        const std::string nb(args_sv.substr(ns, ap - ns));
-                        const float fv = static_cast<float>(std::strtod(nb.c_str(), nullptr));
-                        if (std::isfinite(fv)) vals.push_back(fv);
-                    }
-                    Mat2D m{};
-                    if (fn == "translate" && !vals.empty()) {
-                        m.e = vals[0];
-                        m.f = (vals.size() >= 2U) ? vals[1] : 0.0F;
-                    } else if (fn == "scale" && !vals.empty()) {
-                        m.a = vals[0];
-                        m.d = (vals.size() >= 2U) ? vals[1] : vals[0];
-                    } else if (fn == "rotate" && !vals.empty()) {
-                        const double rad = static_cast<double>(vals[0]) * kDegToRad;
-                        const float cs = static_cast<float>(std::cos(rad));
-                        const float sn = static_cast<float>(std::sin(rad));
-                        if (vals.size() >= 3U) {
-                            const Mat2D t1{1.0F, 0.0F, 0.0F, 1.0F, vals[1], vals[2]};
-                            const Mat2D r{cs, sn, -sn, cs, 0.0F, 0.0F};
-                            const Mat2D t2{1.0F, 0.0F, 0.0F, 1.0F, -vals[1], -vals[2]};
-                            m = mat_mul(mat_mul(t1, r), t2);
-                        } else {
-                            m = Mat2D{cs, sn, -sn, cs, 0.0F, 0.0F};
-                        }
-                    } else if (fn == "skewx" && !vals.empty()) {
-                        m.c = static_cast<float>(std::tan(static_cast<double>(vals[0]) * kDegToRad));
-                    } else if (fn == "skewy" && !vals.empty()) {
-                        m.b = static_cast<float>(std::tan(static_cast<double>(vals[0]) * kDegToRad));
-                    } else if (fn == "matrix" && vals.size() >= 6U) {
-                        m = Mat2D{vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]};
-                    } else {
-                        continue;
-                    }
-                    acc = mat_mul(acc, m);
-                }
-                return acc;
-            };
-
-            auto parse_svg_len = [&](std::string_view raw, float basis_px, float font_px, bool& ok_out) -> float {
-                ok_out = false;
-                while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' ||
-                                        raw.front() == '\n' || raw.front() == '\r')) {
-                    raw.remove_prefix(1U);
-                }
-                while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' ||
-                                        raw.back() == '\n' || raw.back() == '\r')) {
-                    raw.remove_suffix(1U);
-                }
-                if (raw.empty()) return 0.0F;
-                char* ep = nullptr;
-                const std::string buf(raw);
-                const double v = std::strtod(buf.c_str(), &ep);
-                if (ep == buf.c_str() || !std::isfinite(v)) return 0.0F;
-                const std::string unit = ascii_lower(std::string_view(ep));
-                ok_out = true;
-                if (unit.empty() || unit == "px") return static_cast<float>(v);
-                if (unit == "%") return static_cast<float>(v / static_cast<double>(GRAVITY_CSS_PERCENT_FULL)) * basis_px;
-                if (unit == "em") return static_cast<float>(v) * font_px;
-                if (unit == "rem") return static_cast<float>(v) * opts.root_font_px;
-                if (unit == "pt") return static_cast<float>(v * 96.0 / 72.0);
-                if (unit == "in") return static_cast<float>(v * 96.0);
-                if (unit == "cm") return static_cast<float>(v * 96.0 / 2.54);
-                if (unit == "mm") return static_cast<float>(v * 96.0 / 25.4);
-                return static_cast<float>(v);
-            };
-
-            struct SvgClipPathBuilder {
-                GravityCssClipPath& cp;
-                Mat2D mat{};
-                float cur_x = 0.0F;
-                float cur_y = 0.0F;
-                float start_x = 0.0F;
-                float start_y = 0.0F;
-                uint16_t sub_start = 0U;
-                bool has_open_sub = false;
-
-                void add_pt(float x, float y) noexcept {
-                    const float tx = mat.a * x + mat.c * y + mat.e;
-                    const float ty = mat.b * x + mat.d * y + mat.f;
-                    if (!std::isfinite(tx) || !std::isfinite(ty)) return;
-                    if (cp.path_point_count >= static_cast<uint16_t>(GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS)) return;
-                    if (cp.path_point_count > sub_start) {
-                        const float px = cp.path_xy[(cp.path_point_count - 1U) * 2U + 0U];
-                        const float py = cp.path_xy[(cp.path_point_count - 1U) * 2U + 1U];
-                        if (std::fabs(px - tx) < kDedupEps && std::fabs(py - ty) < kDedupEps) return;
-                    }
-                    cp.path_xy[cp.path_point_count * 2U + 0U] = tx;
-                    cp.path_xy[cp.path_point_count * 2U + 1U] = ty;
-                    ++cp.path_point_count;
-                }
-                void finish_subpath() noexcept {
-                    if (!has_open_sub) return;
-                    if (cp.path_point_count > sub_start + 2U &&
-                        cp.path_subpath_count < static_cast<uint8_t>(GRAVITY_CSS_CLIP_PATH_MAX_SUBPATHS)) {
-                        cp.path_subpath_ends[cp.path_subpath_count++] = cp.path_point_count;
-                    } else {
-                        cp.path_point_count = sub_start;
-                    }
-                    has_open_sub = false;
-                }
-                void move_to(float x, float y) noexcept {
-                    finish_subpath();
-                    sub_start = cp.path_point_count;
-                    has_open_sub = true;
-                    cur_x = start_x = x;
-                    cur_y = start_y = y;
-                    add_pt(x, y);
-                }
-                void line_to(float x, float y) noexcept {
-                    if (!has_open_sub) move_to(cur_x, cur_y);
-                    cur_x = x; cur_y = y;
-                    add_pt(x, y);
-                }
-                void quad_to(float cx, float cy, float x, float y) noexcept {
-                    if (!has_open_sub) move_to(cur_x, cur_y);
-                    const float x0 = cur_x, y0 = cur_y;
-                    for (int s = 1; s <= kQuadSteps; ++s) {
-                        const float t = static_cast<float>(s) / static_cast<float>(kQuadSteps);
-                        const float mt = 1.0F - t;
-                        add_pt(mt * mt * x0 + 2.0F * mt * t * cx + t * t * x,
-                               mt * mt * y0 + 2.0F * mt * t * cy + t * t * y);
-                    }
-                    cur_x = x; cur_y = y;
-                }
-                void cubic_to(float c1x, float c1y, float c2x, float c2y, float x, float y) noexcept {
-                    if (!has_open_sub) move_to(cur_x, cur_y);
-                    const float x0 = cur_x, y0 = cur_y;
-                    for (int s = 1; s <= kCubicSteps; ++s) {
-                        const float t = static_cast<float>(s) / static_cast<float>(kCubicSteps);
-                        const float mt = 1.0F - t;
-                        const float mt2 = mt * mt;
-                        const float t2 = t * t;
-                        add_pt(mt2 * mt * x0 + 3.0F * mt2 * t * c1x + 3.0F * mt * t2 * c2x + t2 * t * x,
-                               mt2 * mt * y0 + 3.0F * mt2 * t * c1y + 3.0F * mt * t2 * c2y + t2 * t * y);
-                    }
-                    cur_x = x; cur_y = y;
-                }
-                void arc_to(float rx_in, float ry_in, float x_rot_deg, bool large_arc, bool sweep,
-                            float x2, float y2) noexcept {
-                    if (!has_open_sub) move_to(cur_x, cur_y);
-                    const double x1 = static_cast<double>(cur_x), y1 = static_cast<double>(cur_y);
-                    const double ex = static_cast<double>(x2), ey = static_cast<double>(y2);
-                    constexpr double kMinChord = 1.0e-4;
-                    constexpr double kMinRad = 1.0e-5;
-                    constexpr double kDenEps = 1.0e-12;
-                    constexpr double kStepDiv = 8.0;
-                    constexpr int kArcMin = 2;
-                    constexpr int kArcMax = 16;
-                    if (std::hypot(ex - x1, ey - y1) < kMinChord) return;
-                    double rx = std::fabs(static_cast<double>(rx_in));
-                    double ry = std::fabs(static_cast<double>(ry_in));
-                    if (rx < kMinRad || ry < kMinRad) { line_to(x2, y2); return; }
-                    const double phi = static_cast<double>(x_rot_deg) * kDegToRad;
-                    const double cphi = std::cos(phi), sphi = std::sin(phi);
-                    const double dx2 = 0.5 * (x1 - ex), dy2 = 0.5 * (y1 - ey);
-                    const double x1p = cphi * dx2 + sphi * dy2;
-                    const double y1p = -sphi * dx2 + cphi * dy2;
-                    const double lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-                    if (lam > 1.0) { const double sc = std::sqrt(lam); rx *= sc; ry *= sc; }
-                    const double rx2 = rx * rx, ry2 = ry * ry, x1p2 = x1p * x1p, y1p2 = y1p * y1p;
-                    const double num = std::max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
-                    const double den = std::max(kDenEps, rx2 * y1p2 + ry2 * x1p2);
-                    const double coef = ((large_arc == sweep) ? -1.0 : 1.0) * std::sqrt(num / den);
-                    const double cxp = coef * (rx * y1p / ry);
-                    const double cyp = coef * (-ry * x1p / rx);
-                    const double cx = cphi * cxp - sphi * cyp + 0.5 * (x1 + ex);
-                    const double cy = sphi * cxp + cphi * cyp + 0.5 * (y1 + ey);
-                    auto vec_ang = [](double ux, double uy, double vx, double vy) noexcept -> double {
-                        const double dot = ux * vx + uy * vy;
-                        const double len = std::max(1.0e-12, std::hypot(ux, uy) * std::hypot(vx, vy));
-                        const double a = std::acos(std::clamp(dot / len, -1.0, 1.0));
-                        return (ux * vy - uy * vx < 0.0) ? -a : a;
-                    };
-                    const double vx1 = (x1p - cxp) / rx, vy1 = (y1p - cyp) / ry;
-                    const double vx2 = (-x1p - cxp) / rx, vy2 = (-y1p - cyp) / ry;
-                    const double theta1 = vec_ang(1.0, 0.0, vx1, vy1);
-                    double dtheta = vec_ang(vx1, vy1, vx2, vy2);
-                    if (!sweep && dtheta > 0.0) dtheta -= 2.0 * kPiD;
-                    else if (sweep && dtheta < 0.0) dtheta += 2.0 * kPiD;
-                    const int steps = std::clamp(
-                        static_cast<int>(std::ceil(std::fabs(dtheta) / (kPiD / kStepDiv))),
-                        kArcMin, kArcMax);
-                    for (int s = 1; s <= steps; ++s) {
-                        const double ang = theta1 + dtheta * (static_cast<double>(s) / static_cast<double>(steps));
-                        const double ca = std::cos(ang), sa = std::sin(ang);
-                        add_pt(static_cast<float>(cphi * (rx * ca) - sphi * (ry * sa) + cx),
-                               static_cast<float>(sphi * (rx * ca) + cphi * (ry * sa) + cy));
-                    }
-                    cur_x = x2; cur_y = y2;
-                }
-                void close_subpath() noexcept {
-                    cur_x = start_x; cur_y = start_y;
-                    finish_subpath();
-                }
-            };
-
-            auto append_svg_path_d = [](std::string_view d, SvgClipPathBuilder& b) {
-                size_t i = 0U;
-                const size_t n = d.size();
-                auto skip_sep = [&]() noexcept {
-                    while (i < n && (d[i] == ' ' || d[i] == '\t' || d[i] == '\n' ||
-                                     d[i] == '\r' || d[i] == ',')) {
-                        ++i;
-                    }
-                };
-                auto read_num = [&](float& out_v) noexcept -> bool {
-                    skip_sep();
-                    if (i >= n) return false;
-                    const size_t st = i;
-                    if (d[i] == '+' || d[i] == '-') ++i;
-                    bool dig = false;
-                    while (i < n && d[i] >= '0' && d[i] <= '9') { dig = true; ++i; }
-                    if (i < n && d[i] == '.') {
-                        ++i;
-                        while (i < n && d[i] >= '0' && d[i] <= '9') { dig = true; ++i; }
-                    }
-                    if (!dig) { i = st; return false; }
-                    if (i < n && (d[i] == 'e' || d[i] == 'E')) {
-                        const size_t ep = i++;
-                        if (i < n && (d[i] == '+' || d[i] == '-')) ++i;
-                        bool ed = false;
-                        while (i < n && d[i] >= '0' && d[i] <= '9') { ed = true; ++i; }
-                        if (!ed) i = ep;
-                    }
-                    constexpr size_t kBufCap = 64U;
-                    char buf[kBufCap]{};
-                    const size_t len = std::min(i - st, sizeof(buf) - 1U);
-                    std::memcpy(buf, d.data() + st, len);
-                    out_v = static_cast<float>(std::strtod(buf, nullptr));
-                    return std::isfinite(out_v);
-                };
-                auto read_flag = [&](bool& out_f) noexcept -> bool {
-                    skip_sep();
-                    if (i >= n || (d[i] != '0' && d[i] != '1')) return false;
-                    out_f = (d[i++] == '1');
-                    return true;
-                };
-                char cmd = '\0';
-                char last_cmd = '\0';
-                float last_cx = 0.0F, last_cy = 0.0F;
-                while (true) {
-                    skip_sep();
-                    if (i >= n) break;
-                    const char ch = d[i];
-                    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
-                        cmd = ch;
-                        ++i;
-                    } else if (cmd == '\0') {
-                        break;
-                    }
-                    const bool rel = (cmd >= 'a' && cmd <= 'z');
-                    const char up = rel ? static_cast<char>(cmd - 'a' + 'A') : cmd;
-                    if (up == 'Z') {
-                        b.close_subpath();
-                        last_cmd = up;
-                        cmd = '\0';
-                    } else if (up == 'M' || up == 'L' || up == 'T') {
-                        float x = 0.0F, y = 0.0F;
-                        if (!read_num(x) || !read_num(y)) break;
-                        if (rel) { x += b.cur_x; y += b.cur_y; }
-                        if (up == 'M') { b.move_to(x, y); cmd = rel ? 'l' : 'L'; }
-                        else if (up == 'L') { b.line_to(x, y); }
-                        else {
-                            const float qx = (last_cmd == 'Q' || last_cmd == 'T') ? (2.0F * b.cur_x - last_cx) : b.cur_x;
-                            const float qy = (last_cmd == 'Q' || last_cmd == 'T') ? (2.0F * b.cur_y - last_cy) : b.cur_y;
-                            b.quad_to(qx, qy, x, y);
-                            last_cx = qx; last_cy = qy;
-                        }
-                        last_cmd = up;
-                    } else if (up == 'H' || up == 'V') {
-                        float v = 0.0F;
-                        if (!read_num(v)) break;
-                        if (up == 'H') b.line_to(rel ? (b.cur_x + v) : v, b.cur_y);
-                        else b.line_to(b.cur_x, rel ? (b.cur_y + v) : v);
-                        last_cmd = up;
-                    } else if (up == 'Q') {
-                        float qx = 0.0F, qy = 0.0F, x = 0.0F, y = 0.0F;
-                        if (!read_num(qx) || !read_num(qy) || !read_num(x) || !read_num(y)) break;
-                        if (rel) { qx += b.cur_x; qy += b.cur_y; x += b.cur_x; y += b.cur_y; }
-                        b.quad_to(qx, qy, x, y);
-                        last_cx = qx; last_cy = qy; last_cmd = up;
-                    } else if (up == 'C') {
-                        float c1x = 0.0F, c1y = 0.0F, c2x = 0.0F, c2y = 0.0F, x = 0.0F, y = 0.0F;
-                        if (!read_num(c1x) || !read_num(c1y) || !read_num(c2x) || !read_num(c2y) ||
-                            !read_num(x) || !read_num(y)) break;
-                        if (rel) { c1x += b.cur_x; c1y += b.cur_y; c2x += b.cur_x; c2y += b.cur_y; x += b.cur_x; y += b.cur_y; }
-                        b.cubic_to(c1x, c1y, c2x, c2y, x, y);
-                        last_cx = c2x; last_cy = c2y; last_cmd = up;
-                    } else if (up == 'S') {
-                        float c2x = 0.0F, c2y = 0.0F, x = 0.0F, y = 0.0F;
-                        if (!read_num(c2x) || !read_num(c2y) || !read_num(x) || !read_num(y)) break;
-                        if (rel) { c2x += b.cur_x; c2y += b.cur_y; x += b.cur_x; y += b.cur_y; }
-                        const float c1x = (last_cmd == 'C' || last_cmd == 'S') ? (2.0F * b.cur_x - last_cx) : b.cur_x;
-                        const float c1y = (last_cmd == 'C' || last_cmd == 'S') ? (2.0F * b.cur_y - last_cy) : b.cur_y;
-                        b.cubic_to(c1x, c1y, c2x, c2y, x, y);
-                        last_cx = c2x; last_cy = c2y; last_cmd = up;
-                    } else if (up == 'A') {
-                        float rx = 0.0F, ry = 0.0F, rot = 0.0F, x = 0.0F, y = 0.0F;
-                        bool la = false, sw = false;
-                        if (!read_num(rx) || !read_num(ry) || !read_num(rot) ||
-                            !read_flag(la) || !read_flag(sw) || !read_num(x) || !read_num(y)) break;
-                        if (rel) { x += b.cur_x; y += b.cur_y; }
-                        b.arc_to(rx, ry, rot, la, sw, x, y);
-                        last_cmd = up;
-                    } else {
-                        break;
-                    }
-                }
-                b.finish_subpath();
-            };
-
-            auto add_shape_into_cp = [&](auto& self_fn,
-                                         GravityNodeId shape_node,
-                                         const Mat2D& base_mat,
-                                         float basis_w,
-                                         float basis_h,
-                                         float font_px,
-                                         int depth,
-                                         GravityCssClipPath& cp,
-                                         bool& out_evenodd) -> void {
-                if (depth > kMaxUseDepth || shape_node == GRAVITY_NODE_INVALID ||
-                    gravity_dom_node_kind(doc, shape_node) != GRAVITY_NODE_ELEMENT) {
-                    return;
-                }
-                if (shape_node < tree->styles.size() &&
-                    tree->styles[shape_node].display == GRAVITY_DISPLAY_NONE) {
-                    return;
-                }
-                const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, shape_node);
-                if (tsp.data == nullptr || tsp.length == 0U) return;
-                const std::string tag = ascii_lower(std::string_view(tsp.data, tsp.length));
-
-                const std::string cr = ascii_lower(get_attr_ci(shape_node, "clip-rule"));
-                if (cr == "evenodd") out_evenodd = true;
-                else if (cr == "nonzero") out_evenodd = false;
-                else {
-                    const std::string st_attr = ascii_lower(get_attr_ci(shape_node, "style"));
-                    if (st_attr.find("clip-rule") != std::string::npos) {
-                        if (st_attr.find("evenodd") != std::string::npos) out_evenodd = true;
-                        else if (st_attr.find("nonzero") != std::string::npos) out_evenodd = false;
-                    }
-                }
-
-                const std::string xf_s = get_attr_ci(shape_node, "transform");
-                const Mat2D cur_mat = xf_s.empty() ? base_mat : mat_mul(base_mat, parse_svg_transform(xf_s));
-
-                if (tag == "use") {
-                    std::string href = get_attr_ci(shape_node, "href");
-                    if (href.empty()) href = get_attr_ci(shape_node, "xlink:href");
-                    const size_t hp = href.find('#');
-                    if (hp != std::string::npos && hp + 1U < href.size()) {
-                        const auto eit = elem_by_id.find(href.substr(hp + 1U));
-                        if (eit != elem_by_id.end()) {
-                            bool ok = false;
-                            const float ux = parse_svg_len(get_attr_ci(shape_node, "x"), basis_w, font_px, ok);
-                            const float uy = parse_svg_len(get_attr_ci(shape_node, "y"), basis_h, font_px, ok);
-                            const Mat2D use_mat = mat_mul(cur_mat, Mat2D{1.0F, 0.0F, 0.0F, 1.0F, ux, uy});
-                            self_fn(self_fn, eit->second, use_mat, basis_w, basis_h, font_px, depth + 1, cp, out_evenodd);
-                        }
-                    }
-                    return;
-                }
-
-                SvgClipPathBuilder b{cp, cur_mat};
-                if (tag == "rect") {
-                    bool ok_x = false, ok_y = false, ok_w = false, ok_h = false, ok_rx = false, ok_ry = false;
-                    const float x = parse_svg_len(get_attr_ci(shape_node, "x"), basis_w, font_px, ok_x);
-                    const float y = parse_svg_len(get_attr_ci(shape_node, "y"), basis_h, font_px, ok_y);
-                    const float w = parse_svg_len(get_attr_ci(shape_node, "width"), basis_w, font_px, ok_w);
-                    const float h = parse_svg_len(get_attr_ci(shape_node, "height"), basis_h, font_px, ok_h);
-                    if (!ok_w || !ok_h || w <= 0.0F || h <= 0.0F) return;
-                    float rx = parse_svg_len(get_attr_ci(shape_node, "rx"), basis_w, font_px, ok_rx);
-                    float ry = parse_svg_len(get_attr_ci(shape_node, "ry"), basis_h, font_px, ok_ry);
-                    if (ok_rx && !ok_ry) ry = rx;
-                    else if (!ok_rx && ok_ry) rx = ry;
-                    rx = std::clamp(rx, 0.0F, w * 0.5F);
-                    ry = std::clamp(ry, 0.0F, h * 0.5F);
-                    if (rx <= 0.0F && ry <= 0.0F) {
-                        b.move_to(x, y);
-                        b.line_to(x + w, y);
-                        b.line_to(x + w, y + h);
-                        b.line_to(x, y + h);
-                        b.close_subpath();
-                    } else {
-                        b.move_to(x + rx, y);
-                        b.line_to(x + w - rx, y);
-                        b.arc_to(rx, ry, 0.0F, false, true, x + w, y + ry);
-                        b.line_to(x + w, y + h - ry);
-                        b.arc_to(rx, ry, 0.0F, false, true, x + w - rx, y + h);
-                        b.line_to(x + rx, y + h);
-                        b.arc_to(rx, ry, 0.0F, false, true, x, y + h - ry);
-                        b.line_to(x, y + ry);
-                        b.arc_to(rx, ry, 0.0F, false, true, x + rx, y);
-                        b.close_subpath();
-                    }
-                } else if (tag == "circle" || tag == "ellipse") {
-                    bool ok_cx = false, ok_cy = false, ok_r = false, ok_rx = false, ok_ry = false;
-                    const float cx = parse_svg_len(get_attr_ci(shape_node, "cx"), basis_w, font_px, ok_cx);
-                    const float cy = parse_svg_len(get_attr_ci(shape_node, "cy"), basis_h, font_px, ok_cy);
-                    float rx = 0.0F, ry = 0.0F;
-                    if (tag == "circle") {
-                        const float diag = std::hypot(basis_w, basis_h) / std::sqrt(2.0F);
-                        rx = ry = parse_svg_len(get_attr_ci(shape_node, "r"), diag, font_px, ok_r);
-                    } else {
-                        rx = parse_svg_len(get_attr_ci(shape_node, "rx"), basis_w, font_px, ok_rx);
-                        ry = parse_svg_len(get_attr_ci(shape_node, "ry"), basis_h, font_px, ok_ry);
-                    }
-                    if (rx <= 0.0F || ry <= 0.0F) return;
-                    for (int si = 0; si < kCircleFallbackSegs; ++si) {
-                        const double ang = (2.0 * kPiD * static_cast<double>(si)) / static_cast<double>(kCircleFallbackSegs);
-                        const float px = cx + rx * static_cast<float>(std::cos(ang));
-                        const float py = cy + ry * static_cast<float>(std::sin(ang));
-                        if (si == 0) b.move_to(px, py);
-                        else b.line_to(px, py);
-                    }
-                    b.close_subpath();
-                } else if (tag == "polygon" || tag == "polyline") {
-                    const std::string pts = get_attr_ci(shape_node, "points");
-                    std::vector<float> coords;
-                    size_t pi = 0U;
-                    while (pi < pts.size()) {
-                        while (pi < pts.size() && (pts[pi] == ' ' || pts[pi] == '\t' ||
-                                                   pts[pi] == '\n' || pts[pi] == '\r' || pts[pi] == ',')) {
-                            ++pi;
-                        }
-                        if (pi >= pts.size()) break;
-                        const size_t ns = pi;
-                        if (pts[pi] == '+' || pts[pi] == '-') ++pi;
-                        while (pi < pts.size() && pts[pi] >= '0' && pts[pi] <= '9') ++pi;
-                        if (pi < pts.size() && pts[pi] == '.') {
-                            ++pi;
-                            while (pi < pts.size() && pts[pi] >= '0' && pts[pi] <= '9') ++pi;
-                        }
-                        if (pi < pts.size() && (pts[pi] == 'e' || pts[pi] == 'E')) {
-                            const size_t ep = pi++;
-                            if (pi < pts.size() && (pts[pi] == '+' || pts[pi] == '-')) ++pi;
-                            const size_t d0 = pi;
-                            while (pi < pts.size() && pts[pi] >= '0' && pts[pi] <= '9') ++pi;
-                            if (pi == d0) pi = ep;
-                        }
-                        if (pi == ns) break;
-                        const std::string nb(pts.substr(ns, pi - ns));
-                        const float fv = static_cast<float>(std::strtod(nb.c_str(), nullptr));
-                        if (std::isfinite(fv)) coords.push_back(fv);
-                    }
-                    for (size_t ci = 0U; ci + 1U < coords.size(); ci += 2U) {
-                        if (ci == 0U) b.move_to(coords[ci], coords[ci + 1U]);
-                        else b.line_to(coords[ci], coords[ci + 1U]);
-                    }
-                    b.close_subpath();
-                } else if (tag == "path") {
-                    const std::string d = get_attr_ci(shape_node, "d");
-                    if (!d.empty()) append_svg_path_d(d, b);
-                }
-            };
-
-            for (const auto& [target_nid, frag_id] : url_clip_nodes) {
-                const auto cpit = clip_by_id.find(frag_id);
-                if (cpit == clip_by_id.end()) continue;
-                const GravityNodeId cp_el = cpit->second;
-                const bool is_obb =
-                    (ascii_lower(get_attr_ci(cp_el, "clippathunits")) == "objectboundingbox");
-                const float zoom_sc =
-                    (tree->ext_styles[target_nid].effective_zoom > 0.0F)
-                        ? tree->ext_styles[target_nid].effective_zoom
-                        : 1.0F;
-                const float font_px =
-                    (target_nid < tree->styles.size() && tree->styles[target_nid].font_size_px > 0.0F)
-                        ? tree->styles[target_nid].font_size_px
-                        : opts.root_font_px;
-                const std::string cp_xf_s = get_attr_ci(cp_el, "transform");
-                const Mat2D cp_xf = cp_xf_s.empty() ? Mat2D{} : parse_svg_transform(cp_xf_s);
-
-                /* Collect direct clippable children to allow exact analytical circle/ellipse fast-path. */
-                std::vector<GravityNodeId> clip_kids;
-                for (GravityNodeId ch = gravity_dom_node_first_child(doc, cp_el);
-                     ch != GRAVITY_NODE_INVALID;
-                     ch = gravity_dom_node_next_sibling(doc, ch)) {
-                    if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) {
-                        clip_kids.push_back(ch);
-                    }
-                }
-
-                GravityCssClipPath out_cp{};
-                out_cp.reference_box = GRAVITY_BOX_AREA_BORDER_BOX;
-                bool handled_analytic = false;
-                if (clip_kids.size() == 1U && cp_xf.is_identity() &&
-                    get_attr_ci(clip_kids[0], "transform").empty()) {
-                    const GravityNodeId k0 = clip_kids[0];
-                    if (k0 >= tree->styles.size() || tree->styles[k0].display != GRAVITY_DISPLAY_NONE) {
-                        const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, k0);
-                        const std::string kt = (tsp.data != nullptr)
-                                                   ? ascii_lower(std::string_view(tsp.data, tsp.length))
-                                                   : std::string{};
-                        if (kt == "circle" || kt == "ellipse") {
-                            bool ok_cx = false, ok_cy = false, ok_r = false, ok_rx = false, ok_ry = false;
-                            const float bw = is_obb ? 1.0F : opts.viewport_width_px;
-                            const float bh = is_obb ? 1.0F : opts.viewport_height_px;
-                            const float cx = parse_svg_len(get_attr_ci(k0, "cx"), bw, font_px, ok_cx);
-                            const float cy = parse_svg_len(get_attr_ci(k0, "cy"), bh, font_px, ok_cy);
-                            if (kt == "circle") {
-                                const float diag = is_obb ? 1.0F : (std::hypot(bw, bh) / std::sqrt(2.0F));
-                                const float rad = parse_svg_len(get_attr_ci(k0, "r"), diag, font_px, ok_r);
-                                if (ok_r && rad > 0.0F) {
-                                    out_cp.kind = GRAVITY_CLIP_PATH_CIRCLE;
-                                    out_cp.point_count = kClipExtParamsTagLocal;
-                                    out_cp.poly_xy[0] = is_obb ? cx : 0.0F;
-                                    out_cp.poly_xy[1] = is_obb ? 0.0F : (cx * zoom_sc);
-                                    out_cp.poly_xy[2] = is_obb ? cy : 0.0F;
-                                    out_cp.poly_xy[3] = is_obb ? 0.0F : (cy * zoom_sc);
-                                    out_cp.poly_xy[4] = 0.0F;
-                                    out_cp.poly_xy[5] = is_obb ? rad : 0.0F;
-                                    out_cp.poly_xy[6] = is_obb ? 0.0F : (rad * zoom_sc);
-                                    handled_analytic = true;
-                                }
-                            } else {
-                                const float rx = parse_svg_len(get_attr_ci(k0, "rx"), bw, font_px, ok_rx);
-                                const float ry = parse_svg_len(get_attr_ci(k0, "ry"), bh, font_px, ok_ry);
-                                if (ok_rx && ok_ry && rx > 0.0F && ry > 0.0F) {
-                                    out_cp.kind = GRAVITY_CLIP_PATH_ELLIPSE;
-                                    out_cp.point_count = kClipExtParamsTagLocal;
-                                    out_cp.poly_xy[0] = is_obb ? cx : 0.0F;
-                                    out_cp.poly_xy[1] = is_obb ? 0.0F : (cx * zoom_sc);
-                                    out_cp.poly_xy[2] = is_obb ? cy : 0.0F;
-                                    out_cp.poly_xy[3] = is_obb ? 0.0F : (cy * zoom_sc);
-                                    out_cp.poly_xy[4] = 0.0F;
-                                    out_cp.poly_xy[5] = is_obb ? rx : 0.0F;
-                                    out_cp.poly_xy[6] = is_obb ? 0.0F : (rx * zoom_sc);
-                                    out_cp.poly_xy[7] = 0.0F;
-                                    out_cp.poly_xy[8] = is_obb ? ry : 0.0F;
-                                    out_cp.poly_xy[9] = is_obb ? 0.0F : (ry * zoom_sc);
-                                    handled_analytic = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!handled_analytic) {
-                    out_cp.kind = GRAVITY_CLIP_PATH_PATH;
-                    bool evenodd = (ascii_lower(get_attr_ci(cp_el, "clip-rule")) == "evenodd");
-                    const Mat2D zoom_mat{zoom_sc, 0.0F, 0.0F, zoom_sc, 0.0F, 0.0F};
-                    const Mat2D child_base = is_obb ? Mat2D{} : mat_mul(zoom_mat, cp_xf);
-                    const float basis_w = is_obb ? 1.0F : opts.viewport_width_px;
-                    const float basis_h = is_obb ? 1.0F : opts.viewport_height_px;
-                    for (const GravityNodeId ch : clip_kids) {
-                        add_shape_into_cp(add_shape_into_cp, ch, child_base, basis_w, basis_h,
-                                          font_px, 0, out_cp, evenodd);
-                    }
-                    out_cp.evenodd = evenodd;
-                    if (out_cp.path_subpath_count == 0U) {
-                        out_cp.point_count = kClipPathEmptyTag;
-                    } else if (is_obb) {
-                        out_cp.point_count = kClipPathObjectBBoxTag;
-                        if (!cp_xf.is_identity()) {
-                            out_cp.inset_radius = 1.0F;
-                            out_cp.params[0] = cp_xf.a;
-                            out_cp.params[1] = cp_xf.b;
-                            out_cp.params[2] = cp_xf.c;
-                            out_cp.params[3] = cp_xf.d;
-                            out_cp.inset_radii[0] = cp_xf.e * zoom_sc;
-                            out_cp.inset_radii[1] = cp_xf.f * zoom_sc;
-                        }
-                    }
-                }
-                tree->ext_styles[target_nid].clip_path = out_cp;
-            }
-        }
-    }
+    resolve_inline_svg_clip_path_urls(doc, tree, opts);
 
     /* Compositing 1 / SVG 2: hoist descendant mix-blend-mode from non-isolated <svg> onto its CSS box. */
     {
@@ -13524,6 +13912,7 @@ GravityStatus gravity_css_resolve_styles_incremental(
                             opts, existing->allocator, ci_ptr, ci_ptr->has_visited_selector,
                             ci_ptr->visited_has_sibling_comb, ci_ptr->visited_has_pseudo);
                     }
+                    gravity::css_internal::resolve_inline_svg_clip_path_urls(doc, existing, opts);
                     sig_tbl->interaction_hash = cur_inter_hash;
                     sig_tbl->prev_interaction_states.clear();
                     if (opts.interaction_states != nullptr && opts.interaction_state_count > 0U) {
@@ -14601,17 +14990,21 @@ GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree
     if (tree == nullptr || node == GRAVITY_NODE_INVALID || out_len == nullptr) {
         return GRAVITY_ERR_INVALID_ARG;
     }
-    if (tree->cssom_unvisited_tree != nullptr &&
-        (!tree->cssom_unvisited_tree->styles.empty() ||
-         tree->cssom_unvisited_tree->starting_styles.contains(node))) {
-        tree = tree->cssom_unvisited_tree;
-    }
     if (pseudo_utf8 == nullptr || pseudo_len == 0U) {
         return gravity_css_serialize_node_pre_anim_computed_style_with_grid_bounds(
             tree, node, nullptr, 0U, nullptr, 0U, 0U, 0U, 0U, 0U,
             0.0F, 0.0F, false, false, 0.0F, 0.0F, false, nullptr, nullptr,
             out_buf, out_cap, out_len);
     }
+    const GravityStyleTree* const primary_tree = tree;
+    const GravityStyleTree* const uv_tree =
+        (primary_tree->cssom_unvisited_tree != nullptr &&
+         (!primary_tree->cssom_unvisited_tree->styles.empty() ||
+          primary_tree->cssom_unvisited_tree->starting_styles.contains(node)))
+            ? primary_tree->cssom_unvisited_tree
+            : nullptr;
+    const GravityStyleTree* const lookup_tree = (uv_tree != nullptr) ? uv_tree : primary_tree;
+
     std::string p;
     p.reserve(pseudo_len);
     for (size_t i = 0U; i < pseudo_len; ++i) {
@@ -14636,74 +15029,89 @@ GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree
         has_pseudo_content = true;
     };
     if (p == "before") {
-        auto beit = tree->before_ext_styles.find(node);
-        if (beit != tree->before_ext_styles.end()) pext = &beit->second;
-        if (node < tree->has_before.size() && tree->has_before[node] && node < tree->before_styles.size()) {
-            pst = &tree->before_styles[node];
-            if (node < tree->before_texts.size() && !tree->before_texts[node].empty()) {
-                set_quoted_content(tree->before_texts[node]);
+        auto beit = lookup_tree->before_ext_styles.find(node);
+        if (beit != lookup_tree->before_ext_styles.end()) pext = &beit->second;
+        if (node < lookup_tree->has_before.size() && lookup_tree->has_before[node] &&
+            node < lookup_tree->before_styles.size()) {
+            pst = &lookup_tree->before_styles[node];
+            if (node < lookup_tree->before_texts.size() && !lookup_tree->before_texts[node].empty()) {
+                set_quoted_content(lookup_tree->before_texts[node]);
             }
         }
     } else if (p == "after") {
-        auto aeit = tree->after_ext_styles.find(node);
-        if (aeit != tree->after_ext_styles.end()) pext = &aeit->second;
-        if (node < tree->has_after.size() && tree->has_after[node] && node < tree->after_styles.size()) {
-            pst = &tree->after_styles[node];
-            if (node < tree->after_texts.size() && !tree->after_texts[node].empty()) {
-                set_quoted_content(tree->after_texts[node]);
+        auto aeit = lookup_tree->after_ext_styles.find(node);
+        if (aeit != lookup_tree->after_ext_styles.end()) pext = &aeit->second;
+        if (node < lookup_tree->has_after.size() && lookup_tree->has_after[node] &&
+            node < lookup_tree->after_styles.size()) {
+            pst = &lookup_tree->after_styles[node];
+            if (node < lookup_tree->after_texts.size() && !lookup_tree->after_texts[node].empty()) {
+                set_quoted_content(lookup_tree->after_texts[node]);
             }
         }
     } else if (p == "before::marker") {
-        auto bmit = tree->before_marker_styles.find(node);
-        if (bmit != tree->before_marker_styles.end()) pst = &bmit->second;
+        auto bmit = lookup_tree->before_marker_styles.find(node);
+        if (bmit != lookup_tree->before_marker_styles.end()) pst = &bmit->second;
     } else if (p == "after::marker") {
-        auto amit = tree->after_marker_styles.find(node);
-        if (amit != tree->after_marker_styles.end()) pst = &amit->second;
+        auto amit = lookup_tree->after_marker_styles.find(node);
+        if (amit != lookup_tree->after_marker_styles.end()) pst = &amit->second;
     } else if (p == "marker") {
-        auto mit = tree->marker_styles.find(node);
-        if (mit != tree->marker_styles.end()) pst = &mit->second;
-        auto meit = tree->marker_ext_styles.find(node);
-        if (meit != tree->marker_ext_styles.end()) pext = &meit->second;
-        auto mxit = tree->marker_extra_values.find(node);
-        if (mxit != tree->marker_extra_values.end()) pxtra = &mxit->second;
-        auto mtit = tree->marker_texts.find(node);
-        if (mtit != tree->marker_texts.end() && !mtit->second.empty()) {
+        auto mit = lookup_tree->marker_styles.find(node);
+        if (mit != lookup_tree->marker_styles.end()) pst = &mit->second;
+        auto meit = lookup_tree->marker_ext_styles.find(node);
+        if (meit != lookup_tree->marker_ext_styles.end()) pext = &meit->second;
+        auto mxit = lookup_tree->marker_extra_values.find(node);
+        if (mxit != lookup_tree->marker_extra_values.end()) pxtra = &mxit->second;
+        auto mtit = lookup_tree->marker_texts.find(node);
+        if (mtit != lookup_tree->marker_texts.end() && !mtit->second.empty()) {
             set_quoted_content(mtit->second);
         }
     } else if (p == "placeholder") {
-        auto pit = tree->placeholder_styles.find(node);
-        if (pit != tree->placeholder_styles.end()) pst = &pit->second;
+        auto pit = lookup_tree->placeholder_styles.find(node);
+        if (pit != lookup_tree->placeholder_styles.end()) pst = &pit->second;
     } else if (p == "file-selector-button") {
-        auto fsbit = tree->file_selector_button_styles.find(node);
-        if (fsbit != tree->file_selector_button_styles.end()) pst = &fsbit->second;
+        auto fsbit = lookup_tree->file_selector_button_styles.find(node);
+        if (fsbit != lookup_tree->file_selector_button_styles.end()) pst = &fsbit->second;
     } else if (p == "details-content") {
-        auto dcit = tree->details_content_styles.find(node);
-        if (dcit != tree->details_content_styles.end()) pst = &dcit->second;
+        auto dcit = lookup_tree->details_content_styles.find(node);
+        if (dcit != lookup_tree->details_content_styles.end()) pst = &dcit->second;
     } else if (p == "first-line") {
-        auto flit = tree->first_line_styles.find(node);
-        if (flit != tree->first_line_styles.end()) pst = &flit->second;
-        auto fleit = tree->first_line_ext_styles.find(node);
-        if (fleit != tree->first_line_ext_styles.end()) pext = &fleit->second;
-        auto flxit = tree->first_line_extra_values.find(node);
-        if (flxit != tree->first_line_extra_values.end()) pxtra = &flxit->second;
+        auto flit = lookup_tree->first_line_styles.find(node);
+        if (flit != lookup_tree->first_line_styles.end()) pst = &flit->second;
+        auto fleit = lookup_tree->first_line_ext_styles.find(node);
+        if (fleit != lookup_tree->first_line_ext_styles.end()) pext = &fleit->second;
+        auto flxit = lookup_tree->first_line_extra_values.find(node);
+        if (flxit != lookup_tree->first_line_extra_values.end()) pxtra = &flxit->second;
     } else if (p == "first-letter") {
-        auto flet = tree->first_letter_styles.find(node);
-        if (flet != tree->first_letter_styles.end()) pst = &flet->second;
-        auto fleteit = tree->first_letter_ext_styles.find(node);
-        if (fleteit != tree->first_letter_ext_styles.end()) pext = &fleteit->second;
-        auto fletxit = tree->first_letter_extra_values.find(node);
-        if (fletxit != tree->first_letter_extra_values.end()) pxtra = &fletxit->second;
+        auto flet = lookup_tree->first_letter_styles.find(node);
+        if (flet != lookup_tree->first_letter_styles.end()) pst = &flet->second;
+        auto fleteit = lookup_tree->first_letter_ext_styles.find(node);
+        if (fleteit != lookup_tree->first_letter_ext_styles.end()) pext = &fleteit->second;
+        auto fletxit = lookup_tree->first_letter_extra_values.find(node);
+        if (fletxit != lookup_tree->first_letter_extra_values.end()) pxtra = &fletxit->second;
     } else if (p == "backdrop") {
-        auto bdit = tree->backdrop_styles.find(node);
-        if (bdit != tree->backdrop_styles.end()) pst = &bdit->second;
-        auto bdeit = tree->backdrop_ext_styles.find(node);
-        if (bdeit != tree->backdrop_ext_styles.end()) pext = &bdeit->second;
-        auto bdvit = tree->backdrop_vars.find(node);
-        if (bdvit != tree->backdrop_vars.end()) pvars = &bdvit->second;
+        auto bdit = lookup_tree->backdrop_styles.find(node);
+        if (bdit != lookup_tree->backdrop_styles.end()) pst = &bdit->second;
+        auto bdeit = lookup_tree->backdrop_ext_styles.find(node);
+        if (bdeit != lookup_tree->backdrop_ext_styles.end()) pext = &bdeit->second;
+        auto bdvit = lookup_tree->backdrop_vars.find(node);
+        if (bdvit != lookup_tree->backdrop_vars.end()) pvars = &bdvit->second;
     }
-    const GravityComputedStyle* orig_st = gravity_css_style_for_node(tree, node);
-    const GravityComputedStyleExt* orig_ext = gravity_css_style_ext_for_node(tree, node);
-    GravityComputedStyle fallback_pseudo = tree->fallback_style;
+    const GravityComputedStyle* orig_st = nullptr;
+    const GravityComputedStyleExt* orig_ext = nullptr;
+    if (uv_tree != nullptr && uv_tree->styles.empty()) {
+        if (const auto uit = uv_tree->starting_styles.find(node);
+            uit != uv_tree->starting_styles.end()) {
+            orig_st = &uit->second;
+        }
+        if (const auto xit = uv_tree->starting_ext_styles.find(node);
+            xit != uv_tree->starting_ext_styles.end()) {
+            orig_ext = &xit->second;
+        }
+    } else {
+        orig_st = gravity_css_style_for_node(lookup_tree, node);
+        orig_ext = gravity_css_style_ext_for_node(lookup_tree, node);
+    }
+    GravityComputedStyle fallback_pseudo = lookup_tree->fallback_style;
     if (pst == nullptr && p == "backdrop") {
         fallback_pseudo.position = GRAVITY_POSITION_FIXED;
         fallback_pseudo.inset.top = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
@@ -14720,12 +15128,12 @@ GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree
         pst = &fallback_pseudo;
     } else if (pst == nullptr) {
         const GravityComputedStyle* inh_st = orig_st;
-        if (p == "before::marker" && node < tree->has_before.size() && tree->has_before[node] &&
-            node < tree->before_styles.size()) {
-            inh_st = &tree->before_styles[node];
-        } else if (p == "after::marker" && node < tree->has_after.size() && tree->has_after[node] &&
-                   node < tree->after_styles.size()) {
-            inh_st = &tree->after_styles[node];
+        if (p == "before::marker" && node < lookup_tree->has_before.size() &&
+            lookup_tree->has_before[node] && node < lookup_tree->before_styles.size()) {
+            inh_st = &lookup_tree->before_styles[node];
+        } else if (p == "after::marker" && node < lookup_tree->has_after.size() &&
+                   lookup_tree->has_after[node] && node < lookup_tree->after_styles.size()) {
+            inh_st = &lookup_tree->after_styles[node];
         }
         if (inh_st != nullptr) {
             fallback_pseudo.color = inh_st->color;
@@ -14736,8 +15144,8 @@ GravityStatus gravity_css_serialize_pseudo_computed_style(const GravityStyleTree
             pst = &fallback_pseudo;
         }
     }
-    if (pst == nullptr) pst = &tree->fallback_style;
-    if (pext == nullptr) pext = (orig_ext != nullptr) ? orig_ext : &tree->fallback_ext;
+    if (pst == nullptr) pst = &lookup_tree->fallback_style;
+    if (pext == nullptr) pext = (orig_ext != nullptr) ? orig_ext : &lookup_tree->fallback_ext;
     GravityComputedStyle marker_display_override{};
     if (p == "marker" && orig_ext != nullptr && !orig_ext->list_style_inside) {
         /* CSS Pseudo 4 §3.1 / CSS Lists 3: outside ::marker generates an inline-block/block container. */

@@ -1021,10 +1021,13 @@ bool is_ip_or_localhost_wide(const std::wstring& w_host) noexcept {
 
 bool parse_ipv4_dotted_netorder(const char* str, uint32_t& out_net_ip) noexcept {
     if (str == nullptr || str[0] == '\0') return false;
-    uint32_t octets[4] = {};
+    constexpr size_t kIpv4OctetCount = 4U;
+    constexpr unsigned int kIpv4Octet2Shift = kIpv4OctetBits * 2U;
+    constexpr unsigned int kIpv4Octet3Shift = kIpv4OctetBits * 3U;
+    uint32_t octets[kIpv4OctetCount] = {};
     size_t idx = 0U;
     const char* p = str;
-    while (*p != '\0' && idx < 4U) {
+    while (*p != '\0' && idx < kIpv4OctetCount) {
         if (*p < '0' || *p > '9') return false;
         uint32_t val = 0U;
         while (*p >= '0' && *p <= '9') {
@@ -1033,22 +1036,24 @@ bool parse_ipv4_dotted_netorder(const char* str, uint32_t& out_net_ip) noexcept 
             ++p;
         }
         octets[idx++] = val;
-        if (idx < 4U) {
+        if (idx < kIpv4OctetCount) {
             if (*p != '.') return false;
             ++p;
         }
     }
-    if (idx != 4U || *p != '\0') return false;
+    if (idx != kIpv4OctetCount || *p != '\0') return false;
     out_net_ip = octets[0] | (octets[1] << kIpv4OctetBits) |
-                 (octets[2] << (kIpv4OctetBits * 2U)) | (octets[3] << (kIpv4OctetBits * 3U));
+                 (octets[2] << kIpv4Octet2Shift) | (octets[3] << kIpv4Octet3Shift);
     return out_net_ip != 0U;
 }
 
 std::wstring format_ipv4_netorder_wide(uint32_t net_ip) {
+    constexpr unsigned int kIpv4Octet2Shift = kIpv4OctetBits * 2U;
+    constexpr unsigned int kIpv4Octet3Shift = kIpv4OctetBits * 3U;
     return std::to_wstring(net_ip & kIpv4OctetMask) + L"." +
            std::to_wstring((net_ip >> kIpv4OctetBits) & kIpv4OctetMask) + L"." +
-           std::to_wstring((net_ip >> (kIpv4OctetBits * 2U)) & kIpv4OctetMask) + L"." +
-           std::to_wstring((net_ip >> (kIpv4OctetBits * 3U)) & kIpv4OctetMask);
+           std::to_wstring((net_ip >> kIpv4Octet2Shift) & kIpv4OctetMask) + L"." +
+           std::to_wstring((net_ip >> kIpv4Octet3Shift) & kIpv4OctetMask);
 }
 
 std::wstring resolve_ipv4_fast_literal(const GravityNetCurlTransport* tr,

@@ -3537,11 +3537,12 @@ void fetch_pending_link_stylesheets(GravityPage* page, GravityDocument* doc) {
                                             : GRAVITY_ATOM_INVALID;
         if (ntag == GRAVITY_ATOM_STYLE && !gravity_dom_is_post_insert_deferred(doc, nid)) {
             const std::string css_buf = node_text_concat(doc, nid);
+            constexpr std::string_view kAtImportTok = "@import";
             bool has_at_import = false;
-            for (size_t ai = 0U; ai + 7U <= css_buf.size(); ++ai) {
+            for (size_t ai = 0U; ai + kAtImportTok.size() <= css_buf.size(); ++ai) {
                 if (css_buf[ai] == '@' &&
-                    gravity_str_eq_ascii_ci(GravityStrSpan{css_buf.data() + ai, 7U},
-                                            GravityStrSpan{"@import", 7U})) {
+                    gravity_str_eq_ascii_ci(GravityStrSpan{css_buf.data() + ai, kAtImportTok.size()},
+                                            GravityStrSpan{kAtImportTok.data(), kAtImportTok.size()})) {
                     has_at_import = true;
                     break;
                 }
@@ -5378,10 +5379,12 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             !doc_css_for_params.empty() &&
             (doc_css_for_params.find("link-parameters") != std::string::npos ||
              doc_css_for_params.find("param(") != std::string::npos);
+        constexpr size_t kImgBindMapPad = 8U;
+        constexpr unsigned int kImgBindRoleShiftBits = 8U;
         std::unordered_map<uint64_t, size_t> bound_img_map;
-        bound_img_map.reserve(page->decoded_images.size() + 8U);
+        bound_img_map.reserve(page->decoded_images.size() + kImgBindMapPad);
         auto img_bind_key = [](GravityNodeId nid, uint8_t role) noexcept -> uint64_t {
-            return (static_cast<uint64_t>(nid) << 8U) | static_cast<uint64_t>(role);
+            return (static_cast<uint64_t>(nid) << kImgBindRoleShiftBits) | static_cast<uint64_t>(role);
         };
         for (size_t di = 0U; di < page->decoded_images.size(); ++di) {
             bound_img_map[img_bind_key(page->decoded_images[di].dom_node,
@@ -5925,9 +5928,14 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                 page->decoded_images.end());
             page->decoded_images.push_back(std::move(ovp));
         }
-        /* SVG 2 §5.1: rasterize dynamically inserted or promoted outermost <svg> elements. */
-        if (gravity_document_node_count(doc) != page->last_dyn_svg_scan_nodes) {
-            page->last_dyn_svg_scan_nodes = gravity_document_node_count(doc);
+        /* SVG 2 §5.1: rasterize dynamically inserted, revealed (display:none -> visible), or promoted
+           outermost <svg> elements. Re-scan whenever DOM mutates, styles recompute, or node count changes. */
+        constexpr unsigned int kDynSvgNodeCountShiftBits = 32U;
+        const uint64_t dyn_svg_epoch =
+            (static_cast<uint64_t>(gravity_document_node_count(doc)) << kDynSvgNodeCountShiftBits) ^
+            gravity_dom_style_epoch(doc);
+        if (!reuse_existing_styles || dyn_svg_epoch != page->last_dyn_svg_scan_nodes) {
+            page->last_dyn_svg_scan_nodes = static_cast<size_t>(dyn_svg_epoch);
             std::unordered_set<GravityNodeId> existing_svgs;
             for (const auto& pdi : page->decoded_images) {
                 if (gravity_dom_node_local_name(doc, pdi.dom_node) == GRAVITY_ATOM_SVG) {
@@ -7033,7 +7041,8 @@ void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNo
             }
             url_override_str.assign(src_sv.data(), src_sv.size());
             std::vector<std::pair<std::string, std::string>> img_lparams;
-            if (!cached_doc_css.empty()) {
+            if (!cached_doc_css.empty() || url_override_str.find(":~:param(") != std::string::npos ||
+                gravity_dom_element_has_attr(page->document, node, GRAVITY_ATOM_ATTR_STYLE)) {
                 resolve_element_link_params(page->document, page->styles, node, cached_doc_css, url_override_str, img_lparams);
             }
             std::string img_cache_key = url_override_str;
@@ -7660,10 +7669,14 @@ const PageLoadedFontFace* page_select_primary_web_font_for_metrics(const Gravity
                                                                    size_t fam_len,
                                                                    uint16_t weight,
                                                                    bool italic) {
+    /* CSS Fonts 4 §5.2: prefer first font matching 'x', then U+0020 (space), so icon/symbol
+       unicode-range subsets do not override primary latin font metrics. */
     const PageLoadedFontFace* wf = page_select_web_font_for_run(
         page, fam_utf8, fam_len, weight, italic, nullptr, 0U, static_cast<uint32_t>('x'));
     if (wf == nullptr) {
-        wf = page_select_web_font_for_run(page, fam_utf8, fam_len, weight, italic, nullptr, 0U, 0U);
+        wf = page_select_web_font_for_run(
+            page, fam_utf8, fam_len, weight, italic, nullptr, 0U,
+            static_cast<uint32_t>(GRAVITY_UNICODE_SPACE));
     }
     return wf;
 }
@@ -7868,7 +7881,10 @@ bool page_rasterize_mixed_run_impl(const GravityPage* p,
                                    const GravityShapedGlyph** out_glyphs,
                                    size_t* out_count,
                                    void** out_run_token) {
-    if (direction == static_cast<uint8_t>(GRAVITY_DIRECTION_RTL)) return false;
+    if (p == nullptr || out_glyphs == nullptr || out_count == nullptr || out_run_token == nullptr ||
+        direction == static_cast<uint8_t>(GRAVITY_DIRECTION_RTL)) {
+        return false;
+    }
     std::vector<WebFontRunSegment> segs;
     if (!page_segment_mixed_web_font_run(p, fam, fam_len, weight, italic, utf8, utf8_len, segs)) {
         return false;
@@ -7914,24 +7930,23 @@ bool page_rasterize_mixed_run_impl(const GravityPage* p,
                     &sg, &sc, &inner, cfg_gp.user_ctx);
             }
         }
-        if (ok) {
-            if (inner != nullptr && free_fn != nullptr) {
-                merged->merged_children.emplace_back(inner, free_fn, free_ctx);
-            }
-            if (sg != nullptr && sc > 0U) {
-                merged->merged_glyphs.insert(merged->merged_glyphs.end(), sg, sg + sc);
-                for (size_t gi = 0U; gi < sc; ++gi) {
-                    cur_x += sg[gi].advance_px;
-                }
+        if (!ok) {
+            return false;
+        }
+        if (inner != nullptr && free_fn != nullptr) {
+            merged->merged_children.emplace_back(inner, free_fn, free_ctx);
+        }
+        if (sg != nullptr && sc > 0U) {
+            merged->merged_glyphs.insert(merged->merged_glyphs.end(), sg, sg + sc);
+            for (size_t gi = 0U; gi < sc; ++gi) {
+                cur_x += sg[gi].advance_px;
             }
         }
     }
     if (merged->merged_glyphs.empty()) return false;
     *out_glyphs = merged->merged_glyphs.data();
     *out_count = merged->merged_glyphs.size();
-    if (out_run_token != nullptr) {
-        *out_run_token = merged.release();
-    }
+    *out_run_token = merged.release();
     return true;
 }
 
@@ -9636,13 +9651,7 @@ void ensure_page_script_coordinator(GravityPage* page) {
             gravity_url_parse(url_utf8, url_len, hs->page->url, hs->page->allocator, &resolved);
         if (st != GRAVITY_OK) return st;
 
-        if (hs->page->csp != nullptr &&
-            !gravity_csp_allows_url(hs->page->csp, GRAVITY_CSP_CONNECT_SRC, resolved)) {
-            gravity_url_destroy(resolved);
-            return GRAVITY_ERR_SECURITY_BLOCKED;
-        }
-
-        constexpr std::string_view kMediaRangeProbeMethod = "GET-SNIFF";
+        constexpr std::string_view kMediaRangeProbeMethod = "\x1F" "MEDIA-SNIFF";
         constexpr std::string_view kMediaRangeHeaderName = "Range";
         constexpr std::string_view kMediaRangeHeaderVal = "bytes=0-65535";
         GravityHttpMethod method = GRAVITY_HTTP_GET;
@@ -9652,13 +9661,37 @@ void ensure_page_script_coordinator(GravityPage* page) {
             if (ms == kMediaRangeProbeMethod) {
                 method = GRAVITY_HTTP_GET;
                 is_media_range_probe = true;
+            } else {
+                /* RFC 9110 §5.6.2: reject control characters / non-token bytes in JS-supplied methods. */
+                for (const char ch : ms) {
+                    const unsigned char u = static_cast<unsigned char>(ch);
+                    const bool alnum = (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') ||
+                                       (u >= 'a' && u <= 'z');
+                    const bool tchar_punct =
+                        (u == '!' || u == '#' || u == '$' || u == '%' || u == '&' || u == '\'' ||
+                         u == '*' || u == '+' || u == '-' || u == '.' || u == '^' || u == '_' ||
+                         u == '`' || u == '|' || u == '~');
+                    if (!alnum && !tchar_punct) {
+                        gravity_url_destroy(resolved);
+                        return GRAVITY_ERR_INVALID_ARG;
+                    }
+                }
+                if (ms == "POST" || ms == "post") method = GRAVITY_HTTP_POST;
+                else if (ms == "PUT" || ms == "put") method = GRAVITY_HTTP_PUT;
+                else if (ms == "DELETE" || ms == "delete") method = GRAVITY_HTTP_DELETE;
+                else if (ms == "HEAD" || ms == "head") method = GRAVITY_HTTP_HEAD;
+                else if (ms == "OPTIONS" || ms == "options") method = GRAVITY_HTTP_OPTIONS;
+                else if (ms == "PATCH" || ms == "patch") method = GRAVITY_HTTP_PATCH;
             }
-            else if (ms == "POST" || ms == "post") method = GRAVITY_HTTP_POST;
-            else if (ms == "PUT" || ms == "put") method = GRAVITY_HTTP_PUT;
-            else if (ms == "DELETE" || ms == "delete") method = GRAVITY_HTTP_DELETE;
-            else if (ms == "HEAD" || ms == "head") method = GRAVITY_HTTP_HEAD;
-            else if (ms == "OPTIONS" || ms == "options") method = GRAVITY_HTTP_OPTIONS;
-            else if (ms == "PATCH" || ms == "patch") method = GRAVITY_HTTP_PATCH;
+        }
+
+        /* CSP3 §6.1: media-src falls back to default-src when no separate media-src directive exists. */
+        const GravityCspDirectiveKind csp_dir =
+            is_media_range_probe ? GRAVITY_CSP_DEFAULT_SRC : GRAVITY_CSP_CONNECT_SRC;
+        if (hs->page->csp != nullptr &&
+            !gravity_csp_allows_url(hs->page->csp, csp_dir, resolved)) {
+            gravity_url_destroy(resolved);
+            return GRAVITY_ERR_SECURITY_BLOCKED;
         }
 
         const GravityStrSpan href = gravity_url_href(resolved);
@@ -11759,18 +11792,25 @@ static GravityStatus load_page_bytes_with_mime(GravityPage* page,
                             decoded_purl.reserve(raw_purl.size());
                             for (size_t di = 0U; di < raw_purl.size(); ++di) {
                                 if (raw_purl[di] == '&') {
+                                    constexpr std::string_view kEntAmpLower = "&amp;";
+                                    constexpr std::string_view kEntAmpUpper = "&AMP;";
+                                    constexpr std::string_view kEntQuotLower = "&quot;";
+                                    constexpr std::string_view kEntQuotUpper = "&QUOT;";
+                                    constexpr std::string_view kEntAposLower = "&apos;";
+                                    constexpr std::string_view kEntAposUpper = "&APOS;";
+                                    constexpr std::string_view kEntAmpNum = "&#38;";
                                     const std::string_view rem = raw_purl.substr(di);
-                                    if (rem.starts_with("&amp;") || rem.starts_with("&AMP;")) {
-                                        decoded_purl.push_back('&'); di += 4U; continue;
+                                    if (rem.starts_with(kEntAmpLower) || rem.starts_with(kEntAmpUpper)) {
+                                        decoded_purl.push_back('&'); di += kEntAmpLower.size() - 1U; continue;
                                     }
-                                    if (rem.starts_with("&quot;") || rem.starts_with("&QUOT;")) {
-                                        decoded_purl.push_back('"'); di += 5U; continue;
+                                    if (rem.starts_with(kEntQuotLower) || rem.starts_with(kEntQuotUpper)) {
+                                        decoded_purl.push_back('"'); di += kEntQuotLower.size() - 1U; continue;
                                     }
-                                    if (rem.starts_with("&apos;") || rem.starts_with("&APOS;")) {
-                                        decoded_purl.push_back('\''); di += 5U; continue;
+                                    if (rem.starts_with(kEntAposLower) || rem.starts_with(kEntAposUpper)) {
+                                        decoded_purl.push_back('\''); di += kEntAposLower.size() - 1U; continue;
                                     }
-                                    if (rem.starts_with("&#38;")) {
-                                        decoded_purl.push_back('&'); di += 4U; continue;
+                                    if (rem.starts_with(kEntAmpNum)) {
+                                        decoded_purl.push_back('&'); di += kEntAmpNum.size() - 1U; continue;
                                     }
                                 }
                                 decoded_purl.push_back(raw_purl[di]);

@@ -680,6 +680,89 @@ int test_w2_light_dark_shorthand_inline_lh_and_lazy_mask_image() {
     return 0;
 }
 
+int test_w2_svg_clip_path_obb_circle_detached_external_and_incremental() {
+    constexpr uint32_t kRectW = 200U;
+    constexpr uint32_t kRectH = 100U;
+    const GravityCssColor kWhite{kChMax, kChMax, kChMax, kChMax};
+    const GravityCssColor kGreen{kChZero, 0xA0U, kChZero, kChMax};
+
+    /* 1. CSS Masking 1 §7.1: objectBoundingBox <circle> scales anisotropically on 200x100 box -> ellipse rx=100, ry=50. */
+    constexpr std::string_view kObbCircleHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<svg width='0' height='0' style='position:absolute'><defs>"
+        "<clipPath id='obb-c' clipPathUnits='objectBoundingBox'>"
+        "<circle cx='0.5' cy='0.5' r='0.5'/>"
+        "</clipPath></defs></svg>"
+        "<div style='width:200px;height:100px;background:#00a000;clip-path:url(\"#obb-c\")'></div>"
+        "</body></html>";
+    const RenderedImage obb = render_html(kObbCircleHtml, kRectW, kRectH);
+    /* Center (100,50) and horizontal semi-axis interior (185,50) are inside rx=100 ellipse; corner (10,10) is outside. */
+    GRAVITY_TEST_CHECK(color_near(obb.at(100U, 50U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(obb.at(185U, 50U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(obb.at(10U, 10U), kWhite, kColorTolTight));
+
+    /* 2. External fragment URL `url("other.svg#local-c")` must NOT hijack local `<clipPath id="local-c">`. */
+    constexpr std::string_view kExtUrlHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<svg width='0' height='0' style='position:absolute'><defs>"
+        "<clipPath id='local-c'><rect x='0' y='0' width='40' height='40'/></clipPath>"
+        "</defs></svg>"
+        "<div style='width:100px;height:100px;background:#00a000;clip-path:url(\"other.svg#local-c\")'></div>"
+        "</body></html>";
+    const RenderedImage ext = render_html(kExtUrlHtml, kRectH, kRectH);
+    /* Point (80,80) would be clipped out if local #local-c were mistakenly applied; must stay green! */
+    GRAVITY_TEST_CHECK(color_near(ext.at(80U, 80U), kGreen, kColorTolTight));
+
+    /* 3. Incremental cascade (`gravity_css_resolve_styles_incremental`) resolves newly added `clip-path: url("#dyn")`
+     *    and ignores detached `<clipPath>` nodes removed from the document tree. */
+    constexpr std::string_view kIncHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<svg width='0' height='0' style='position:absolute'><defs>"
+        "<clipPath id='dyn'><rect x='0' y='0' width='40' height='80'/></clipPath>"
+        "</defs></svg>"
+        "<div id='box' style='width:80px;height:80px;background:#00a000'></div>"
+        "</body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kIncHtml.data(), kIncHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(doc != nullptr);
+    GravityCssResolveOptions ropts = gravity_css_default_resolve_options();
+    ropts.viewport_width_px = static_cast<float>(kRectH);
+    ropts.viewport_height_px = static_cast<float>(kRectH);
+    GravityStyleTree* styles = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles_incremental(
+                           doc, nullptr, nullptr, 0U, 1U, &ropts, nullptr, &styles) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(styles != nullptr);
+    GravityCssSelectorList* box_sel = nullptr;
+    GravityCssSelectorList* cp_sel = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_parse_selector("#box", 4U, nullptr, &box_sel) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_parse_selector("#dyn", 4U, nullptr, &cp_sel) == GRAVITY_OK);
+    const GravityNodeId box_n = gravity_css_query_selector(box_sel, doc, gravity_document_root(doc));
+    const GravityNodeId cp_n = gravity_css_query_selector(cp_sel, doc, gravity_document_root(doc));
+    gravity_css_selector_destroy(box_sel);
+    gravity_css_selector_destroy(cp_sel);
+    GRAVITY_TEST_CHECK(box_n != GRAVITY_NODE_INVALID && cp_n != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_css_style_ext_for_node(styles, box_n)->clip_path.kind == GRAVITY_CLIP_PATH_NONE);
+
+    constexpr std::string_view kClipStyle = "width:80px;height:80px;background:#00a000;clip-path:url('#dyn')";
+    GRAVITY_TEST_CHECK(gravity_dom_element_set_attr(
+                           doc, box_n, GRAVITY_NS_NONE, GRAVITY_ATOM_NONE, GRAVITY_ATOM_ATTR_STYLE,
+                           kClipStyle.data(), kClipStyle.size()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles_incremental(
+                           doc, nullptr, nullptr, 0U, 1U, &ropts, nullptr, &styles) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_style_ext_for_node(styles, box_n)->clip_path.kind == GRAVITY_CLIP_PATH_PATH);
+    GRAVITY_TEST_CHECK(gravity_css_style_ext_for_node(styles, box_n)->clip_path.path_subpath_count == 1U);
+
+    /* Detach <clipPath id="dyn"> from <defs>: re-resolving must NOT match the detached arena node. */
+    GRAVITY_TEST_CHECK(gravity_dom_remove_child(doc, cp_n) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_resolve_styles_incremental(
+                           doc, nullptr, nullptr, 0U, 1U, &ropts, nullptr, &styles) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_css_style_ext_for_node(styles, box_n)->clip_path.kind == GRAVITY_CLIP_PATH_NONE);
+
+    gravity_css_style_tree_destroy(styles);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -693,5 +776,6 @@ int main() {
     GRAVITY_RUN_TEST(test_w1a_transforms_2_preserve_3d_and_z_sorting);
     GRAVITY_RUN_TEST(test_w2_inline_svg_clip_path_url_and_object_bbox);
     GRAVITY_RUN_TEST(test_w2_light_dark_shorthand_inline_lh_and_lazy_mask_image);
+    GRAVITY_RUN_TEST(test_w2_svg_clip_path_obb_circle_detached_external_and_incremental);
     GRAVITY_TEST_SUMMARY();
 }
