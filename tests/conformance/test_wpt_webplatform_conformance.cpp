@@ -435,7 +435,7 @@ constexpr std::string_view kSvgAnimationTestCaseShimJs =
     "    const svg = g.rootSVGElement || document.querySelector('svg');\n"
     "    if (svg && typeof svg.pauseAnimations === 'function') svg.pauseAnimations();\n"
     "    if (!g.animationStartsImmediately && typeof g.executeTest === 'function'){\n"
-    "      try { g.executeTest(); } catch(_){}\n"
+    "      t.step(g.executeTest);\n"
     "    }\n"
     "    const list = Array.isArray(expectedValues) ? expectedValues : [];\n"
     "    for (let i = 0; i < list.length; ++i){\n"
@@ -2299,6 +2299,18 @@ int main(int argc, char** argv) {
                     if (spawn_th_worker(self_exe, mode_flag, manifest_path, wp, st, en, slot)) {
                         return;
                     }
+                    for (size_t k = st; k < en; ++k) {
+                        SingleWptOutcome fail_oc{};
+                        fail_oc.suite = targets[k].suite;
+                        fail_oc.rel_path = targets[k].rel_path;
+                        fail_oc.uses_testdriver = targets[k].uses_testdriver;
+                        fail_oc.is_tentative = targets[k].is_tentative;
+                        fail_oc.file_passed = false;
+                        fail_oc.js_error = "spawn_failed";
+                        outcomes[k] = std::move(fail_oc);
+                        completed[k] = true;
+                    }
+                    crashes += (en - st);
                 }
             };
             for (SpawnedThWorker& slot : slots) launch_next(slot);

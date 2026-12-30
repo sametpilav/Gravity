@@ -294,6 +294,7 @@ struct ReftestSpec {
     size_t max_diff_pixels = 0U;
 };
 
+constexpr int kDecimalRadix = 10;
 constexpr int kFuzzyUpperValueCap = 1000000;
 
 int parse_fuzzy_upper_int(std::string_view expr) noexcept {
@@ -304,8 +305,8 @@ int parse_fuzzy_upper_int(std::string_view expr) noexcept {
     bool any = false;
     for (char ch : num_part) {
         if (ch >= '0' && ch <= '9') {
-            if (val <= (kFuzzyUpperValueCap - (ch - '0')) / 10) {
-                val = val * 10 + (ch - '0');
+            if (val <= (kFuzzyUpperValueCap - (ch - '0')) / kDecimalRadix) {
+                val = val * kDecimalRadix + (ch - '0');
             } else {
                 val = kFuzzyUpperValueCap;
             }
@@ -562,18 +563,19 @@ constexpr int kDefaultChannelTol = 2;
 constexpr size_t kSampledFailureLogCap = 12U;
 constexpr size_t kFullPoolFailureLogCap = 256U;
 constexpr size_t kMaxWorkersCap = 64U;
+constexpr size_t kReportJsonArgPrefixLen = 14U;
+constexpr size_t kJobsArgPrefixLen = 7U;
+#ifdef GRAVITY_SOURCE_DIR
 constexpr size_t kMaxExtraDocBytes = 2U * 1024U * 1024U;
 constexpr size_t kSvgWrapExtraReserveBytes = 512U;
 constexpr size_t kUtf8BomBytes = 3U;
 constexpr uint8_t kUtf8Bom0 = 0xEFU;
 constexpr uint8_t kUtf8Bom1 = 0xBBU;
 constexpr uint8_t kUtf8Bom2 = 0xBFU;
-constexpr size_t kReportJsonArgPrefixLen = 14U;
-constexpr size_t kJobsArgPrefixLen = 7U;
 constexpr size_t kFuzzyMaxDiffKeyLen = 14U;
 constexpr size_t kFuzzyTotalPixelsKeyLen = 12U;
-constexpr int kDecimalRadix = 10;
-#ifdef GRAVITY_SOURCE_DIR
+constexpr size_t kXmlDeclCloseLen = 2U;
+constexpr size_t kSelfCloseTagSuffixLen = 2U;
 constexpr size_t kExtraWorkerShardSize = 24U;
 constexpr uint64_t kExtraPerTestWatchdogMs = 12000ULL;
 constexpr uint64_t kSupervisorPollSleepMs = 15ULL;
@@ -1107,7 +1109,7 @@ std::string wrap_svg_for_html_render(std::string_view raw) {
     while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) ++pos;
     if (raw.substr(pos).starts_with("<?xml")) {
         const size_t end = raw.find("?>", pos);
-        if (end != std::string_view::npos) pos = end + 2U;
+        if (end != std::string_view::npos) pos = end + kXmlDeclCloseLen;
     }
     std::string xml(raw.substr(pos));
     auto strip_block = [](std::string& s, std::string_view open_p, std::string_view close_p) {
@@ -1148,8 +1150,11 @@ std::string wrap_svg_for_html_render(std::string_view raw) {
             inject.append(" height=\"600\"");
         }
         if (!inject.empty()) {
-            const bool self_close = open_tag.size() >= 2U && open_tag[open_tag.size() - 2U] == '/';
-            const size_t ins = self_close ? (open_tag.size() - 2U) : (open_tag.size() - 1U);
+            const bool self_close =
+                open_tag.size() >= kSelfCloseTagSuffixLen &&
+                open_tag[open_tag.size() - kSelfCloseTagSuffixLen] == '/';
+            const size_t ins = self_close ? (open_tag.size() - kSelfCloseTagSuffixLen)
+                                          : (open_tag.size() - 1U);
             open_tag.insert(ins, inject);
             xml.replace(svg_pos, svg_gt - svg_pos + 1U, open_tag);
         }
@@ -1677,6 +1682,18 @@ int run_extra_reftests_supervised(const RunnerConfig& rcfg) {
                 if (spawn_extra_worker(rcfg.self_exe_path, manifest_path, wp, st, en, slot)) {
                     return;
                 }
+                for (size_t k = st; k < en; ++k) {
+                    TestOutcomeRecord fail_rec{};
+                    fail_rec.category = cases[k].suite;
+                    fail_rec.test_rel = cases[k].test_rel;
+                    fail_rec.ref_rel = cases[k].ref_rel;
+                    fail_rec.is_mismatch = cases[k].is_mismatch;
+                    fail_rec.ok = false;
+                    fail_rec.empty_render = true;
+                    outcomes[k] = std::move(fail_rec);
+                    completed[k] = true;
+                }
+                crashes += (en - st);
             }
         };
 

@@ -60,6 +60,8 @@ constexpr size_t kManifestColCount = 8U;
 constexpr size_t kWalLinePrefixLen = 2U;
 constexpr size_t kMinWalLineLen = 3U;
 constexpr int kDecimalRadix = 10;
+constexpr uint16_t kHttpStatusOk = 200U;
+constexpr std::string_view kContentTypeHeaderName = "Content-Type";
 #ifdef _WIN32
 constexpr DWORD kWin32MaxPathBuf = 32768U;
 constexpr DWORD kWin32WatchdogExitCode = 124U;
@@ -338,8 +340,8 @@ int parse_fuzzy_upper(std::string_view expr) noexcept {
     bool any = false;
     for (char ch : num) {
         if (ch >= '0' && ch <= '9') {
-            if (val <= (kFuzzyUpperValueCap - (ch - '0')) / 10) {
-                val = val * 10 + (ch - '0');
+            if (val <= (kFuzzyUpperValueCap - (ch - '0')) / kDecimalRadix) {
+                val = val * kDecimalRadix + (ch - '0');
             } else {
                 val = kFuzzyUpperValueCap;
             }
@@ -813,8 +815,9 @@ GravityStatus local_wpt_execute(const GravityTransportRequest* req,
             fb_holder->body.assign(fallback_body);
             fb_holder->ct.assign(fallback_ct);
             fb_holder->hdr[0] = GravityHttpHeaderView{
-                {"Content-Type", 12U}, {fb_holder->ct.data(), fb_holder->ct.size()}};
-            out_resp->status_code = 200U;
+                {kContentTypeHeaderName.data(), kContentTypeHeaderName.size()},
+                {fb_holder->ct.data(), fb_holder->ct.size()}};
+            out_resp->status_code = kHttpStatusOk;
             out_resp->body = reinterpret_cast<uint8_t*>(fb_holder->body.data());
             out_resp->body_len = fb_holder->body.size();
             out_resp->headers = fb_holder->hdr;
@@ -1649,6 +1652,15 @@ int main(int argc, char** argv) {
                 if (spawn_svg_worker(opts.self_exe_path, mode_flag, manifest_path, wp, st, en, slot)) {
                     return;
                 }
+                for (size_t k = st; k < en; ++k) {
+                    SvgReftestOutcome fail_oc{};
+                    fail_oc.index = k;
+                    fail_oc.passed = false;
+                    fail_oc.note = "spawn_failed";
+                    outcomes[k] = std::move(fail_oc);
+                    completed[k] = true;
+                }
+                crashes += (en - st);
             }
         };
         for (SpawnedSvgWorker& slot : slots) launch_next(slot);
