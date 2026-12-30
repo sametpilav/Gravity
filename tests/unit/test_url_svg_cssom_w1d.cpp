@@ -1,4 +1,5 @@
 #include "gravity/gravity.hpp"
+#include "gravity/core/spec_constants.h"
 #ifdef GRAVITY_HAVE_QUICKJS
 #include "gravity/adapters/script_quickjs.h"
 #endif
@@ -30,6 +31,99 @@ int test_w1d_native_url_and_params_abi() {
     const GravityStrSpan first_key = gravity_url_search_params_name_at(sp, 0U);
     GRAVITY_TEST_CHECK(std::string_view(first_key.data, first_key.length) == "a");
     gravity_url_search_params_destroy(sp);
+    return 0;
+}
+
+int test_w1d_native_css_parser_security_and_regressions() {
+    constexpr size_t kCanonBufCap = 512U;
+    auto supports_prop = [](std::string_view prop, std::string_view val) -> bool {
+        return gravity_css_supports_property_value(prop.data(), prop.size(), val.data(), val.size());
+    };
+    auto canon_prop = [&](std::string_view prop, std::string_view val, std::string& out) -> bool {
+        char buf[kCanonBufCap]{};
+        size_t out_len = 0U;
+        if (!gravity_css_validate_inline_property(
+                prop.data(), prop.size(), val.data(), val.size(), buf, sizeof(buf), &out_len)) {
+            return false;
+        }
+        out.assign(buf, out_len);
+        return true;
+    };
+
+    /* 1. Bounded recursion guard for nested light-dark() and cross-fade() (DoS protection). */
+    constexpr size_t kExcessNestingDepth = static_cast<size_t>(GRAVITY_CSS_MAX_NESTING_DEPTH) + 8U;
+    constexpr size_t kAdversarialNestingDepth = 256U;
+    std::string deep_ld = "none";
+    std::string deep_cf = "red";
+    for (size_t i = 0U; i < kExcessNestingDepth; ++i) {
+        deep_ld = "light-dark(" + deep_ld + ", none)";
+        deep_cf = "cross-fade(" + deep_cf + " 50%, blue)";
+    }
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", deep_ld));
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", deep_cf));
+    for (size_t i = kExcessNestingDepth; i < kAdversarialNestingDepth; ++i) {
+        deep_ld = "light-dark(" + deep_ld + ", none)";
+        deep_cf = "cross-fade(" + deep_cf + " 50%, blue)";
+    }
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", deep_ld));
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", deep_cf));
+    GRAVITY_TEST_CHECK(supports_prop("background-image", "light-dark(none, linear-gradient(red, blue))"));
+    GRAVITY_TEST_CHECK(supports_prop("background-image", "cross-fade(red 50%, linear-gradient(red, blue))"));
+
+    /* 2. Non-finite / overflowing integer and float token guards (UBSan float-cast-overflow). */
+    constexpr size_t kOverflowDigits = 350U;
+    const std::string huge_int(kOverflowDigits, '9');
+    GRAVITY_TEST_CHECK(!supports_prop("text-combine-upright", "digits " + huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("hyphenate-limit-chars", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("hyphenate-limit-lines", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("line-clamp", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("-webkit-line-clamp", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("columns", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("reading-order", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("border-image-outset", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("text-autospace-size", huge_int));
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", "radial-gradient(1e999px, red, blue)"));
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", "cross-fade(red 1e999%, blue)"));
+
+    std::string canon;
+    GRAVITY_TEST_CHECK(canon_prop("text-combine-upright", "digits 2", canon) && canon == "digits");
+    GRAVITY_TEST_CHECK(canon_prop("text-combine-upright", "digits 4", canon) && canon == "digits 4");
+
+    /* 3. background shorthand slicing vs background-image single-layer strictness. */
+    GRAVITY_TEST_CHECK(canon_prop("background", "red linear-gradient(to top left, red 0, blue 100%) no-repeat", canon));
+    GRAVITY_TEST_CHECK(canon == "red linear-gradient(to left top, red 0px, blue 100%) no-repeat");
+    GRAVITY_TEST_CHECK(supports_prop("background", "linear-gradient(red, blue) no-repeat"));
+    GRAVITY_TEST_CHECK(supports_prop("background", "red cross-fade(red 50%, blue) center"));
+    GRAVITY_TEST_CHECK(supports_prop("background", "red -webkit-radial-gradient(center, circle, red, blue) no-repeat"));
+    GRAVITY_TEST_CHECK(supports_prop("background-image", "image(linear-gradient(red, blue))"));
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", "red linear-gradient(red, blue)"));
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", "linear-gradient(red, blue) no-repeat"));
+    GRAVITY_TEST_CHECK(!supports_prop("background", "red linear-gradient(to bogus, red, blue)"));
+    GRAVITY_TEST_CHECK(!supports_prop("background", "red radial-gradient(-10px, red, blue)"));
+
+    /* 4. conic-gradient must NOT rewrite unitless 0 angle stops to 0px; linear/radial do. */
+    GRAVITY_TEST_CHECK(canon_prop("background-image", "conic-gradient(from 0, red 0, blue 1turn)", canon));
+    GRAVITY_TEST_CHECK(canon.find("0px") == std::string::npos);
+    GRAVITY_TEST_CHECK(canon_prop("background-image", "radial-gradient(circle 10px, red 0, blue 100%)", canon));
+    GRAVITY_TEST_CHECK(canon.find("radial-gradient(10px,") == 0U);
+    GRAVITY_TEST_CHECK(canon.find("0px") != std::string::npos);
+
+    /* 5. rotate: <angle> <x> <y> 0 ordering with unitless 0 vector component. */
+    GRAVITY_TEST_CHECK(canon_prop("rotate", "45deg 1 0 0", canon) && canon == "x 45deg");
+    GRAVITY_TEST_CHECK(canon_prop("rotate", "45deg 0 1 0", canon) && canon == "y 45deg");
+    GRAVITY_TEST_CHECK(canon_prop("rotate", "45deg 1 2 0", canon) && canon == "1 2 0 45deg");
+    GRAVITY_TEST_CHECK(canon_prop("rotate", "1 2 0 45deg", canon) && canon == "1 2 0 45deg");
+    GRAVITY_TEST_CHECK(!supports_prop("rotate", "1 2 3 4"));
+
+    /* 6. Minor cleanups: padded edge commas, transform camelCase/rotate3d(0), round calc(/), text-spacing. */
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", "-webkit-radial-gradient( , red, blue)"));
+    GRAVITY_TEST_CHECK(!supports_prop("background-image", "-webkit-radial-gradient(red, blue, )"));
+    GRAVITY_TEST_CHECK(canon_prop("transform", "scaleX(50%) skewY(0) rotate3d(1, 0, 0, 0)", canon));
+    GRAVITY_TEST_CHECK(canon == "scalex(0.5) skewy(0deg) rotate3d(1, 0, 0, 0deg)");
+    GRAVITY_TEST_CHECK(supports_prop("clip-path", "xywh(10px 20px 30px 40px round calc(10px / 2))"));
+    GRAVITY_TEST_CHECK(supports_prop("text-spacing", "trim-start ideograph-alpha ideograph-numeric punctuation insert"));
+    GRAVITY_TEST_CHECK(!supports_prop("text-spacing", "insert replace"));
+    GRAVITY_TEST_CHECK(supports_prop("overflow-clip-margin", "-10px content-box"));
     return 0;
 }
 
@@ -338,6 +432,7 @@ int test_w1d_quickjs_animations_and_composition() {
 
 int main() {
     GRAVITY_RUN_TEST(test_w1d_native_url_and_params_abi);
+    GRAVITY_RUN_TEST(test_w1d_native_css_parser_security_and_regressions);
 #ifdef GRAVITY_HAVE_QUICKJS
     GRAVITY_RUN_TEST(test_w1d_quickjs_whatwg_url_and_search_params);
     GRAVITY_RUN_TEST(test_w1d_quickjs_svg2_dom_and_geometry);

@@ -728,6 +728,7 @@ void register_cssom_bindings(QuickJsVmState*, JSContext* ctx, JSValue global) {
 }
 
 void install_cssom_post_boot(QuickJsVmState* vm) {
+    if (vm == nullptr || vm->ctx == nullptr) return;
     /* CSS Typed OM 1 (CSSStyleValue, CSSKeywordValue, StylePropertyMapReadOnly, StylePropertyMap,
        Element.prototype.attributeStyleMap). */
     static constexpr std::string_view kTypedOmJs =
