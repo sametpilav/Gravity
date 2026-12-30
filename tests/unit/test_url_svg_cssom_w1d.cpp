@@ -426,6 +426,110 @@ int test_w1d_quickjs_animations_and_composition() {
     return 0;
 }
 
+int test_w2_quickjs_svg_cssom_anchor_and_smil() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html>
+<html><head><style>
+@font-face { font-family: "QFont"; src: url("N\"O") format("opentype"), local(two idents); font-width: 75%; }
+#mc { column-wrap: nowrap; columns: 100px / 100px; }
+#ffv { font-family: QFont; }
+#hl { color: red; }
+#hl span { color: blue; }
+#hl::selection { color: currentcolor; }
+#svgbox { border-radius: 50%; }
+#ztxt { font: 20px/1 Ahem; zoom: 3; }
+</style></head><body style="margin:0">
+<div id="mc"></div>
+<div id="ls" style="letter-spacing:2px;font-size:12px;zoom:2">abc</div>
+<div id="hl">a <span id="hlc">b</span></div>
+<div id="tf" style="width:300px;height:200px;transform:translate(calc(30px + 20%), calc(-200px + 100%)) rotate(calc(1turn - 400grad)) scale(calc(5 + 2), calc(5 - 2));"></div>
+<div id="shhost"></div>
+<svg id="svgbox" width="200" height="200" xmlns="http://www.w3.org/2000/svg">
+  <g><rect id="r6" x="5" y="5" width="10" height="10" stroke="green" stroke-width="5"/></g>
+  <text id="ztxt"><tspan id="ztsp" x="40" y="100">abc</tspan></text>
+  <text dominant-baseline="hanging"><tspan id="htsp" x="50" y="150">abc</tspan></text>
+  <rect id="smr" width="10" height="10" fill="red">
+    <animate id="sma" attributeName="x" from="30" to="90" dur="3s" begin="indefinite" fill="freeze"/>
+    <set id="sms" attributeName="fill" to="blue" begin="0s"/>
+  </rect>
+  <path id="smp" d="M 40 40 L 60 40 L 60 60 L 40 60 z">
+    <animate attributeName="d" from="M 0 0 L 10 0 L 10 10 z" to="ERROR" begin="0s" dur="4s" fill="freeze"/>
+  </path>
+</svg>
+<script>
+(function(){
+try {
+  const assert = (c, m) => { if (!c) throw new Error(m); };
+  /* 1. [SameObject] el.style + @font-face font-width/font-stretch alias & escaped src */
+  const mc = document.getElementById('mc');
+  assert(mc.style === mc.style, 'el.style SameObject');
+  assert(getComputedStyle(mc).columnWrap === 'auto', 'columns resets column-wrap: ' + getComputedStyle(mc).columnWrap);
+  const st = document.querySelector('style').sheet;
+  const ff = st.cssRules[0];
+  assert(ff.style.getPropertyValue('font-stretch') === '75%', '@font-face font-stretch alias: ' + ff.style.getPropertyValue('font-stretch'));
+  assert(ff.cssText.indexOf('url("N\\"O")') >= 0 && ff.cssText.indexOf('local("two idents")') >= 0, '@font-face src quoting: ' + ff.cssText);
+
+  /* 2. Zoomed letter-spacing unzoom + transform calc with % + matrix3d rounding */
+  assert(getComputedStyle(document.getElementById('ls')).letterSpacing === '2px', 'zoomed letter-spacing');
+  const tfEl = document.getElementById('tf');
+  assert(getComputedStyle(tfEl).transform === 'matrix(7, 0, 0, 3, 90, 0)', 'transform calc: ' + getComputedStyle(tfEl).transform);
+  tfEl.style.transform = 'perspective(10px)';
+  assert(getComputedStyle(tfEl).transform === 'matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.1, 0, 0, 0, 1)', 'perspective matrix3d rounding: ' + getComputedStyle(tfEl).transform);
+
+  /* 3. CSS Typed OM base classes + CSSFontFeatureValuesMap + ShadowRoot.styleSheets */
+  assert(typeof CSSStyleValue === 'function' && typeof CSSNumericValue === 'function', 'CSSStyleValue/CSSNumericValue');
+  assert(CSS.px(10) instanceof CSSNumericValue && CSS.px(10) instanceof CSSStyleValue, 'CSSUnitValue inheritance');
+  const sh = document.getElementById('shhost').attachShadow({ mode: 'open' });
+  sh.innerHTML = '<style>div { color: green; }</style>';
+  assert(Array.isArray(sh.styleSheets) && sh.styleSheets.length === 1, 'ShadowRoot.styleSheets');
+
+  /* 4. Live matchMedia prefers-color-scheme meta tracking */
+  const dq = matchMedia('(prefers-color-scheme: dark)');
+  assert(dq.matches === false, 'initial light scheme');
+  const mt = document.createElement('meta');
+  mt.name = 'color-scheme'; mt.content = 'dark';
+  document.head.appendChild(mt);
+  assert(dq.matches === true, 'meta dark flips matchMedia');
+  mt.remove();
+  assert(dq.matches === false, 'removing meta restores light');
+
+  /* 5. Highlight cascade currentcolor inheritance */
+  assert(getComputedStyle(document.getElementById('hlc'), '::selection').color === 'rgb(0, 0, 255)', 'highlight currentcolor: ' + getComputedStyle(document.getElementById('hlc'), '::selection').color);
+
+  /* 6. SVG border-radius hit-test, getBoundingClientRect non-rendered, text zoom & dominant-baseline, SMIL seek/d/inherit */
+  const svg = document.getElementById('svgbox');
+  const sb = svg.getBoundingClientRect();
+  assert(document.elementFromPoint(sb.left + 10, sb.top + 10) !== svg, 'svg border-radius excludes corner');
+  assert(document.elementFromPoint(sb.left + 100, sb.top + 180) === svg, 'svg border-radius includes center');
+  const r6 = document.getElementById('r6');
+  assert(r6.getBoundingClientRect().width === 10 && r6.isPointInStroke({ x: 7, y: 7 }) === true, 'svg rect6 bbox & stroke');
+  const ztsp = document.getElementById('ztsp');
+  assert(ztsp.getCharNumAtPosition({ x: 50, y: 100 }) === 0 && ztsp.getCharNumAtPosition({ x: 70, y: 100 }) === 1, 'zoomed getCharNumAtPosition');
+  const htsp = document.getElementById('htsp');
+  assert(Math.abs(htsp.getExtentOfChar(0).y - 147.5) <= 1.0, 'dominant-baseline hanging y: ' + htsp.getExtentOfChar(0).y);
+  svg.pauseAnimations();
+  const sma = document.getElementById('sma');
+  svg.setCurrentTime(1); sma.beginElement();
+  assert(sma.getStartTime() === 1, 'smil begin 1');
+  svg.setCurrentTime(2); sma.beginElement();
+  svg.setCurrentTime(3); assert(sma.getStartTime() === 2, 'smil begin 2');
+  svg.setCurrentTime(2.5); assert(sma.getStartTime() === 2, 'smil backwards seek in interval');
+  svg.setCurrentTime(0);
+  let threw = false; try { sma.getStartTime(); } catch (e) { threw = (e.name === 'InvalidStateError'); }
+  assert(threw, 'smil seek to 0 clears stale instance times');
+  assert(getComputedStyle(document.getElementById('sms')).fill === 'rgb(0, 0, 255)', 'smil inherited fill on <set>');
+  svg.setCurrentTime(2);
+  assert(getComputedStyle(document.getElementById('smp')).d === 'none', 'smil invalid to d -> none');
+  console.log('PASS');
+} catch (e) { console.log('FAIL: ' + (e && e.message ? e.message : String(e))); }
+})();
+</script></body></html>)HTML";
+
+    std::string log;
+    GRAVITY_TEST_CHECK(run_w1d_js_page(kHtml, log));
+    GRAVITY_TEST_CHECK(log == kPassSentinel);
+    return 0;
+}
+
 #endif /* GRAVITY_HAVE_QUICKJS */
 
 } /* namespace */
@@ -438,6 +542,7 @@ int main() {
     GRAVITY_RUN_TEST(test_w1d_quickjs_svg2_dom_and_geometry);
     GRAVITY_RUN_TEST(test_w1d_quickjs_cssom_selectors_compat);
     GRAVITY_RUN_TEST(test_w1d_quickjs_animations_and_composition);
+    GRAVITY_RUN_TEST(test_w2_quickjs_svg_cssom_anchor_and_smil);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

@@ -93,7 +93,30 @@ constexpr size_t kHexColorBufCap = 8U;
 constexpr unsigned kHexNibbleMask = 0xFU;
 constexpr unsigned kHexNibbleShift = 4U;
 constexpr uint8_t kOpaqueAlpha = 255U;
-constexpr size_t kFormsPostBootReserveBytes = 48000U;
+constexpr size_t kFormsPostBootReserveBytes = 72000U;
+/* W3C CSS Color 4 §10.2 / §10.3 Display-P3 linear <-> sRGB linear matrix & transfer constants. */
+constexpr double kP3ToSrgb00 = 1.2249401762805588;
+constexpr double kP3ToSrgb01 = -0.2249401762805588;
+constexpr double kP3ToSrgb10 = -0.0420569547096881;
+constexpr double kP3ToSrgb11 = 1.0420569547096881;
+constexpr double kP3ToSrgb20 = -0.0196375545903344;
+constexpr double kP3ToSrgb21 = -0.0786360455506324;
+constexpr double kP3ToSrgb22 = 1.0982736001409668;
+constexpr double kSrgbInvThreshold = 0.04045;
+constexpr double kSrgbInvSlope = 12.92;
+constexpr double kSrgbInvOffset = 0.055;
+constexpr double kSrgbInvScale = 1.055;
+constexpr double kSrgbInvGamma = 2.4;
+constexpr double kSrgbFwdThreshold = 0.0031308;
+constexpr double kSrgbFwdScale = 1.055;
+constexpr double kSrgbFwdOffset = 0.055;
+constexpr double kSrgbFwdInvGamma = 1.0 / 2.4;
+constexpr double kRgbChannelMaxF64 = 255.0;
+constexpr double kPercentDivisor = 100.0;
+constexpr size_t kDisplayP3FuncPrefixLen = 6U; /* "color(" */
+constexpr size_t kMinColorSpaceArgs = 4U;      /* space r g b */
+constexpr size_t kAlphaColorSpaceArgs = 6U;    /* space r g b / a */
+constexpr uint8_t kSystemButtonBorderGray = 118U; /* Light-mode ButtonBorder / ActiveBorder (#767676) */
 
 bool is_ascii_digit(char c) noexcept {
     return c >= '0' && c <= '9';
@@ -830,6 +853,84 @@ std::string normalize_email_domain_idna(std::string_view single) {
     return std::string(single);
 }
 
+double srgb_to_linear_channel(double v) noexcept {
+    const double av = std::fabs(v);
+    const double lin = (av <= kSrgbInvThreshold)
+                           ? (av / kSrgbInvSlope)
+                           : std::pow((av + kSrgbInvOffset) / kSrgbInvScale, kSrgbInvGamma);
+    return (v < 0.0) ? -lin : lin;
+}
+
+double linear_to_srgb_channel(double v) noexcept {
+    const double clamped = std::clamp(v, 0.0, 1.0);
+    if (clamped <= kSrgbFwdThreshold) return clamped * kSrgbInvSlope;
+    return kSrgbFwdScale * std::pow(clamped, kSrgbFwdInvGamma) - kSrgbFwdOffset;
+}
+
+bool parse_color_channel_token(std::string_view tok, double& out_v) noexcept {
+    if (tok.empty()) return false;
+    bool is_pct = false;
+    if (tok.back() == '%') {
+        is_pct = true;
+        tok.remove_suffix(1U);
+    }
+    if (tok.empty()) return false;
+    std::string tmp(tok);
+    char* end = nullptr;
+    const double v = std::strtod(tmp.c_str(), &end);
+    if (end != tmp.c_str() + tmp.size() || !std::isfinite(v)) return false;
+    out_v = is_pct ? (v / kPercentDivisor) : v;
+    return true;
+}
+
+/* HTML <input type=color> direct Display-P3 -> linear sRGB matrix + [0,1] clamp per CSS Color 4. */
+bool try_parse_display_p3_clamped_srgb(std::string_view trimmed, GravityCssColor& out_c) noexcept {
+    if (trimmed.size() < kDisplayP3FuncPrefixLen + 2U || trimmed.back() != ')') return false;
+    const std::string low_pfx = ascii_lower_str(trimmed.substr(0U, kDisplayP3FuncPrefixLen));
+    if (low_pfx != "color(") return false;
+    const std::string_view inner = trimmed.substr(kDisplayP3FuncPrefixLen, trimmed.size() - kDisplayP3FuncPrefixLen - 1U);
+    std::vector<std::string_view> toks;
+    size_t i = 0U;
+    while (i < inner.size()) {
+        while (i < inner.size() && is_html_ascii_ws(inner[i])) ++i;
+        if (i >= inner.size()) break;
+        if (inner[i] == '/') {
+            toks.push_back(inner.substr(i, 1U));
+            ++i;
+            continue;
+        }
+        const size_t st = i;
+        while (i < inner.size() && !is_html_ascii_ws(inner[i]) && inner[i] != '/') ++i;
+        toks.push_back(inner.substr(st, i - st));
+    }
+    if (toks.size() != kMinColorSpaceArgs && toks.size() != kAlphaColorSpaceArgs) return false;
+    if (ascii_lower_str(toks[0]) != "display-p3") return false;
+    double pr = 0.0, pg = 0.0, pb = 0.0, pa = 1.0;
+    if (!parse_color_channel_token(toks[1], pr) ||
+        !parse_color_channel_token(toks[2], pg) ||
+        !parse_color_channel_token(toks[3], pb)) {
+        return false;
+    }
+    if (toks.size() == kAlphaColorSpaceArgs) {
+        if (toks[4] != "/" || !parse_color_channel_token(toks[5], pa)) return false;
+        pa = std::clamp(pa, 0.0, 1.0);
+    }
+    const double lr = srgb_to_linear_channel(pr);
+    const double lg = srgb_to_linear_channel(pg);
+    const double lb = srgb_to_linear_channel(pb);
+    const double sr_lin = kP3ToSrgb00 * lr + kP3ToSrgb01 * lg;
+    const double sg_lin = kP3ToSrgb10 * lr + kP3ToSrgb11 * lg;
+    const double sb_lin = kP3ToSrgb20 * lr + kP3ToSrgb21 * lg + kP3ToSrgb22 * lb;
+    if (!std::isfinite(sr_lin) || !std::isfinite(sg_lin) || !std::isfinite(sb_lin) || !std::isfinite(pa)) {
+        return false;
+    }
+    out_c.r = static_cast<uint8_t>(std::lround(linear_to_srgb_channel(sr_lin) * kRgbChannelMaxF64));
+    out_c.g = static_cast<uint8_t>(std::lround(linear_to_srgb_channel(sg_lin) * kRgbChannelMaxF64));
+    out_c.b = static_cast<uint8_t>(std::lround(linear_to_srgb_channel(sb_lin) * kRgbChannelMaxF64));
+    out_c.a = static_cast<uint8_t>(std::lround(pa * kRgbChannelMaxF64));
+    return true;
+}
+
 /* WHATWG HTML §4.10.5.1.14 / §4.10.5 value sanitization algorithm. */
 std::string sanitize_input_value_native(std::string_view tp,
                                         std::string_view raw,
@@ -839,7 +940,8 @@ std::string sanitize_input_value_native(std::string_view tp,
                                         bool has_max,
                                         std::string_view step_attr,
                                         bool has_step,
-                                        bool has_multiple) {
+                                        bool has_multiple,
+                                        bool has_alpha) {
     if (tp == "text" || tp == "search" || tp == "tel" || tp == "password") {
         return strip_newlines_str(raw);
     }
@@ -866,10 +968,44 @@ std::string sanitize_input_value_native(std::string_view tp,
         if (!trimmed.empty() && trimmed.find('\0') == std::string::npos &&
             trimmed.find(';') == std::string::npos) {
             const std::string low = ascii_lower_str(trimmed);
-            if (low != "currentcolor" && low != "transparent" && low != "inherit" &&
-                low != "initial" && low != "unset" && low != "revert") {
+            const bool rejected_kw =
+                (low == "currentcolor" || low == "inherit" || low == "initial" ||
+                 low == "unset" || low == "revert" || (!has_alpha && low == "transparent"));
+            if (!rejected_kw) {
                 GravityCssColor c{};
-                if (gravity_css_parse_color(trimmed.data(), trimmed.size(), &c) && c.a == kOpaqueAlpha) {
+                bool parsed_ok = false;
+                if (low == "activeborder" || low == "buttonborder" || low == "inactiveborder") {
+                    c = GravityCssColor{kSystemButtonBorderGray, kSystemButtonBorderGray, kSystemButtonBorderGray, kOpaqueAlpha};
+                    parsed_ok = true;
+                } else {
+                    parsed_ok =
+                        try_parse_display_p3_clamped_srgb(trimmed, c) ||
+                        gravity_css_parse_color(trimmed.data(), trimmed.size(), &c);
+                }
+                if (parsed_ok && (has_alpha || c.a == kOpaqueAlpha)) {
+                    if (has_alpha) {
+                        if (low.find("from ") != std::string::npos) {
+                            const double rf = static_cast<double>(c.r) / kRgbChannelMaxF64;
+                            const double gf = static_cast<double>(c.g) / kRgbChannelMaxF64;
+                            const double bf = static_cast<double>(c.b) / kRgbChannelMaxF64;
+                            if (c.a == kOpaqueAlpha) {
+                                return "color(srgb " + format_number_js(rf) + " " +
+                                       format_number_js(gf) + " " + format_number_js(bf) + ")";
+                            }
+                            const double af = static_cast<double>(c.a) / kRgbChannelMaxF64;
+                            return "color(srgb " + format_number_js(rf) + " " +
+                                   format_number_js(gf) + " " + format_number_js(bf) + " / " +
+                                   format_number_js(af) + ")";
+                        }
+                        if (c.a == kOpaqueAlpha) {
+                            return "rgb(" + std::to_string(c.r) + ", " +
+                                   std::to_string(c.g) + ", " + std::to_string(c.b) + ")";
+                        }
+                        const double af = static_cast<double>(c.a) / kRgbChannelMaxF64;
+                        return "rgba(" + std::to_string(c.r) + ", " +
+                               std::to_string(c.g) + ", " + std::to_string(c.b) + ", " +
+                               format_number_js(af) + ")";
+                    }
                     static constexpr char kHex[] = "0123456789abcdef";
                     char out[kHexColorBufCap]{'#',
                                 kHex[(c.r >> kHexNibbleShift) & kHexNibbleMask], kHex[c.r & kHexNibbleMask],
@@ -880,7 +1016,7 @@ std::string sanitize_input_value_native(std::string_view tp,
                 }
             }
         }
-        return "#000000";
+        return has_alpha ? "rgb(0, 0, 0)" : "#000000";
     }
     if (tp == "number") {
         double v = 0.0;
@@ -1064,7 +1200,7 @@ int compute_step_up_down_native(std::string_view tp,
     return 0;
 }
 
-/* WHATWG HTML §4.10.16 disabled check including ancestor <fieldset disabled> first-<legend> exemption. */
+/* WHATWG HTML §4.10.16 + OpenUI rangegroup disabled check including ancestor <fieldset>/<rangegroup> first-<legend> exemption. */
 bool is_form_control_actually_disabled(const GravityDocument* doc, GravityNodeId node) noexcept {
     if (doc == nullptr || node == GRAVITY_NODE_INVALID ||
         gravity_dom_node_kind(doc, node) != GRAVITY_NODE_ELEMENT ||
@@ -1072,19 +1208,21 @@ bool is_form_control_actually_disabled(const GravityDocument* doc, GravityNodeId
         return false;
     }
     const GravityAtom ln = gravity_dom_node_local_name(doc, node);
+    const GravityStrSpan ntag = gravity_dom_node_tag_name(doc, node);
+    const bool is_rangegroup =
+        (ntag.data != nullptr && std::string_view(ntag.data, ntag.length) == "rangegroup");
     const bool can_disable =
         (ln == GRAVITY_ATOM_BUTTON || ln == GRAVITY_ATOM_INPUT || ln == GRAVITY_ATOM_SELECT ||
          ln == GRAVITY_ATOM_TEXTAREA || ln == GRAVITY_ATOM_FIELDSET ||
-         ln == GRAVITY_ATOM_OPTGROUP || ln == GRAVITY_ATOM_OPTION);
+         ln == GRAVITY_ATOM_OPTGROUP || ln == GRAVITY_ATOM_OPTION || is_rangegroup);
     if (!can_disable) return false;
     GravityStrSpan sp{};
     if (elem_get_attr_ci(doc, node, "disabled", &sp)) return true;
-    if (ln == GRAVITY_ATOM_OPTION) {
-        /* WHATWG HTML §4.10.10 / customizable-select: disabled if own disabled attr or
-           single enclosing <optgroup disabled> (stop at <select>, <option>, <hr>, <datalist>,
-           or nested <optgroup> which does not propagate disabledness). */
+    if (ln == GRAVITY_ATOM_OPTION || ln == GRAVITY_ATOM_OPTGROUP) {
+        /* WHATWG HTML §4.10.10 / customizable-select: disabled if own disabled attr,
+           single enclosing <optgroup disabled>, or disabled enclosing <select>. */
         GravityNodeId optgroup_anc = GRAVITY_NODE_INVALID;
-        int optgroup_depth = 0;
+        int optgroup_depth = (ln == GRAVITY_ATOM_OPTGROUP) ? 1 : 0;
         for (GravityNodeId anc = gravity_dom_node_parent(doc, node);
              anc != GRAVITY_NODE_INVALID;
              anc = gravity_dom_node_parent(doc, anc)) {
@@ -1093,7 +1231,12 @@ bool is_form_control_actually_disabled(const GravityDocument* doc, GravityNodeId
                 continue;
             }
             const GravityAtom aln = gravity_dom_node_local_name(doc, anc);
-            if (aln == GRAVITY_ATOM_SELECT) break;
+            if (aln == GRAVITY_ATOM_SELECT) {
+                if (optgroup_anc != GRAVITY_NODE_INVALID && elem_get_attr_ci(doc, optgroup_anc, "disabled", &sp)) {
+                    return true;
+                }
+                return is_form_control_actually_disabled(doc, anc);
+            }
             if (aln == GRAVITY_ATOM_OPTION || aln == GRAVITY_ATOM_HR) return false;
             const GravityStrSpan atag = gravity_dom_node_tag_name(doc, anc);
             if (atag.data != nullptr && std::string_view(atag.data, atag.length) == "datalist") {
@@ -1110,32 +1253,37 @@ bool is_form_control_actually_disabled(const GravityDocument* doc, GravityNodeId
         }
         return false;
     }
-    if (ln == GRAVITY_ATOM_OPTGROUP || ln == GRAVITY_ATOM_FIELDSET) return false;
-    /* Check ancestor <fieldset disabled>, exempting descendants of its first child <legend>. */
+    if (ln == GRAVITY_ATOM_FIELDSET) return false;
+    /* Check ancestor <fieldset disabled> or <rangegroup disabled>, exempting descendants of its first direct <legend>. */
     GravityNodeId child_on_path = node;
     for (GravityNodeId anc = gravity_dom_node_parent(doc, node);
          anc != GRAVITY_NODE_INVALID;
          child_on_path = anc, anc = gravity_dom_node_parent(doc, anc)) {
         if (gravity_dom_node_kind(doc, anc) == GRAVITY_NODE_ELEMENT &&
-            gravity_dom_node_namespace(doc, anc) == GRAVITY_NS_HTML &&
-            gravity_dom_node_local_name(doc, anc) == GRAVITY_ATOM_FIELDSET &&
-            elem_get_attr_ci(doc, anc, "disabled", &sp)) {
-            GravityNodeId first_legend = GRAVITY_NODE_INVALID;
-            for (GravityNodeId ch = gravity_dom_node_first_child(doc, anc);
-                 ch != GRAVITY_NODE_INVALID;
-                 ch = gravity_dom_node_next_sibling(doc, ch)) {
-                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT &&
-                    gravity_dom_node_namespace(doc, ch) == GRAVITY_NS_HTML) {
-                    const GravityStrSpan ch_tag = gravity_dom_node_tag_name(doc, ch);
-                    if (ch_tag.data != nullptr &&
-                        std::string_view(ch_tag.data, ch_tag.length) == "legend") {
-                        first_legend = ch;
-                        break;
+            gravity_dom_node_namespace(doc, anc) == GRAVITY_NS_HTML) {
+            const GravityAtom aln = gravity_dom_node_local_name(doc, anc);
+            const GravityStrSpan atag = gravity_dom_node_tag_name(doc, anc);
+            const bool anc_is_grp =
+                (aln == GRAVITY_ATOM_FIELDSET ||
+                 (atag.data != nullptr && std::string_view(atag.data, atag.length) == "rangegroup"));
+            if (anc_is_grp && elem_get_attr_ci(doc, anc, "disabled", &sp)) {
+                GravityNodeId first_legend = GRAVITY_NODE_INVALID;
+                for (GravityNodeId ch = gravity_dom_node_first_child(doc, anc);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_next_sibling(doc, ch)) {
+                    if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT &&
+                        gravity_dom_node_namespace(doc, ch) == GRAVITY_NS_HTML) {
+                        const GravityStrSpan ch_tag = gravity_dom_node_tag_name(doc, ch);
+                        if (ch_tag.data != nullptr &&
+                            std::string_view(ch_tag.data, ch_tag.length) == "legend") {
+                            first_legend = ch;
+                            break;
+                        }
                     }
                 }
-            }
-            if (first_legend == GRAVITY_NODE_INVALID || child_on_path != first_legend) {
-                return true;
+                if (first_legend == GRAVITY_NODE_INVALID || child_on_path != first_legend) {
+                    return true;
+                }
             }
         }
     }
@@ -1302,6 +1450,7 @@ static GravityNodeId find_form_owner_for_elem(const GravityDocument* doc,
     }
     const GravityAtom ln = gravity_dom_node_local_name(doc, node);
     if (ln == GRAVITY_ATOM_OPTION) {
+        int optgroup_depth = 0;
         for (GravityNodeId p = gravity_dom_node_parent(doc, node);
              p != GRAVITY_NODE_INVALID;
              p = gravity_dom_node_parent(doc, p)) {
@@ -1310,6 +1459,10 @@ static GravityNodeId find_form_owner_for_elem(const GravityDocument* doc,
                 const GravityAtom pln = gravity_dom_node_local_name(doc, p);
                 if (pln == GRAVITY_ATOM_SELECT) return find_form_owner_for_elem(doc, p, allow_custom);
                 if (pln == GRAVITY_ATOM_OPTION || pln == GRAVITY_ATOM_HR) return GRAVITY_NODE_INVALID;
+                if (pln == GRAVITY_ATOM_OPTGROUP) {
+                    ++optgroup_depth;
+                    if (optgroup_depth > 1) return GRAVITY_NODE_INVALID;
+                }
                 const GravityStrSpan ptag = gravity_dom_node_tag_name(doc, p);
                 if (ptag.data != nullptr && std::string_view(ptag.data, ptag.length) == "datalist") {
                     return GRAVITY_NODE_INVALID;
@@ -1321,16 +1474,21 @@ static GravityNodeId find_form_owner_for_elem(const GravityDocument* doc,
     const GravityStrSpan node_tag = gravity_dom_node_tag_name(doc, node);
     if (node_tag.data != nullptr && std::string_view(node_tag.data, node_tag.length) == "legend") {
         const GravityNodeId p = gravity_dom_node_parent(doc, node);
-        if (p != GRAVITY_NODE_INVALID && gravity_dom_node_namespace(doc, p) == GRAVITY_NS_HTML &&
-            gravity_dom_node_local_name(doc, p) == GRAVITY_ATOM_FIELDSET) {
-            return find_form_owner_for_elem(doc, p, allow_custom);
+        if (p != GRAVITY_NODE_INVALID && gravity_dom_node_namespace(doc, p) == GRAVITY_NS_HTML) {
+            const GravityAtom pln = gravity_dom_node_local_name(doc, p);
+            const GravityStrSpan ptag = gravity_dom_node_tag_name(doc, p);
+            if (pln == GRAVITY_ATOM_FIELDSET ||
+                (ptag.data != nullptr && std::string_view(ptag.data, ptag.length) == "rangegroup")) {
+                return find_form_owner_for_elem(doc, p, allow_custom);
+            }
         }
         return GRAVITY_NODE_INVALID;
     }
     bool is_ctrl =
         (ln == GRAVITY_ATOM_BUTTON || ln == GRAVITY_ATOM_INPUT || ln == GRAVITY_ATOM_SELECT ||
          ln == GRAVITY_ATOM_TEXTAREA || ln == GRAVITY_ATOM_FIELDSET || ln == GRAVITY_ATOM_OBJECT ||
-         ln == GRAVITY_ATOM_OUTPUT || ln == GRAVITY_ATOM_IMG);
+         ln == GRAVITY_ATOM_OUTPUT || ln == GRAVITY_ATOM_IMG ||
+         (node_tag.data != nullptr && std::string_view(node_tag.data, node_tag.length) == "rangegroup"));
     if (!is_ctrl && allow_custom) {
         const GravityStrSpan tsp = gravity_dom_node_tag_name(doc, node);
         if (tsp.data != nullptr &&
@@ -1339,6 +1497,7 @@ static GravityNodeId find_form_owner_for_elem(const GravityDocument* doc,
         }
     }
     if (!is_ctrl) return GRAVITY_NODE_INVALID;
+    bool skip_parser_owner = false;
     GravityStrSpan fid{};
     if (ln != GRAVITY_ATOM_IMG && elem_get_attr_ci(doc, node, "form", &fid)) {
         const GravityNodeId tree_root = gravity_dom_tree_root(doc, node);
@@ -1383,11 +1542,14 @@ static GravityNodeId find_form_owner_for_elem(const GravityDocument* doc,
             }
             return GRAVITY_NODE_INVALID;
         }
-        /* WHATWG §4.10.18.3: when disconnected, form attr is ignored -> fall through to ancestor <form>. */
+        /* Disconnected with form attr: do not keep non-ancestor parser form owner, fall through only to ancestor <form>. */
+        skip_parser_owner = true;
     }
-    const GravityNodeId f = gravity_dom_form_owner(doc, node);
-    if (f != GRAVITY_NODE_INVALID && gravity_dom_tree_root(doc, f) == gravity_dom_tree_root(doc, node)) {
-        return f;
+    if (!skip_parser_owner) {
+        const GravityNodeId f = gravity_dom_form_owner(doc, node);
+        if (f != GRAVITY_NODE_INVALID && gravity_dom_tree_root(doc, f) == gravity_dom_tree_root(doc, node)) {
+            return f;
+        }
     }
     for (GravityNodeId anc = gravity_dom_node_parent(doc, node);
          anc != GRAVITY_NODE_INVALID;
@@ -1492,8 +1654,9 @@ void register_html_forms_bindings(QuickJsVmState*,
         const bool has_step = (ac >= 5 && !JS_IsNull(av[4]) && !JS_IsUndefined(av[4]));
         const std::string step_a = has_step ? js_to_std_string(c, av[4]) : std::string{};
         const bool has_mult = (ac >= 6 && JS_ToBool(c, av[5]) > 0);
+        const bool has_alpha = (ac >= 7 && JS_ToBool(c, av[6]) > 0);
         const std::string out = sanitize_input_value_native(
-            tp, raw, min_a, has_min, max_a, has_max, step_a, has_step, has_mult);
+            tp, raw, min_a, has_min, max_a, has_max, step_a, has_step, has_mult, has_alpha);
         return JS_NewStringLen(c, out.data(), out.size());
     };
 
@@ -1632,24 +1795,36 @@ void register_html_forms_bindings(QuickJsVmState*,
         QuickJsVmState* v = vm_from_ctx(c);
         GravityDocument* doc = nullptr;
         const GravityNodeId nid = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        const bool direct_move = (ac >= 2 && JS_ToBool(c, av[1]) > 0);
+        auto is_ancestor_of = [](const GravityDocument* d, GravityNodeId anc, GravityNodeId desc) noexcept -> bool {
+            for (GravityNodeId cur = gravity_dom_node_parent(d, desc);
+                 cur != GRAVITY_NODE_INVALID;
+                 cur = gravity_dom_node_parent(d, cur)) {
+                if (cur == anc) return true;
+            }
+            return false;
+        };
         if (doc != nullptr && nid != GRAVITY_NODE_INVALID) {
             const GravityNodeId cur_root = gravity_dom_tree_root(doc, nid);
             if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT &&
                 gravity_dom_node_namespace(doc, nid) == GRAVITY_NS_HTML &&
                 gravity_dom_node_local_name(doc, nid) == GRAVITY_ATOM_FORM) {
                 /* Disassociate any element whose parser-assigned form owner is this form
-                   but is no longer in the same tree root. */
+                   when separated by tree root or when this form itself was moved/removed leaving non-descendants behind. */
                 const size_t ncount = gravity_document_node_count(doc);
                 for (size_t i = 0U; i < ncount; ++i) {
                     const GravityNodeId cand = static_cast<GravityNodeId>(i);
                     if (gravity_dom_form_owner(doc, cand) == nid &&
-                        gravity_dom_tree_root(doc, cand) != cur_root) {
+                        (gravity_dom_tree_root(doc, cand) != cur_root ||
+                         (direct_move && !is_ancestor_of(doc, nid, cand)))) {
                         (void)gravity_dom_set_form_owner(doc, cand, GRAVITY_NODE_INVALID);
                     }
                 }
             } else {
                 const GravityNodeId f = gravity_dom_form_owner(doc, nid);
-                if (f != GRAVITY_NODE_INVALID && gravity_dom_tree_root(doc, f) != cur_root) {
+                if (f != GRAVITY_NODE_INVALID &&
+                    (gravity_dom_tree_root(doc, f) != cur_root ||
+                     (direct_move && !is_ancestor_of(doc, f, nid)))) {
                     (void)gravity_dom_set_form_owner(doc, nid, GRAVITY_NODE_INVALID);
                 }
             }
@@ -1657,6 +1832,54 @@ void register_html_forms_bindings(QuickJsVmState*,
         return JS_UNDEFINED;
     };
 
+    auto native_subtree_has_form_tag = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_FALSE;
+        QuickJsVmState* v = vm_from_ctx(c);
+        GravityDocument* doc = nullptr;
+        const GravityNodeId root = (v != nullptr) ? resolve_doc_node(v, av[0], &doc) : GRAVITY_NODE_INVALID;
+        if (doc == nullptr || root == GRAVITY_NODE_INVALID) return JS_FALSE;
+        auto is_form_tree_elem = [&](GravityNodeId nid) -> bool {
+            if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT ||
+                gravity_dom_node_namespace(doc, nid) != GRAVITY_NS_HTML) {
+                return false;
+            }
+            const GravityAtom ln = gravity_dom_node_local_name(doc, nid);
+            if (ln == GRAVITY_ATOM_FORM || ln == GRAVITY_ATOM_INPUT || ln == GRAVITY_ATOM_BUTTON ||
+                ln == GRAVITY_ATOM_SELECT || ln == GRAVITY_ATOM_TEXTAREA || ln == GRAVITY_ATOM_FIELDSET ||
+                ln == GRAVITY_ATOM_OBJECT || ln == GRAVITY_ATOM_OUTPUT || ln == GRAVITY_ATOM_IMG ||
+                ln == GRAVITY_ATOM_OPTION || ln == GRAVITY_ATOM_OPTGROUP) {
+                return true;
+            }
+            const GravityStrSpan sp = gravity_dom_node_tag_name(doc, nid);
+            if (sp.data != nullptr) {
+                const std::string_view sv(sp.data, sp.length);
+                if (sv == "rangegroup" || sv == "selectedcontent") return true;
+            }
+            return false;
+        };
+        if (is_form_tree_elem(root)) return JS_TRUE;
+        const GravityNodeId fc = gravity_dom_node_first_child(doc, root);
+        if (fc == GRAVITY_NODE_INVALID) return JS_FALSE;
+        constexpr size_t kFormWalkInitCap = 32U;
+        std::vector<GravityNodeId> stk;
+        stk.reserve(kFormWalkInitCap);
+        for (GravityNodeId ch = fc; ch != GRAVITY_NODE_INVALID; ch = gravity_dom_node_next_sibling(doc, ch)) {
+            if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) stk.push_back(ch);
+        }
+        while (!stk.empty()) {
+            const GravityNodeId cur = stk.back();
+            stk.pop_back();
+            if (is_form_tree_elem(cur)) return JS_TRUE;
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) stk.push_back(ch);
+            }
+        }
+        return JS_FALSE;
+    };
+
+    JS_SetPropertyStr(ctx, global, "_gravitySubtreeHasFormTag", JS_NewCFunction(ctx, native_subtree_has_form_tag, "_gravitySubtreeHasFormTag", 1));
     JS_SetPropertyStr(ctx, global, "_gravityGetFormOwner", JS_NewCFunction(ctx, native_get_form_owner, "_gravityGetFormOwner", 1));
     JS_SetPropertyStr(ctx, global, "_gravityElemFormGetter", JS_NewCFunction(ctx, &js_elem_get_form, "_gravityElemFormGetter", 0));
     JS_SetPropertyStr(ctx, global, "_gravitySyncChecked", JS_NewCFunction(ctx, native_sync_checked, "_gravitySyncChecked", 2));
@@ -1664,7 +1887,7 @@ void register_html_forms_bindings(QuickJsVmState*,
     JS_SetPropertyStr(ctx, global, "_gravityFormIsDisabled", JS_NewCFunction(ctx, native_is_disabled, "_gravityFormIsDisabled", 1));
     JS_SetPropertyStr(ctx, global, "_gravityFormInDatalist", JS_NewCFunction(ctx, native_in_datalist, "_gravityFormInDatalist", 1));
     JS_SetPropertyStr(ctx, global, "_gravityOptionText", JS_NewCFunction(ctx, native_option_text, "_gravityOptionText", 1));
-    JS_SetPropertyStr(ctx, global, "_gravitySanitizeInput", JS_NewCFunction(ctx, native_sanitize_input, "_gravitySanitizeInput", 6));
+    JS_SetPropertyStr(ctx, global, "_gravitySanitizeInput", JS_NewCFunction(ctx, native_sanitize_input, "_gravitySanitizeInput", 7));
     JS_SetPropertyStr(ctx, global, "_gravityInputValToNum", JS_NewCFunction(ctx, native_val_to_num, "_gravityInputValToNum", 2));
     JS_SetPropertyStr(ctx, global, "_gravityInputNumToVal", JS_NewCFunction(ctx, native_num_to_val, "_gravityInputNumToVal", 2));
     JS_SetPropertyStr(ctx, global, "_gravityInputValToDateMs", JS_NewCFunction(ctx, native_val_to_date_ms, "_gravityInputValToDateMs", 2));
@@ -1673,7 +1896,7 @@ void register_html_forms_bindings(QuickJsVmState*,
     JS_SetPropertyStr(ctx, global, "_gravityInputStepUpDown", JS_NewCFunction(ctx, native_step_up_down, "_gravityInputStepUpDown", 8));
     JS_SetPropertyStr(ctx, global, "_gravityValidEmail", JS_NewCFunction(ctx, native_valid_email, "_gravityValidEmail", 2));
     JS_SetPropertyStr(ctx, global, "_gravityParseHtmlFloat", JS_NewCFunction(ctx, native_parse_html_float, "_gravityParseHtmlFloat", 2));
-    JS_SetPropertyStr(ctx, global, "_gravityFormClearOwner", JS_NewCFunction(ctx, native_form_clear_owner, "_gravityFormClearOwner", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityFormClearOwner", JS_NewCFunction(ctx, native_form_clear_owner, "_gravityFormClearOwner", 2));
     JS_SetPropertyStr(ctx, global, "_gravityFormDefInputSize", JS_NewInt32(ctx, GRAVITY_HTML_FORM_DEFAULT_INPUT_SIZE));
     JS_SetPropertyStr(ctx, global, "_gravityFormDefTaCols", JS_NewInt32(ctx, GRAVITY_HTML_FORM_DEFAULT_TEXTAREA_COLS));
     JS_SetPropertyStr(ctx, global, "_gravityFormDefTaRows", JS_NewInt32(ctx, GRAVITY_HTML_FORM_DEFAULT_TEXTAREA_ROWS));
@@ -1927,6 +2150,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    return px;\n"
         "  };\n"
         "  const _fcFetch = new WeakMap();\n"
+        "  const _fcRnlCache = new WeakMap();\n"
         "  class HTMLFormControlsCollection extends globalThis.HTMLCollection {\n"
         "    constructor(){ throw new TypeError('Illegal constructor'); }\n"
         "    namedItem(name){\n"
@@ -1935,7 +2159,10 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      const matches = f().filter(e => e.getAttributeNS(null, 'id') === n || e.getAttributeNS(null, 'name') === n);\n"
         "      if (matches.length === 0) return null;\n"
         "      if (matches.length === 1) return matches[0];\n"
-        "      return _makeLiveNodeList(() => f().filter(e => e.getAttributeNS(null, 'id') === n || e.getAttributeNS(null, 'name') === n), RadioNodeList.prototype);\n"
+        "      let cm = _fcRnlCache.get(this); if (!cm) { cm = new Map(); _fcRnlCache.set(this, cm); }\n"
+        "      let rnl = cm.get(n);\n"
+        "      if (!rnl) { rnl = _makeLiveNodeList(() => f().filter(e => e.getAttributeNS(null, 'id') === n || e.getAttributeNS(null, 'name') === n), RadioNodeList.prototype); cm.set(n, rnl); }\n"
+        "      return rnl;\n"
         "    }\n"
         "  }\n"
         "  Object.defineProperty(HTMLFormControlsCollection.prototype, Symbol.toStringTag, { value: 'HTMLFormControlsCollection', configurable: true });\n"
@@ -2070,18 +2297,47 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    return out.join(' ');\n"
         "  };\n"
         "  const _makeTrusted = ev => { try { Object.defineProperty(ev, 'isTrusted', { value: true, enumerable: true, configurable: true }); } catch(_) {} return ev; };\n"
-        "  const _installFormProp = proto => { if (proto && globalThis._gravityElemFormGetter) Object.defineProperty(proto, 'form', { get: globalThis._gravityElemFormGetter, configurable: true }); };\n"
+        "  const _shadowRefTarget = new WeakMap();\n"
+        "  const _origAttachShadowF = ep.attachShadow;\n"
+        "  if (_origAttachShadowF) {\n"
+        "    ep.attachShadow = function(init){\n"
+        "      const sr = _origAttachShadowF.call(this, init);\n"
+        "      if (sr && init && typeof init === 'object' && init.referenceTarget !== undefined && init.referenceTarget !== null) {\n"
+        "        _shadowRefTarget.set(this, { sr, refTarget: String(init.referenceTarget) });\n"
+        "      }\n"
+        "      return sr;\n"
+        "    };\n"
+        "  }\n"
+        "  const _resolveFormOwner = (el, retarget=true) => {\n"
+        "    if (!el || el.nodeType !== 1) return null;\n"
+        "    const direct = globalThis._gravityGetFormOwner ? globalThis._gravityGetFormOwner(el) : null;\n"
+        "    if (direct) return direct;\n"
+        "    const fid = _rawAttr(el, 'form');\n"
+        "    if (fid && el.isConnected && el.localName !== 'img') {\n"
+        "      const root = el.getRootNode ? el.getRootNode() : (el.ownerDocument || document);\n"
+        "      const tgt = (root && root.getElementById) ? root.getElementById(fid) : null;\n"
+        "      if (tgt && _shadowRefTarget.has(tgt)) {\n"
+        "        const info = _shadowRefTarget.get(tgt);\n"
+        "        const inner = info.sr && info.sr.getElementById ? info.sr.getElementById(info.refTarget) : null;\n"
+        "        if (inner && inner.localName === 'form') return retarget ? tgt : inner;\n"
+        "      }\n"
+        "    }\n"
+        "    return null;\n"
+        "  };\n"
+        "  const _installFormProp = proto => { if (proto) Object.defineProperty(proto, 'form', { get(){ return _resolveFormOwner(this, true); }, configurable: true }); };\n"
         "  const _rawAttr = (el, nm) => el.getAttributeNS ? el.getAttributeNS(null, nm) : el.getAttribute(nm);\n"
         "  const _hasAttr = (el, nm) => el.hasAttributeNS ? el.hasAttributeNS(null, nm) : el.hasAttribute(nm);\n"
         "  const _setAttr = (el, nm, v) => el.setAttributeNS ? el.setAttributeNS(null, nm, v) : el.setAttribute(nm, v);\n"
         "  const _remAttr = (el, nm) => el.removeAttributeNS ? el.removeAttributeNS(null, nm) : el.removeAttribute(nm);\n"
-        "  const _sanitizeFor = (el, tp, raw) => globalThis._gravitySanitizeInput(tp, String(raw), _rawAttr(el,'min'), _rawAttr(el,'max'), _rawAttr(el,'step'), _hasAttr(el,'multiple'));\n"
+        "  const _sanitizeFor = (el, tp, raw) => globalThis._gravitySanitizeInput(tp, String(raw), _rawAttr(el,'min'), _rawAttr(el,'max'), _rawAttr(el,'step'), _hasAttr(el,'multiple'), _hasAttr(el,'alpha'));\n"
         "  const _getInputSt = el => {\n"
         "    let st = _inputState.get(el);\n"
         "    if (!st) {\n"
         "      const tp = _normInputType(_rawAttr(el, 'type'));\n"
-        "      st = { dirtyVal: false, val: '', dirtyChk: false, chk: false, indet: false, userEdited: false, badInput: false, files: _makeFileList([]), sel: null, lastType: tp };\n"
+        "      const defInd = _hasAttr(el, 'defaultindeterminate');\n"
+        "      st = { dirtyVal: false, val: '', dirtyChk: false, chk: false, dirtyIndet: false, indet: defInd, userEdited: false, badInput: false, files: _makeFileList([]), sel: null, lastType: tp };\n"
         "      _inputState.set(el, st);\n"
+        "      if (defInd && globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(el, true);\n"
         "    }\n"
         "    return st;\n"
         "  };\n"
@@ -2151,19 +2407,49 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        if (st.lastType === 'range' && st.dirtyVal) st.val = _sanitizeFor(el, 'range', st.val);\n"
         "      } else if (nm === 'multiple') {\n"
         "        if (st.lastType === 'email' && st.dirtyVal) st.val = _sanitizeFor(el, 'email', st.val);\n"
+        "      } else if (nm === 'alpha') {\n"
+        "        if (st.lastType === 'color' && st.dirtyVal) st.val = _sanitizeFor(el, 'color', st.val);\n"
+        "      } else if (nm === 'defaultindeterminate') {\n"
+        "        if (!st.dirtyIndet) { st.indet = isSet; if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(el, isSet); }\n"
         "      } else if (nm === 'checked') {\n"
         "        if (!st.dirtyChk && st.lastType === 'radio' && isSet) _uncheckOtherRadios(el);\n"
         "      } else if (nm === 'form' || nm === 'name') {\n"
         "        if (st.lastType === 'radio' && el.checked) _uncheckOtherRadios(el);\n"
         "      }\n"
+        "    } else if (ln === 'form') {\n"
+        "      if (nm === 'id') {\n"
+        "        const root = el.getRootNode ? el.getRootNode() : (el.ownerDocument || document);\n"
+        "        if (root && root.querySelectorAll) {\n"
+        "          for (const inp of root.querySelectorAll('input[form]')) {\n"
+        "            if (inp.type === 'radio' && inp.checked) {\n"
+        "              const curF = inp.form;\n"
+        "              if (curF !== null && curF !== el) _uncheckOtherRadios(inp);\n"
+        "              else if (curF === el) _uncheckOtherRadios(inp);\n"
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
         "    } else if (ln === 'option') {\n"
         "      if (nm === 'selected') {\n"
         "        const ost = _getOptSt(el);\n"
         "        if (!ost.dirty) { ost.sel = isSet; _syncOptionSelectedness(el, isSet); }\n"
+        "      } else if (nm === 'disabled') {\n"
+        "        const sel = _findOptSelect(el);\n"
+        "        if (sel) _updateSelectSelectedness(sel, false);\n"
+        "      }\n"
+        "    } else if (ln === 'optgroup') {\n"
+        "      if (nm === 'disabled') {\n"
+        "        let p = el.parentNode;\n"
+        "        while (p && p.nodeType === 1) { if (p.localName === 'select') { _updateSelectSelectedness(p, false); break; } if (p.localName === 'optgroup' || p.localName === 'option') break; p = p.parentNode; }\n"
         "      }\n"
         "    } else if (ln === 'select') {\n"
         "      if (nm === 'multiple') _updateSelectSelectedness(el, false, null, !isSet);\n"
         "      else if (nm === 'size') _updateSelectSelectedness(el, false);\n"
+        "      else if (nm === 'selectedcontentelement' && isSet) {\n"
+        "        _ensureParsedSelectInit(el);\n"
+        "        const sc = _getSelectExplicitSc(el);\n"
+        "        if (sc) _cloneOptionIntoSelectedContent(_getSelectedOpt(el), sc);\n"
+        "      }\n"
         "    }\n"
         "  };\n"
         "  ep.setAttribute = function(n, v){\n"
@@ -2262,7 +2548,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "  const _isBarredFromValidation = el => {\n"
         "    if (!el || el.nodeType !== 1 || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return true;\n"
         "    const ln = el.localName;\n"
-        "    if (ln === 'fieldset' || ln === 'object' || ln === 'output') return true;\n"
+        "    if (ln === 'fieldset' || ln === 'object' || ln === 'output' || ln === 'rangegroup') return true;\n"
         "    if (globalThis._gravityFormIsDisabled(el)) return true;\n"
         "    if (globalThis._gravityFormInDatalist(el)) return true;\n"
         "    if (ln === 'button') { const bt = _normButtonType(_rawAttr(el, 'type')); return bt === 'button' || bt === 'reset'; }\n"
@@ -2282,10 +2568,10 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    const cmsg = _customMsg.get(el) || '';\n"
         "    r.customError = cmsg.length > 0;\n"
         "    const ln = el.localName;\n"
-        "    if (ln === 'fieldset' || ln === 'object' || ln === 'output' || ln === 'button') return r;\n"
+        "    if (ln === 'fieldset' || ln === 'object' || ln === 'output' || ln === 'button' || ln === 'rangegroup') return r;\n"
         "    const isDis = globalThis._gravityFormIsDisabled(el);\n"
         "    if (ln === 'select') {\n"
-        "      if (!isDis && _hasAttr(el, 'required')) {\n"
+        "      if (_hasAttr(el, 'required')) {\n"
         "        const opts = _selectOpts(el);\n"
         "        const ph = _selectPlaceholderOption(el, opts);\n"
         "        const anyReal = opts.some(o => o.selected && o !== ph);\n"
@@ -2311,17 +2597,20 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      const tp = _normInputType(_rawAttr(el, 'type'));\n"
         "      const st = _getInputSt(el);\n"
         "      const val = _inputCurrentValue(el);\n"
-        "      const mut = !isDis && (tp === 'checkbox' || tp === 'radio' || tp === 'file' || !_hasAttr(el, 'readonly'));\n"
+        "      const mut = !isDis && !_hasAttr(el, 'readonly');\n"
         "      r.badInput = !!st.badInput;\n"
-        "      if (mut && _REQUIRED_INPUT_TYPES.has(tp)) {\n"
+        "      if (_REQUIRED_INPUT_TYPES.has(tp)) {\n"
         "        if (tp === 'radio') {\n"
-        "          const grp = _radioGroup(el);\n"
-        "          if (grp.some(x => _hasAttr(x, 'required')) && !grp.some(x => x.checked)) r.valueMissing = true;\n"
+        "          const nm = _rawAttr(el, 'name');\n"
+        "          if (nm) {\n"
+        "            const grp = _radioGroup(el);\n"
+        "            if (grp.some(x => _hasAttr(x, 'required')) && !grp.some(x => x.checked)) r.valueMissing = true;\n"
+        "          }\n"
         "        } else if (tp === 'checkbox') {\n"
         "          if (_hasAttr(el, 'required') && !el.checked) r.valueMissing = true;\n"
         "        } else if (tp === 'file') {\n"
         "          if (_hasAttr(el, 'required') && st.files.length === 0) r.valueMissing = true;\n"
-        "        } else {\n"
+        "        } else if (mut) {\n"
         "          if (_hasAttr(el, 'required') && val.length === 0) r.valueMissing = true;\n"
         "        }\n"
         "      }\n"
@@ -2419,7 +2708,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      if (p.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
         "        const ln = p.localName;\n"
         "        if (ln === 'select') return p;\n"
-        "        if (ln === 'option' || ln === 'hr' || ln === 'datalist') return null;\n"
+        "        if (ln === 'option' || ln === 'hr' || ln === 'datalist' || ln === 'selectedcontent') return null;\n"
         "        if (ln === 'optgroup') { ogDepth++; if (ogDepth > 1) return null; }\n"
         "      }\n"
         "      p = p.parentNode;\n"
@@ -2434,7 +2723,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        if (c.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
         "          const ln = c.localName;\n"
         "          if (ln === 'option') { out.push(c); continue; }\n"
-        "          if (ln === 'select' || ln === 'hr' || ln === 'datalist') continue;\n"
+        "          if (ln === 'select' || ln === 'hr' || ln === 'datalist' || ln === 'selectedcontent') continue;\n"
         "          if (ln === 'optgroup') { if (inOg) continue; walk(c, true); continue; }\n"
         "        }\n"
         "        walk(c, inOg);\n"
@@ -2455,9 +2744,141 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    if (f.value === '' && f.parentNode && f.parentNode.localName !== 'optgroup') return f;\n"
         "    return null;\n"
         "  };\n"
-        "  const _updateSelectSelectedness = (sel, userSet, preferredOpt=null, keepFirstOnMulti=false) => {\n"
+        "  const _OMIT_SC_TAGS = new Set(['script','frame','iframe','embed','object']);\n"
+        "  const _selExplicitSc = new WeakMap();\n"
+        "  const _selLastChosen = new WeakMap();\n"
+        "  const _selInitDone = new WeakSet();\n"
+        "  const _selQueuedTok = new WeakMap();\n"
+        "  let _scQueueSeq = 0;\n"
+        "  const _isSelectedContentDisabled = sc => {\n"
+        "    if (!sc || sc.nodeType !== 1) return true;\n"
+        "    let selCnt = 0;\n"
+        "    for (let p = sc.parentNode; p && p.nodeType === 1; p = p.parentNode) {\n"
+        "      if (p.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
+        "        if (p.localName === 'selectedcontent') return true;\n"
+        "        if (p.localName === 'select') { selCnt++; if (selCnt > 1) return true; }\n"
+        "      }\n"
+        "    }\n"
+        "    return false;\n"
+        "  };\n"
+        "  const _findScSelect = sc => {\n"
+        "    if (_isSelectedContentDisabled(sc)) return null;\n"
+        "    for (let p = sc.parentNode; p && p.nodeType === 1; p = p.parentNode) {\n"
+        "      if (p.namespaceURI === 'http://www.w3.org/1999/xhtml' && p.localName === 'select') return p;\n"
+        "    }\n"
+        "    return null;\n"
+        "  };\n"
+        "  const _getSelectExplicitSc = sel => {\n"
+        "    if (_selExplicitSc.has(sel)) return _selExplicitSc.get(sel);\n"
+        "    const id = _rawAttr(sel, 'selectedcontentelement');\n"
+        "    if (!id) return null;\n"
+        "    const root = sel.getRootNode ? sel.getRootNode() : (sel.ownerDocument || document);\n"
+        "    const tgt = (root && root.getElementById) ? root.getElementById(id) : null;\n"
+        "    return (tgt && tgt.nodeType === 1 && tgt.localName === 'selectedcontent') ? tgt : null;\n"
+        "  };\n"
+        "  const _cloneFilteredNode = (src, dstDoc) => {\n"
+        "    if (!src) return null;\n"
+        "    if (src.nodeType === 1 && _OMIT_SC_TAGS.has(String(src.localName || '').toLowerCase())) return null;\n"
+        "    const cl = src.cloneNode ? src.cloneNode(false) : null;\n"
+        "    if (!cl) return null;\n"
+        "    if (src.nodeType === 1 && src.shadowRoot && src.shadowRoot.clonable) {\n"
+        "      try {\n"
+        "        const csr = cl.attachShadow({ mode: src.shadowRoot.mode || 'open', clonable: true });\n"
+        "        for (let c = src.shadowRoot.firstChild; c; c = c.nextSibling) {\n"
+        "          const cc = _cloneFilteredNode(c, dstDoc);\n"
+        "          if (cc) csr.appendChild(cc);\n"
+        "        }\n"
+        "      } catch(_) {}\n"
+        "    }\n"
+        "    for (let c = src.firstChild; c; c = c.nextSibling) {\n"
+        "      const cc = _cloneFilteredNode(c, dstDoc);\n"
+        "      if (cc) cl.appendChild(cc);\n"
+        "    }\n"
+        "    return cl;\n"
+        "  };\n"
+        "  const _cloneOptionIntoSelectedContent = (opt, sc) => {\n"
+        "    if (!sc || sc.nodeType !== 1) return;\n"
+        "    _suppressFormTreeSync++;\n"
+        "    try {\n"
+        "      const doc = sc.ownerDocument || document;\n"
+        "      const clones = [];\n"
+        "      if (opt) {\n"
+        "        for (let c = opt.firstChild; c; c = c.nextSibling) {\n"
+        "          const cl = _cloneFilteredNode(c, doc);\n"
+        "          if (cl) clones.push(cl);\n"
+        "        }\n"
+        "      }\n"
+        "      if (typeof sc.replaceChildren === 'function') {\n"
+        "        sc.replaceChildren(...clones);\n"
+        "      } else {\n"
+        "        while (sc.firstChild) sc.removeChild(sc.firstChild);\n"
+        "        for (let i = 0; i < clones.length; i++) sc.appendChild(clones[i]);\n"
+        "      }\n"
+        "    } finally { _suppressFormTreeSync--; }\n"
+        "  };\n"
+        "  const _getSelectedOpt = sel => {\n"
+        "    const opts = _selectOpts(sel);\n"
+        "    for (let i = 0; i < opts.length; i++) if (_getOptSt(opts[i]).sel) return opts[i];\n"
+        "    return null;\n"
+        "  };\n"
+        "  const _collectDescSelectedContents = sel => {\n"
+        "    const out = [];\n"
+        "    const stk = [];\n"
+        "    for (let c = sel.lastChild; c; c = c.previousSibling) stk.push(c);\n"
+        "    while (stk.length) {\n"
+        "      const c = stk.pop();\n"
+        "      if (c.nodeType !== 1) continue;\n"
+        "      if (c.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
+        "        if (c.localName === 'selectedcontent') { if (!_isSelectedContentDisabled(c)) out.push(c); continue; }\n"
+        "        if (c.localName === 'select') continue;\n"
+        "      }\n"
+        "      for (let k = c.lastChild; k; k = k.previousSibling) stk.push(k);\n"
+        "    }\n"
+        "    return out;\n"
+        "  };\n"
+        "  const _scHasOmitted = sc => !!(sc && sc.querySelector && sc.querySelector('script,frame,iframe,embed,object'));\n"
+        "  const _ensureParsedSelectInit = sel => {\n"
+        "    if (!sel || sel.nodeType !== 1 || sel.localName !== 'select' || _selInitDone.has(sel)) return;\n"
+        "    _selInitDone.add(sel);\n"
+        "    _updateSelectSelectedness(sel, false, null, false, true);\n"
+        "    const chosen = _getSelectedOpt(sel);\n"
+        "    _selLastChosen.set(sel, chosen);\n"
+        "    const scs = _collectDescSelectedContents(sel);\n"
+        "    for (let i = 0; i < scs.length; i++) {\n"
+        "      const sc = scs[i];\n"
+        "      if (!chosen) { if (sc.firstChild) _cloneOptionIntoSelectedContent(null, sc); }\n"
+        "      else if (_scHasOmitted(sc) || (!sc.firstChild && chosen.firstChild)) { _cloneOptionIntoSelectedContent(chosen, sc); }\n"
+        "    }\n"
+        "  };\n"
+        "  const _updateSelectSelectedContents = (sel, force=false, prevOpt=undefined) => {\n"
+        "    if (!sel || sel.localName !== 'select') return;\n"
+        "    _selInitDone.add(sel);\n"
+        "    _selQueuedTok.delete(sel);\n"
+        "    const cur = _getSelectedOpt(sel);\n"
+        "    const hadPrev = _selLastChosen.has(sel);\n"
+        "    const last = (prevOpt !== undefined) ? prevOpt : (hadPrev ? _selLastChosen.get(sel) : undefined);\n"
+        "    _selLastChosen.set(sel, cur);\n"
+        "    if (!force && last === cur) return;\n"
+        "    const scs = _collectDescSelectedContents(sel);\n"
+        "    const exp = _getSelectExplicitSc(sel);\n"
+        "    if (exp && !scs.includes(exp)) scs.push(exp);\n"
+        "    for (let i = 0; i < scs.length; i++) _cloneOptionIntoSelectedContent(cur, scs[i]);\n"
+        "  };\n"
+        "  const _queueSelectedContentUpdate = sel => {\n"
+        "    if (!sel || sel.localName !== 'select') return;\n"
+        "    if (_selQueuedTok.has(sel)) return;\n"
+        "    const tok = ++_scQueueSeq;\n"
+        "    _selQueuedTok.set(sel, tok);\n"
+        "    queueMicrotask(() => {\n"
+        "      if (_selQueuedTok.get(sel) !== tok) return;\n"
+        "      _selQueuedTok.delete(sel);\n"
+        "      _updateSelectSelectedContents(sel, true);\n"
+        "    });\n"
+        "  };\n"
+        "  const _updateSelectSelectedness = (sel, userSet, preferredOpt=null, keepFirstOnMulti=false, skipSc=false) => {\n"
         "    if (!sel || sel.localName !== 'select') return;\n"
         "    const opts = _selectOpts(sel);\n"
+        "    const prevChosen = _selLastChosen.has(sel) ? _selLastChosen.get(sel) : (opts.find(o => _getOptSt(o).sel) || null);\n"
         "    const mult = _hasAttr(sel, 'multiple');\n"
         "    if (mult) {\n"
         "      _selUserCleared.delete(sel);\n"
@@ -2465,6 +2886,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        const ost = _getOptSt(o);\n"
         "        if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(o, !!ost.sel);\n"
         "      }\n"
+        "      if (!skipSc) _updateSelectSelectedContents(sel, false, prevChosen);\n"
         "      return;\n"
         "    }\n"
         "    let chosen = null;\n"
@@ -2493,6 +2915,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(o, on);\n"
         "    }\n"
         "    sel._gravityHasSel = !!chosen;\n"
+        "    if (!skipSc) _updateSelectSelectedContents(sel, false, prevChosen);\n"
         "  };\n"
         "  const _syncOptionSelectedness = (opt, val) => {\n"
         "    const sel = _findOptSelect(opt);\n"
@@ -2574,6 +2997,8 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "          return !!_getOptSt(this).sel;\n"
         "        },\n"
         "        set(v){\n"
+        "          const sel = _findOptSelect(this);\n"
+        "          if (sel) _ensureParsedSelectInit(sel);\n"
         "          const b = !!v;\n"
         "          const ost = _getOptSt(this);\n"
         "          ost.dirty = true; ost.sel = b;\n"
@@ -2607,7 +3032,8 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      if (ts !== '') opt.appendChild(globalThis.document.createTextNode(ts));\n"
         "      if (value !== undefined) _setAttr(opt, 'value', String(value));\n"
         "      if (defaultSelected) _setAttr(opt, 'selected', '');\n"
-        "      if (selected) { const ost = _getOptSt(opt); ost.dirty = true; ost.sel = true; }\n"
+        "      const ost = _getOptSt(opt);\n"
+        "      ost.dirty = false; ost.sel = !!selected;\n"
         "      return opt;\n"
         "    };\n"
         "    globalThis.Option.prototype = globalThis.HTMLOptionElement.prototype;\n"
@@ -2631,17 +3057,30 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      type: { get(){ return _hasAttr(this, 'multiple') ? 'select-multiple' : 'select-one'; }, configurable: true },\n"
         "      required: { get(){ return _hasAttr(this, 'required'); }, set(v){ if (v) _setAttr(this, 'required', ''); else _remAttr(this, 'required'); }, configurable: true },\n"
         "      autocomplete: { get(){ return _parseAutofill(_rawAttr(this, 'autocomplete')); }, set(v){ _setAttr(this, 'autocomplete', String(v)); }, configurable: true },\n"
+        "      selectedContentElement: {\n"
+        "        get(){ return _getSelectExplicitSc(this); },\n"
+        "        set(v){\n"
+        "          if (v === null || v === undefined) { _selExplicitSc.delete(this); _remAttr(this, 'selectedcontentelement'); return; }\n"
+        "          if (v.nodeType !== 1) throw new TypeError('selectedContentElement must be an Element or null');\n"
+        "          _ensureParsedSelectInit(this);\n"
+        "          _selExplicitSc.set(this, v);\n"
+        "          if (v.localName === 'selectedcontent') _cloneOptionIntoSelectedContent(_getSelectedOpt(this), v);\n"
+        "        },\n"
+        "        configurable: true\n"
+        "      },\n"
         "      selectedIndex: {\n"
         "        get(){ _updateSelectSelectedness(this, false); const opts = _selectOpts(this); for (let i = 0; i < opts.length; i++) if (_getOptSt(opts[i]).sel) return i; return -1; },\n"
         "        set(v){\n"
         "          const i = v | 0;\n"
         "          const opts = _selectOpts(this);\n"
+        "          const prevChosen = opts.find(o => _getOptSt(o).sel) || null;\n"
         "          if (i < 0 || i >= opts.length) { _selUserCleared.add(this); this._gravityHasSel = false; } else { _selUserCleared.delete(this); this._gravityHasSel = true; }\n"
         "          for (let k = 0; k < opts.length; k++) {\n"
         "            const ost = _getOptSt(opts[k]);\n"
         "            ost.dirty = true; ost.sel = (k === i);\n"
         "            if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(opts[k], k === i);\n"
         "          }\n"
+        "          _updateSelectSelectedContents(this, true, prevChosen);\n"
         "        },\n"
         "        configurable: true\n"
         "      },\n"
@@ -2654,6 +3093,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        set(v){\n"
         "          const s = String(v);\n"
         "          const opts = _selectOpts(this);\n"
+        "          const prevChosen = opts.find(o => _getOptSt(o).sel) || null;\n"
         "          let matched = false;\n"
         "          for (const o of opts) {\n"
         "            const ost = _getOptSt(o);\n"
@@ -2663,6 +3103,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "            if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(o, hit);\n"
         "          }\n"
         "          if (!matched) { _selUserCleared.add(this); this._gravityHasSel = false; } else { _selUserCleared.delete(this); this._gravityHasSel = true; }\n"
+        "          _updateSelectSelectedContents(this, true, prevChosen);\n"
         "        },\n"
         "        configurable: true\n"
         "      }\n"
@@ -2745,8 +3186,10 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    if (!c) {\n"
         "      c = _makeLiveNodeList(() => {\n"
         "        const root = el.getRootNode ? el.getRootNode() : (el.ownerDocument || document);\n"
-        "        if (!root || !root.querySelectorAll) return [];\n"
-        "        return Array.from(root.querySelectorAll('label')).filter(l => _labelControl(l) === el);\n"
+        "        if (!root) return [];\n"
+        "        const res = root.querySelectorAll ? Array.from(root.querySelectorAll('label')).filter(l => _labelControl(l) === el) : [];\n"
+        "        if (root.nodeType === 1 && root.localName === 'label' && _labelControl(root) === el) res.unshift(root);\n"
+        "        return res;\n"
         "      });\n"
         "      _labelsCache.set(el, c);\n"
         "    }\n"
@@ -2798,6 +3241,8 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      name: { get(){ return _rawAttr(this, 'name') || ''; }, set(v){ _setAttr(this, 'name', String(v)); }, configurable: true },\n"
         "      defaultValue: { get(){ return _rawAttr(this, 'value') || ''; }, set(v){ _setAttr(this, 'value', String(v)); }, configurable: true },\n"
         "      defaultChecked: { get(){ return _hasAttr(this, 'checked'); }, set(v){ if (v) _setAttr(this, 'checked', ''); else _remAttr(this, 'checked'); }, configurable: true },\n"
+        "      defaultIndeterminate: { get(){ return _hasAttr(this, 'defaultindeterminate'); }, set(v){ if (v) _setAttr(this, 'defaultindeterminate', ''); else _remAttr(this, 'defaultindeterminate'); }, configurable: true },\n"
+        "      alpha: { get(){ return _hasAttr(this, 'alpha'); }, set(v){ if (v) _setAttr(this, 'alpha', ''); else _remAttr(this, 'alpha'); }, configurable: true },\n"
         "      value: {\n"
         "        get(){ return _inputCurrentValue(this); },\n"
         "        set(v){\n"
@@ -2825,8 +3270,8 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        configurable: true\n"
         "      },\n"
         "      indeterminate: {\n"
-        "        get(){ return !!_getInputSt(this).indet; },\n"
-        "        set(v){ const b = !!v; _getInputSt(this).indet = b; if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(this, b); },\n"
+        "        get(){ const st = _getInputSt(this); return st.dirtyIndet ? !!st.indet : _hasAttr(this, 'defaultindeterminate'); },\n"
+        "        set(v){ const b = !!v; const st = _getInputSt(this); st.dirtyIndet = true; st.indet = b; if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(this, b); },\n"
         "        configurable: true\n"
         "      },\n"
         "      files: {\n"
@@ -3005,7 +3450,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      if (st > en) st = en; const d = String(dir || 'none');\n"
         "      s.start = st; s.end = en; s.dir = (d === 'forward' || d === 'backward' || d === 'none') ? d : 'none';\n"
         "    };\n"
-        "    tp.select = function(){ const L = _taApiVal(this).length; this.setSelectionRange(0, L, 'none'); _queueSelectEv(this); };\n"
+        "    tp.select = function(){ const s = _taSel(this); const prevS = s.start, prevE = s.end; const L = _taApiVal(this).length; this.setSelectionRange(0, L, 'none'); if (prevS !== 0 || prevE !== L) _queueSelectEv(this); };\n"
         "    tp.setRangeText = function(rep, start, end, selMode='preserve'){\n"
         "      if (arguments.length < 1 || arguments.length === 2) throw new TypeError('Invalid arguments to setRangeText');\n"
         "      const s = _taSel(this); const oldVal = _taApiVal(this), len = oldVal.length;\n"
@@ -3044,7 +3489,12 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    _installConstraintApi(bp);\n"
         "    _installLabelsProp(bp);\n"
         "    _installFormOverrideAttrs(bp);\n"
-        "    Object.defineProperty(bp, 'type', { get(){ const a = _rawAttr(this, 'type'); const s = _asciiLower(a); if (s === 'submit' || s === 'reset' || s === 'button') return s; if (_hasAttr(this, 'commandfor') || _hasAttr(this, 'command') || (this.parentElement && this.parentElement.localName === 'select')) return 'button'; return 'submit'; }, set(v){ _setAttr(this, 'type', String(v)); }, configurable: true });\n"
+        "    Object.defineProperties(bp, {\n"
+        "      type: { get(){ const a = _rawAttr(this, 'type'); const s = _asciiLower(a); if (s === 'submit' || s === 'reset' || s === 'button') return s; if (_hasAttr(this, 'commandfor') || _hasAttr(this, 'command') || (this.parentElement && this.parentElement.localName === 'select')) return 'button'; return 'submit'; }, set(v){ _setAttr(this, 'type', String(v)); }, configurable: true },\n"
+        "      command: { get(){ return _rawAttr(this, 'command') || ''; }, set(v){ _setAttr(this, 'command', String(v)); }, configurable: true },\n"
+        "      commandfor: { get(){ return _rawAttr(this, 'commandfor') || ''; }, set(v){ _setAttr(this, 'commandfor', String(v)); }, configurable: true },\n"
+        "      commandForElement: { get(){ const id = _rawAttr(this, 'commandfor'); if (!id) return null; const r = this.getRootNode ? this.getRootNode() : document; return (r && r.getElementById) ? r.getElementById(id) : null; }, set(v){ if (v === null || v === undefined) _remAttr(this, 'commandfor'); else if (v && v.id) _setAttr(this, 'commandfor', v.id); }, configurable: true }\n"
+        "    });\n"
         "  }\n"
         "  if (globalThis.HTMLFieldSetElement) {\n"
         "    const fsp = globalThis.HTMLFieldSetElement.prototype;\n"
@@ -3145,6 +3595,39 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      position: { get(){ if (!_hasAttr(this, 'value')) return -1; const mx = this.max; return mx > 0 ? this.value / mx : 0; }, configurable: true }\n"
         "    });\n"
         "  }\n"
+        "  if (!globalThis.HTMLRangeGroupElement && globalThis.HTMLElement) {\n"
+        "    class HTMLRangeGroupElement extends globalThis.HTMLElement {}\n"
+        "    const rgp = HTMLRangeGroupElement.prototype;\n"
+        "    _installFormProp(rgp);\n"
+        "    _installConstraintApi(rgp);\n"
+        "    Object.defineProperties(rgp, {\n"
+        "      type: { get(){ return 'rangegroup'; }, configurable: true },\n"
+        "      disabled: { get(){ return _hasAttr(this, 'disabled'); }, set(v){ if (v) _setAttr(this, 'disabled', ''); else _remAttr(this, 'disabled'); }, configurable: true },\n"
+        "      name: { get(){ return _rawAttr(this, 'name') || ''; }, set(v){ _setAttr(this, 'name', String(v)); }, configurable: true },\n"
+        "      min: { get(){ return _rawAttr(this, 'min') || ''; }, set(v){ _setAttr(this, 'min', String(v)); }, configurable: true },\n"
+        "      max: { get(){ return _rawAttr(this, 'max') || ''; }, set(v){ _setAttr(this, 'max', String(v)); }, configurable: true },\n"
+        "      stepBetween: { get(){ return _rawAttr(this, 'stepbetween') || ''; }, set(v){ _setAttr(this, 'stepbetween', String(v)); }, configurable: true }\n"
+        "    });\n"
+        "    Object.defineProperty(rgp, Symbol.toStringTag, { value: 'HTMLRangeGroupElement', configurable: true });\n"
+        "    globalThis.HTMLRangeGroupElement = HTMLRangeGroupElement;\n"
+        "  }\n"
+        "  if (!globalThis.HTMLSelectedContentElement && globalThis.HTMLElement) {\n"
+        "    class HTMLSelectedContentElement extends globalThis.HTMLElement {}\n"
+        "    Object.defineProperty(HTMLSelectedContentElement.prototype, Symbol.toStringTag, { value: 'HTMLSelectedContentElement', configurable: true });\n"
+        "    globalThis.HTMLSelectedContentElement = HTMLSelectedContentElement;\n"
+        "  }\n"
+        "  const _upgradeFormCustomTag = root => {\n"
+        "    if (!root) return;\n"
+        "    const upOne = el => {\n"
+        "      if (!el || el.nodeType !== 1 || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return;\n"
+        "      if (el.localName === 'rangegroup' && globalThis.HTMLRangeGroupElement && Object.getPrototypeOf(el) !== globalThis.HTMLRangeGroupElement.prototype) Object.setPrototypeOf(el, globalThis.HTMLRangeGroupElement.prototype);\n"
+        "      else if (el.localName === 'selectedcontent' && globalThis.HTMLSelectedContentElement && Object.getPrototypeOf(el) !== globalThis.HTMLSelectedContentElement.prototype) Object.setPrototypeOf(el, globalThis.HTMLSelectedContentElement.prototype);\n"
+        "    };\n"
+        "    upOne(root);\n"
+        "    if (root.querySelectorAll) {\n"
+        "      for (const el of root.querySelectorAll('rangegroup,selectedcontent')) upOne(el);\n"
+        "    }\n"
+        "  };\n"
         "  if (globalThis.HTMLDataListElement) {\n"
         "    Object.defineProperty(globalThis.HTMLDataListElement.prototype, 'options', {\n"
         "      get(){ let c = _dlOptsCache.get(this); if (!c) { const d = this; c = _makeSimpleHtmlColl(() => Array.from(d.querySelectorAll('option'))); _dlOptsCache.set(this, c); } return c; },\n"
@@ -3156,15 +3639,32 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
     /* Chunk 7a: Form listed elements, FormData builder */
     static constexpr std::string_view kPost7 =
         "  const _collectFormListed = form => {\n"
+        "    const sel = 'button,fieldset,input,object,output,select,textarea,rangegroup';\n"
         "    const root = form.getRootNode ? form.getRootNode() : (form.ownerDocument || globalThis.document);\n"
-        "    if (!root || !root.querySelectorAll) return [];\n"
-        "    return Array.from(root.querySelectorAll('button,fieldset,input,object,output,select,textarea')).filter(e => e.namespaceURI === 'http://www.w3.org/1999/xhtml' && e.form === form);\n"
+        "    const out = [];\n"
+        "    if (root && root.querySelectorAll) {\n"
+        "      for (const e of root.querySelectorAll(sel)) {\n"
+        "        if (e.namespaceURI === 'http://www.w3.org/1999/xhtml' && _resolveFormOwner(e, false) === form) out.push(e);\n"
+        "      }\n"
+        "    }\n"
+        "    if (root && root.host && _shadowRefTarget.has(root.host)) {\n"
+        "      const info = _shadowRefTarget.get(root.host);\n"
+        "      if (info && info.refTarget === _rawAttr(form, 'id')) {\n"
+        "        const hRoot = root.host.getRootNode ? root.host.getRootNode() : (root.host.ownerDocument || globalThis.document);\n"
+        "        if (hRoot && hRoot !== root && hRoot.querySelectorAll) {\n"
+        "          for (const e of hRoot.querySelectorAll(sel)) {\n"
+        "            if (e.namespaceURI === 'http://www.w3.org/1999/xhtml' && _resolveFormOwner(e, false) === form && !out.includes(e)) out.push(e);\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    return out;\n"
         "  };\n"
         "  const _collectFormElements = form => _collectFormListed(form).filter(e => !(e.localName === 'input' && e.type === 'image'));\n"
         "  const _collectFormNamedAll = form => {\n"
         "    const root = form.getRootNode ? form.getRootNode() : (form.ownerDocument || globalThis.document);\n"
         "    if (!root || !root.querySelectorAll) return [];\n"
-        "    return Array.from(root.querySelectorAll('button,fieldset,input,object,output,select,textarea,img')).filter(e => e.namespaceURI === 'http://www.w3.org/1999/xhtml' && !(e.localName === 'input' && e.type === 'image') && e.form === form);\n"
+        "    return Array.from(root.querySelectorAll('button,fieldset,input,object,output,select,textarea,rangegroup,img')).filter(e => e.namespaceURI === 'http://www.w3.org/1999/xhtml' && !(e.localName === 'input' && e.type === 'image') && _resolveFormOwner(e, false) === form);\n"
         "  };\n"
         "  const _isSubmitButton = el => {\n"
         "    if (!el || el.nodeType !== 1 || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return false;\n"
@@ -3185,7 +3685,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      const controls = _collectFormListed(form);\n"
         "      for (const el of controls) {\n"
         "        const ln = el.localName;\n"
-        "        if (ln === 'fieldset' || ln === 'output' || ln === 'object') continue;\n"
+        "        if (ln === 'fieldset' || ln === 'output' || ln === 'object' || ln === 'rangegroup') continue;\n"
         "        if (globalThis._gravityFormIsDisabled(el) || globalThis._gravityFormInDatalist(el)) continue;\n"
         "        if (_isSubmitButton(el) && el !== submitter) continue;\n"
         "        if (ln === 'button' && el !== submitter) continue;\n"
@@ -3231,6 +3731,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "  if (globalThis.HTMLFormElement) {\n"
         "    const fp = globalThis.HTMLFormElement.prototype;\n"
         "    const _formPastNames = new WeakMap();\n"
+        "    const _formRnlCache = new WeakMap();\n"
         "    const _formNamedLookup = (form, name) => {\n"
         "      const n = String(name); if (!n) return undefined;\n"
         "      const listed = _collectFormNamedAll(form).filter(e => e.getAttributeNS(null,'id') === n || e.getAttributeNS(null,'name') === n);\n"
@@ -3241,9 +3742,14 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        pm.set(n, res[0]);\n"
         "        return res[0];\n"
         "      }\n"
-        "      if (res.length > 1) return _makeLiveNodeList(() => { const l = _collectFormNamedAll(form).filter(e => e.getAttributeNS(null,'id') === n || e.getAttributeNS(null,'name') === n); const ni = l.filter(e => e.localName !== 'img'); return ni.length > 0 ? ni : l; }, RadioNodeList.prototype);\n"
+        "      if (res.length > 1) {\n"
+        "        let cm = _formRnlCache.get(form); if (!cm) { cm = new Map(); _formRnlCache.set(form, cm); }\n"
+        "        let rnl = cm.get(n);\n"
+        "        if (!rnl) { rnl = _makeLiveNodeList(() => { const l = _collectFormNamedAll(form).filter(e => e.getAttributeNS(null,'id') === n || e.getAttributeNS(null,'name') === n); const ni = l.filter(e => e.localName !== 'img'); return ni.length > 0 ? ni : l; }, RadioNodeList.prototype); cm.set(n, rnl); }\n"
+        "        return rnl;\n"
+        "      }\n"
         "      const pm = _formPastNames.get(form);\n"
-        "      if (pm && pm.has(n)) { const p = pm.get(n); if (p && p.form === form) return p; pm.delete(n); }\n"
+        "      if (pm && pm.has(n)) { const p = pm.get(n); if (p && _resolveFormOwner(p, false) === form) return p; pm.delete(n); }\n"
         "      return undefined;\n"
         "    };\n"
         "    Object.defineProperties(fp, {\n"
@@ -3286,7 +3792,9 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "          const st = _getInputSt(el);\n"
         "          st.dirtyVal = false; st.val = ''; st.userEdited = false; st.badInput = false;\n"
         "          st.dirtyChk = false; st.chk = _hasAttr(el, 'checked'); st.files = _makeFileList([]);\n"
+        "          st.dirtyIndet = false; st.indet = _hasAttr(el, 'defaultindeterminate');\n"
         "          if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(el, null);\n"
+        "          if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(el, st.indet);\n"
         "        } else if (el.localName === 'textarea') {\n"
         "          const st = _getTaSt(el); st.dirty = false; st.raw = ''; st.userEdited = false;\n"
         "        } else if (el.localName === 'select') {\n"
@@ -3359,11 +3867,12 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    };\n"
         "    Object.getOwnPropertyDescriptor = function(o, p){\n"
         "      const d = _origGopd(o, p);\n"
-        "      if (d !== undefined || _inFormProxy || typeof p !== 'string' || !_isFormInst(o)) return d;\n"
+        "      const ps = (typeof p === 'symbol') ? null : String(p);\n"
+        "      if (d !== undefined || _inFormProxy || ps === null || !_isFormInst(o)) return d;\n"
         "      _inFormProxy = true;\n"
         "      try {\n"
-        "        if (_isIdxProp(p)) { const a = _collectFormElements(o); const i = Number(p); if (i < a.length) return { value: a[i], writable: false, enumerable: true, configurable: true }; }\n"
-        "        const m = _formNamedLookup(o, p);\n"
+        "        if (_isIdxProp(ps)) { const a = _collectFormElements(o); const i = Number(ps); if (i < a.length) return { value: a[i], writable: false, enumerable: true, configurable: true }; }\n"
+        "        const m = _formNamedLookup(o, ps);\n"
         "        if (m !== undefined) return { value: m, writable: false, enumerable: false, configurable: true };\n"
         "      } finally { _inFormProxy = false; }\n"
         "      return undefined;\n"
@@ -3378,10 +3887,12 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "  const _copyFormCloneState = (src, dst, deep) => {\n"
         "    if (!src || !dst || src.nodeType !== 1 || dst.nodeType !== 1) return;\n"
         "    if (src.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
+        "      if (src.localName === 'rangegroup' || src.localName === 'selectedcontent') _upgradeFormCustomTag(dst);\n"
         "      if (src.localName === 'input') {\n"
         "        const s = _getInputSt(src), d = _getInputSt(dst);\n"
-        "        d.dirtyVal = s.dirtyVal; d.val = s.val; d.dirtyChk = s.dirtyChk; d.chk = s.chk; d.indet = s.indet;\n"
+        "        d.dirtyVal = s.dirtyVal; d.val = s.val; d.dirtyChk = s.dirtyChk; d.chk = s.chk; d.dirtyIndet = s.dirtyIndet; d.indet = s.indet;\n"
         "        if (d.dirtyChk && globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(dst, d.chk);\n"
+        "        if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(dst, d.dirtyIndet ? !!d.indet : _hasAttr(dst, 'defaultindeterminate'));\n"
         "      } else if (src.localName === 'textarea') {\n"
         "        const s = _getTaSt(src), d = _getTaSt(dst);\n"
         "        d.dirty = s.dirty; d.raw = s.raw;\n"
@@ -3479,7 +3990,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "          if (kind === 'radio') {\n"
         "            const st = _getInputSt(act); st.dirtyChk = true; st.chk = oldChk; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(act, oldChk);\n"
         "            if (prevRad) { const pst = _getInputSt(prevRad); pst.dirtyChk = true; pst.chk = true; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(prevRad, true); }\n"
-        "          } else { act.checked = oldChk; act.indeterminate = oldIndet; }\n"
+        "          } else { const st = _getInputSt(act); st.dirtyChk = true; st.chk = oldChk; st.dirtyIndet = true; st.indet = oldIndet; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(act, oldChk); if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(act, oldIndet); }\n"
         "        } else if (!dis && act.isConnected) {\n"
         "          if (!(kind === 'radio' && oldChk)) {\n"
         "            act.dispatchEvent(_makeTrusted(new globalThis.Event('input', { bubbles: true, composed: true })));\n"
@@ -3558,98 +4069,308 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "  const _origMatches = ep.matches;\n"
         "  if (_origMatches) {\n"
         "    ep.matches = function(sel){\n"
+        "      if (arguments.length < 1) throw new TypeError('Failed to execute matches: 1 argument required, but only 0 present.');\n"
         "      const s = String(sel || '').trim();\n"
         "      if (s === ':valid') return _evalCssValidState(this) === 1;\n"
         "      if (s === ':invalid') return _evalCssValidState(this) === -1;\n"
         "      if (s === ':user-valid') return !!(globalThis._gravityIsUserInteracted && globalThis._gravityIsUserInteracted(this)) && _evalCssValidState(this) === 1;\n"
         "      if (s === ':user-invalid') return !!(globalThis._gravityIsUserInteracted && globalThis._gravityIsUserInteracted(this)) && _evalCssValidState(this) === -1;\n"
-        "      return _origMatches.call(this, sel);\n"
+        "      return _origMatches.apply(this, arguments);\n"
         "    };\n"
         "  }\n"
-        "  const _FORM_TREE_TAGS = new Set(['form','input','button','select','textarea','fieldset','object','output','img','option']);\n"
-        "  const _onTreeMutFormSync = (node, removed, oldParent) => {\n"
-        "    if (!node || _suppressFormTreeSync > 0) return;\n"
-        "    const nt = node.nodeType;\n"
-        "    if (nt !== 1 && nt !== 11) return;\n"
-        "    if (nt === 1 && !node.firstChild && !_FORM_TREE_TAGS.has(node.localName)) return;\n"
-        "    if (!removed && nt === 1 && !node.firstChild && node.namespaceURI === 'http://www.w3.org/1999/xhtml' && node.localName === 'option') {\n"
-        "      const p = node.parentNode;\n"
-        "      if (p && p.nodeType === 1 && p.localName === 'select' && p._gravityHasSel && !_getOptSt(node).sel) return;\n"
+        "  const _FORM_TREE_TAGS = new Set(['form','input','button','select','textarea','fieldset','object','output','img','option','optgroup','rangegroup','selectedcontent']);\n"
+        "  const _syncFormNodesBatch = (nodes, removed, oldParent, directMove, isMoveBefore=false) => {\n"
+        "    if (!nodes || !nodes.length || _suppressFormTreeSync > 0) return;\n"
+        "    const _hasFT = globalThis._gravitySubtreeHasFormTag;\n"
+        "    if (_hasFT) {\n"
+        "      let anyF = false;\n"
+        "      for (let i = 0; i < nodes.length; i++) { const n = nodes[i]; if (n && _hasFT(n)) { anyF = true; break; } }\n"
+        "      if (!anyF) return;\n"
         "    }\n"
         "    const touchedSelects = new Set();\n"
+        "    const removedOptSelects = new Set();\n"
         "    const insertedSelectedBySel = new Map();\n"
-        "    const checkSelectAnc = start => {\n"
-        "      for (let p = start; p && p.nodeType === 1; p = p.parentNode) {\n"
-        "        if (p.namespaceURI === 'http://www.w3.org/1999/xhtml' && p.localName === 'select') { touchedSelects.add(p); break; }\n"
+        "    const insertedRadios = [];\n"
+        "    const insertedScs = [];\n"
+        "    const movedScs = [];\n"
+        "    const prevChosenBySel = new Map();\n"
+        "    const noteSelect = s => {\n"
+        "      if (s && !touchedSelects.has(s)) {\n"
+        "        touchedSelects.add(s);\n"
+        "        if (_selLastChosen.has(s)) prevChosenBySel.set(s, _selLastChosen.get(s));\n"
+        "        else prevChosenBySel.set(s, _getSelectedOpt(s));\n"
         "      }\n"
         "    };\n"
-        "    const walk = cur => {\n"
-        "      if (!cur) return;\n"
+        "    const checkSelectAnc = start => {\n"
+        "      for (let p = start; p && p.nodeType === 1; p = p.parentNode) {\n"
+        "        if (p.namespaceURI === 'http://www.w3.org/1999/xhtml' && p.localName === 'select') { noteSelect(p); removedOptSelects.add(p); break; }\n"
+        "      }\n"
+        "    };\n"
+        "    const stk = [];\n"
+        "    for (let i = nodes.length - 1; i >= 0; i--) {\n"
+        "      const n = nodes[i];\n"
+        "      if (!n) continue;\n"
+        "      const nt = n.nodeType;\n"
+        "      if (nt !== 1 && nt !== 11) continue;\n"
+        "      if (nt === 1 && !n.firstChild && !_FORM_TREE_TAGS.has(n.localName)) continue;\n"
+        "      if (!removed && !isMoveBefore && nt === 1 && !n.firstChild && n.namespaceURI === 'http://www.w3.org/1999/xhtml' && n.localName === 'option') {\n"
+        "        const p = n.parentNode;\n"
+        "        if (p && p.nodeType === 1 && p.localName === 'select' && p._gravityHasSel && !_getOptSt(n).sel) continue;\n"
+        "      }\n"
+        "      stk.push([n, true]);\n"
+        "    }\n"
+        "    while (stk.length) {\n"
+        "      const item = stk.pop();\n"
+        "      const cur = item[0], isRoot = item[1];\n"
         "      if (cur.nodeType === 1 && cur.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
         "        const ln = cur.localName;\n"
-        "        if (ln === 'form' || ln === 'input' || ln === 'button' || ln === 'select' || ln === 'textarea' || ln === 'fieldset' || ln === 'object' || ln === 'output' || ln === 'img') {\n"
-        "          if (globalThis._gravityFormClearOwner) globalThis._gravityFormClearOwner(cur);\n"
+        "        if (ln === 'rangegroup' || ln === 'selectedcontent') _upgradeFormCustomTag(cur);\n"
+        "        if (ln === 'form' || ln === 'input' || ln === 'button' || ln === 'select' || ln === 'textarea' || ln === 'fieldset' || ln === 'object' || ln === 'output' || ln === 'img' || ln === 'rangegroup') {\n"
+        "          if (globalThis._gravityFormClearOwner) globalThis._gravityFormClearOwner(cur, !!(directMove && isRoot));\n"
         "        }\n"
-        "        if (!removed && ln === 'input' && cur.type === 'radio' && cur.checked) {\n"
-        "          if (cur.isConnected || cur.form !== null) _uncheckOtherRadios(cur);\n"
+        "        if (!removed && ln === 'input') {\n"
+        "          if (_hasAttr(cur, 'defaultindeterminate')) _getInputSt(cur);\n"
+        "          if (cur.type === 'radio' && cur.checked && (cur.isConnected || _resolveFormOwner(cur, false) !== null)) insertedRadios.push(cur);\n"
         "        }\n"
         "        if (ln === 'option') {\n"
         "          if (removed) checkSelectAnc(oldParent);\n"
         "          else {\n"
         "            const s = _findOptSelect(cur);\n"
-        "            if (s) { touchedSelects.add(s); if (_getOptSt(cur).sel) insertedSelectedBySel.set(s, cur); }\n"
+        "            if (s) { noteSelect(s); if (_getOptSt(cur).sel) insertedSelectedBySel.set(s, cur); }\n"
         "          }\n"
+        "        } else if (ln === 'selectedcontent' && !removed) {\n"
+        "          if (isMoveBefore) movedScs.push(cur); else insertedScs.push(cur);\n"
         "        }\n"
         "      }\n"
-        "      for (let c = cur.firstChild; c; c = c.nextSibling) walk(c);\n"
-        "    };\n"
-        "    walk(node);\n"
+        "      for (let c = cur.lastChild; c; c = c.previousSibling) {\n"
+        "        if (c.nodeType === 1) stk.push([c, false]);\n"
+        "      }\n"
+        "    }\n"
+        "    for (let i = insertedRadios.length - 1; i >= 0; i--) {\n"
+        "      const r = insertedRadios[i];\n"
+        "      if (r.checked) _uncheckOtherRadios(r);\n"
+        "    }\n"
         "    for (const sel of touchedSelects) {\n"
         "      _selUserCleared.delete(sel);\n"
         "      const pref = insertedSelectedBySel.get(sel) || null;\n"
-        "      _updateSelectSelectedness(sel, false, pref);\n"
-        "    }\n"
-        "  };\n"
-        "  const _snapFragFormNodes = frag => {\n"
-        "    let snap = null;\n"
-        "    for (let c = frag.firstChild; c; c = c.nextSibling) {\n"
-        "      if (c.nodeType === 1 && (c.firstChild || _FORM_TREE_TAGS.has(c.localName))) {\n"
-        "        if (!snap) snap = [];\n"
-        "        snap.push(c);\n"
+        "      const prevCh = prevChosenBySel.get(sel) || null;\n"
+        "      const deferSc = isMoveBefore || removedOptSelects.has(sel) || (!removed && !sel.isConnected);\n"
+        "      _updateSelectSelectedness(sel, false, pref, false, deferSc);\n"
+        "      if (isMoveBefore || removedOptSelects.has(sel)) {\n"
+        "        const curCh = _getSelectedOpt(sel);\n"
+        "        if (curCh !== prevCh) _queueSelectedContentUpdate(sel);\n"
         "      }\n"
         "    }\n"
-        "    return snap;\n"
+        "    for (const sc of insertedScs) {\n"
+        "      if (!sc.parentNode || !sc.isConnected) continue;\n"
+        "      const s = _findScSelect(sc);\n"
+        "      if (s) { _updateSelectSelectedness(s, false, null, false, true); _cloneOptionIntoSelectedContent(_getSelectedOpt(s), sc); }\n"
+        "    }\n"
+        "    if (movedScs.length) {\n"
+        "      for (const sc of movedScs) {\n"
+        "        queueMicrotask(() => {\n"
+        "          if (!sc.parentNode) return;\n"
+        "          const s = _findScSelect(sc);\n"
+        "          if (s) { _updateSelectSelectedness(s, false, null, false, true); _cloneOptionIntoSelectedContent(_getSelectedOpt(s), sc); }\n"
+        "        });\n"
+        "      }\n"
+        "    }\n"
+        "  };\n"
+        "  const _snapNodes = arg => {\n"
+        "    if (!arg) return [];\n"
+        "    if (arg.nodeType === 11) { const a = []; for (let c = arg.firstChild; c; c = c.nextSibling) if (c.nodeType === 1) a.push(c); return a; }\n"
+        "    return arg.nodeType === 1 ? [arg] : [];\n"
         "  };\n"
         "  const _hookFormTree = obj => {\n"
         "    if (!obj) return;\n"
         "    const oAC = obj.appendChild, oIB = obj.insertBefore, oRC = obj.removeChild, oRm = obj.remove, oMB = obj.moveBefore;\n"
         "    if (oAC) obj.appendChild = function(n){\n"
-        "      const snap = (n && n.nodeType === 11) ? _snapFragFormNodes(n) : null;\n"
+        "      if (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return oAC.apply(this, arguments);\n"
+        "      const ns = _snapNodes(n);\n"
         "      const r = oAC.apply(this, arguments);\n"
-        "      if (snap) { for (let i = 0; i < snap.length; i++) _onTreeMutFormSync(snap[i], false, null); }\n"
-        "      else if (n && n.nodeType !== 11) _onTreeMutFormSync(n, false, null);\n"
+        "      if (ns.length) _syncFormNodesBatch(ns, false, null, true, false);\n"
         "      return r;\n"
         "    };\n"
         "    if (oIB) obj.insertBefore = function(n, ref){\n"
-        "      const snap = (n && n.nodeType === 11) ? _snapFragFormNodes(n) : null;\n"
+        "      if (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return oIB.apply(this, arguments);\n"
+        "      const ns = _snapNodes(n);\n"
         "      const r = oIB.apply(this, arguments);\n"
-        "      if (snap) { for (let i = 0; i < snap.length; i++) _onTreeMutFormSync(snap[i], false, null); }\n"
-        "      else if (n && n.nodeType !== 11) _onTreeMutFormSync(n, false, null);\n"
+        "      if (ns.length) _syncFormNodesBatch(ns, false, null, true, false);\n"
         "      return r;\n"
         "    };\n"
         "    if (oMB) obj.moveBefore = function(n, ref){\n"
+        "      if (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return oMB.apply(this, arguments);\n"
         "      const op = n && n.parentNode;\n"
+        "      const ns = _snapNodes(n);\n"
         "      const r = oMB.apply(this, arguments);\n"
-        "      if (op && op !== this) _onTreeMutFormSync(n, true, op);\n"
-        "      if (n) _onTreeMutFormSync(n, false, null);\n"
+        "      if (op && op !== this && ns.length) _syncFormNodesBatch(ns, true, op, false, true);\n"
+        "      if (ns.length) _syncFormNodesBatch(ns, false, null, false, true);\n"
         "      return r;\n"
         "    };\n"
-        "    if (oRC) obj.removeChild = function(n){ const op = n && n.parentNode; const r = oRC.apply(this, arguments); _onTreeMutFormSync(n, true, op); return r; };\n"
-        "    if (oRm) obj.remove = function(){ const op = this.parentNode; const r = oRm.apply(this, arguments); _onTreeMutFormSync(this, true, op); return r; };\n"
+        "    const _snapRadioOwners = n => {\n"
+        "      if (!n || n.nodeType !== 1) return null;\n"
+        "      if (globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return null;\n"
+        "      let list = null;\n"
+        "      const rec = el => { if (el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.localName === 'input' && el.type === 'radio' && el.checked) { if (!list) list = []; list.push([el, _resolveFormOwner(el, false)]); } };\n"
+        "      rec(n);\n"
+        "      if (n.firstChild && n.querySelectorAll) { const inps = n.querySelectorAll('input'); for (let i = 0; i < inps.length; i++) rec(inps[i]); }\n"
+        "      return list;\n"
+        "    };\n"
+        "    const _resyncRadioOwners = rSnap => {\n"
+        "      if (!rSnap) return;\n"
+        "      for (let i = rSnap.length - 1; i >= 0; i--) {\n"
+        "        const rad = rSnap[i][0], prevF = rSnap[i][1];\n"
+        "        if (rad.checked && _resolveFormOwner(rad, false) !== prevF) _uncheckOtherRadios(rad);\n"
+        "      }\n"
+        "    };\n"
+        "    if (oRC) obj.removeChild = function(n){ if (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return oRC.apply(this, arguments); const op = n && n.parentNode; const rSnap = _snapRadioOwners(n); const r = oRC.apply(this, arguments); if (n && n.nodeType === 1) { _syncFormNodesBatch([n], true, op, true, false); _resyncRadioOwners(rSnap); } return r; };\n"
+        "    if (oRm) obj.remove = function(){ if (this.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(this)) return oRm.apply(this, arguments); const op = this.parentNode; const rSnap = _snapRadioOwners(this); const r = oRm.apply(this, arguments); if (this.nodeType === 1) { _syncFormNodesBatch([this], true, op, true, false); _resyncRadioOwners(rSnap); } return r; };\n"
+        "    for (const mName of ['append','prepend','replaceChildren','after','before','replaceWith']) {\n"
+        "      const origM = obj[mName];\n"
+        "      if (!origM) continue;\n"
+        "      obj[mName] = function(...args){\n"
+        "        const ns = [];\n"
+        "        for (let i = 0; i < args.length; i++) { const s = _snapNodes(args[i]); for (let j = 0; j < s.length; j++) ns.push(s[j]); }\n"
+        "        const r = origM.apply(this, args);\n"
+        "        if (ns.length) _syncFormNodesBatch(ns, false, null, true, false);\n"
+        "        return r;\n"
+        "      };\n"
+        "    }\n"
         "  };\n"
-        "  _hookFormTree(ep);\n"
-        "})();\n";
+        "  _hookFormTree(ep);\n";
     js.append(kPost8b);
+    static constexpr std::string_view kPost8c =
+        "  const _findPropOwner = (start, prop) => {\n"
+        "    for (let p = start; p; p = Object.getPrototypeOf(p)) {\n"
+        "      const d = Object.getOwnPropertyDescriptor(p, prop);\n"
+        "      if (d) return [p, d];\n"
+        "    }\n"
+        "    return [null, null];\n"
+        "  };\n"
+        "  const [_ihProto, _ihDesc] = _findPropOwner((globalThis.HTMLElement && globalThis.HTMLElement.prototype) || ep, 'innerHTML');\n"
+        "  if (_ihProto && _ihDesc && _ihDesc.set) {\n"
+        "    Object.defineProperty(_ihProto, 'innerHTML', {\n"
+        "      get: _ihDesc.get,\n"
+        "      set(v){\n"
+        "        _ihDesc.set.call(this, v);\n"
+        "        const kids = []; for (let c = this.firstChild; c; c = c.nextSibling) if (c.nodeType === 1) kids.push(c);\n"
+        "        if (kids.length) _syncFormNodesBatch(kids, false, null, false, false);\n"
+        "      },\n"
+        "      configurable: true, enumerable: true\n"
+        "    });\n"
+        "  }\n"
+        "  const [_idProto, _idDesc] = _findPropOwner((globalThis.HTMLElement && globalThis.HTMLElement.prototype) || ep, 'id');\n"
+        "  if (_idProto && _idDesc && _idDesc.set) {\n"
+        "    Object.defineProperty(_idProto, 'id', {\n"
+        "      get: _idDesc.get,\n"
+        "      set(v){\n"
+        "        _idDesc.set.call(this, v);\n"
+        "        _onAttrChange(this, 'id', true);\n"
+        "      },\n"
+        "      configurable: true, enumerable: true\n"
+        "    });\n"
+        "  }\n"
+        "  const _touchQueriedFormNode = el => {\n"
+        "    const ln = el.localName;\n"
+        "    if (ln !== 'rangegroup' && ln !== 'select' && ln !== 'selectedcontent') return;\n"
+        "    if (el.nodeType !== 1 || el.namespaceURI !== 'http://www.w3.org/1999/xhtml') return;\n"
+        "    if (ln === 'rangegroup') _upgradeFormCustomTag(el);\n"
+        "    else if (ln === 'select') _ensureParsedSelectInit(el);\n"
+        "    else if (ln === 'selectedcontent') { _upgradeFormCustomTag(el); const s = _findScSelect(el); if (s) _ensureParsedSelectInit(s); }\n"
+        "  };\n"
+        "  if (globalThis.__gSvg) {\n"
+        "    globalThis.__gSvg._onQueryNode = _touchQueriedFormNode;\n"
+        "  } else {\n"
+        "    const _wrapQueryForm = obj => {\n"
+        "      if (!obj) return;\n"
+        "      const isDoc = (obj === globalThis.document), own = Object.prototype.hasOwnProperty;\n"
+        "      if (obj.querySelector && (!isDoc || own.call(obj, 'querySelector'))) { const o = obj.querySelector; obj.querySelector = function(s){ if (arguments.length < 1) throw new TypeError('Failed to execute querySelector: 1 argument required, but only 0 present.'); const r = o.apply(this, arguments); if (r) _touchQueriedFormNode(r); return r; }; }\n"
+        "      if (obj.querySelectorAll && (!isDoc || own.call(obj, 'querySelectorAll'))) { const o = obj.querySelectorAll; obj.querySelectorAll = function(s){ if (arguments.length < 1) throw new TypeError('Failed to execute querySelectorAll: 1 argument required, but only 0 present.'); const r = o.apply(this, arguments); if (r && r.length) { for (let i = 0, n = r.length; i < n; i++) _touchQueriedFormNode(r[i]); } return r; }; }\n"
+        "      if (obj.getElementById && (!isDoc || own.call(obj, 'getElementById'))) { const o = obj.getElementById; obj.getElementById = function(id){ if (arguments.length < 1) throw new TypeError('Failed to execute getElementById: 1 argument required, but only 0 present.'); const r = o.apply(this, arguments); if (r) _touchQueriedFormNode(r); return r; }; }\n"
+        "    };\n"
+        "    _wrapQueryForm(ep);\n"
+        "    _wrapQueryForm(globalThis.Document && globalThis.Document.prototype);\n"
+        "    _wrapQueryForm(globalThis.DocumentFragment && globalThis.DocumentFragment.prototype);\n"
+        "    _wrapQueryForm(globalThis.document);\n"
+        "  }\n"
+        "  const _wrapFormCreateEl = d => {\n"
+        "    if (!d || !d.createElement) return;\n"
+        "    if (d === globalThis.document && !Object.prototype.hasOwnProperty.call(d, 'createElement')) return;\n"
+        "    const orig = d.createElement;\n"
+        "    d.createElement = function(tag, opts){\n"
+        "      const el = orig.apply(this, arguments);\n"
+        "      if (el && el.nodeType === 1 && el.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
+        "        const ln = el.localName;\n"
+        "        if (ln === 'rangegroup' || ln === 'selectedcontent') _upgradeFormCustomTag(el);\n"
+        "      }\n"
+        "      return el;\n"
+        "    };\n"
+        "  };\n"
+        "  _wrapFormCreateEl(globalThis.Document && globalThis.Document.prototype);\n"
+        "  _wrapFormCreateEl(globalThis.document);\n"
+        "  const _origFocusF = ep.focus;\n"
+        "  if (_origFocusF) {\n"
+        "    ep.focus = function(){\n"
+        "      if (!this || !this.isConnected) return;\n"
+        "      if (globalThis._gravityFormIsDisabled && globalThis._gravityFormIsDisabled(this)) return;\n"
+        "      if (this.namespaceURI === 'http://www.w3.org/1999/xhtml' && this.localName === 'label') {\n"
+        "        const ti = _rawAttr(this, 'tabindex');\n"
+        "        const hasValidTi = (ti !== null && /^\\s*[+-]?\\d+/.test(ti));\n"
+        "        let isHidden = false;\n"
+        "        if (hasValidTi && globalThis.getComputedStyle) {\n"
+        "          try { isHidden = (globalThis.getComputedStyle(this).display === 'none'); } catch(_) {}\n"
+        "        }\n"
+        "        if (!hasValidTi || isHidden) {\n"
+        "          const ctl = _labelControl(this);\n"
+        "          if (ctl && ctl !== this && ctl.focus) { ctl.focus(); return; }\n"
+        "          return;\n"
+        "        }\n"
+        "      }\n"
+        "      return _origFocusF.apply(this, arguments);\n"
+        "    };\n"
+        "  }\n"
+        "  if (!globalThis.BroadcastChannel) {\n"
+        "    const _bcReg = new Map();\n"
+        "    class BroadcastChannel extends globalThis.EventTarget {\n"
+        "      constructor(name){\n"
+        "        if (arguments.length < 1) throw new TypeError('BroadcastChannel requires name');\n"
+        "        super();\n"
+        "        this.name = String(name);\n"
+        "        this._closed = false;\n"
+        "        this.onmessage = null;\n"
+        "        this.onmessageerror = null;\n"
+        "        let set = _bcReg.get(this.name); if (!set) { set = new Set(); _bcReg.set(this.name, set); }\n"
+        "        set.add(this);\n"
+        "      }\n"
+        "      postMessage(msg){\n"
+        "        if (this._closed) throw new DOMException('Channel is closed', 'InvalidStateError');\n"
+        "        const peers = _bcReg.get(this.name); if (!peers) return;\n"
+        "        for (const peer of Array.from(peers)) {\n"
+        "          if (peer === this || peer._closed) continue;\n"
+        "          queueMicrotask(() => {\n"
+        "            if (peer._closed) return;\n"
+        "            const ev = new globalThis.MessageEvent('message', { data: msg, origin: (globalThis.location && globalThis.location.origin) || '' });\n"
+        "            if (typeof peer.onmessage === 'function') peer.onmessage(ev);\n"
+        "            peer.dispatchEvent(ev);\n"
+        "          });\n"
+        "        }\n"
+        "      }\n"
+        "      close(){ this._closed = true; const peers = _bcReg.get(this.name); if (peers) peers.delete(this); }\n"
+        "    }\n"
+        "    globalThis.BroadcastChannel = BroadcastChannel;\n"
+        "  }\n"
+        "  if (globalThis.document && globalThis.document.querySelectorAll) {\n"
+        "    _upgradeFormCustomTag(globalThis.document);\n"
+        "    for (const inp of globalThis.document.querySelectorAll('input[defaultindeterminate]')) _getInputSt(inp);\n"
+        "    for (const sel of globalThis.document.querySelectorAll('select')) {\n"
+        "      if (sel.querySelector('selectedcontent')) {\n"
+        "        _updateSelectSelectedness(sel, false, null, false, true);\n"
+        "        _updateSelectSelectedContents(sel, true);\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "})();\n";
+    js.append(kPost8c);
 
     eval_boot_script(vm, js, "<gravity-html-forms-post-boot>");
 }

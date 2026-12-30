@@ -73,7 +73,7 @@ bool has_ws_token(std::string_view hay, std::string_view needle, bool ascii_ci) 
     return false;
 }
 
-bool has_ws_token_class_prefix(std::string_view hay, std::string_view pfx, bool ascii_ci) noexcept {
+bool has_ws_token_class_prefix(std::string_view hay, std::string_view pfx, bool quirks_lower_hay) noexcept {
     const size_t plen = pfx.size();
     if (plen == 0U || hay.size() <= plen) return false;
     size_t i = 0U;
@@ -83,13 +83,23 @@ bool has_ws_token_class_prefix(std::string_view hay, std::string_view pfx, bool 
         while (i < hay.size() && !is_css_selector_ws(hay[i])) ++i;
         const size_t tlen = i - start;
         if (tlen > plen && hay[start + plen] != '-') {
-            if (!ascii_ci) {
+            if (!quirks_lower_hay) {
                 if (hay.substr(start, plen) == pfx) return true;
             } else {
-                if (gravity_str_eq_ascii_ci(GravityStrSpan{hay.data() + start, plen},
-                                            GravityStrSpan{pfx.data(), plen})) {
-                    return true;
+                /* Selectors-5 quirks mode: class attribute value is ASCII-lowercased,
+                   but class-prefix selector itself is never case-folded. */
+                bool eq = true;
+                for (size_t k = 0U; k < plen; ++k) {
+                    const unsigned char ch = static_cast<unsigned char>(hay[start + k]);
+                    const char lc = (ch >= static_cast<unsigned char>('A') && ch <= static_cast<unsigned char>('Z'))
+                        ? static_cast<char>(ch + (static_cast<unsigned char>('a') - static_cast<unsigned char>('A')))
+                        : static_cast<char>(ch);
+                    if (lc != pfx[k]) {
+                        eq = false;
+                        break;
+                    }
                 }
+                if (eq) return true;
             }
         }
     }
@@ -490,6 +500,9 @@ bool parse_compound(const std::vector<Token>& tokens,
         if (pos >= end) return false;
         if (tokens[pos].kind == TokenKind::Ident) {
             out.type_lower = ascii_lower(tokens[pos].text);
+            if (tokens[pos].text != out.type_lower) {
+                out.required_type_ns = tokens[pos].text;
+            }
             ++pos;
             matched_any = true;
         } else if (tokens[pos].kind == TokenKind::Delim && tokens[pos].delim == '*') {
@@ -505,6 +518,9 @@ bool parse_compound(const std::vector<Token>& tokens,
         out.require_no_ns = true;
         if (tokens[pos].kind == TokenKind::Ident) {
             out.type_lower = ascii_lower(tokens[pos].text);
+            if (tokens[pos].text != out.type_lower) {
+                out.required_type_ns = tokens[pos].text;
+            }
             ++pos;
             matched_any = true;
         } else if (tokens[pos].kind == TokenKind::Delim && tokens[pos].delim == '*') {
@@ -543,6 +559,8 @@ bool parse_compound(const std::vector<Token>& tokens,
         if (namespaces != nullptr && namespaces->has_default) {
             out.has_type_ns_filter = true;
             out.required_type_ns = namespaces->default_uri;
+        } else if (tokens[pos].text != out.type_lower) {
+            out.required_type_ns = tokens[pos].text;
         }
         ++pos;
         matched_any = true;
@@ -691,6 +709,7 @@ bool parse_compound(const std::vector<Token>& tokens,
                 ++pos;
                 if (pos < end && tokens[pos].kind == TokenKind::Function &&
                     ascii_lower(tokens[pos].text) == "slotted") {
+                    if (out.pseudo_element != PseudoElementKind::None) return false;
                     ++pos;
                     size_t pd = 1U;
                     const size_t s_start = pos;
@@ -722,6 +741,7 @@ bool parse_compound(const std::vector<Token>& tokens,
                 }
                 if (pos < end && tokens[pos].kind == TokenKind::Function &&
                     ascii_lower(tokens[pos].text) == "part") {
+                    if (out.pseudo_element != PseudoElementKind::None) return false;
                     ++pos;
                     size_t pd = 1U;
                     const size_t p_start = pos;
@@ -797,6 +817,38 @@ bool parse_compound(const std::vector<Token>& tokens,
                     matched_any = true;
                     continue;
                 }
+                if (pos < end && tokens[pos].kind == TokenKind::Function &&
+                    ascii_lower(tokens[pos].text) == "picker") {
+                    if (out.pseudo_element != PseudoElementKind::None) return false;
+                    ++pos;
+                    const size_t pk_start = pos;
+                    size_t pd = 1U;
+                    while (pos < end && pd > 0U) {
+                        if (tokens[pos].kind == TokenKind::Function ||
+                            tokens[pos].kind == TokenKind::LeftParen) ++pd;
+                        else if (tokens[pos].kind == TokenKind::RightParen) {
+                            --pd;
+                            if (pd == 0U) break;
+                        }
+                        ++pos;
+                    }
+                    if (pd != 0U) return false;
+                    const size_t pk_end = pos;
+                    ++pos;
+                    std::vector<Token> arg_toks;
+                    for (size_t k = pk_start; k < pk_end; ++k) {
+                        if (tokens[k].kind != TokenKind::Whitespace) arg_toks.push_back(tokens[k]);
+                    }
+                    if (arg_toks.size() != 1U || arg_toks[0].kind != TokenKind::Ident ||
+                        ascii_lower(arg_toks[0].text) != "select") {
+                        return false;
+                    }
+                    out.pseudo_element = PseudoElementKind::WebkitUnknown;
+                    out.webkit_pseudo_raw = "picker(select)";
+                    out.part_pseudo_split = out.pseudos.size();
+                    matched_any = true;
+                    continue;
+                }
                 if (pos < end && tokens[pos].kind == TokenKind::Ident) {
                     const std::string pe = ascii_lower(tokens[pos].text);
                     ++pos;
@@ -813,9 +865,19 @@ bool parse_compound(const std::vector<Token>& tokens,
                         if (pnm == "details-content") { dst_pe = PseudoElementKind::DetailsContent; return true; }
                         return false;
                     };
+                    auto is_highlight_pe = [](std::string_view pnm) noexcept -> bool {
+                        return pnm == "target-text" || pnm == "spelling-error" ||
+                               pnm == "grammar-error" || pnm == "search-text";
+                    };
                     if (out.pseudo_element == PseudoElementKind::Part &&
                         out.part_sub_pseudo == PseudoElementKind::None &&
                         pe != "backdrop") {
+                        if (is_highlight_pe(pe)) {
+                            out.part_sub_pseudo = PseudoElementKind::WebkitUnknown;
+                            out.webkit_pseudo_raw = pe;
+                            matched_any = true;
+                            continue;
+                        }
                         if (!parse_std_pe(pe, out.part_sub_pseudo)) return false;
                         matched_any = true;
                         continue;
@@ -834,15 +896,40 @@ bool parse_compound(const std::vector<Token>& tokens,
                         matched_any = true;
                         continue;
                     }
+                    if ((out.pseudo_element == PseudoElementKind::Before ||
+                         out.pseudo_element == PseudoElementKind::After) &&
+                        (pe == "column" || pe == "scroll-marker")) {
+                        const std::string base =
+                            (out.pseudo_element == PseudoElementKind::Before) ? "before" : "after";
+                        out.pseudo_element = PseudoElementKind::WebkitUnknown;
+                        out.webkit_pseudo_raw = base + "::" + pe;
+                        out.part_pseudo_split = out.pseudos.size();
+                        matched_any = true;
+                        continue;
+                    }
+                    if (out.pseudo_element == PseudoElementKind::WebkitUnknown &&
+                        pe == "scroll-marker" &&
+                        (out.webkit_pseudo_raw == "column" ||
+                         out.webkit_pseudo_raw == "before::column" ||
+                         out.webkit_pseudo_raw == "after::column")) {
+                        out.webkit_pseudo_raw.append("::scroll-marker");
+                        matched_any = true;
+                        continue;
+                    }
                     if (out.pseudo_element != PseudoElementKind::None) return false;
                     if (!parse_std_pe(pe, out.pseudo_element)) {
-                        if (pe.starts_with("-webkit-")) {
+                        if (pe.starts_with("-webkit-") || is_highlight_pe(pe) ||
+                            pe == "column" || pe == "scroll-marker" ||
+                            pe == "scroll-marker-group" || pe == "picker-icon" ||
+                            pe == "checkmark") {
                             out.pseudo_element = PseudoElementKind::WebkitUnknown;
                             out.webkit_pseudo_raw = pe;
                             out.part_pseudo_split = out.pseudos.size();
                         } else {
                             return false;
                         }
+                    } else if (out.pseudo_element == PseudoElementKind::FileSelectorButton) {
+                        out.part_pseudo_split = out.pseudos.size();
                     }
                     matched_any = true;
                     continue;
@@ -872,16 +959,31 @@ bool parse_compound(const std::vector<Token>& tokens,
                     matched_any = true;
                     continue;
                 }
+                /* CSS Pseudo 4 (search-text): ::search-text:current (standalone or after ::part()). */
+                if (name == "current" &&
+                    ((out.pseudo_element == PseudoElementKind::WebkitUnknown &&
+                      out.part_sub_pseudo == PseudoElementKind::None) ||
+                     (out.pseudo_element == PseudoElementKind::Part &&
+                      out.part_sub_pseudo == PseudoElementKind::WebkitUnknown)) &&
+                    out.webkit_pseudo_raw == "search-text") {
+                    out.webkit_pseudo_raw.append(":current");
+                    matched_any = true;
+                    continue;
+                }
                 const bool is_user_action =
                     (name == "hover" || name == "active" || name == "focus" ||
                      name == "focus-visible" || name == "focus-within");
                 const bool is_scroll_btn_state =
                     (is_user_action || name == "disabled" || name == "enabled");
+                const bool is_webkit_ua_pe =
+                    (out.pseudo_element == PseudoElementKind::WebkitUnknown &&
+                     out.webkit_pseudo_raw.starts_with("-webkit-"));
                 if (out.part_sub_pseudo != PseudoElementKind::None) return false;
                 if (out.pseudo_element != PseudoElementKind::None &&
                     out.pseudo_element != PseudoElementKind::Part &&
+                    !(out.pseudo_element == PseudoElementKind::FileSelectorButton && is_user_action) &&
                     !(out.pseudo_element == PseudoElementKind::ScrollButton && is_scroll_btn_state) &&
-                    !(out.pseudo_element == PseudoElementKind::WebkitUnknown && is_user_action)) {
+                    !(is_webkit_ua_pe && is_user_action)) {
                     return false;
                 }
                 PseudoMatcher pm;
@@ -946,10 +1048,24 @@ bool parse_compound(const std::vector<Token>& tokens,
                 matched_any = true;
             } else if (pos < end && tokens[pos].kind == TokenKind::Function) {
                 const std::string fn = ascii_lower(tokens[pos].text);
-                if (out.part_sub_pseudo != PseudoElementKind::None) return false;
-                if (out.pseudo_element != PseudoElementKind::None &&
-                    (out.pseudo_element != PseudoElementKind::Part || fn == "has")) {
-                    return false;
+                const bool is_search_text_not =
+                    (fn == "not" &&
+                     ((out.pseudo_element == PseudoElementKind::WebkitUnknown &&
+                       out.part_sub_pseudo == PseudoElementKind::None) ||
+                      (out.pseudo_element == PseudoElementKind::Part &&
+                       out.part_sub_pseudo == PseudoElementKind::WebkitUnknown)) &&
+                     out.webkit_pseudo_raw == "search-text");
+                const bool is_fsb_logical =
+                    (out.pseudo_element == PseudoElementKind::FileSelectorButton &&
+                     out.part_sub_pseudo == PseudoElementKind::None &&
+                     (fn == "is" || fn == "where" || fn == "not"));
+                if (!is_search_text_not) {
+                    if (out.part_sub_pseudo != PseudoElementKind::None) return false;
+                    if (out.pseudo_element != PseudoElementKind::None &&
+                        !is_fsb_logical &&
+                        (out.pseudo_element != PseudoElementKind::Part || fn == "has")) {
+                        return false;
+                    }
                 }
                 ++pos;
                 size_t p_depth = 1U;
@@ -989,6 +1105,20 @@ bool parse_compound(const std::vector<Token>& tokens,
                 }
                 const size_t arg_end = pos;
                 if (pos < end && tokens[pos].kind == TokenKind::RightParen) ++pos; /* consume ')' */
+                if (is_search_text_not) {
+                    size_t ts = arg_start;
+                    size_t te = arg_end;
+                    while (ts < te && tokens[ts].kind == TokenKind::Whitespace) ++ts;
+                    while (te > ts && tokens[te - 1U].kind == TokenKind::Whitespace) --te;
+                    if (te - ts == 2U && tokens[ts].kind == TokenKind::Colon &&
+                        tokens[ts + 1U].kind == TokenKind::Ident &&
+                        ascii_lower(tokens[ts + 1U].text) == "current") {
+                        out.webkit_pseudo_raw.append(":not(:current)");
+                        matched_any = true;
+                        continue;
+                    }
+                    return false;
+                }
                 if (bad_any_value &&
                     (fn == "not" || fn == "is" || fn == "where" || fn == "has" ||
                      fn == "host" || fn == "host-context")) {
@@ -1700,16 +1830,16 @@ bool compute_element_is_rtl(const GravityDocument* doc, GravityNodeId element) {
 bool is_form_control_tag(std::string_view tag_lower) noexcept {
     return tag_lower == "button" || tag_lower == "input" || tag_lower == "select" ||
            tag_lower == "textarea" || tag_lower == "optgroup" || tag_lower == "option" ||
-           tag_lower == "fieldset";
+           tag_lower == "fieldset" || tag_lower == "rangegroup";
 }
 
 uint32_t lookup_interaction_bits(GravityNodeId element,
                                  const GravityNodeInteractionState* states,
                                  size_t state_count) noexcept;
 
-bool is_element_disabled(const GravityDocument* doc,
-                         GravityNodeId elem,
-                         const SelectorMatchCtx& mctx) {
+bool is_element_disabled_direct(const GravityDocument* doc,
+                                GravityNodeId elem,
+                                const SelectorMatchCtx& mctx) {
     const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, elem)));
     if (!is_form_control_tag(tag)) return false;
     if ((lookup_interaction_bits(elem, mctx.states, mctx.state_count) & GRAVITY_STATE_DISABLED) != 0U) {
@@ -1718,40 +1848,93 @@ bool is_element_disabled(const GravityDocument* doc,
     std::string_view unused;
     if (get_elem_attr_ci(doc, elem, "disabled", unused)) return true;
     if (tag == "option" || tag == "optgroup") {
+        /* WHATWG HTML #concept-option-disabled: walk ancestors stopping at invalid nesting boundaries. */
+        size_t optgroup_depth = (tag == "optgroup") ? 1U : 0U;
         for (GravityNodeId anc = gravity_dom_node_parent(doc, elem);
              anc != GRAVITY_NODE_INVALID;
              anc = gravity_dom_node_parent(doc, anc)) {
             if (gravity_dom_node_kind(doc, anc) != GRAVITY_NODE_ELEMENT) continue;
             const std::string atag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, anc)));
-            if ((atag == "optgroup" && tag == "option") || atag == "select") {
-                if ((lookup_interaction_bits(anc, mctx.states, mctx.state_count) & GRAVITY_STATE_DISABLED) != 0U ||
-                    get_elem_attr_ci(doc, anc, "disabled", unused)) {
+            if (atag == "option" || atag == "hr" || atag == "datalist") break;
+            if (atag == "optgroup") {
+                ++optgroup_depth;
+                if (optgroup_depth > 1U) break;
+                if (tag == "option" &&
+                    ((lookup_interaction_bits(anc, mctx.states, mctx.state_count) & GRAVITY_STATE_DISABLED) != 0U ||
+                     get_elem_attr_ci(doc, anc, "disabled", unused))) {
                     return true;
                 }
+                continue;
             }
-            if (atag == "select") break;
+            if (atag == "select") {
+                return is_element_disabled_direct(doc, anc, mctx);
+            }
         }
     }
-    /* HTML §4.10.17: controls inside disabled fieldset (outside first legend child) */
-    GravityNodeId child_under_fs = elem;
-    for (GravityNodeId p = gravity_dom_node_parent(doc, elem);
-         p != GRAVITY_NODE_INVALID;
-         child_under_fs = p, p = gravity_dom_node_parent(doc, p)) {
-        if (gravity_dom_node_kind(doc, p) != GRAVITY_NODE_ELEMENT) continue;
-        if (ascii_lower(from_span(gravity_dom_node_tag_name(doc, p))) == "fieldset" &&
-            get_elem_attr_ci(doc, p, "disabled", unused)) {
-            GravityNodeId first_legend = GRAVITY_NODE_INVALID;
-            for (GravityNodeId fc = gravity_dom_node_first_child(doc, p);
-                 fc != GRAVITY_NODE_INVALID;
-                 fc = gravity_dom_node_next_sibling(doc, fc)) {
-                if (gravity_dom_node_kind(doc, fc) == GRAVITY_NODE_ELEMENT &&
-                    ascii_lower(from_span(gravity_dom_node_tag_name(doc, fc))) == "legend") {
-                    first_legend = fc;
-                    break;
+    /* HTML §4.10.17 + OpenUI rangegroup: controls inside disabled fieldset/rangegroup (outside first direct legend) */
+    if (tag != "option" && tag != "optgroup") {
+        GravityNodeId child_under_grp = elem;
+        for (GravityNodeId p = gravity_dom_node_parent(doc, elem);
+             p != GRAVITY_NODE_INVALID;
+             child_under_grp = p, p = gravity_dom_node_parent(doc, p)) {
+            if (gravity_dom_node_kind(doc, p) != GRAVITY_NODE_ELEMENT) continue;
+            const std::string ptag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, p)));
+            if ((ptag == "fieldset" || ptag == "rangegroup") &&
+                get_elem_attr_ci(doc, p, "disabled", unused)) {
+                GravityNodeId first_legend = GRAVITY_NODE_INVALID;
+                for (GravityNodeId fc = gravity_dom_node_first_child(doc, p);
+                     fc != GRAVITY_NODE_INVALID;
+                     fc = gravity_dom_node_next_sibling(doc, fc)) {
+                    if (gravity_dom_node_kind(doc, fc) == GRAVITY_NODE_ELEMENT &&
+                        ascii_lower(from_span(gravity_dom_node_tag_name(doc, fc))) == "legend") {
+                        first_legend = fc;
+                        break;
+                    }
                 }
+                if (child_under_grp != first_legend) return true;
             }
-            if (child_under_fs != first_legend) return true;
         }
+    }
+    return false;
+}
+
+bool is_element_disabled(const GravityDocument* doc,
+                         GravityNodeId elem,
+                         const SelectorMatchCtx& mctx) {
+    if (is_element_disabled_direct(doc, elem, mctx)) return true;
+    const std::string tag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, elem)));
+    if (tag == "rangegroup") {
+        /* Aggregate disabledness: a <rangegroup> with >=1 participating range input matches :disabled if all are disabled. */
+        size_t total_ranges = 0U;
+        size_t disabled_ranges = 0U;
+        std::vector<GravityNodeId> stk;
+        for (GravityNodeId c = gravity_dom_node_first_child(doc, elem);
+             c != GRAVITY_NODE_INVALID;
+             c = gravity_dom_node_next_sibling(doc, c)) {
+            stk.push_back(c);
+        }
+        while (!stk.empty()) {
+            const GravityNodeId cur = stk.back();
+            stk.pop_back();
+            if (gravity_dom_node_kind(doc, cur) != GRAVITY_NODE_ELEMENT) continue;
+            const std::string ctag = ascii_lower(from_span(gravity_dom_node_tag_name(doc, cur)));
+            if (ctag == "rangegroup") continue;
+            if (ctag == "input") {
+                std::string_view tp_v;
+                if (get_elem_attr_ci(doc, cur, "type", tp_v) &&
+                    ascii_lower(trim_ascii_ws(tp_v)) == "range") {
+                    ++total_ranges;
+                    if (is_element_disabled_direct(doc, cur, mctx)) ++disabled_ranges;
+                }
+                continue;
+            }
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                stk.push_back(ch);
+            }
+        }
+        if (total_ranges > 0U && total_ranges == disabled_ranges) return true;
     }
     return false;
 }
@@ -1955,8 +2138,18 @@ bool match_compound_ctx(const CompoundSelector& comp,
     }
     if (!comp.type_lower.empty()) {
         const std::string_view tag = from_span(gravity_dom_node_tag_name(doc, element));
-        if (!gravity_str_eq_ascii_ci(to_span(tag), to_span(comp.type_lower))) {
-            return false;
+        if (gravity_dom_node_namespace(doc, element) == GRAVITY_NS_HTML) {
+            if (!gravity_str_eq_ascii_ci(to_span(tag), to_span(comp.type_lower))) {
+                return false;
+            }
+        } else {
+            const std::string_view expected_tag =
+                (!comp.has_type_ns_filter && !comp.required_type_ns.empty())
+                    ? std::string_view(comp.required_type_ns)
+                    : std::string_view(comp.type_lower);
+            if (tag != expected_tag) {
+                return false;
+            }
         }
     }
     const bool is_quirks = (gravity_document_quirks_mode(doc) == GRAVITY_QUIRKS_YES);
@@ -3638,6 +3831,7 @@ void serialize_compound(const gravity::css_internal::CompoundSelector& comp,
     };
     const bool split_part =
         (comp.pseudo_element == PseudoElementKind::Part ||
+         comp.pseudo_element == PseudoElementKind::FileSelectorButton ||
          comp.pseudo_element == PseudoElementKind::ScrollButton ||
          comp.pseudo_element == PseudoElementKind::WebkitUnknown);
     const size_t split_idx = split_part ? std::min(comp.part_pseudo_split, comp.pseudos.size())
@@ -3674,7 +3868,12 @@ void serialize_compound(const gravity::css_internal::CompoundSelector& comp,
                 break;
             case PseudoElementKind::WebkitUnknown:
                 dst.append("::");
-                append_escaped_css_ident(dst, comp.webkit_pseudo_raw);
+                if (comp.webkit_pseudo_raw.find(':') != std::string::npos ||
+                    comp.webkit_pseudo_raw.find('(') != std::string::npos) {
+                    dst.append(comp.webkit_pseudo_raw);
+                } else {
+                    append_escaped_css_ident(dst, comp.webkit_pseudo_raw);
+                }
                 break;
             default: break;
         }

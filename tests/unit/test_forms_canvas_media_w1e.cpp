@@ -580,6 +580,54 @@ playP.then(() => { throw new Error('play should reject on pause'); }, e => {
     GRAVITY_TEST_CHECK(r.ok);
     return 0;
 }
+
+int test_w2_forms_media_vtt_and_placeholder_regressions() {
+    constexpr std::string_view kHtml = R"HTML(<!doctype html>
+<html><body>
+<div id="out">FAIL</div>
+<form id="f"><div id="wrap"><input id="r1" type="radio" name="g" checked><input id="r2" type="radio" name="g"></div></form>
+<input id="ph_empty" placeholder="">
+<video id="mv"></video>
+<script>
+const assert = (c, m) => { if (!c) throw new Error('ASSERT: ' + m); };
+
+/* 1. Empty placeholder still matches :placeholder-shown (HTML §4.10.5.3.10) */
+assert(document.getElementById('ph_empty').matches(':placeholder-shown') === true, 'empty placeholder matches :placeholder-shown');
+
+/* 2. Subtree form-owner disconnect resets radio group association */
+const f = document.getElementById('f');
+const wrap = document.getElementById('wrap');
+const r1 = document.getElementById('r1');
+assert(r1.form === f, 'r1 initially owned by f');
+wrap.remove();
+assert(r1.form === null, 'r1 form cleared after ancestor wrapper removed');
+
+/* 3. VTTCue empty cue getCueAsHTML returns empty Text node */
+const emptyCue = new VTTCue(0, 1, '');
+const frag = emptyCue.getCueAsHTML();
+assert(frag.childNodes.length === 0 || (frag.childNodes.length === 1 && frag.firstChild.nodeType === 3 && frag.firstChild.data === ''), 'empty VTTCue fragment');
+
+/* 4. HTMLMediaElement srcObject resets currentSrc & default track honors before play macrotask */
+const mv = document.getElementById('mv');
+mv.src = 'data:video/mp4;base64,AAAAGGZ0eXBpc29t';
+mv.srcObject = {};
+assert(mv.currentSrc === '', 'srcObject clears currentSrc');
+mv.srcObject = null;
+const tr = document.createElement('track');
+tr.default = true;
+mv.appendChild(tr);
+assert(tr.track.cues === null, 'track cues null before honor-user-prefs task');
+mv.onplay = () => {
+  assert(tr.track.cues !== null && tr.track.mode === 'showing', 'default track enabled before play task');
+  document.getElementById('out').textContent = 'PASS';
+};
+mv.play();
+</script>
+</body></html>)HTML";
+    const JsTestRun r = run_html_script_case(kHtml);
+    GRAVITY_TEST_CHECK(r.ok);
+    return 0;
+}
 #endif
 
 } /* namespace */
@@ -592,6 +640,7 @@ int main() {
     GRAVITY_RUN_TEST(test_w1e_canvas2d_software_backing_store);
     GRAVITY_RUN_TEST(test_w1e_embedded_images_picture_maps);
     GRAVITY_RUN_TEST(test_w1e_media_state_machine_and_tracks);
+    GRAVITY_RUN_TEST(test_w2_forms_media_vtt_and_placeholder_regressions);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

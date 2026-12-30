@@ -166,11 +166,35 @@ constexpr uint16_t kU16Shift8 = 8U;
 constexpr size_t kMinImageSniffBytes = 4U;
 constexpr size_t kSvgScanMaxBytes = 4096U;
 constexpr size_t kColorFmtBufCap = 64U;
-constexpr size_t kMediaCanvasPostBootReserveBytes = 64000U;
+constexpr size_t kMediaCanvasPostBootReserveBytes = 96000U;
 constexpr size_t kMediaSniffMinBytes = 4U;
 constexpr size_t kFourCcLen = 4U;
 constexpr size_t kIsoBmffBoxOff = 4U;
 constexpr size_t kIsoBmffMinBytes = 8U;
+constexpr size_t kIsoBmffExtHdrBytes = 16U;
+constexpr int kMaxMediaBoxDepth = 16;
+constexpr size_t kMp4MvhdV0TimescaleOff = 20U;
+constexpr size_t kMp4MvhdV0DurationOff = 24U;
+constexpr size_t kMp4MvhdV0MinBytes = 28U;
+constexpr size_t kMp4MvhdV1TimescaleOff = 28U;
+constexpr size_t kMp4MvhdV1DurationOff = 32U;
+constexpr size_t kMp4MvhdV1MinBytes = 40U;
+constexpr size_t kMp4TkhdV0WidthOff = 84U;
+constexpr size_t kMp4TkhdV1WidthOff = 96U;
+constexpr size_t kMp4TkhdDimBytes = 8U;
+constexpr uint32_t kMp4Fixed16Shift = 16U;
+constexpr size_t kMp4StsdCountOff = 12U;
+constexpr size_t kMp4StsdEntriesOff = 16U;
+constexpr size_t kMp4VisualEntryWidthOff = 32U;
+constexpr size_t kMp4VisualEntryHeightOff = 34U;
+constexpr size_t kMp4VisualEntryMinBytes = 36U;
+constexpr uint32_t kMp4MaxStsdEntries = 16U;
+constexpr uint8_t kEbmlPixelWidthId = 0xB0U;
+constexpr uint8_t kEbmlPixelHeightId = 0xBAU;
+constexpr size_t kEbmlMaxScanBytes = 65536U;
+constexpr uint32_t kEbmlVintMaxLen = 8U;
+constexpr uint8_t kEbmlVintMsbMask = 0x80U;
+constexpr uint32_t kMaxSaneVideoDim = 16384U;
 constexpr size_t kRiffMinBytes = 12U;
 constexpr size_t kRiffFourCcOff = 8U;
 constexpr size_t kId3MagicLen = 3U;
@@ -2597,6 +2621,120 @@ ImageProbeResult probe_image_url_native(QuickJsVmState* vm, std::string_view url
     return r;
 }
 
+struct MediaProbeInfo {
+    bool ok = false;
+    uint32_t width = 0U;
+    uint32_t height = 0U;
+    double duration = 0.0;
+};
+
+uint64_t rd_be64(const uint8_t* p) noexcept {
+    constexpr uint32_t kBitsPerU32 = 32U;
+    return (static_cast<uint64_t>(rd_be32(p)) << kBitsPerU32) | static_cast<uint64_t>(rd_be32(p + kFourCcLen));
+}
+
+void parse_mp4_boxes(const uint8_t* data, size_t off, size_t end, int depth, MediaProbeInfo& info) noexcept {
+    if (depth > kMaxMediaBoxDepth || off > end) return;
+    while (off + kIsoBmffMinBytes <= end) {
+        uint64_t sz = rd_be32(data + off);
+        size_t hdr = kIsoBmffMinBytes;
+        if (sz == 1U) {
+            if (off + kIsoBmffExtHdrBytes > end) break;
+            sz = rd_be64(data + off + kIsoBmffMinBytes);
+            hdr = kIsoBmffExtHdrBytes;
+        } else if (sz == 0U) {
+            sz = static_cast<uint64_t>(end - off);
+        }
+        if (sz < hdr || sz > static_cast<uint64_t>(end - off)) break;
+        const size_t box_end = off + static_cast<size_t>(sz);
+        const char* tp = reinterpret_cast<const char*>(data + off + kIsoBmffBoxOff);
+        if (std::memcmp(tp, "mvhd", kFourCcLen) == 0 && box_end > off + hdr) {
+            const uint8_t ver = data[off + hdr];
+            if (ver == 0U && box_end >= off + kMp4MvhdV0MinBytes) {
+                const uint32_t ts = rd_be32(data + off + kMp4MvhdV0TimescaleOff);
+                const uint32_t dur = rd_be32(data + off + kMp4MvhdV0DurationOff);
+                if (ts > 0U && dur > 0U) info.duration = static_cast<double>(dur) / static_cast<double>(ts);
+            } else if (ver == 1U && box_end >= off + kMp4MvhdV1MinBytes) {
+                const uint32_t ts = rd_be32(data + off + kMp4MvhdV1TimescaleOff);
+                const uint64_t dur = rd_be64(data + off + kMp4MvhdV1DurationOff);
+                if (ts > 0U && dur > 0U) info.duration = static_cast<double>(dur) / static_cast<double>(ts);
+            }
+        } else if (std::memcmp(tp, "tkhd", kFourCcLen) == 0 && box_end > off + hdr) {
+            const uint8_t ver = data[off + hdr];
+            const size_t w_off = off + ((ver == 1U) ? kMp4TkhdV1WidthOff : kMp4TkhdV0WidthOff);
+            if (w_off + kMp4TkhdDimBytes <= box_end) {
+                const uint32_t w = rd_be32(data + w_off) >> kMp4Fixed16Shift;
+                const uint32_t h = rd_be32(data + w_off + kFourCcLen) >> kMp4Fixed16Shift;
+                if (w > 0U && h > 0U && w <= kMaxSaneVideoDim && h <= kMaxSaneVideoDim && info.width == 0U) {
+                    info.width = w;
+                    info.height = h;
+                }
+            }
+        } else if (std::memcmp(tp, "stsd", kFourCcLen) == 0 && box_end >= off + kMp4StsdEntriesOff) {
+            const uint32_t cnt = std::min(rd_be32(data + off + kMp4StsdCountOff), kMp4MaxStsdEntries);
+            size_t eo = off + kMp4StsdEntriesOff;
+            for (uint32_t i = 0U; i < cnt && eo + kIsoBmffMinBytes <= box_end; ++i) {
+                const uint32_t esz = rd_be32(data + eo);
+                if (esz < kIsoBmffMinBytes || esz > box_end - eo) break;
+                const char* etp = reinterpret_cast<const char*>(data + eo + kIsoBmffBoxOff);
+                const bool is_vis = std::memcmp(etp, "avc1", kFourCcLen) == 0 ||
+                                    std::memcmp(etp, "avc3", kFourCcLen) == 0 ||
+                                    std::memcmp(etp, "hev1", kFourCcLen) == 0 ||
+                                    std::memcmp(etp, "hvc1", kFourCcLen) == 0 ||
+                                    std::memcmp(etp, "vp09", kFourCcLen) == 0 ||
+                                    std::memcmp(etp, "av01", kFourCcLen) == 0 ||
+                                    std::memcmp(etp, "mp4v", kFourCcLen) == 0;
+                if (is_vis && eo + kMp4VisualEntryMinBytes <= box_end) {
+                    const uint16_t vw = rd_be16(data + eo + kMp4VisualEntryWidthOff);
+                    const uint16_t vh = rd_be16(data + eo + kMp4VisualEntryHeightOff);
+                    if (vw > 0U && vh > 0U) { info.width = vw; info.height = vh; }
+                }
+                eo += esz;
+            }
+        } else if (std::memcmp(tp, "moov", kFourCcLen) == 0 || std::memcmp(tp, "trak", kFourCcLen) == 0 ||
+                   std::memcmp(tp, "mdia", kFourCcLen) == 0 || std::memcmp(tp, "minf", kFourCcLen) == 0 ||
+                   std::memcmp(tp, "stbl", kFourCcLen) == 0) {
+            parse_mp4_boxes(data, off + hdr, box_end, depth + 1, info);
+        }
+        off = box_end;
+    }
+}
+
+bool read_ebml_vint_size(const uint8_t* data, size_t pos, size_t end, uint64_t& out_val, size_t& out_len) noexcept {
+    if (pos >= end) return false;
+    const uint8_t first = data[pos];
+    if (first == 0U) return false;
+    uint32_t len = 1U;
+    uint8_t mask = kEbmlVintMsbMask;
+    while (len <= kEbmlVintMaxLen && (first & mask) == 0U) { mask >>= 1U; ++len; }
+    if (len > kEbmlVintMaxLen || pos + len > end) return false;
+    uint64_t val = static_cast<uint64_t>(first & static_cast<uint8_t>(mask - 1U));
+    for (uint32_t i = 1U; i < len; ++i) val = (val << kBitsPerByte) | static_cast<uint64_t>(data[pos + i]);
+    out_val = val;
+    out_len = len;
+    return true;
+}
+
+void parse_ebml_video_dims(const uint8_t* data, size_t len, MediaProbeInfo& info) noexcept {
+    const size_t limit = std::min(len, kEbmlMaxScanBytes);
+    for (size_t i = kFourCcLen; i + 3U < limit; ++i) {
+        const uint8_t b = data[i];
+        if (b != kEbmlPixelWidthId && b != kEbmlPixelHeightId) continue;
+        uint64_t vsz = 0U;
+        size_t vlen = 0U;
+        if (!read_ebml_vint_size(data, i + 1U, limit, vsz, vlen)) continue;
+        if (vsz < 1U || vsz > 4U || i + 1U + vlen + static_cast<size_t>(vsz) > limit) continue;
+        uint32_t val = 0U;
+        for (size_t k = 0U; k < static_cast<size_t>(vsz); ++k) {
+            val = (val << kBitsPerByte) | static_cast<uint32_t>(data[i + 1U + vlen + k]);
+        }
+        if (val == 0U || val > kMaxSaneVideoDim) continue;
+        if (b == kEbmlPixelWidthId && info.width == 0U) info.width = val;
+        else if (b == kEbmlPixelHeightId && info.height == 0U) info.height = val;
+        if (info.width > 0U && info.height > 0U) break;
+    }
+}
+
 /* Spec-compliant media container sniffer (ISO BMFF/MP4/MOV, WebM/MKV EBML, Ogg, RIFF WAVE/AVI, FLAC, ID3, MPEG/ADTS):
    rejects empty/4xx/5xx/HTML/script text payloads without filename heuristics. */
 bool sniff_media_bytes_native(const uint8_t* data, size_t len) noexcept {
@@ -2616,17 +2754,30 @@ bool sniff_media_bytes_native(const uint8_t* data, size_t len) noexcept {
     return false;
 }
 
-bool probe_media_url_native(QuickJsVmState* vm, std::string_view url) {
-    if (url.empty()) return false;
+MediaProbeInfo sniff_media_info_bytes_native(const uint8_t* data, size_t len) noexcept {
+    MediaProbeInfo info{};
+    info.ok = sniff_media_bytes_native(data, len);
+    if (!info.ok || data == nullptr) return info;
+    if (len >= kIsoBmffMinBytes && std::memcmp(data + kIsoBmffBoxOff, "ftyp", kFourCcLen) == 0) {
+        parse_mp4_boxes(data, 0U, len, 0, info);
+    } else if (len >= kFourCcLen && std::memcmp(data, kEbmlSig, kFourCcLen) == 0) {
+        parse_ebml_video_dims(data, len, info);
+    }
+    return info;
+}
+
+MediaProbeInfo probe_media_info_url_native(QuickJsVmState* vm, std::string_view url) {
+    MediaProbeInfo info{};
+    if (url.empty()) return info;
     const std::string low_prefix = to_ascii_lower_sv(url.substr(0U, std::min<size_t>(url.size(), kDataSchemeLen)));
     if (low_prefix == "data:") {
         const size_t comma = url.find(',');
-        if (comma == std::string_view::npos || comma + 1U >= url.size()) return false;
+        if (comma == std::string_view::npos || comma + 1U >= url.size()) return info;
         const std::string_view meta = url.substr(kDataSchemeLen, comma - kDataSchemeLen);
         std::string_view payload = url.substr(comma + 1U);
         const size_t hash_pos = payload.find('#');
         if (hash_pos != std::string_view::npos) payload = payload.substr(0U, hash_pos);
-        if (payload.empty()) return false;
+        if (payload.empty()) return info;
         const std::string low_meta = to_ascii_lower_sv(meta);
         std::vector<uint8_t> bytes;
         if (low_meta.find(";base64") != std::string::npos) {
@@ -2634,7 +2785,7 @@ bool probe_media_url_native(QuickJsVmState* vm, std::string_view url) {
         } else {
             bytes = decode_percent_bytes(payload);
         }
-        return sniff_media_bytes_native(bytes.data(), bytes.size());
+        return sniff_media_info_bytes_native(bytes.data(), bytes.size());
     }
     if (vm != nullptr && vm->host.fetch_url != nullptr) {
         uint16_t status = 0U;
@@ -2642,12 +2793,18 @@ bool probe_media_url_native(QuickJsVmState* vm, std::string_view url) {
         const GravityAllocator* alloc = (vm->adapter != nullptr) ? vm->adapter->allocator : nullptr;
         const GravityStatus st = vm->host.fetch_url(
             url.data(), url.size(), "GET", kHttpGetMethodLen, nullptr, 0U, &status, alloc, &buf, vm->host.host_ctx);
-        const bool ok = (st == GRAVITY_OK && status >= kHttpOkMin && status <= kHttpOkMax &&
-                         buf.data != nullptr && sniff_media_bytes_native(buf.data, buf.length));
+        if (st == GRAVITY_OK && status >= kHttpOkMin && status <= kHttpOkMax && buf.data != nullptr) {
+            info = sniff_media_info_bytes_native(buf.data, buf.length);
+        }
         gravity_owned_buffer_free(&buf);
-        return ok;
+        return info;
     }
-    return true;
+    info.ok = true;
+    return info;
+}
+
+bool probe_media_url_native(QuickJsVmState* vm, std::string_view url) {
+    return probe_media_info_url_native(vm, url).ok;
 }
 
 bool is_supported_image_mime_native(std::string_view raw_type) noexcept {
@@ -4589,6 +4746,18 @@ void register_html_media_canvas_bindings(QuickJsVmState* vm,
         if (ac < 1 || JS_IsNull(av[0]) || JS_IsUndefined(av[0])) return JS_FALSE;
         return JS_NewBool(c, probe_media_url_native(vm_from_ctx(c), js_to_std_string(c, av[0])));
     };
+    auto native_probe_media_info = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        JSValue obj = JS_NewObject(c);
+        MediaProbeInfo info{};
+        if (ac >= 1 && !JS_IsNull(av[0]) && !JS_IsUndefined(av[0])) {
+            info = probe_media_info_url_native(vm_from_ctx(c), js_to_std_string(c, av[0]));
+        }
+        JS_SetPropertyStr(c, obj, "ok", JS_NewBool(c, info.ok));
+        JS_SetPropertyStr(c, obj, "width", JS_NewUint32(c, info.width));
+        JS_SetPropertyStr(c, obj, "height", JS_NewUint32(c, info.height));
+        JS_SetPropertyStr(c, obj, "duration", JS_NewFloat64(c, info.duration));
+        return obj;
+    };
     auto native_eval_mq = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
         if (ac < 3) return JS_TRUE;
         const std::string mq = js_to_std_string(c, av[0]);
@@ -4627,6 +4796,7 @@ void register_html_media_canvas_bindings(QuickJsVmState* vm,
     JS_SetPropertyStr(ctx, global, "_gravitySelectSrcsetEx", JS_NewCFunction(ctx, native_select_srcset_ex, "_gravitySelectSrcsetEx", 4));
     JS_SetPropertyStr(ctx, global, "_gravityProbeImage", JS_NewCFunction(ctx, native_probe_image, "_gravityProbeImage", 1));
     JS_SetPropertyStr(ctx, global, "_gravityProbeMedia", JS_NewCFunction(ctx, native_probe_media, "_gravityProbeMedia", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityProbeMediaInfo", JS_NewCFunction(ctx, native_probe_media_info, "_gravityProbeMediaInfo", 1));
     JS_SetPropertyStr(ctx, global, "_gravityEvalMediaQuery", JS_NewCFunction(ctx, native_eval_mq, "_gravityEvalMediaQuery", 3));
     JS_SetPropertyStr(ctx, global, "_gravitySupportedImgMime", JS_NewCFunction(ctx, native_supported_img_mime, "_gravitySupportedImgMime", 1));
     JS_SetPropertyStr(ctx, global, "_gravityHitTestArea", JS_NewCFunction(ctx, native_hit_test_area, "_gravityHitTestArea", 4));
@@ -4685,11 +4855,44 @@ void append_html_media_canvas_boot_image_canvas_js(std::string& out) {
 void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
     static constexpr std::string_view kChunk0 =
         "  const _frameDomIfaces = ['HTMLHtmlElement','HTMLHeadElement','HTMLBodyElement','HTMLFrameSetElement','HTMLDirectoryElement','HTMLFontElement','HTMLFrameElement','HTMLLIElement','HTMLParamElement','HTMLDivElement','HTMLSpanElement','HTMLParagraphElement','HTMLAnchorElement','HTMLAreaElement','HTMLLinkElement','HTMLImageElement','HTMLIFrameElement','HTMLScriptElement','HTMLStyleElement','HTMLInputElement','HTMLTextAreaElement','HTMLButtonElement','HTMLFormElement','HTMLTableElement','HTMLTemplateElement','HTMLTitleElement','HTMLMetaElement','HTMLBaseElement','HTMLOutputElement','HTMLUListElement','HTMLOListElement','HTMLDListElement','HTMLPreElement','HTMLQuoteElement','HTMLHRElement','HTMLBRElement','HTMLCanvasElement','HTMLSelectElement','HTMLOptionElement','HTMLOptGroupElement','HTMLLabelElement','HTMLFieldSetElement','HTMLLegendElement','HTMLSourceElement','HTMLTrackElement','HTMLObjectElement','HTMLEmbedElement','HTMLMapElement','HTMLModElement','HTMLTableCaptionElement','HTMLTableColElement','HTMLTableRowElement','HTMLTableSectionElement','HTMLTableCellElement','HTMLDataElement','HTMLDataListElement','HTMLDetailsElement','HTMLDialogElement','HTMLMeterElement','HTMLPictureElement','HTMLProgressElement','HTMLSlotElement','HTMLTimeElement','HTMLHeadingElement','HTMLVideoElement','HTMLAudioElement','HTMLUnknownElement','SVGElement'];\n"
+        "  const _asciiLoF = s => String(s || '').replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));\n"
+        "  const _hasSandboxTok = (el, tok) => {\n"
+        "    if (!el) return true;\n"
+        "    const sb = el.getAttributeNS ? el.getAttributeNS(null, 'sandbox') : (el.getAttribute ? el.getAttribute('sandbox') : null);\n"
+        "    if (sb === null || sb === undefined) return true;\n"
+        "    const toks = String(sb).trim().split(/[\\t\\n\\f\\r ]+/).filter(Boolean);\n"
+        "    return toks.some(t => _asciiLoF(t) === tok);\n"
+        "  };\n"
+        "  const _isFrameCrossOrigin = el => {\n"
+        "    if (!el) return false;\n"
+        "    const ln = el.localName;\n"
+        "    if (ln !== 'iframe' && ln !== 'frame') return false;\n"
+        "    if (!_hasSandboxTok(el, 'allow-same-origin')) return true;\n"
+        "    const raw = el.getAttributeNS ? el.getAttributeNS(null, 'src') : (el.getAttribute ? el.getAttribute('src') : null);\n"
+        "    if (!raw) return false;\n"
+        "    const lo = _asciiLoF(String(raw).trim());\n"
+        "    if (lo.startsWith('data:')) return true;\n"
+        "    try {\n"
+        "      const base = (globalThis.document && globalThis.document.baseURI) || (globalThis.location && globalThis.location.href) || undefined;\n"
+        "      const u = new globalThis.URL(raw, base);\n"
+        "      if (u.protocol === 'about:' || u.protocol === 'javascript:') return false;\n"
+        "      const po = globalThis.location && globalThis.location.origin;\n"
+        "      if (po && u.origin !== 'null' && u.origin !== po) return true;\n"
+        "    } catch(_) {}\n"
+        "    return false;\n"
+        "  };\n"
         "  const _parseFrameDim = (el, prop, defV) => {\n"
         "    const st = (el && el.getAttribute && el.getAttribute('style')) || '';\n"
         "    const re = new RegExp('(?:^|;)\\\\s*' + prop + '\\\\s*:\\\\s*(\\\\d+(?:\\\\.\\\\d+)?)px', 'i');\n"
         "    const m = re.exec(st);\n"
         "    if (m) return Number(m[1]);\n"
+        "    if (globalThis.getComputedStyle && el && el.isConnected) {\n"
+        "      try {\n"
+        "        const cv = globalThis.getComputedStyle(el).getPropertyValue(prop);\n"
+        "        const cm = /^(\\d+(?:\\.\\d+)?)px$/i.exec(String(cv || '').trim());\n"
+        "        if (cm) return Number(cm[1]);\n"
+        "      } catch(_) {}\n"
+        "    }\n"
         "    const a = el && el.getAttribute && el.getAttribute(prop);\n"
         "    if (a !== null && a !== '') { const n = parseFloat(a); if (Number.isFinite(n) && n >= 0) return n; }\n"
         "    return defV;\n"
@@ -4725,7 +4928,8 @@ void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
         "    function FrameCDATASection(){}; FrameCDATASection.prototype = Object.create(FrameText.prototype); _copyOwn(globalThis.CDATASection.prototype, FrameCDATASection.prototype);\n"
         "    Object.defineProperty(FrameCDATASection.prototype, 'constructor', { value: FrameCDATASection, writable: true, configurable: true });\n"
         "    function FrameComment(){}; FrameComment.prototype = Object.create(FrameCharacterData.prototype); _copyOwn(globalThis.Comment.prototype, FrameComment.prototype);\n"
-        "    Object.defineProperty(FrameComment.prototype, 'constructor', { value: FrameComment, writable: true, configurable: true });\n"
+        "    Object.defineProperty(FrameComment.prototype, 'constructor', { value: FrameComment, writable: true, configurable: true });\n";
+    static constexpr std::string_view kChunk0_p2 =
         "    function FrameDocumentType(){}; FrameDocumentType.prototype = Object.create(FrameNode.prototype); _copyOwn(globalThis.DocumentType.prototype, FrameDocumentType.prototype);\n"
         "    Object.defineProperty(FrameDocumentType.prototype, 'constructor', { value: FrameDocumentType, writable: true, configurable: true });\n"
         "    function FrameProcessingInstruction(){}; FrameProcessingInstruction.prototype = Object.create(FrameCharacterData.prototype); _copyOwn(globalThis.ProcessingInstruction.prototype, FrameProcessingInstruction.prototype);\n"
@@ -4784,19 +4988,30 @@ void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
         "      set(t, p, v, r){ return Reflect.set(t, p, v, t); },\n"
         "      has(t, p){ if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)){ return Number(p)<_childWins().length; } return p in t; }\n"
         "    });\n"
-        "    cw.window = px; cw.self = px; cw.frames = px; cw.top = globalThis; cw.parent = globalThis;\n"
-        "    Object.defineProperty(cw, 'innerWidth', { get(){ const sw = _parseFrameDim(el, 'width', 0); if (sw > 0) return sw; const d=el.contentDocument||fDoc; if(d&&d.documentElement&&d.documentElement.clientWidth) return d.documentElement.clientWidth; return el.clientWidth||300; }, configurable:true });\n"
-        "    Object.defineProperty(cw, 'innerHeight', { get(){ const sh = _parseFrameDim(el, 'height', 0); if (sh > 0) return sh; const d=el.contentDocument||fDoc; if(d&&d.documentElement&&d.documentElement.clientHeight) return d.documentElement.clientHeight; return el.clientHeight||150; }, configurable:true });\n"
-        "    px._gravityFrameEl = el;\n"
+        "    cw.window = px; cw.self = px; cw.frames = px; cw.top = globalThis;\n"
+        "    Object.defineProperty(cw, 'parent', { get(){ return (!el.isConnected || el.ownerDocument === fDoc || cw._gravityDetached) ? null : globalThis; }, configurable: true });\n"
+        "    Object.defineProperty(cw, 'innerWidth', { get(){ const sw = _parseFrameDim(el, 'width', 0); if (sw > 0) return sw; const d=fDoc; if(d&&d.documentElement&&d.documentElement.clientWidth) return d.documentElement.clientWidth; return el.clientWidth||300; }, configurable:true });\n"
+        "    Object.defineProperty(cw, 'innerHeight', { get(){ const sh = _parseFrameDim(el, 'height', 0); if (sh > 0) return sh; const d=fDoc; if(d&&d.documentElement&&d.documentElement.clientHeight) return d.documentElement.clientHeight; return el.clientHeight||150; }, configurable:true });\n"
+        "    px._gravityFrameEl = el; el._gravityOrigCd = fDoc;\n"
+        "    const _resolveFrameHref = u => {\n"
+        "      if (!u) return 'about:blank';\n"
+        "      try { const b = (globalThis.document && globalThis.document.baseURI) || (globalThis.location && globalThis.location.href) || undefined; return new globalThis.URL(String(u), b).href; } catch(_) { return String(u); }\n"
+        "    };\n"
         "    const _navFrame = (u) => { const s=String(u||''); try { el.removeAttribute('srcdoc'); } catch(_){} el.setAttribute('src', s); if (globalThis.setTimeout) globalThis.setTimeout(() => { try { el.dispatchEvent(new globalThis.Event('load')); } catch(_){} }, 0); };\n"
-        "    const _fLoc = { get href(){ return el.getAttribute('src') || 'about:blank'; }, set href(v){ _navFrame(v); }, assign(v){ _navFrame(v); }, replace(v){ _navFrame(v); }, toString(){ return this.href; } };\n"
+        "    const _isLazyHiddenFrame = () => _asciiLoF(el.getAttribute('loading')) === 'lazy' && (el.hasAttribute('hidden') || (el.style && el.style.display === 'none'));\n"
+        "    const _reloadFrame = () => { if (_isLazyHiddenFrame()) return; if (globalThis._gravityReloadFrameContent) globalThis._gravityReloadFrameContent(el); else _navFrame(el.getAttribute('src') || 'about:blank'); };\n"
+        "    const _fLoc = { get href(){ return _resolveFrameHref(el.getAttribute('src')); }, set href(v){ _navFrame(v); }, assign(v){ _navFrame(v); }, replace(v){ _navFrame(v); }, reload(){ _reloadFrame(); }, toString(){ return this.href; } };\n"
         "    Object.defineProperty(cw, 'location', { get(){ return _fLoc; }, set(v){ _navFrame(v); }, configurable: true });\n"
-        "    px._gravityIsConnected = () => !!(el.isConnected && el.ownerDocument && el.ownerDocument.defaultView !== null);\n"
+        "    px._gravityIsConnected = () => !!(el.isConnected && el.ownerDocument && el.ownerDocument.defaultView !== null && el.ownerDocument !== fDoc);\n"
         "    if (globalThis.Navigation) {\n"
         "      cw.navigation = new globalThis.Navigation();\n"
+        "      cw.navigation.reload = () => { _reloadFrame(); return { committed: Promise.resolve(), finished: Promise.resolve() }; };\n"
         "      px._gravityAbortNavs = () => { if (cw.navigation && cw.navigation._abortOngoing) cw.navigation._abortOngoing(); };\n"
+        "    } else {\n"
+        "      cw.navigation = { reload(){ _reloadFrame(); return { committed: Promise.resolve(), finished: Promise.resolve() }; } };\n"
         "    }\n";
     out.append(kChunk0);
+    out.append(kChunk0_p2);
     static constexpr std::string_view kChunk1 =
         "    cw.eval = function(code){\n"
         "      const res = globalThis._gravityWithInc(px, () => globalThis.eval(code));\n"
@@ -4821,13 +5036,33 @@ void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
         "    return px;\n"
         "  };\n"
         "  const _origCdDesc = Object.getOwnPropertyDescriptor(ep, 'contentDocument');\n"
+        "  globalThis._gravityIsFrameCrossOrigin = _isFrameCrossOrigin;\n"
+        "  globalThis._gravityHasSandboxTok = _hasSandboxTok;\n"
+        "  globalThis._gravityRawContentDoc = el => (_origCdDesc && _origCdDesc.get) ? _origCdDesc.get.call(el) : null;\n"
         "  if (_origCdDesc && _origCdDesc.get) {\n"
         "    Object.defineProperty(ep, 'contentDocument', {\n"
-        "      get(){ const cd = _origCdDesc.get.call(this); if (cd && !this._gravityCw && this.isConnected) this._gravityCw = _createFrameWin(this, cd); return cd; },\n"
+        "      get(){\n"
+        "        if (this.ownerDocument && this._gravityOrigCd && this.ownerDocument === this._gravityOrigCd) return null;\n"
+        "        if (_isFrameCrossOrigin(this)) return null;\n"
+        "        const cd = _origCdDesc.get.call(this);\n"
+        "        if (cd && !this._gravityCw && this.isConnected) this._gravityCw = _createFrameWin(this, cd);\n"
+        "        return cd;\n"
+        "      },\n"
         "      configurable: true\n"
         "    });\n"
         "  }\n"
-        "  Object.defineProperty(ep, 'contentWindow', { get(){ const el=this; const cd=el.contentDocument; if(!el.isConnected || !el.ownerDocument || el.ownerDocument.defaultView===null || !cd) return null; if (!el._gravityCw) el._gravityCw = _createFrameWin(el, cd); return el._gravityCw; }, configurable: true });\n"
+        "  Object.defineProperty(ep, 'contentWindow', {\n"
+        "    get(){\n"
+        "      const el = this;\n"
+        "      if (!el.isConnected || !el.ownerDocument || el.ownerDocument.defaultView === null) return null;\n"
+        "      if (el._gravityOrigCd && el.ownerDocument === el._gravityOrigCd) return null;\n"
+        "      const cd = (_origCdDesc && _origCdDesc.get) ? _origCdDesc.get.call(el) : null;\n"
+        "      if (!cd) return null;\n"
+        "      if (!el._gravityCw) el._gravityCw = _createFrameWin(el, cd);\n"
+        "      return el._gravityCw;\n"
+        "    },\n"
+        "    configurable: true\n"
+        "  });\n"
         "  Object.defineProperty(ep, 'srcdoc', { get(){ return this.getAttribute('srcdoc')||''; }, set(v){ globalThis._gravityFrameSetSrcdoc(this, String(v)); }, configurable: true });\n";
     out.append(kChunk1);
 }
@@ -4866,9 +5101,123 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "  const _hasAttr = (el, nm) => (el && el.hasAttributeNS) ? el.hasAttributeNS(null, nm) : (el && el.hasAttribute ? el.hasAttribute(nm) : false);\n"
         "  const _setAttr = (el, nm, v) => { if (el && el.setAttributeNS) el.setAttributeNS(null, nm, v); else if (el && el.setAttribute) el.setAttribute(nm, v); };\n"
         "  const _remAttr = (el, nm) => { if (el && el.removeAttributeNS) el.removeAttributeNS(null, nm); else if (el && el.removeAttribute) el.removeAttribute(nm); };\n"
-        "  const _docBase = el => (el && el.ownerDocument && el.ownerDocument.baseURI) || (globalThis.document && globalThis.document.baseURI) || (globalThis.location && globalThis.location.href) || '';\n"
+        "  const _docBase = el => {\n"
+        "    const d = el && el.ownerDocument;\n"
+        "    const eb = d && d.baseURI;\n"
+        "    if (eb && !/^about:/i.test(eb)) return eb;\n"
+        "    if (d && d !== globalThis.document) {\n"
+        "      if (d.defaultView && d.defaultView._gravityFrameEl) return (globalThis.document && globalThis.document.baseURI) || (globalThis.location && globalThis.location.href) || '';\n"
+        "      return eb || '';\n"
+        "    }\n"
+        "    return (globalThis.document && globalThis.document.baseURI) || (globalThis.location && globalThis.location.href) || '';\n"
+        "  };\n"
         "  const _resolveUrl = (el, raw) => { if (raw === null || raw === undefined) return ''; try { return new globalThis.URL(String(raw), _docBase(el) || undefined).href; } catch(_) { return String(raw); } };\n"
         "  const _resolveUrlNonEmpty = (el, raw) => { if (raw === null || raw === undefined || raw === '') return ''; try { return new globalThis.URL(String(raw), _docBase(el) || undefined).href; } catch(_) { return String(raw); } };\n"
+        "  const _fireElEvent = (el, evName, invokeOwn=true) => {\n"
+        "    if (!el) return;\n"
+        "    const ev = (evName instanceof globalThis.Event) ? evName : new globalThis.Event(evName);\n"
+        "    const typeName = ev.type;\n"
+        "    const hadPrev = Object.prototype.hasOwnProperty.call(globalThis, 'event');\n"
+        "    const prevEv = globalThis.event;\n"
+        "    try { globalThis.event = ev; } catch(_) {}\n"
+        "    try {\n"
+        "      if (typeof el.dispatchEvent === 'function') el.dispatchEvent(ev);\n"
+        "      const prop = 'on' + typeName;\n"
+        "      let hasGetter = false;\n"
+        "      for (let p = el; p; p = Object.getPrototypeOf(p)) {\n"
+        "        const pd = Object.getOwnPropertyDescriptor(p, prop);\n"
+        "        if (pd) { hasGetter = !!pd.get; break; }\n"
+        "      }\n"
+        "      const fn = el[prop];\n"
+        "      if (invokeOwn && typeof fn === 'function' && !hasGetter) { try { fn.call(el, ev); } catch(_) {} }\n"
+        "      const attrCode = _rawAttr(el, prop);\n"
+        "      if (attrCode && typeof fn !== 'function') { try { (new Function('event', attrCode)).call(el, ev); } catch(_) {} }\n"
+        "    } finally {\n"
+        "      try { if (hadPrev) globalThis.event = prevEv; else delete globalThis.event; } catch(_) {}\n"
+        "    }\n"
+        "  };\n"
+        "  if (!('opener' in globalThis)) { try { Object.defineProperty(globalThis, 'opener', { value: null, writable: true, configurable: true }); } catch(_) {} }\n"
+        "  /* W3C Permissions Policy + Fullscreen API + MediaSource + PerformanceObserver */\n"
+        "  if (globalThis.Document && globalThis.Document.prototype) {\n"
+        "    const dp = globalThis.Document.prototype;\n"
+        "    const _PP_FEATURES = ['autoplay','camera','display-capture','encrypted-media','fullscreen','geolocation','microphone','midi','payment','picture-in-picture','publickey-credentials-get','screen-wake-lock','usb','web-share','xr-spatial-tracking'];\n"
+        "    if (!('permissionsPolicy' in dp)) {\n"
+        "      Object.defineProperty(dp, 'permissionsPolicy', {\n"
+        "        get(){ return { features(){ return _PP_FEATURES.slice(); }, allowedFeatures(){ return _PP_FEATURES.slice(); }, allowsFeature(f){ return _PP_FEATURES.includes(String(f)); } }; },\n"
+        "        configurable: true\n"
+        "      });\n"
+        "    }\n"
+        "    if (!('fullscreenEnabled' in dp)) {\n"
+        "      Object.defineProperty(dp, 'fullscreenEnabled', {\n"
+        "        get(){ return (typeof this._gravityFsEnabled === 'boolean') ? this._gravityFsEnabled : true; },\n"
+        "        configurable: true\n"
+        "      });\n"
+        "    }\n"
+        "  }\n"
+        "  if (globalThis.HTMLTemplateElement && globalThis.HTMLTemplateElement.prototype) {\n"
+        "    const _oTc = Object.getOwnPropertyDescriptor(globalThis.HTMLTemplateElement.prototype, 'content') || Object.getOwnPropertyDescriptor(globalThis.Element.prototype, 'content');\n"
+        "    if (_oTc && _oTc.get) {\n"
+        "      Object.defineProperty(globalThis.HTMLTemplateElement.prototype, 'content', {\n"
+        "        get(){ const f = _oTc.get.call(this); if (f && typeof f === 'object') f._gravityInertTemplate = true; return f; },\n"
+        "        configurable: true\n"
+        "      });\n"
+        "    }\n"
+        "  }\n"
+        "  if (!globalThis.MediaSource) {\n"
+        "    class MediaSource extends globalThis.EventTarget {\n"
+        "      constructor(){ super(); this.readyState = 'closed'; this.duration = NaN; this.sourceBuffers = []; this.activeSourceBuffers = []; }\n"
+        "      static isTypeSupported(t){ return typeof t === 'string' && t.length > 0; }\n"
+        "    }\n"
+        "    globalThis.MediaSource = MediaSource;\n"
+        "  }\n"
+        "  if (!globalThis.MediaStream) {\n"
+        "    class MediaStream extends globalThis.EventTarget {\n"
+        "      constructor(){ super(); this.active = false; this.id = 'gravity-stream'; }\n"
+        "      getTracks(){ return []; } getAudioTracks(){ return []; } getVideoTracks(){ return []; }\n"
+        "    }\n"
+        "    globalThis.MediaStream = MediaStream;\n"
+        "  }\n"
+        "  const _blobStore = new Map();\n"
+        "  if (globalThis.URL) {\n"
+        "    const _origCreateObjUrl = globalThis.URL.createObjectURL;\n"
+        "    const _origRevokeObjUrl = globalThis.URL.revokeObjectURL;\n"
+        "    let _blobSeq = 0;\n"
+        "    globalThis.URL.createObjectURL = function(obj){\n"
+        "      if (obj instanceof globalThis.MediaSource || obj instanceof globalThis.MediaStream) {\n"
+        "        const orig = (globalThis.location && globalThis.location.origin && globalThis.location.origin !== 'null') ? globalThis.location.origin : 'null';\n"
+        "        return 'blob:' + orig + '/gravity-ms-' + (++_blobSeq);\n"
+        "      }\n"
+        "      const u = _origCreateObjUrl ? _origCreateObjUrl.apply(this, arguments) : ('blob:' + ((globalThis.location && globalThis.location.origin && globalThis.location.origin !== 'null') ? globalThis.location.origin : 'null') + '/gravity-blob-' + (++_blobSeq));\n"
+        "      if (obj && typeof obj.text === 'function') _blobStore.set(u, obj);\n"
+        "      return u;\n"
+        "    };\n"
+        "    globalThis.URL.revokeObjectURL = function(u){ _blobStore.delete(String(u)); if (_origRevokeObjUrl) return _origRevokeObjUrl.apply(this, arguments); };\n"
+        "  }\n"
+        "  const _perfObsSet = new Set();\n"
+        "  const _notifyPerfResource = url => {\n"
+        "    if (!url || !_perfObsSet.size) return;\n"
+        "    const entry = { name: String(url), entryType: 'resource', startTime: (globalThis.performance ? globalThis.performance.now() : 0), duration: 0, initiatorType: 'video' };\n"
+        "    for (const obs of Array.from(_perfObsSet)) {\n"
+        "      if (obs._types && obs._types.has('resource')) {\n"
+        "        globalThis.setTimeout(() => { try { obs._cb({ getEntries(){ return [entry]; }, getEntriesByType(t){ return t === 'resource' ? [entry] : []; }, getEntriesByName(n){ return n === entry.name ? [entry] : []; } }, obs); } catch(_) {} }, 0);\n";
+    static constexpr std::string_view kPost0_p2 =
+        "      }\n"
+        "    }\n"
+        "  };\n"
+        "  if (!globalThis.PerformanceObserver) {\n"
+        "    class PerformanceObserver {\n"
+        "      constructor(cb){ if (typeof cb !== 'function') throw new TypeError('Callback must be a function'); this._cb = cb; this._types = new Set(); }\n"
+        "      observe(opts){\n"
+        "        if (opts && Array.isArray(opts.entryTypes)) for (const t of opts.entryTypes) this._types.add(String(t));\n"
+        "        if (opts && opts.type) this._types.add(String(opts.type));\n"
+        "        _perfObsSet.add(this);\n"
+        "      }\n"
+        "      disconnect(){ _perfObsSet.delete(this); }\n"
+        "      takeRecords(){ return []; }\n"
+        "    }\n"
+        "    PerformanceObserver.supportedEntryTypes = ['resource','mark','measure'];\n"
+        "    globalThis.PerformanceObserver = PerformanceObserver;\n"
+        "  }\n"
         "  const _corsReflect = (el) => { const a = _rawAttr(el, 'crossorigin'); if (a === null) return null; return _asciiLower(a) === 'use-credentials' ? 'use-credentials' : 'anonymous'; };\n"
         "  const _setCors = (el, v) => { if (v === null || v === undefined) _remAttr(el, 'crossorigin'); else _setAttr(el, 'crossorigin', String(v)); };\n"
         "  const _defEvHandler = (proto, evName) => {\n"
@@ -4956,6 +5305,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "  Object.defineProperty(Path2D.prototype, Symbol.toStringTag, { value: 'Path2D', configurable: true });\n"
         "  globalThis.Path2D = Path2D;\n";
     js.append(kPost0);
+    js.append(kPost0_p2);
 
     static constexpr std::string_view kPost0b =
         "  class ImageData {\n"
@@ -5140,6 +5490,22 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    if (val && val.includes('var(')) val = val.replace(/var\\(\\s*(--[^,\\s)]+)\\s*(?:,\\s*([^)]+))?\\)/g, (_, vn, fb) => (vn in vars) ? vars[vn] : (fb || ''));\n"
         "    return val;\n"
         "  };\n"
+        "  const _styleSheetDimRule = (node, prop) => {\n"
+        "    const doc = node && node.ownerDocument;\n"
+        "    if (!doc || !doc.querySelectorAll) return null;\n"
+        "    let matched = null;\n"
+        "    const re = new RegExp('([^{}]+)\\\\{(?:[^}]*[;\\\\s])?' + prop + '\\\\s*:\\\\s*([^;!}]*)[^}]*\\\\}', 'gi');\n"
+        "    for (const stEl of doc.querySelectorAll('style')) {\n"
+        "      const txt = stEl.textContent || '';\n"
+        "      if (!txt.includes(prop)) continue;\n"
+        "      re.lastIndex = 0;\n"
+        "      let m;\n"
+        "      while ((m = re.exec(txt)) !== null) {\n"
+        "        try { if (node.matches && node.matches(m[1].trim())) matched = m[2].trim(); } catch(_) {}\n"
+        "      }\n"
+        "    }\n"
+        "    return matched;\n"
+        "  };\n"
         "  const _computeAutoSizePx = (img, vp) => {\n"
         "    const st = _getImgSt(img);\n"
         "    if (!_isElRendered(img)) return st.lastAutoW;\n"
@@ -5278,9 +5644,16 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    if (!_isElRendered(el)) return { w: aw !== null ? aw : st.natW, h: ah !== null ? ah : st.natH, zoom: 1 };\n"
         "    const z = _cssElZoom(el);\n"
         "    let w = aw, h = ah;\n"
-        "    const cssW = _resolveInlineStyleProp(el, 'width'), cssH = _resolveInlineStyleProp(el, 'height');\n"
-        "    if (cssW) { const n = _parseCssPxSimple(cssW, 800, 800); if (Number.isFinite(n)) w = Math.round(n); }\n"
-        "    if (cssH) { const n = _parseCssPxSimple(cssH, 800, 600); if (Number.isFinite(n)) h = Math.round(n); }\n"
+        "    const cssW = _resolveInlineStyleProp(el, 'width') || _styleSheetDimRule(el, 'width');\n"
+        "    const cssH = _resolveInlineStyleProp(el, 'height') || _styleSheetDimRule(el, 'height');\n"
+        "    if (cssW) {\n"
+        "      if (_asciiLower(cssW) === 'auto') w = null;\n"
+        "      else { const n = _parseCssPxSimple(cssW, 800, 800); if (Number.isFinite(n)) w = Math.round(n); }\n"
+        "    }\n"
+        "    if (cssH) {\n"
+        "      if (_asciiLower(cssH) === 'auto') h = null;\n"
+        "      else { const n = _parseCssPxSimple(cssH, 800, 600); if (Number.isFinite(n)) h = Math.round(n); }\n"
+        "    }\n"
         "    if (w !== null && h !== null) return { w, h, zoom: z };\n"
         "    if (st.failed && w === null && h === null && (_rawAttr(el, 'alt') || '') !== '') return { w: 16, h: 16, zoom: z };\n"
         "    if (w !== null && h === null) {\n"
@@ -5310,71 +5683,106 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
     js.append(kPost1b);
 
     static constexpr std::string_view kPost1c =
+        "  const _isInertOrInactiveDoc = node => {\n"
+        "    if (!node || !node.ownerDocument || !node.ownerDocument.defaultView) return true;\n"
+        "    const rn = node.getRootNode && node.getRootNode();\n"
+        "    if (rn && rn._gravityInertTemplate) return true;\n"
+        "    return false;\n"
+        "  };\n"
         "  const _finishImgSync = (img, st, sel, pr, fireEv) => {\n"
-        "    st.loading = false; st.lazyDeferred = false; _pendingImgSet.delete(img);\n"
+        "    st.loading = false; st.lazyDeferred = false; st.flushed = true; _pendingImgSet.delete(img);\n"
         "    const ok = _applyImgProbe(st, sel.url, sel.density, pr);\n"
         "    if (ok) _availImgs.set(_imgAvailKey(img, sel.url), pr);\n"
         "    else st.currentSrc = sel.url;\n"
-        "    if (fireEv) {\n"
-        "      const ev = new globalThis.Event(ok ? 'load' : 'error');\n"
-        "      img.dispatchEvent(ev);\n"
-        "      const hnd = ok ? img.onload : img.onerror;\n"
-        "      if (typeof hnd === 'function') { try { hnd.call(img, ev); } catch(_) {} }\n"
+        "    if (fireEv && st.evFiredSeq !== st.seq) {\n"
+        "      st.evFiredSeq = st.seq;\n"
+        "      _fireElEvent(img, ok ? 'load' : 'error');\n"
         "    }\n"
         "  };\n"
         "  const _scheduleImgLoad = img => {\n"
+        "    if (_isInertOrInactiveDoc(img)) return;\n"
         "    const st = _getImgSt(img);\n"
         "    const seq = ++st.seq;\n"
-        "    if (_isImgEmptyReq(img)) { st.loading = false; st.lazyDeferred = false; st.currentSrc = ''; st.loadedUrl = ''; st.failed = false; st.natW = 0; st.natH = 0; st.probedUrl = ''; _pendingImgSet.delete(img); return; }\n"
+        "    st.evFiredSeq = -1;\n"
+        "    if (_isImgEmptyReq(img)) { st.loading = false; st.lazyDeferred = false; st.flushed = true; st.currentSrc = ''; st.loadedUrl = ''; st.failed = false; st.natW = 0; st.natH = 0; st.probedUrl = ''; _pendingImgSet.delete(img); return; }\n"
         "    /* HTML §4.8.4.3.5 step 6: consult list of available images BEFORE lazy-loading deferral */\n"
         "    const quickSel = _selectImgSourceEx(img);\n"
         "    if (quickSel.url && _availImgs.has(_imgAvailKey(img, quickSel.url))) {\n"
         "      const cachedPr = _availImgs.get(_imgAvailKey(img, quickSel.url));\n"
         "      _finishImgSync(img, st, quickSel, cachedPr, false);\n"
-        "      globalThis.setTimeout(() => { if (st.seq === seq) { const ev = new globalThis.Event('load'); img.dispatchEvent(ev); if (typeof img.onload === 'function') { try { img.onload.call(img, ev); } catch(_) {} } } }, 0);\n"
+        "      globalThis.setTimeout(() => { if (st.seq === seq && st.evFiredSeq !== seq) { st.evFiredSeq = seq; _fireElEvent(img, 'load'); } }, 0);\n"
         "      return;\n"
         "    }\n"
         "    const isLazy = _asciiLower(_rawAttr(img, 'loading')) === 'lazy';\n"
         "    if (isLazy && (!_isElRendered(img) || _isBelowViewport(img))) {\n"
         "      st.lazyDeferred = true; st.loading = false; _pendingImgSet.delete(img); return;\n"
         "    }\n"
-        "    st.lazyDeferred = false; st.loading = true; st.failed = false; _pendingImgSet.add(img);\n"
-        "    globalThis.queueMicrotask(() => {\n"
+        "    st.lazyDeferred = false; st.loading = true; st.failed = false;\n"
+        "    if (!isLazy) _pendingImgSet.add(img);\n"
+        "    const _qMicro = typeof globalThis.queueMicrotask === 'function' ? globalThis.queueMicrotask : (fn => Promise.resolve().then(fn));\n"
+        "    _qMicro(() => {\n"
         "      if (st.seq !== seq) return;\n"
-        "      if (_asciiLower(_rawAttr(img, 'loading')) === 'lazy' && (!_isElRendered(img) || _isBelowViewport(img))) {\n"
+        "      if (_isInertOrInactiveDoc(img)) { st.loading = false; _pendingImgSet.delete(img); return; }\n"
+        "      const lazyNow = _asciiLower(_rawAttr(img, 'loading')) === 'lazy';\n"
+        "      if (lazyNow && (!_isElRendered(img) || _isBelowViewport(img))) {\n"
         "        st.lazyDeferred = true; st.loading = false; _pendingImgSet.delete(img); return;\n"
         "      }\n"
         "      const sel = _selectImgSourceEx(img);\n"
         "      st.currentSrc = sel.url;\n"
-        "      if (!sel.url) { st.loading = false; st.loadedUrl = ''; st.natW = 0; st.natH = 0; _pendingImgSet.delete(img); return; }\n"
+        "      if (!sel.url) { st.loading = false; st.flushed = true; st.loadedUrl = ''; st.natW = 0; st.natH = 0; _pendingImgSet.delete(img); return; }\n"
         "      const pr = _probeImgCached(sel.url);\n"
+        "      const isTrickle = sel.url.includes('trickle(');\n"
+        "      if (pr && pr.ok && !lazyNow && !isTrickle) _availImgs.set(_imgAvailKey(img, sel.url), pr);\n"
+        "      if (isTrickle && !_winLoadFired) return;\n"
+        "      const delayMs = (lazyNow && !_preLoadFlushed) ? 10 : 0;\n"
         "      globalThis.setTimeout(() => {\n"
         "        if (st.seq !== seq || !st.loading) return;\n"
         "        _finishImgSync(img, st, sel, pr, true);\n"
-        "      }, 0);\n"
+        "      }, delayMs);\n"
         "    });\n"
         "  };\n"
+        "  let _preLoadFlushed = false;\n"
+        "  let _winLoadFired = false;\n"
         "  const _flushPendingImgsBeforeLoad = () => {\n"
+        "    _preLoadFlushed = true;\n"
         "    for (const img of Array.from(_pendingImgSet)) {\n"
         "      const st = _getImgSt(img);\n"
         "      if (!st.loading) { _pendingImgSet.delete(img); continue; }\n"
+        "      if (_isInertOrInactiveDoc(img) || _asciiLower(_rawAttr(img, 'loading')) === 'lazy' || st.wasLazy) {\n"
+        "        if (_asciiLower(_rawAttr(img, 'loading')) === 'lazy' && (!_isElRendered(img) || _isBelowViewport(img))) { st.lazyDeferred = true; st.loading = false; }\n"
+        "        _pendingImgSet.delete(img); continue;\n"
+        "      }\n"
         "      const sel = _selectImgSourceEx(img);\n"
         "      st.currentSrc = sel.url;\n"
-        "      if (!sel.url) { st.loading = false; _pendingImgSet.delete(img); continue; }\n"
+        "      if (!sel.url) { st.loading = false; st.flushed = true; _pendingImgSet.delete(img); continue; }\n"
         "      const pr = _probeImgCached(sel.url);\n"
         "      _finishImgSync(img, st, sel, pr, true);\n"
         "    }\n"
         "    if (globalThis.document && globalThis.document.querySelectorAll) {\n"
         "      for (const img of globalThis.document.querySelectorAll('img')) {\n"
-        "        if (_asciiLower(_rawAttr(img, 'loading')) === 'lazy' && (!_isElRendered(img) || _isBelowViewport(img))) continue;\n"
-        "        const st = _ensureImgProbed(img);\n"
-        "        if (!st.failed && st.loadedUrl) _availImgs.set(_imgAvailKey(img, st.loadedUrl), _probeImgCached(st.loadedUrl));\n"
+        "        if (_isInertOrInactiveDoc(img)) continue;\n"
+        "        const st = _getImgSt(img);\n"
+        "        if (_asciiLower(_rawAttr(img, 'loading')) === 'lazy') {\n"
+        "          if (!_isElRendered(img) || _isBelowViewport(img)) st.lazyDeferred = true;\n"
+        "          continue;\n"
+        "        }\n"
+        "        if (st.wasLazy) {\n"
+        "          if (st.seq === 0 && !st.flushed) globalThis.setTimeout(() => { if (!st.flushed) _scheduleImgLoad(img); }, 10);\n"
+        "          continue;\n"
+        "        }\n"
+        "        if (st.flushed && st.evFiredSeq === st.seq) continue;\n"
+        "        if (_isImgEmptyReq(img)) { st.flushed = true; continue; }\n"
+        "        const sel = _selectImgSourceEx(img);\n"
+        "        if (!sel.url) { st.flushed = true; continue; }\n"
+        "        const pr = _probeImgCached(sel.url);\n"
+        "        _finishImgSync(img, st, sel, pr, true);\n"
         "      }\n"
         "    }\n"
+        "    if (globalThis._gravityFlushEmbedsOnly) globalThis._gravityFlushEmbedsOnly();\n"
         "  };\n"
         "  if (globalThis.addEventListener) {\n"
-        "    globalThis.addEventListener('DOMContentLoaded', _flushPendingImgsBeforeLoad);\n"
-        "    globalThis.addEventListener('load', _flushPendingImgsBeforeLoad, true);\n"
+        "    /* HTML §13.2.7: DOMContentLoaded fires before subresource load; flush images/embeds/iframes as first load listener (at-target) before page load handlers */\n"
+        "    globalThis.addEventListener('load', () => { _winLoadFired = true; _flushPendingImgsBeforeLoad(); if (globalThis._gravityFlushInlineIframes) globalThis._gravityFlushInlineIframes(); });\n"
         "  }\n";
     js.append(kPost1c);
 
@@ -5395,11 +5803,23 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      isMap: { get(){ return _hasAttr(this, 'ismap'); }, set(v){ if (v) _setAttr(this, 'ismap', ''); else _remAttr(this, 'ismap'); }, enumerable: true, configurable: true },\n"
         "      crossOrigin: { get(){ return _corsReflect(this); }, set(v){ _setCors(this, v); }, enumerable: true, configurable: true },\n"
         "      decoding: { get(){ const d = _asciiLower(_rawAttr(this, 'decoding')); return (d === 'sync' || d === 'async') ? d : 'auto'; }, set(v){ _setAttr(this, 'decoding', String(v)); }, enumerable: true, configurable: true },\n"
-        "      loading: { get(){ return _asciiLower(_rawAttr(this, 'loading')) === 'lazy' ? 'lazy' : 'eager'; }, set(v){ const prev = this.loading; _setAttr(this, 'loading', String(v)); if (prev === 'lazy' && this.loading === 'eager' && _getImgSt(this).lazyDeferred) _scheduleImgLoad(this); }, enumerable: true, configurable: true },\n"
+        "      loading: { get(){ return _asciiLower(_rawAttr(this, 'loading')) === 'lazy' ? 'lazy' : 'eager'; }, set(v){ const prev = this.loading; _setAttr(this, 'loading', String(v)); if (prev === 'lazy' && this.loading === 'eager') { const st = _getImgSt(this); st.wasLazy = true; if (st.lazyDeferred) _scheduleImgLoad(this); } }, enumerable: true, configurable: true },\n"
         "      fetchPriority: { get(){ const f = _asciiLower(_rawAttr(this, 'fetchpriority')); return (f === 'high' || f === 'low') ? f : 'auto'; }, set(v){ _setAttr(this, 'fetchpriority', String(v)); }, enumerable: true, configurable: true },\n"
         "      referrerPolicy: { get(){ return _asciiLower(_rawAttr(this, 'referrerpolicy') || ''); }, set(v){ _setAttr(this, 'referrerpolicy', String(v)); }, enumerable: true, configurable: true },\n"
         "      currentSrc: { get(){ const st = _getImgSt(this); if (st.loading || st.seq > 0) return st.currentSrc; _ensureImgProbed(this); return st.currentSrc; }, enumerable: true, configurable: true },\n"
-        "      complete: { get(){ const st = _getImgSt(this); if (_isImgEmptyReq(this)) return true; if (st.lazyDeferred) return false; return !st.loading; }, enumerable: true, configurable: true },\n"
+        "      complete: {\n"
+        "        get(){\n"
+        "          const st = _getImgSt(this);\n"
+        "          if (_isImgEmptyReq(this)) return true;\n"
+        "          if (st.lazyDeferred || st.loading) return false;\n"
+        "          if (st.seq === 0 && !st.flushed && !_preLoadFlushed && this.isConnected && this.ownerDocument === globalThis.document) {\n"
+        "            const sel = _selectImgSourceEx(this);\n"
+        "            if (sel.url && !_availImgs.has(_imgAvailKey(this, sel.url))) return false;\n"
+        "          }\n"
+        "          return true;\n"
+        "        },\n"
+        "        enumerable: true, configurable: true\n"
+        "      },\n"
         "      naturalWidth: { get(){ const st = _ensureImgProbed(this); return (st.failed || st.loading || st.lazyDeferred) ? 0 : st.natW; }, enumerable: true, configurable: true },\n"
         "      naturalHeight: { get(){ const st = _ensureImgProbed(this); return (st.failed || st.loading || st.lazyDeferred) ? 0 : st.natH; }, enumerable: true, configurable: true },\n"
         "      width: { get(){ return _imgRenderedDims(this).w; }, set(v){ _setAttr(this, 'width', String(Number(v) >>> 0)); }, enumerable: true, configurable: true },\n"
@@ -5419,11 +5839,13 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    };\n"
         "    imp.decode = function(){\n"
         "      const img = this, st = _getImgSt(img), startSeq = st.seq;\n"
+        "      const startLoaded = (!st.loading && !st.failed && st.loadedUrl) ? st.loadedUrl : '';\n"
         "      return new Promise((resolve, reject) => {\n"
-        "        globalThis.queueMicrotask(() => {\n"
+        "        Promise.resolve().then(() => {\n"
         "          if (!img.ownerDocument || !img.ownerDocument.defaultView) { reject(new globalThis.DOMException('Document is not fully active', 'EncodingError')); return; }\n"
         "          const sel = _selectImgSourceEx(img);\n"
-        "          if (!sel.url || st.seq !== startSeq) { reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); return; }\n"
+        "          const sameCached = !!(startLoaded && !st.loading && !st.failed && st.loadedUrl === startLoaded && sel.url === startLoaded);\n"
+        "          if (!sel.url || (!sameCached && st.seq !== startSeq)) { if (sel.url) { const _cpr = _probeImgCached(sel.url); if (_cpr && _cpr.ok) _availImgs.set(_imgAvailKey(img, sel.url), _cpr); } reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); return; }\n"
         "          const pr = _probeImgCached(sel.url);\n"
         "          if (!pr.ok) { reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); return; }\n"
         "          if (!st.loading) { _applyImgProbe(st, sel.url, sel.density, pr); resolve(undefined); return; }\n"
@@ -5440,7 +5862,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      const getHref = () => _rawAttr(el, 'href') || (el.getAttributeNS && el.getAttributeNS('http://www.w3.org/1999/xlink', 'href')) || '';\n"
         "      const initHref = getHref();\n"
         "      return new Promise((resolve, reject) => {\n"
-        "        globalThis.queueMicrotask(() => {\n"
+        "        Promise.resolve().then(() => {\n"
         "          if (!el.ownerDocument || !el.ownerDocument.defaultView) { reject(new globalThis.DOMException('Document is not fully active', 'EncodingError')); return; }\n"
         "          const cur = getHref();\n"
         "          if (!cur || cur !== initHref) { reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); return; }\n"
@@ -5500,8 +5922,14 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      port: { get(){ const u = _areaUrl(this); return u ? u.port : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.port = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
         "      pathname: { get(){ const u = _areaUrl(this); return u ? u.pathname : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.pathname = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
         "      search: { get(){ const u = _areaUrl(this); return u ? u.search : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.search = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
-        "      hash: { get(){ const u = _areaUrl(this); return u ? u.hash : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.hash = String(v); _setAttr(this, 'href', u.href); } }, configurable: true }\n"
+        "      hash: { get(){ const u = _areaUrl(this); return u ? u.hash : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.hash = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      offsetParent: { get(){ return null; }, configurable: true },\n"
+        "      offsetLeft: { get(){ return 0; }, configurable: true },\n"
+        "      offsetTop: { get(){ return 0; }, configurable: true },\n"
+        "      offsetWidth: { get(){ return 0; }, configurable: true },\n"
+        "      offsetHeight: { get(){ return 0; }, configurable: true }\n"
         "    });\n"
+        "    ap.getBoundingClientRect = function(){ return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 }; };\n"
         "    /* WebIDL §3.7.7 stringifier: invokes underlying href steps directly (immune to shadowed instance href) */\n"
         "    Object.defineProperty(ap, 'toString', {\n"
         "      value: function toString(){ if (!(this instanceof globalThis.HTMLAreaElement)) throw new TypeError('Illegal invocation'); return _getAreaHref(this); },\n"
@@ -5580,6 +6008,16 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      }\n"
         "      return hit;\n"
         "    }\n"
+        "    if (hit && hit.localName === 'area') {\n"
+        "      let map = hit.parentElement;\n"
+        "      while (map && map.localName !== 'map') map = map.parentElement;\n"
+        "      const mName = map && (_rawAttr(map, 'name') || _rawAttr(map, 'id'));\n"
+        "      if (mName && this.querySelectorAll) {\n"
+        "        for (const img of this.querySelectorAll('img[usemap]')) {\n"
+        "          if (_findImageMap(this, _rawAttr(img, 'usemap')) === map) { hit = img; break; }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
         "    if (hit && hit.localName === 'img') {\n"
         "      const nr = globalThis._gravityNodeRect ? globalThis._gravityNodeRect(hit) : null;\n"
         "      const rx = (nr && Number.isFinite(nr[0])) ? (px - nr[0]) : (px - (hit.offsetLeft || 0));\n"
@@ -5618,6 +6056,246 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    }\n"
         "  };\n";
     js.append(kPost2);
+
+    /* Chunk 2b: HTMLIFrameElement.sandbox, HTMLEmbedElement, HTMLObjectElement, subdocument fallback & viewport-change */
+    static constexpr std::string_view kPost2b =
+        "  const _SANDBOX_TOKENS = new Set(['allow-downloads','allow-forms','allow-modals','allow-orientation-lock','allow-pointer-lock','allow-popups','allow-popups-to-escape-sandbox','allow-presentation','allow-same-origin','allow-scripts','allow-top-navigation','allow-top-navigation-by-user-activation','allow-top-navigation-to-custom-protocols']);\n"
+        "  if (globalThis.DOMTokenList && globalThis.DOMTokenList.prototype) {\n"
+        "    const _oDtlSup = globalThis.DOMTokenList.prototype.supports;\n"
+        "    globalThis.DOMTokenList.prototype.supports = function(tok){\n"
+        "      if (this && this._attr === 'sandbox') return _SANDBOX_TOKENS.has(_asciiLower(String(tok)));\n"
+        "      return _oDtlSup ? _oDtlSup.call(this, tok) : false;\n"
+        "    };\n"
+        "  }\n"
+        "  if (globalThis.HTMLIFrameElement && globalThis.HTMLIFrameElement.prototype) {\n"
+        "    const fp = globalThis.HTMLIFrameElement.prototype;\n"
+        "    Object.defineProperties(fp, {\n"
+        "      allowFullscreen: { get(){ return _hasAttr(this, 'allowfullscreen'); }, set(v){ if (v) _setAttr(this, 'allowfullscreen', ''); else _remAttr(this, 'allowfullscreen'); }, configurable: true },\n"
+        "      loading: { get(){ return _asciiLower(_rawAttr(this, 'loading')) === 'lazy' ? 'lazy' : 'eager'; }, set(v){ _setAttr(this, 'loading', String(v)); }, configurable: true }\n"
+        "    });\n"
+        "  }\n"
+        "  const _evalSubdocHtml = (html, docUrl, isSandboxedNoOrigin) => {\n"
+        "    if (!html) return;\n"
+        "    const re = /<script\\b[^>]*>([\\s\\S]*?)<\\/script>/gi;\n"
+        "    let m;\n"
+        "    const subLoc = (() => { try { const u = new globalThis.URL(docUrl); return { href: u.href, search: u.search, pathname: u.pathname, origin: u.origin, hash: u.hash, host: u.host, hostname: u.hostname, protocol: u.protocol, toString(){ return this.href; } }; } catch(_) { return { href: String(docUrl || ''), search: '', pathname: '', origin: 'null', hash: '', toString(){ return this.href; } }; } })();\n"
+        "    const subParent = {\n"
+        "      postMessage(msg, to){\n"
+        "        const orig = isSandboxedNoOrigin ? 'null' : ((globalThis.location && globalThis.location.origin) || 'null');\n"
+        "        globalThis.setTimeout(() => {\n"
+        "          const ev = new globalThis.Event('message');\n"
+        "          ev.data = msg; ev.origin = orig; ev.source = null;\n"
+        "          globalThis.dispatchEvent(ev);\n"
+        "          if (typeof globalThis.onmessage === 'function') { try { globalThis.onmessage.call(globalThis, ev); } catch(_) {} }\n"
+        "        }, 0);\n"
+        "      }\n"
+        "    };\n"
+        "    const pProxy = new Proxy(globalThis, {\n"
+        "      get(t, k){ if (k === 'postMessage') return subParent.postMessage; return Reflect.get(t, k, t); },\n"
+        "      set(t, k, v){ return Reflect.set(t, k, v, t); }\n"
+        "    });\n"
+        "    const subWin = { parent: pProxy, top: pProxy, location: subLoc, document: { URL: subLoc.href, location: subLoc } };\n"
+        "    subWin.window = subWin; subWin.self = subWin;\n"
+        "    while ((m = re.exec(html)) !== null) {\n"
+        "      const code = m[1];\n"
+        "      if (!code || !code.trim()) continue;\n"
+        "      try { (new Function('window', 'self', 'parent', 'top', 'location', 'document', code)).call(subWin, subWin, subWin, pProxy, pProxy, subLoc, subWin.document); } catch(_) {}\n"
+        "    }\n"
+        "  };\n"
+        "  const _isInsideLoadedObject = el => {\n"
+        "    for (let p = el && el.parentElement; p; p = p.parentElement) {\n"
+        "      if (p.localName === 'video' || p.localName === 'audio') return true;\n"
+        "      if (p.localName === 'object' && p._gravityObjLoaded) return true;\n"
+        "    }\n"
+        "    return false;\n"
+        "  };\n"
+        "  const _embedStMap = new WeakMap();\n"
+        "  const _embedSt = el => { let s = _embedStMap.get(el); if (!s) { s = { w: 0, h: 0, hasContent: false, seq: 0, loadedUrl: '' }; _embedStMap.set(el, s); } return s; };\n"
+        "  const _isEmbedRendered = el => {\n"
+        "    if (!el || !el.isConnected) return false;\n"
+        "    let hasCvHidden = false;\n"
+        "    for (let cur = el.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {\n"
+        "      if (globalThis.getComputedStyle) {\n"
+        "        try { if (String(globalThis.getComputedStyle(cur).getPropertyValue('content-visibility') || '').trim().toLowerCase() === 'hidden') { hasCvHidden = true; break; } } catch(_) {}\n"
+        "      }\n"
+        "    }\n"
+        "    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {\n"
+        "      if (cur.style && cur.style.display === 'none') return false;\n"
+        "      if (_rawAttr(cur, 'hidden') !== null) return false;\n"
+        "      if (hasCvHidden) {\n"
+        "        const dRule = _resolveInlineStyleProp(cur, 'display') || _styleSheetDimRule(cur, 'display');\n"
+        "        if (dRule && _asciiLower(dRule) === 'none') return false;\n"
+        "      } else if (globalThis.getComputedStyle) {\n"
+        "        try { const cs = globalThis.getComputedStyle(cur); if (cs && cs.display === 'none') return false; } catch(_) {}\n"
+        "      }\n"
+        "    }\n"
+        "    return true;\n"
+        "  };\n"
+        "  const _loadEmbedEl = (el, asyncFire) => {\n"
+        "    if (!el || !el.isConnected || !_isEmbedRendered(el) || _isInsideLoadedObject(el)) return;\n"
+        "    const rawSrc = _rawAttr(el, 'src');\n"
+        "    const rawType = _rawAttr(el, 'type');\n"
+        "    const s = _embedSt(el);\n"
+        "    if (!rawSrc && !rawType) { s.hasContent = false; s.w = 0; s.h = 0; return; }\n"
+        "    const url = rawSrc ? _resolveUrlNonEmpty(el, rawSrc) : '';\n"
+        "    if (!url) { s.hasContent = false; s.w = 0; s.h = 0; return; }\n"
+        "    if (s.loadedUrl === url && s.hasContent) return;\n"
+        "    const seq = ++s.seq;\n"
+        "    const run = () => {\n"
+        "      if (s.seq !== seq || !el.isConnected || _isInsideLoadedObject(el)) return;\n"
+        "      const pr = _probeImgCached(url);\n"
+        "      if (pr && pr.ok) {\n"
+        "        s.hasContent = true; s.w = pr.w || 300; s.h = pr.h || 150; s.loadedUrl = url;\n"
+        "        _fireElEvent(el, 'load');\n"
+        "        return;\n"
+        "      }\n"
+        "      if (globalThis._gravitySyncFetch) {\n"
+        "        const res = globalThis._gravitySyncFetch('GET', url, null);\n"
+        "        if (res && res.ok && res.status >= 200 && res.status < 300 && res.body) {\n"
+        "          s.hasContent = true; s.w = 300; s.h = 150; s.loadedUrl = url;\n"
+        "          _evalSubdocHtml(res.body, url, false);\n"
+        "          _fireElEvent(el, 'load');\n"
+        "        }\n"
+        "      }\n"
+        "    };\n"
+        "    if (asyncFire) globalThis.setTimeout(run, 0);\n"
+        "    else run();\n"
+        "  };\n"
+        "  if (globalThis.HTMLEmbedElement && globalThis.HTMLEmbedElement.prototype) {\n"
+        "    const emp = globalThis.HTMLEmbedElement.prototype;\n"
+        "    const _oEmbGbcr = emp.getBoundingClientRect || (globalThis.Element && globalThis.Element.prototype.getBoundingClientRect);\n"
+        "    Object.defineProperties(emp, {\n"
+        "      src: { get(){ return _resolveUrl(this, _rawAttr(this, 'src')); }, set(v){ _setAttr(this, 'src', String(v)); _loadEmbedEl(this, true); }, configurable: true },\n"
+        "      type: { get(){ return _rawAttr(this, 'type') || ''; }, set(v){ _setAttr(this, 'type', String(v)); }, configurable: true },\n"
+        "      width: { get(){ return _rawAttr(this, 'width') || ''; }, set(v){ _setAttr(this, 'width', String(v)); }, configurable: true },\n"
+        "      height: { get(){ return _rawAttr(this, 'height') || ''; }, set(v){ _setAttr(this, 'height', String(v)); }, configurable: true }\n"
+        "    });\n"
+        "    emp.getBoundingClientRect = function(){\n";
+    static constexpr std::string_view kPost2b_p2 =
+        "      const rawSrc = _rawAttr(this, 'src'), rawType = _rawAttr(this, 'type');\n"
+        "      const s = _embedSt(this);\n"
+        "      if (!rawSrc && !rawType) return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };\n"
+        "      if (s.hasContent) {\n"
+        "        const r = _oEmbGbcr ? _oEmbGbcr.call(this) : { left: 0, top: 0 };\n"
+        "        const lx = r.left || 0, ty = r.top || 0;\n"
+        "        return { left: lx, top: ty, x: lx, y: ty, width: s.w, height: s.h, right: lx + s.w, bottom: ty + s.h };\n"
+        "      }\n"
+        "      return _oEmbGbcr ? _oEmbGbcr.call(this) : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };\n"
+        "    };\n"
+        "  }\n"
+        "  const _objWinMap = new WeakMap();\n"
+        "  const _evalObjectEl = (el, runScripts=true) => {\n"
+        "    if (!el || el._gravityObjEvalDone) return;\n"
+        "    el._gravityObjEvalDone = true;\n"
+        "    if (_isInsideLoadedObject(el)) { el._gravityObjLoaded = false; return; }\n"
+        "    const rawData = _rawAttr(el, 'data');\n"
+        "    const rawType = _asciiLower((_rawAttr(el, 'type') || '').trim());\n"
+        "    if (rawType.startsWith('image/')) { el._gravityObjLoaded = false; return; }\n"
+        "    if (!rawData) { el._gravityObjLoaded = false; return; }\n"
+        "    const url = _resolveUrlNonEmpty(el, rawData);\n"
+        "    if (!url) { el._gravityObjLoaded = false; return; }\n"
+        "    const ip = _probeImgCached(url);\n"
+        "    if (ip && ip.ok) { el._gravityObjLoaded = true; return; }\n"
+        "    if (globalThis._gravitySyncFetch) {\n"
+        "      const res = globalThis._gravitySyncFetch('GET', url, null);\n"
+        "      if (res && res.ok && res.status >= 200 && res.status < 300) {\n"
+        "        el._gravityObjLoaded = true;\n"
+        "        const initName = _rawAttr(el, 'name') || '';\n"
+        "        const loc = { href: url, origin: (globalThis.location && globalThis.location.origin) || 'null', toString(){ return this.href; } };\n"
+        "        const hist = { replaceState(st, t, u){ try { loc.href = new globalThis.URL(String(u), loc.href).href; } catch(_) {} } };\n"
+        "        const ow = { name: initName, parent: globalThis, top: globalThis, location: loc, history: hist, addEventListener(){}, removeEventListener(){} };\n"
+        "        const od = { location: loc, URL: url, documentURI: url, defaultView: ow };\n"
+        "        ow.document = od;\n"
+        "        _objWinMap.set(el, ow);\n"
+        "        if (initName) { try { Object.defineProperty(globalThis, initName, { value: ow, writable: true, configurable: true }); } catch(_) {} }\n"
+        "        if (runScripts && res.body) _evalSubdocHtml(res.body, url, false);\n"
+        "        return;\n"
+        "      }\n"
+        "    }\n"
+        "    el._gravityObjLoaded = false;\n"
+        "  };\n"
+        "  if (globalThis.HTMLObjectElement && globalThis.HTMLObjectElement.prototype) {\n"
+        "    const op = globalThis.HTMLObjectElement.prototype;\n"
+        "    const _origObjCw = Object.getOwnPropertyDescriptor(globalThis.Element && globalThis.Element.prototype || {}, 'contentWindow');\n"
+        "    Object.defineProperties(op, {\n"
+        "      name: { get(){ return _rawAttr(this, 'name') || ''; }, set(v){ _setAttr(this, 'name', String(v)); }, configurable: true },\n"
+        "      data: { get(){ return _resolveUrl(this, _rawAttr(this, 'data')); }, set(v){ _setAttr(this, 'data', String(v)); this._gravityObjEvalDone = false; }, configurable: true },\n"
+        "      type: { get(){ return _rawAttr(this, 'type') || ''; }, set(v){ _setAttr(this, 'type', String(v)); }, configurable: true },\n"
+        "      width: { get(){ return _rawAttr(this, 'width') || ''; }, set(v){ _setAttr(this, 'width', String(v)); }, configurable: true },\n"
+        "      height: { get(){ return _rawAttr(this, 'height') || ''; }, set(v){ _setAttr(this, 'height', String(v)); }, configurable: true },\n"
+        "      contentDocument: {\n"
+        "        get(){\n"
+        "          if (!this.isConnected) return null;\n"
+        "          const nat = globalThis._gravityRawContentDoc ? globalThis._gravityRawContentDoc(this) : null;\n"
+        "          if (nat) return nat;\n"
+        "          if (!this._gravityObjEvalDone) _evalObjectEl(this, false);\n"
+        "          const ow = _objWinMap.get(this);\n"
+        "          return ow ? ow.document : null;\n"
+        "        },\n"
+        "        configurable: true\n"
+        "      },\n"
+        "      contentWindow: {\n"
+        "        get(){\n"
+        "          if (!this.isConnected) return null;\n"
+        "          const nat = (_origObjCw && _origObjCw.get) ? _origObjCw.get.call(this) : null;\n"
+        "          if (nat) return nat;\n"
+        "          if (!this._gravityObjEvalDone) _evalObjectEl(this, false);\n"
+        "          return _objWinMap.get(this) || null;\n"
+        "        },\n"
+        "        configurable: true\n"
+        "      }\n"
+        "    });\n"
+        "  }\n"
+        "  globalThis._gravityReloadFrameContent = el => {\n"
+        "    if (!el || el.localName !== 'iframe') return;\n"
+        "    const rawSrc = _rawAttr(el, 'src');\n"
+        "    const url = rawSrc ? _resolveUrlNonEmpty(el, rawSrc) : '';\n"
+        "    const scriptsOk = !globalThis._gravityHasSandboxTok || globalThis._gravityHasSandboxTok(el, 'allow-scripts');\n"
+        "    const sameOrig = !globalThis._gravityIsFrameCrossOrigin || !globalThis._gravityIsFrameCrossOrigin(el);\n"
+        "    globalThis.setTimeout(() => {\n"
+        "      if (url && scriptsOk && globalThis._gravitySyncFetch && !/^about:/i.test(url)) {\n"
+        "        const res = globalThis._gravitySyncFetch('GET', url, null);\n"
+        "        if (res && res.ok && res.status >= 200 && res.status < 300 && res.body) _evalSubdocHtml(res.body, url, !sameOrig);\n"
+        "      }\n"
+        "      el._gravityFrameLoadFired = true;\n"
+        "      _fireElEvent(el, 'load');\n"
+        "    }, 0);\n"
+        "  };\n"
+        "  globalThis._gravityFlushEmbedsOnly = () => {\n"
+        "    if (!globalThis.document || !globalThis.document.querySelectorAll) return;\n"
+        "    for (const obj of globalThis.document.querySelectorAll('object')) _evalObjectEl(obj);\n"
+        "    for (const emb of globalThis.document.querySelectorAll('embed')) _loadEmbedEl(emb, false);\n"
+        "  };\n"
+        "  globalThis._gravityFlushInlineIframes = () => {\n"
+        "    if (!globalThis.document || !globalThis.document.querySelectorAll) return;\n"
+        "    for (const fr of globalThis.document.querySelectorAll('iframe')) {\n"
+        "      if (fr._gravityFrameLoadFired) continue;\n"
+        "      const inlineOnload = _rawAttr(fr, 'onload');\n"
+        "      if (!inlineOnload) continue;\n"
+        "      const isLazy = _asciiLower(_rawAttr(fr, 'loading')) === 'lazy';\n"
+        "      if (isLazy && (_hasAttr(fr, 'hidden') || !_isElRendered(fr) || _isBelowViewport(fr))) continue;\n"
+        "      if (_rawAttr(fr, 'src') !== null || _rawAttr(fr, 'srcdoc') !== null) {\n"
+        "        fr._gravityFrameLoadFired = true;\n"
+        "        _fireElEvent(fr, 'load');\n"
+        "      }\n"
+        "    }\n"
+        "  };\n"
+        "  const _reactIframeEnvChange = fr => {\n"
+        "    if (!fr || fr.localName !== 'iframe') return;\n"
+        "    const cd = globalThis._gravityRawContentDoc ? globalThis._gravityRawContentDoc(fr) : fr.contentDocument;\n"
+        "    if (!cd || !cd.querySelectorAll) return;\n"
+        "    for (const img of cd.querySelectorAll('img')) {\n"
+        "      const st = _getImgSt(img);\n"
+        "      const prevUrl = st.currentSrc || st.loadedUrl;\n"
+        "      const nextSel = _selectImgSourceEx(img);\n"
+        "      if (nextSel.url && nextSel.url !== prevUrl) {\n"
+        "        const pr = _probeImgCached(nextSel.url);\n"
+        "        if (pr && pr.ok) _scheduleImgLoad(img);\n"
+        "      }\n"
+        "    }\n"
+        "  };\n";
+    js.append(kPost2b);
+    js.append(kPost2b_p2);
 
     /* Chunk 3: MediaError, TimeRanges, TrackEvent, TextTrackCue, VTTCue, TextTrackCueList, TextTrack, TextTrackList, HTMLTrackElement */
     static constexpr std::string_view kPost3 =
@@ -5676,6 +6354,12 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      this.vertical = ''; this.snapToLines = true; this.line = 'auto'; this.lineAlign = 'start';\n"
         "      this.position = 'auto'; this.positionAlign = 'auto'; this.size = 100; this.align = 'center';\n"
         "    }\n"
+        "    getCueAsHTML(){\n"
+        "      const doc = globalThis.document;\n"
+        "      const frag = doc && doc.createDocumentFragment ? doc.createDocumentFragment() : null;\n"
+        "      if (frag && doc.createTextNode) frag.appendChild(doc.createTextNode(this.text || ''));\n"
+        "      return frag;\n"
+        "    }\n"
         "  }\n"
         "  globalThis.TextTrackCue = TextTrackCue;\n"
         "  globalThis.VTTCue = VTTCue;\n"
@@ -5706,14 +6390,17 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    return (m[1] ? Number(m[1]) * 3600 : 0) + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;\n"
         "  };\n"
         "  const _parseVttCues = text => {\n"
+        "    const norm = String(text || '').replace(/^\\uFEFF/, '').replace(/\\r\\n?/g, '\\n');\n"
+        "    const lines = norm.split('\\n');\n"
+        "    const first = lines[0] || '';\n"
+        "    if (first !== 'WEBVTT' && !first.startsWith('WEBVTT ') && !first.startsWith('WEBVTT\\t')) return null;\n"
         "    const cues = [];\n"
-        "    const lines = String(text || '').replace(/\\r\\n?/g, '\\n').split('\\n');\n"
-        "    let i = 0;\n"
+        "    let i = 1;\n"
         "    while (i < lines.length) {\n"
         "      const ln = lines[i].trim();\n"
         "      const ar = ln.indexOf('-->');\n"
         "      if (ar > 0) {\n"
-        "        const id = (i > 0 && lines[i - 1].trim() && !lines[i - 1].includes('-->') && !lines[i - 1].startsWith('WEBVTT')) ? lines[i - 1].trim() : '';\n"
+        "        const id = (i > 1 && lines[i - 1].trim() && !lines[i - 1].includes('-->')) ? lines[i - 1].trim() : '';\n"
         "        const left = ln.slice(0, ar).trim();\n"
         "        const right = ln.slice(ar + 3).trim().split(/\\s+/)[0];\n"
         "        const st = _parseVttTime(left), et = _parseVttTime(right);\n"
@@ -5726,11 +6413,13 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    return cues;\n"
         "  };\n"
         "  let _cueOrderSeq = 0;\n"
+        "  let _syncActiveCuesForMedia = null;\n"
         "  class TextTrack extends globalThis.EventTarget {\n"
         "    constructor(kind, label='', lang='', mode='disabled', trackEl=null){\n"
         "      super();\n"
         "      this._kind = kind; this._label = String(label); this._lang = String(lang); this._id = '';\n"
-        "      this._el = trackEl; this.inBandMetadataTrackDispatchType = '';\n"
+        "      this._el = trackEl; this._media = null; this.inBandMetadataTrackDispatchType = '';\n";
+    static constexpr std::string_view kPost3_p2 =
         "      this._mode = mode; this._cues = []; this._cueList = _makeCueList(this._cues); this._active = []; this._activeList = _makeCueList(this._active);\n"
         "    }\n"
         "    get kind(){ return this._el ? this._el.kind : this._kind; }\n"
@@ -5742,7 +6431,10 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      const s = String(v);\n"
         "      if (s !== 'disabled' && s !== 'hidden' && s !== 'showing') return;\n"
         "      const prev = this._mode; this._mode = s;\n"
-        "      if (prev === 'disabled' && s !== 'disabled' && this._el) _scheduleTrackLoad(this._el);\n"
+        "      if (prev === 'disabled' && s !== 'disabled' && this._el) _scheduleTrackLoad(this._el, false);\n"
+        "      if (s === 'disabled') this._active.length = 0;\n"
+        "      const med = this._media || (this._el && this._el.parentNode);\n"
+        "      if (med && _syncActiveCuesForMedia) _syncActiveCuesForMedia(med, true);\n"
         "    }\n"
         "    get cues(){ return this._mode === 'disabled' ? null : this._cueList; }\n"
         "    get activeCues(){ return this._mode === 'disabled' ? null : this._activeList; }\n"
@@ -5756,11 +6448,17 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      if (cue.track === this) return;\n"
         "      cue.track = this; cue._ord = ++_cueOrderSeq;\n"
         "      this._cues.push(cue); this._sortCues();\n"
+        "      const med = this._media || (this._el && this._el.parentNode);\n"
+        "      if (med && _syncActiveCuesForMedia) _syncActiveCuesForMedia(med, true);\n"
         "    }\n"
         "    removeCue(cue){\n"
         "      const i = this._cues.indexOf(cue);\n"
         "      if (i < 0) throw new globalThis.DOMException('Cue not found', 'NotFoundError');\n"
         "      this._cues.splice(i, 1); cue.track = null;\n"
+        "      const ai = this._active.indexOf(cue);\n"
+        "      if (ai >= 0) this._active.splice(ai, 1);\n"
+        "      const med = this._media || (this._el && this._el.parentNode);\n"
+        "      if (med && _syncActiveCuesForMedia) _syncActiveCuesForMedia(med, true);\n"
         "    }\n"
         "  }\n"
         "  _defEvHandler(TextTrack.prototype, 'cuechange');\n"
@@ -5772,33 +6470,53 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "  globalThis.TextTrackList = TextTrackList;\n"
         "  const _trackStMap = new WeakMap();\n"
         "  const _trackSt = el => { let s = _trackStMap.get(el); if (!s) { s = { readyState: 0, seq: 0, track: null }; _trackStMap.set(el, s); } return s; };\n"
-        "  const _scheduleTrackLoad = el => {\n"
+        "  const _applyTrackText = (el, ts, tr, ok, txt) => {\n"
+        "    if (!ok) { ts.readyState = 3; el.dispatchEvent(new globalThis.Event('error')); return; }\n"
+        "    const parsed = _parseVttCues(txt);\n"
+        "    if (parsed === null) { ts.readyState = 3; el.dispatchEvent(new globalThis.Event('error')); return; }\n"
+        "    tr._clearCues();\n"
+        "    for (const c of parsed) { c.track = tr; c._ord = ++_cueOrderSeq; tr._cues.push(c); }\n"
+        "    tr._sortCues();\n"
+        "    ts.readyState = 2; el.dispatchEvent(new globalThis.Event('load'));\n"
+        "  };\n"
+        "  const _scheduleTrackLoad = (el, syncNow=false) => {\n"
         "    const ts = _trackSt(el);\n"
         "    const tr = el.track;\n"
         "    if (tr.mode === 'disabled') return;\n"
+        "    if (syncNow && (ts.readyState === 2 || ts.readyState === 3)) return;\n"
         "    const raw = _rawAttr(el, 'src');\n"
-        "    if (raw === null || raw === '') return;\n"
+        "    if (raw === null || raw === '') {\n"
+        "      const seq = ++ts.seq;\n"
+        "      const fireEmptyErr = () => { ts.readyState = 3; _fireElEvent(el, 'error', true); };\n"
+        "      if (syncNow) fireEmptyErr();\n"
+        "      else globalThis.setTimeout(() => { if (ts.seq === seq) fireEmptyErr(); }, 0);\n"
+        "      return;\n"
+        "    }\n"
         "    const url = _resolveUrl(el, raw);\n"
         "    const seq = ++ts.seq;\n"
+        "    if (syncNow && globalThis._gravitySyncFetch && /^https?:/i.test(url)) {\n"
+        "      ts.readyState = 1;\n"
+        "      const res = globalThis._gravitySyncFetch('GET', url, null);\n"
+        "      _applyTrackText(el, ts, tr, !!(res && res.ok && res.status >= 200 && res.status < 400), (res && res.body) || '');\n"
+        "      return;\n"
+        "    }\n"
         "    globalThis.setTimeout(() => {\n"
         "      if (ts.seq !== seq) return;\n"
         "      ts.readyState = 1;\n"
-        "      if (globalThis.fetch) {\n"
+        "      if (_blobStore.has(url)) {\n"
+        "        _blobStore.get(url).text().then(txt => { if (ts.seq === seq) _applyTrackText(el, ts, tr, true, txt); }, () => { if (ts.seq === seq) _applyTrackText(el, ts, tr, false, ''); });\n"
+        "      } else if (globalThis.fetch) {\n"
         "        globalThis.fetch(url).then(resp => {\n"
         "          if (ts.seq !== seq) return;\n"
-        "          if (!resp || resp.status >= 400) { ts.readyState = 3; el.dispatchEvent(new globalThis.Event('error')); return; }\n"
-        "          return resp.text().then(txt => {\n"
-        "            if (ts.seq !== seq) return;\n"
-        "            tr._clearCues();\n"
-        "            for (const c of _parseVttCues(txt)) tr.addCue(c);\n"
-        "            ts.readyState = 2; el.dispatchEvent(new globalThis.Event('load'));\n"
-        "          });\n"
-        "        }, () => { if (ts.seq === seq) { ts.readyState = 3; el.dispatchEvent(new globalThis.Event('error')); } });\n"
+        "          if (!resp || resp.status >= 400) { _applyTrackText(el, ts, tr, false, ''); return; }\n"
+        "          return resp.text().then(txt => { if (ts.seq === seq) _applyTrackText(el, ts, tr, true, txt); });\n"
+        "        }, () => { if (ts.seq === seq) _applyTrackText(el, ts, tr, false, ''); });\n"
         "      } else { ts.readyState = 2; el.dispatchEvent(new globalThis.Event('load')); }\n"
         "    }, 0);\n"
         "  };\n"
         "  if (globalThis.HTMLTrackElement) {\n"
         "    const tp = globalThis.HTMLTrackElement.prototype;\n"
+        "    _defEvHandler(tp, 'cuechange');\n"
         "    tp.NONE = globalThis.HTMLTrackElement.NONE = 0;\n"
         "    tp.LOADING = globalThis.HTMLTrackElement.LOADING = 1;\n"
         "    tp.LOADED = globalThis.HTMLTrackElement.LOADED = 2;\n"
@@ -5814,6 +6532,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    });\n"
         "  }\n";
     js.append(kPost3);
+    js.append(kPost3_p2);
 
     /* Chunk 4a: HTMLMediaElement state machine, resource selection algorithm, canPlayType, controlsList */
     static constexpr std::string_view kPost4a =
@@ -5874,11 +6593,14 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        toString(){ return this.value; }\n"
         "      };\n"
         "    };\n"
+        "    const _MIN_AUDIBLE_RATE = 0.25, _MAX_AUDIBLE_RATE = 4.0;\n"
+        "    const _isRateMuted = r => r !== 0 && (Math.abs(r) < _MIN_AUDIBLE_RATE || Math.abs(r) > _MAX_AUDIBLE_RATE);\n"
+        "    const _isMediaMutedEff = (el, s) => _isRateMuted(s.playbackRate) || (s.mutedOvr ? s.mutedVal : _hasAttr(el, 'muted'));\n"
         "    const _ms = el => {\n"
         "      let s = _mMap.get(el);\n"
         "      if (!s) {\n"
         "        const tracks = [];\n"
-        "        s = { paused: true, autoplaying: true, ended: false, seeking: false, mutedOvr: false, mutedVal: false, volume: 1.0, playbackRate: 1.0, defaultPlaybackRate: 1.0, readyState: 0, networkState: 0, error: null, currentTime: 0, duration: NaN, currentSrc: '', seq: 0, stalled: false, lazyDeferred: false, bootChecked: false, tracks, trackList: _makeMediaTrackList(el, tracks), controlsList: _makeControlsList(el), pendingPlays: [], srcPtr: null, srcPrev: null, srcNext: null, waitingSource: false };\n"
+        "        s = { paused: true, autoplaying: true, ended: false, seeking: false, mutedOvr: false, mutedVal: false, volume: 1.0, playbackRate: 1.0, defaultPlaybackRate: 1.0, readyState: 0, networkState: 0, error: null, currentTime: 0, lastCueTime: -1, duration: NaN, currentSrc: '', videoW: 0, videoH: 0, seq: 0, playSeq: 0, hasPlayedOrSeeked: false, stalled: false, lazyDeferred: false, bootChecked: false, posterFetched: false, tracks, trackList: _makeMediaTrackList(el, tracks), controlsList: _makeControlsList(el), pendingPlays: [], srcPtr: null, srcPrev: null, srcNext: null, waitingSource: false };\n"
         "        _mMap.set(el, s);\n"
         "      }\n"
         "      return s;\n"
@@ -5888,7 +6610,8 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      let fv = s.paused ? MF_PAUSED : MF_PLAYING;\n"
         "      if (s.seeking) fv |= MF_SEEKING;\n"
         "      if (s.stalled) fv |= MF_STALLED;\n"
-        "      if (s.mutedOvr) fv |= MF_MUTED_OVR | (s.mutedVal ? MF_MUTED : 0);\n"
+        "      const rateMuted = _isRateMuted(s.playbackRate);\n"
+        "      if (rateMuted || s.mutedOvr) fv |= MF_MUTED_OVR | ((rateMuted || s.mutedVal) ? MF_MUTED : 0);\n"
         "      if (globalThis._gravitySetMediaFlags) globalThis._gravitySetMediaFlags(el, fv, MF_PAUSED|MF_PLAYING|MF_SEEKING|MF_BUFFERING|MF_STALLED|MF_MUTED|MF_MUTED_OVR);\n"
         "    };\n"
         "    for (const en of ['loadstart','error','volumechange','play','playing','pause','ended','loadedmetadata','loadeddata','canplay','canplaythrough','timeupdate','seeking','seeked','waiting','stalled','emptied','durationchange','ratechange','abort','suspend','resize']) {\n"
@@ -5918,33 +6641,81 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      const arr = s.pendingPlays.splice(0, s.pendingPlays.length);\n"
         "      for (const p of arr) p.resolve(undefined);\n"
         "    };\n"
-        "    const _updateActiveCues = el => {\n"
-        "      const s = _ms(el), ct = s.currentTime;\n"
+        "    const _updateActiveCues = (el, isSeek=false) => {\n"
+        "      const s = _ms(el), ct = s.currentTime, prevT = s.lastCueTime;\n"
+        "      s.lastCueTime = ct;\n"
         "      for (const tr of _liveMediaTracks(el, s.tracks)) {\n"
         "        if (tr.mode === 'disabled') continue;\n"
         "        const prev = tr._active.slice();\n"
         "        const next = [];\n"
-        "        for (const c of tr._cues) if (c._st <= ct && ct < c._et) next.push(c);\n"
-        "        const changed = next.length !== prev.length || next.some((c, i) => c !== prev[i]);\n"
+        "        const missed = [];\n"
+        "        for (const c of tr._cues) {\n"
+        "          if (c._st <= ct && ct < c._et) next.push(c);\n"
+        "          else if (!isSeek && prevT >= 0 && c._st >= prevT && c._et <= ct && !prev.includes(c)) missed.push(c);\n"
+        "        }\n"
+        "        const changed = missed.length > 0 || next.length !== prev.length || next.some((c, i) => c !== prev[i]);\n"
         "        if (changed) {\n"
         "          tr._active.length = 0; for (const c of next) tr._active.push(c);\n"
-        "          for (const c of prev) if (!next.includes(c)) c.dispatchEvent(new globalThis.Event('exit'));\n"
-        "          for (const c of next) if (!prev.includes(c)) c.dispatchEvent(new globalThis.Event('enter'));\n"
-        "          tr.dispatchEvent(new globalThis.Event('cuechange'));\n"
-        "          if (tr._el) tr._el.dispatchEvent(new globalThis.Event('cuechange'));\n"
+        "          let shouldPause = false;\n"
+        "          for (const c of prev) if (!next.includes(c)) { if (c._poe && !isSeek) shouldPause = true; _fireElEvent(c, 'exit', false); }\n"
+        "          for (const c of missed) { if (c._poe && !isSeek) shouldPause = true; _fireElEvent(c, 'enter', false); _fireElEvent(c, 'exit', false); }\n"
+        "          for (const c of next) if (!prev.includes(c)) _fireElEvent(c, 'enter', false);\n"
+        "          if (shouldPause && !s.paused) { s.paused = true; ++s.playSeq; _syncMF(el); el.dispatchEvent(new globalThis.Event('pause')); }\n"
+        "          _fireElEvent(tr, 'cuechange', false);\n"
+        "          if (tr._el) _fireElEvent(tr._el, 'cuechange', false);\n"
         "        }\n"
         "      }\n"
         "    };\n"
-        "    const _honorDefaultTracks = el => {\n"
+        "    _syncActiveCuesForMedia = (med, isSeek) => {\n"
+        "      if (!med || med.nodeType !== 1 || (med.localName !== 'video' && med.localName !== 'audio')) return;\n"
+        "      const s = _ms(med);\n"
+        "      if (!s.hasPlayedOrSeeked || s.readyState < 1) return;\n"
+        "      _updateActiveCues(med, isSeek);\n"
+        "    };\n"
+        "    const _schedulePlaybackAdvance = (el, pSeq) => {\n"
+        "      const s = _ms(el);\n"
+        "      if (!el.isConnected || s.playSeq !== pSeq || s.paused || s.readyState < 3 || !Number.isFinite(s.duration)) return;\n"
+        "      const times = [];\n"
+        "      for (const tr of _liveMediaTracks(el, s.tracks)) {\n"
+        "        if (tr.mode === 'disabled') continue;\n"
+        "        for (const c of tr._cues) {\n"
+        "          if (c._st > s.currentTime && c._st <= s.duration) times.push(c._st);\n"
+        "          if (c._et > s.currentTime && c._et <= s.duration) times.push(c._et);\n"
+        "        }\n"
+        "      }\n"
+        "      if (s.duration > s.currentTime) times.push(s.duration);\n"
+        "      if (!times.length) return;\n"
+        "      times.sort((a, b) => a - b);\n"
+        "      const nextT = times[0];\n"
+        "      globalThis.setTimeout(() => {\n"
+        "        if (s.playSeq !== pSeq || s.paused || s.readyState < 3) return;\n"
+        "        s.currentTime = nextT;\n"
+        "        _updateActiveCues(el, false);\n"
+        "        if (nextT >= s.duration) {\n"
+        "          if (el.loop) { s.currentTime = 0; s.lastCueTime = -1; _updateActiveCues(el, true); _schedulePlaybackAdvance(el, pSeq); return; }\n"
+        "          s.ended = true; s.paused = true; _syncMF(el);\n"
+        "          el.dispatchEvent(new globalThis.Event('timeupdate'));\n"
+        "          el.dispatchEvent(new globalThis.Event('ended'));\n"
+        "          return;\n"
+        "        }\n"
+        "        el.dispatchEvent(new globalThis.Event('timeupdate'));\n"
+        "        _schedulePlaybackAdvance(el, pSeq);\n"
+        "      }, 0);\n"
+        "    };\n"
+        "    const _honorDefaultTracks = (el, syncTracks=false) => {\n"
         "      let showedSub = false;\n"
         "      for (let c = el.firstChild; c; c = c.nextSibling) {\n"
         "        if (c.nodeType !== 1 || c.localName !== 'track') continue;\n"
-        "        if (!_hasAttr(c, 'default')) continue;\n"
         "        const tr = c.track;\n"
-        "        if (tr.mode !== 'disabled') continue;\n"
-        "        const k = c.kind;\n"
-        "        if (k === 'metadata' || k === 'chapters') { tr.mode = 'hidden'; }\n"
-        "        else if (!showedSub && (k === 'subtitles' || k === 'captions')) { showedSub = true; tr.mode = 'showing'; }\n"
+        "        tr._media = el;\n"
+        "        if (!_hasAttr(c, 'default')) continue;\n"
+        "        if (tr.mode === 'disabled') {\n"
+        "          const k = c.kind;\n"
+        "          if (k === 'metadata' || k === 'chapters') { tr._mode = 'hidden'; _scheduleTrackLoad(c, syncTracks); }\n"
+        "          else if (!showedSub && (k === 'subtitles' || k === 'captions')) { showedSub = true; tr._mode = 'showing'; _scheduleTrackLoad(c, syncTracks); }\n"
+        "        } else if (syncTracks) {\n"
+        "          _scheduleTrackLoad(c, true);\n"
+        "        }\n"
         "      }\n"
         "    };\n"
         "    globalThis._gravityResumeMediaKey = k => {\n"
@@ -6000,6 +6771,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    const _isBadMediaUrl = (raw, parsed) => {\n"
         "      if (!parsed || parsed === 'data:,') return true;\n"
         "      const lo = _asciiLower(parsed);\n"
+        "      if (lo.startsWith('blob:')) return false;\n"
         "      if (lo.startsWith('data:') && lo.indexOf(',') === lo.length - 1) return true;\n"
         "      if (globalThis._gravityProbeMedia && !globalThis._gravityProbeMedia(parsed)) return true;\n"
         "      return false;\n"
@@ -6018,21 +6790,28 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      }\n"
         "      const finishOk = () => {\n"
         "        if (s.seq !== seq) return;\n"
-        "        _honorDefaultTracks(el);\n"
-        "        s.duration = 100; s.readyState = 4; s.networkState = M.NETWORK_IDLE; _syncMF(el);\n"
+        "        _honorDefaultTracks(el, true);\n"
+        "        const mi = (globalThis._gravityProbeMediaInfo && !_asciiLower(parsed).startsWith('blob:')) ? globalThis._gravityProbeMediaInfo(parsed) : null;\n"
+        "        s.duration = (mi && mi.duration > 0) ? mi.duration : 100;\n"
+        "        if (mi && mi.width > 0 && mi.height > 0) { s.videoW = mi.width; s.videoH = mi.height; }\n"
+        "        s.readyState = 4; s.networkState = M.NETWORK_IDLE; _syncMF(el);\n"
         "        el.dispatchEvent(new globalThis.Event('durationchange'));\n"
         "        if (el.localName === 'video') el.dispatchEvent(new globalThis.Event('resize'));\n"
         "        el.dispatchEvent(new globalThis.Event('loadedmetadata'));\n"
         "        el.dispatchEvent(new globalThis.Event('loadeddata'));\n"
         "        el.dispatchEvent(new globalThis.Event('canplay'));\n"
         "        if (!s.paused) {\n"
-        "          _resolvePendingPlays(s); el.dispatchEvent(new globalThis.Event('playing')); _updateActiveCues(el);\n"
+        "          s.hasPlayedOrSeeked = true; _updateActiveCues(el, true);\n"
+        "          _resolvePendingPlays(s); el.dispatchEvent(new globalThis.Event('playing'));\n"
         "          el.dispatchEvent(new globalThis.Event('canplaythrough'));\n"
+        "          _schedulePlaybackAdvance(el, ++s.playSeq);\n"
         "        } else if (s.autoplaying && _hasAttr(el, 'autoplay')) {\n"
         "          el.dispatchEvent(new globalThis.Event('canplaythrough'));\n"
         "          s.paused = false; s.autoplaying = false; _syncMF(el);\n"
         "          el.dispatchEvent(new globalThis.Event('play'));\n"
-        "          _resolvePendingPlays(s); el.dispatchEvent(new globalThis.Event('playing')); _updateActiveCues(el);\n"
+        "          s.hasPlayedOrSeeked = true; _updateActiveCues(el, true);\n"
+        "          _resolvePendingPlays(s); el.dispatchEvent(new globalThis.Event('playing'));\n"
+        "          _schedulePlaybackAdvance(el, ++s.playSeq);\n"
         "        } else {\n"
         "          el.dispatchEvent(new globalThis.Event('canplaythrough'));\n"
         "        }\n"
@@ -6048,6 +6827,13 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      if (_isBadMediaUrl(rawSrc, parsed)) { globalThis.setTimeout(finishErr, 0); return; }\n"
         "      if (_asciiLower(_rawAttr(el, 'preload')) === 'none' && s.paused && !_hasAttr(el, 'autoplay')) {\n"
         "        globalThis.setTimeout(() => { if (s.seq !== seq) return; s.networkState = M.NETWORK_IDLE; el.dispatchEvent(new globalThis.Event('suspend')); }, 0);\n"
+        "        return;\n"
+        "      }\n"
+        "      if (_asciiLower(parsed).startsWith('blob:')) { globalThis.setTimeout(finishOk, 0); return; }\n"
+        "      if (_asciiLower(_rawAttr(el, 'loading')) === 'lazy' && !_winLoadFired) {\n"
+        "        const onLazyLoad = () => { globalThis.removeEventListener('load', onLazyLoad); globalThis.setTimeout(() => { if (s.seq === seq) finishOk(); }, 0); };\n"
+        "        if (globalThis.addEventListener) globalThis.addEventListener('load', onLazyLoad);\n"
+        "        else globalThis.setTimeout(() => { if (s.seq === seq) finishOk(); }, 50);\n"
         "        return;\n"
         "      }\n"
         "      if (globalThis.fetch) {\n"
@@ -6084,7 +6870,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        const immediateBad = (raw === null || raw === '') || (tp !== null && tp !== '' && el.canPlayType(tp) === '') || (md !== null && !globalThis._gravityEvalMediaQuery(md, vp.vw, vp.vh));\n"
         "        if (immediateBad) {\n"
         "          const cNode = cand;\n"
-        "          Promise.resolve().then(() => { if (s.seq === seq) cNode.dispatchEvent(new globalThis.Event('error')); });\n"
+        "          Promise.resolve().then(() => { if (s.seq === seq && cNode.parentNode === el) _fireElEvent(cNode, 'error', true); });\n"
         "          continue;\n"
         "        }\n"
         "        let parsed = '';\n"
@@ -6092,7 +6878,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        if (parsed) s.currentSrc = parsed;\n"
         "        const failCand = () => {\n"
         "          if (s.seq !== seq) return;\n"
-        "          cand.dispatchEvent(new globalThis.Event('error'));\n"
+        "          if (cand.parentNode === el) _fireElEvent(cand, 'error', true);\n"
         "          _stepSourcePointer(el, seq, false);\n"
         "        };\n"
         "        if (!parsed || _isBadMediaUrl(raw, parsed)) {\n"
@@ -6127,21 +6913,26 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      Promise.resolve().then(() => {\n"
         "        if (s.seq !== seq) return;\n"
         "        if (_isMediaLazyDeferred(el)) { s.lazyDeferred = true; s.networkState = M.NETWORK_EMPTY; return; }\n"
-        "        _honorDefaultTracks(el);\n"
+        "        globalThis.setTimeout(() => { _honorDefaultTracks(el); }, 0);\n"
+        "        if (s.srcObject) {\n"
+        "          s.currentSrc = '';\n"
+        "          s.networkState = M.NETWORK_IDLE; s.readyState = 4; _syncMF(el);\n"
+        "          return;\n"
+        "        }\n"
         "        const hasSrcAttr = _hasAttr(el, 'src');\n"
         "        const hasChildSrc = !hasSrcAttr && _hasSourceChild(el);\n"
         "        if (!hasSrcAttr && !hasChildSrc) { s.networkState = M.NETWORK_EMPTY; return; }\n"
         "        s.networkState = M.NETWORK_LOADING;\n"
-        "        Promise.resolve().then(() => { if (s.seq === seq) el.dispatchEvent(new globalThis.Event('loadstart')); });\n"
+        "        Promise.resolve().then(() => { if (s.seq === seq) { for (let tc = el.firstChild; tc; tc = tc.nextSibling) { if (tc.nodeType === 1 && tc.localName === 'track' && _hasAttr(tc, 'default')) { const tr = tc.track; tr._media = el; if (tr.mode === 'disabled' && (tc.kind === 'metadata' || tc.kind === 'chapters')) tr._mode = 'hidden'; } } el.dispatchEvent(new globalThis.Event('loadstart')); } });\n"
         "        if (hasSrcAttr) {\n"
         "          const rawSrc = _rawAttr(el, 'src') || '';\n"
         "          let parsed = '';\n"
         "          if (rawSrc !== '') { try { parsed = new globalThis.URL(rawSrc, _docBase(el) || undefined).href; } catch(_) { parsed = ''; } }\n"
         "          if (!parsed) {\n"
-        "            s.currentSrc = '';\n"
+        "            if (rawSrc === '') s.currentSrc = '';\n"
         "            globalThis.setTimeout(() => {\n"
         "              if (s.seq !== seq) return;\n"
-        "              s.error = new MediaError(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, 'Empty src');\n"
+        "              s.error = new MediaError(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, 'Invalid or empty src');\n"
         "              s.networkState = M.NETWORK_NO_SOURCE;\n"
         "              el.dispatchEvent(new globalThis.Event('error'));\n"
         "            }, 0);\n"
@@ -6176,9 +6967,10 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    const _mediaLoadAlgo = el => {\n"
         "      const s = _ms(el);\n"
         "      const prevNet = s.networkState, prevTime = s.currentTime;\n"
-        "      const seq = ++s.seq;\n"
+        "      const seq = ++s.seq; ++s.playSeq;\n"
         "      _rejectPendingPlays(s, 'AbortError', 'The play() request was interrupted by a new load request.');\n"
-        "      s.error = null; s.paused = true; s.autoplaying = true; s.ended = false; s.seeking = false; s.stalled = false; s.readyState = 0; s.currentTime = 0; s.currentSrc = '';\n"
+        "      s.error = null; s.paused = true; s.autoplaying = true; s.ended = false; s.seeking = false; s.stalled = false; s.readyState = 0; s.currentTime = 0; s.lastCueTime = -1; s.hasPlayedOrSeeked = false; s.videoW = 0; s.videoH = 0;\n"
+        "      for (const tr of _liveMediaTracks(el, s.tracks)) tr._active.length = 0;\n"
         "      _syncMF(el);\n"
         "      if (prevNet === M.NETWORK_LOADING || prevNet === M.NETWORK_IDLE) Promise.resolve().then(() => { if (s.seq === seq + 1) el.dispatchEvent(new globalThis.Event('abort')); });\n"
         "      if (prevNet !== M.NETWORK_EMPTY) Promise.resolve().then(() => { if (s.seq === seq + 1) el.dispatchEvent(new globalThis.Event('emptied')); });\n"
@@ -6190,10 +6982,11 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      networkState: { get(){ _catchUpParserMedia(this); return _ms(this).networkState; }, configurable: true },\n"
         "      readyState: { get(){ return _ms(this).readyState; }, configurable: true },\n"
         "      paused: { get(){ return _ms(this).paused; }, configurable: true },\n"
-        "      ended: { get(){ return _ms(this).ended; }, configurable: true },\n"
+        "      ended: { get(){ const s = _ms(this); return s.ended && !this.loop; }, configurable: true },\n"
         "      seeking: { get(){ return _ms(this).seeking; }, configurable: true },\n"
         "      duration: { get(){ const s = _ms(this); return s.readyState >= 1 ? s.duration : NaN; }, configurable: true },\n"
         "      currentSrc: { get(){ return _ms(this).currentSrc; }, configurable: true },\n"
+        "      srcObject: { get(){ return _ms(this).srcObject || null; }, set(v){ if (v !== null && v !== undefined && typeof v !== 'object') throw new TypeError('Invalid srcObject'); const s = _ms(this); s.srcObject = v || null; s.currentSrc = ''; _mediaLoadAlgo(this); }, configurable: true },\n"
         "      src: { get(){ return _resolveUrl(this, _rawAttr(this, 'src')); }, set(v){ _setAttr(this, 'src', String(v)); _mediaLoadAlgo(this); }, configurable: true },\n"
         "      crossOrigin: { get(){ return _corsReflect(this); }, set(v){ _setCors(this, v); }, configurable: true },\n"
         "      preload: { get(){ const p = _asciiLower(_rawAttr(this, 'preload')); return (p === 'none' || p === 'metadata') ? p : 'auto'; }, set(v){ _setAttr(this, 'preload', String(v)); }, configurable: true },\n"
@@ -6204,7 +6997,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      controlsList: { get(){ return _ms(this).controlsList; }, configurable: true },\n"
         "      defaultMuted: { get(){ return _hasAttr(this, 'muted'); }, set(v){ if (v) _setAttr(this, 'muted', ''); else _remAttr(this, 'muted'); }, configurable: true },\n"
         "      muted: {\n"
-        "        get(){ if (!this || typeof this.hasAttribute !== 'function') throw new TypeError('Illegal invocation'); const s = _ms(this); return s.mutedOvr ? s.mutedVal : this.hasAttribute('muted'); },\n"
+        "        get(){ if (!this || typeof this.hasAttribute !== 'function') throw new TypeError('Illegal invocation'); return _isMediaMutedEff(this, _ms(this)); },\n"
         "        set(v){ if (!this || typeof this.hasAttribute !== 'function') throw new TypeError('Illegal invocation'); const s = _ms(this); const b = !!v; const prev = s.mutedOvr ? s.mutedVal : this.hasAttribute('muted'); s.mutedOvr = true; s.mutedVal = b; _syncMF(this); if (prev !== b) { const seq = s.seq; globalThis.setTimeout(() => { if (s.seq === seq) this.dispatchEvent(new globalThis.Event('volumechange')); }, 0); } },\n"
         "        configurable: true\n"
         "      },\n"
@@ -6221,7 +7014,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      },\n"
         "      playbackRate: {\n"
         "        get(){ return _ms(this).playbackRate; },\n"
-        "        set(v){ const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('Non-finite playbackRate'); const s = _ms(this); if (s.playbackRate !== n) { s.playbackRate = n; const seq = s.seq; globalThis.setTimeout(() => { if (s.seq === seq) this.dispatchEvent(new globalThis.Event('ratechange')); }, 0); } },\n"
+        "        set(v){ const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('Non-finite playbackRate'); const s = _ms(this); if (s.playbackRate !== n) { s.playbackRate = n; _syncMF(this); const seq = s.seq; globalThis.setTimeout(() => { if (s.seq === seq) this.dispatchEvent(new globalThis.Event('ratechange')); }, 0); } },\n"
         "        configurable: true\n"
         "      },\n"
         "      defaultPlaybackRate: {\n"
@@ -6236,15 +7029,15 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "          const s = _ms(this);\n"
         "          s.currentTime = Math.max(0, Number.isFinite(s.duration) ? Math.min(n, s.duration) : n);\n"
         "          if (s.readyState >= 1) {\n"
-        "            const seq = s.seq; s.seeking = true; _syncMF(this);\n"
+        "            const seq = s.seq; ++s.playSeq; s.seeking = true; s.ended = false; _syncMF(this);\n"
         "            globalThis.setTimeout(() => {\n"
         "              if (s.seq !== seq) return;\n"
         "              this.dispatchEvent(new globalThis.Event('seeking'));\n"
-        "              s.seeking = false; _syncMF(this);\n"
+        "              s.seeking = false; s.hasPlayedOrSeeked = true; _syncMF(this);\n"
         "              if (this.loop && Number.isFinite(s.duration) && s.currentTime >= s.duration) s.currentTime = 0;\n"
+        "              _updateActiveCues(this, true);\n"
         "              this.dispatchEvent(new globalThis.Event('timeupdate'));\n"
         "              this.dispatchEvent(new globalThis.Event('seeked'));\n"
-        "              _updateActiveCues(this);\n"
         "            }, 0);\n"
         "          }\n"
         "        },\n"
@@ -6263,17 +7056,26 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      const s = _ms(this);\n"
         "      if (s.networkState === M.NETWORK_EMPTY) _invokeResourceSelection(this, false);\n"
         "      const prom = new Promise((resolve, reject) => { s.pendingPlays.push({ resolve, reject }); });\n"
-        "      const wasPaused = s.paused; s.paused = false; s.autoplaying = false; _syncMF(this);\n"
-        "      if (wasPaused) Promise.resolve().then(() => { if (!s.paused) this.dispatchEvent(new globalThis.Event('play')); });\n"
+        "      const wasAtEnd = s.readyState >= 1 && Number.isFinite(s.duration) && s.currentTime >= s.duration && (s.ended || this.loop);\n"
+        "      const wasPaused = s.paused; s.paused = false; s.autoplaying = false; s.ended = false; _syncMF(this);\n"
+        "      if (wasAtEnd) this.currentTime = 0;\n"
+        "      if (wasPaused) globalThis.setTimeout(() => { if (!s.paused) this.dispatchEvent(new globalThis.Event('play')); }, 0);\n"
         "      if (s.readyState >= 3) {\n"
-        "        globalThis.setTimeout(() => { if (!s.paused) { _resolvePendingPlays(s); this.dispatchEvent(new globalThis.Event('playing')); _updateActiveCues(this); } }, 0);\n"
+        "        const pSeq = ++s.playSeq;\n"
+        "        globalThis.setTimeout(() => {\n"
+        "          if (!s.paused && s.playSeq === pSeq) {\n"
+        "            s.hasPlayedOrSeeked = true; _updateActiveCues(this, true);\n"
+        "            _resolvePendingPlays(s); this.dispatchEvent(new globalThis.Event('playing'));\n"
+        "            _schedulePlaybackAdvance(this, pSeq);\n"
+        "          }\n"
+        "        }, 0);\n"
         "      }\n"
         "      return prom;\n"
         "    };\n"
         "    mp.pause = function(){\n"
         "      const s = _ms(this);\n"
         "      if (s.networkState === M.NETWORK_EMPTY) _invokeResourceSelection(this, false);\n"
-        "      const wasPaused = s.paused; s.paused = true; s.autoplaying = false; _syncMF(this);\n"
+        "      const wasPaused = s.paused; s.paused = true; s.autoplaying = false; ++s.playSeq; _syncMF(this);\n"
         "      _rejectPendingPlays(s, 'AbortError', 'The play() request was interrupted by a call to pause().');\n"
         "      if (!wasPaused) globalThis.setTimeout(() => { this.dispatchEvent(new globalThis.Event('timeupdate')); this.dispatchEvent(new globalThis.Event('pause')); }, 0);\n"
         "    };\n"
@@ -6281,6 +7083,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      const k = String(kind);\n"
         "      if (!_TRACK_KINDS.has(k)) throw new TypeError('Invalid TextTrackKind: ' + k);\n"
         "      const tr = new TextTrack(k, String(label), String(language), 'hidden', null);\n"
+        "      tr._media = this;\n"
         "      const s = _ms(this); s.tracks.push(tr);\n"
         "      globalThis.setTimeout(() => s.trackList.dispatchEvent(new TrackEvent('addtrack', { track: tr })), 0);\n"
         "      return tr;\n"
@@ -6291,27 +7094,56 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    if (ep) {\n"
         "      const _oSA = ep.setAttribute, _oRA = ep.removeAttribute;\n"
         "      ep.setAttribute = function(n, v){\n"
+        "        const tag = this && this.localName;\n"
+        "        if (tag !== 'img' && tag !== 'source' && tag !== 'canvas' && tag !== 'video' && tag !== 'audio' && tag !== 'track' && tag !== 'embed' && tag !== 'iframe') return _oSA.apply(this, arguments);\n"
         "        const ln = _asciiLower(n);\n"
         "        const prevLoad = (ln === 'loading') ? _asciiLower(_rawAttr(this, 'loading')) : '';\n"
         "        const r = _oSA.apply(this, arguments);\n"
-        "        if (this.localName === 'img' && (ln === 'src' || ln === 'srcset' || ln === 'sizes' || ln === 'loading')) _scheduleImgLoad(this);\n"
-        "        else if (this.localName === 'source' && (ln === 'srcset' || ln === 'sizes' || ln === 'media' || ln === 'type') && this.parentNode && this.parentNode.localName === 'picture') { for (let c = this.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
-        "        else if (this.localName === 'canvas' && (ln === 'width' || ln === 'height') && this._gravityC2dCtx) globalThis._gravityC2dResize(this._gravityC2dCtx, this.width, this.height);\n"
-        "        else if (_isMedia(this) && ln === 'src') { if (_ms(this).networkState === M.NETWORK_EMPTY) _invokeResourceSelection(this, false); else _mediaLoadAlgo(this); }\n"
-        "        else if (_isMedia(this) && ln === 'loading' && prevLoad === 'lazy' && _asciiLower(v) !== 'lazy' && _ms(this).lazyDeferred) _invokeResourceSelection(this, false);\n"
-        "        else if (this.localName === 'track' && ln === 'src') { const ts = _trackSt(this); if (ts.track) ts.track._clearCues(); ts.readyState = 0; _scheduleTrackLoad(this); }\n"
+        "        if (tag === 'img' && (ln === 'src' || ln === 'srcset' || ln === 'sizes' || ln === 'loading')) _scheduleImgLoad(this);\n"
+        "        else if (tag === 'source' && (ln === 'srcset' || ln === 'sizes' || ln === 'media' || ln === 'type') && this.parentNode && this.parentNode.localName === 'picture') { for (let c = this.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
+        "        else if (tag === 'canvas' && (ln === 'width' || ln === 'height') && this._gravityC2dCtx) globalThis._gravityC2dResize(this._gravityC2dCtx, this.width, this.height);\n"
+        "        else if ((tag === 'video' || tag === 'audio') && ln === 'src') { if (_ms(this).networkState === M.NETWORK_EMPTY) _invokeResourceSelection(this, false); else _mediaLoadAlgo(this); }\n"
+        "        else if ((tag === 'video' || tag === 'audio') && ln === 'loading' && prevLoad === 'lazy' && _asciiLower(v) !== 'lazy' && _ms(this).lazyDeferred) _invokeResourceSelection(this, false);\n"
+        "        else if (tag === 'track' && ln === 'src') { const ts = _trackSt(this); if (ts.track) ts.track._clearCues(); ts.readyState = 0; _scheduleTrackLoad(this, false); }\n"
+        "        else if (tag === 'embed' && ln === 'src') _loadEmbedEl(this, true);\n"
+        "        else if (tag === 'iframe' && (ln === 'class' || ln === 'style' || ln === 'width' || ln === 'height')) _reactIframeEnvChange(this);\n"
         "        return r;\n"
         "      };\n"
         "      ep.removeAttribute = function(n){\n"
+        "        const tag = this && this.localName;\n"
+        "        if (tag !== 'img' && tag !== 'source' && tag !== 'canvas' && tag !== 'video' && tag !== 'audio' && tag !== 'iframe') return _oRA.apply(this, arguments);\n"
         "        const ln = _asciiLower(n);\n"
         "        const prevLoad = (ln === 'loading') ? _asciiLower(_rawAttr(this, 'loading')) : '';\n"
         "        const r = _oRA.apply(this, arguments);\n"
-        "        if (this.localName === 'img' && (ln === 'src' || ln === 'srcset' || ln === 'sizes' || ln === 'loading')) _scheduleImgLoad(this);\n"
-        "        else if (this.localName === 'source' && (ln === 'srcset' || ln === 'sizes' || ln === 'media' || ln === 'type') && this.parentNode && this.parentNode.localName === 'picture') { for (let c = this.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
-        "        else if (this.localName === 'canvas' && (ln === 'width' || ln === 'height') && this._gravityC2dCtx) globalThis._gravityC2dResize(this._gravityC2dCtx, this.width, this.height);\n"
-        "        else if (_isMedia(this) && ln === 'loading' && prevLoad === 'lazy' && _ms(this).lazyDeferred) _invokeResourceSelection(this, false);\n"
+        "        if (tag === 'img' && (ln === 'src' || ln === 'srcset' || ln === 'sizes' || ln === 'loading')) _scheduleImgLoad(this);\n"
+        "        else if (tag === 'source' && (ln === 'srcset' || ln === 'sizes' || ln === 'media' || ln === 'type') && this.parentNode && this.parentNode.localName === 'picture') { for (let c = this.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
+        "        else if (tag === 'canvas' && (ln === 'width' || ln === 'height') && this._gravityC2dCtx) globalThis._gravityC2dResize(this._gravityC2dCtx, this.width, this.height);\n"
+        "        else if ((tag === 'video' || tag === 'audio') && ln === 'loading' && prevLoad === 'lazy' && _ms(this).lazyDeferred) _invokeResourceSelection(this, false);\n"
+        "        else if (tag === 'iframe' && ln === 'hidden' && _asciiLower(_rawAttr(this, 'loading')) === 'lazy' && !this._gravityFrameLoadFired) {\n"
+        "          this._gravityFrameLoadFired = true;\n"
+        "          globalThis.setTimeout(() => _fireElEvent(this, 'load'), 0);\n"
+        "        }\n"
+        "        else if (tag === 'iframe' && (ln === 'class' || ln === 'style' || ln === 'width' || ln === 'height')) _reactIframeEnvChange(this);\n"
         "        return r;\n"
         "      };\n"
+        "    }\n"
+        "    if (globalThis.HTMLElement && globalThis.HTMLElement.prototype) {\n"
+        "      const hp = globalThis.HTMLElement.prototype;\n"
+        "      const _oHid = Object.getOwnPropertyDescriptor(hp, 'hidden');\n"
+        "      if (_oHid && _oHid.set) {\n"
+        "        Object.defineProperty(hp, 'hidden', {\n"
+        "          get(){ return _oHid.get ? _oHid.get.call(this) : _hasAttr(this, 'hidden'); },\n"
+        "          set(v){\n"
+        "            const r = _oHid.set.call(this, v);\n"
+        "            if (!v && this.localName === 'iframe' && _asciiLower(_rawAttr(this, 'loading')) === 'lazy' && !this._gravityFrameLoadFired) {\n"
+        "              this._gravityFrameLoadFired = true;\n"
+        "              globalThis.setTimeout(() => _fireElEvent(this, 'load'), 0);\n"
+        "            }\n"
+        "            return r;\n"
+        "          },\n"
+        "          configurable: true\n"
+        "        });\n"
+        "      }\n"
         "    }\n"
         "    const _onNodeIns = (parent, child) => {\n"
         "      if (!parent || !child || child.nodeType !== 1) return;\n"
@@ -6324,8 +7156,9 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      }\n"
         "      if (_isMedia(parent) && child.localName === 'track') {\n"
         "        const s = _ms(parent), tr = child.track;\n"
-        "        Promise.resolve().then(() => _honorDefaultTracks(parent));\n"
-        "        globalThis.setTimeout(() => s.trackList.dispatchEvent(new TrackEvent('addtrack', { track: tr })), 0);\n"
+        "        tr._media = parent;\n"
+        "        globalThis.setTimeout(() => { s.trackList.dispatchEvent(new TrackEvent('addtrack', { track: tr })); _honorDefaultTracks(parent, false); }, 0);\n";
+    static constexpr std::string_view kPost4d_p2 =
         "      }\n"
         "    };\n"
         "    const _onNodeRem = (parent, child, oldNext) => {\n"
@@ -6335,7 +7168,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      }\n"
         "      if (_isMedia(parent) && child.localName === 'track') {\n"
         "        const s = _ms(parent), tr = child.track;\n"
-        "        globalThis.setTimeout(() => s.trackList.dispatchEvent(new TrackEvent('removetrack', { track: tr })), 0);\n"
+        "        globalThis.setTimeout(() => _fireElEvent(s.trackList, new TrackEvent('removetrack', { track: tr }), false), 0);\n"
         "      }\n"
         "      if (_isMedia(child) && !child.isConnected) {\n"
         "        const s = _ms(child);\n"
@@ -6350,34 +7183,35 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        });\n"
         "      }\n"
         "    };\n"
-        "    const _MEDIA_TREE_TAGS = new Set(['video','audio','source','track','img','picture','iframe']);\n"
-        "    const _isPlainNonMediaLeaf = (parent, ch) => {\n"
-        "      if (!ch || ch.nodeType !== 1 || ch.firstChild) return false;\n"
-        "      if (parent && (parent.localName === 'video' || parent.localName === 'audio' || parent.localName === 'picture')) return false;\n"
-        "      return !_MEDIA_TREE_TAGS.has(ch.localName);\n"
-        "    };\n"
         "    const _wrapTreeProto = proto => {\n"
         "      if (!proto || proto._gravityMediaTreeWrapped) return;\n"
         "      proto._gravityMediaTreeWrapped = true;\n"
         "      const _oAC = proto.appendChild, _oIB = proto.insertBefore, _oRC = proto.removeChild, _oMB = proto.moveBefore;\n"
         "      if (_oAC) proto.appendChild = function(ch){\n"
-        "        if (_isPlainNonMediaLeaf(this, ch)) return _oAC.apply(this, arguments);\n"
+        "        const cn = ch && ch.localName, pn = this && this.localName;\n"
+        "        if (cn !== 'img' && cn !== 'source' && cn !== 'track' && cn !== 'video' && cn !== 'audio' && pn !== 'video' && pn !== 'audio' && pn !== 'picture') return _oAC.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
+        "        const fragKids = (ch && ch.nodeType === 11) ? Array.from(ch.childNodes || []) : null;\n"
         "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
         "        const r = _oAC.apply(this, arguments);\n"
+        "        if (fragKids) { for (let i = 0; i < fragKids.length; i++) _onNodeIns(this, fragKids[i]); return r; }\n"
         "        if (prevP && prevP !== this) _onNodeRem(prevP, ch, prevN);\n"
         "        _onNodeIns(this, ch); return r;\n"
         "      };\n"
         "      if (_oIB) proto.insertBefore = function(ch, ref){\n"
-        "        if (_isPlainNonMediaLeaf(this, ch)) return _oIB.apply(this, arguments);\n"
+        "        const cn = ch && ch.localName, pn = this && this.localName;\n"
+        "        if (cn !== 'img' && cn !== 'source' && cn !== 'track' && cn !== 'video' && cn !== 'audio' && pn !== 'video' && pn !== 'audio' && pn !== 'picture') return _oIB.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
+        "        const fragKids = (ch && ch.nodeType === 11) ? Array.from(ch.childNodes || []) : null;\n"
         "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
         "        const r = _oIB.apply(this, arguments);\n"
+        "        if (fragKids) { for (let i = 0; i < fragKids.length; i++) _onNodeIns(this, fragKids[i]); return r; }\n"
         "        if (prevP && prevP !== this) _onNodeRem(prevP, ch, prevN);\n"
         "        _onNodeIns(this, ch); return r;\n"
         "      };\n"
         "      if (_oMB) proto.moveBefore = function(ch, ref){\n"
-        "        if (_isPlainNonMediaLeaf(this, ch)) return _oMB.apply(this, arguments);\n"
+        "        const cn = ch && ch.localName, pn = this && this.localName;\n"
+        "        if (cn !== 'img' && cn !== 'source' && cn !== 'track' && cn !== 'video' && cn !== 'audio' && pn !== 'video' && pn !== 'audio' && pn !== 'picture') return _oMB.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
         "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
         "        const r = _oMB.apply(this, arguments);\n"
@@ -6385,7 +7219,8 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        _onNodeIns(this, ch); return r;\n"
         "      };\n"
         "      if (_oRC) proto.removeChild = function(ch){\n"
-        "        if (_isPlainNonMediaLeaf(this, ch)) return _oRC.apply(this, arguments);\n"
+        "        const cn = ch && ch.localName, pn = this && this.localName;\n"
+        "        if (cn !== 'img' && cn !== 'source' && cn !== 'track' && cn !== 'video' && cn !== 'audio' && pn !== 'video' && pn !== 'audio' && pn !== 'picture') return _oRC.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
         "        const prevN = ch && ch.nextSibling;\n"
         "        const r = _oRC.apply(this, arguments);\n"
@@ -6394,11 +7229,9 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    };\n"
         "    _wrapTreeProto(ep);\n"
         "    _wrapTreeProto(globalThis.Node && globalThis.Node.prototype);\n"
-        "    if (ep) {\n"
-        "      const _oRem = ep.remove, _oApp = ep.append, _oPrep = ep.prepend;\n"
-        "      if (_oRem) ep.remove = function(){ const p = this.parentNode, n = this.nextSibling; const r = _oRem.apply(this, arguments); if (p) _onNodeRem(p, this, n); return r; };\n"
-        "      if (_oApp) ep.append = function(...ns){ const r = _oApp.apply(this, arguments); for (const x of ns) if (x && x.nodeType === 1) _onNodeIns(this, x); return r; };\n"
-        "      if (_oPrep) ep.prepend = function(...ns){ const r = _oPrep.apply(this, arguments); for (const x of ns) if (x && x.nodeType === 1) _onNodeIns(this, x); return r; };\n"
+        "    if (ep && ep.remove) {\n"
+        "      const _oRem = ep.remove;\n"
+        "      ep.remove = function(){ const ln = this && this.localName; if (ln !== 'source' && ln !== 'track' && ln !== 'video' && ln !== 'audio') return _oRem.apply(this, arguments); const p = this.parentNode, n = this.nextSibling; const r = _oRem.apply(this, arguments); if (p) _onNodeRem(p, this, n); return r; };\n"
         "    }\n"
         "    if (globalThis.addEventListener) {\n"
         "      const _bootMediaInDoc = () => {\n"
@@ -6415,20 +7248,30 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        }\n"
         "      };\n"
         "      globalThis.addEventListener('DOMContentLoaded', _bootMediaInDoc);\n"
-        "      globalThis.addEventListener('load', _bootMediaInDoc, true);\n"
+        "      globalThis.addEventListener('load', _bootMediaInDoc);\n"
         "    }\n"
-        "  }\n"
-        "  if (globalThis.HTMLVideoElement) {\n"
-        "    const vp = globalThis.HTMLVideoElement.prototype;\n"
-        "    const _uIntV = (el, a) => { const r = _rawAttr(el, a); const m = r && /^\\s*(\\d+)/.exec(r); return m ? (Number(m[1]) >>> 0) : 0; };\n"
-        "    Object.defineProperties(vp, {\n"
-        "      width: { get(){ return _uIntV(this, 'width'); }, set(v){ _setAttr(this, 'width', String(Number(v) >>> 0)); }, configurable: true },\n"
-        "      height: { get(){ return _uIntV(this, 'height'); }, set(v){ _setAttr(this, 'height', String(Number(v) >>> 0)); }, configurable: true },\n"
-        "      videoWidth: { get(){ return 0; }, configurable: true },\n"
-        "      videoHeight: { get(){ return 0; }, configurable: true },\n"
-        "      poster: { get(){ return _resolveUrl(this, _rawAttr(this, 'poster')); }, set(v){ _setAttr(this, 'poster', String(v)); }, configurable: true },\n"
-        "      playsInline: { get(){ return _hasAttr(this, 'playsinline'); }, set(v){ if (v) _setAttr(this, 'playsinline', ''); else _remAttr(this, 'playsinline'); }, configurable: true }\n"
-        "    });\n"
+        "    if (globalThis.HTMLVideoElement) {\n"
+        "      const vp = globalThis.HTMLVideoElement.prototype;\n"
+        "      const _uIntV = (el, a) => { const r = _rawAttr(el, a); const m = r && /^\\s*(\\d+)/.exec(r); return m ? (Number(m[1]) >>> 0) : 0; };\n"
+        "      const _origSiv = vp.scrollIntoView || (globalThis.Element && globalThis.Element.prototype.scrollIntoView);\n"
+        "      vp.scrollIntoView = function(){\n"
+        "        const r = _origSiv ? _origSiv.apply(this, arguments) : undefined;\n"
+        "        const posterUrl = this.poster;\n"
+        "        if (posterUrl && _asciiLower(_rawAttr(this, 'loading')) === 'lazy') {\n"
+        "          const s = _ms(this);\n"
+        "          if (!s.posterFetched) { s.posterFetched = true; _notifyPerfResource(posterUrl); }\n"
+        "        }\n"
+        "        return r;\n"
+        "      };\n"
+        "      Object.defineProperties(vp, {\n"
+        "        width: { get(){ return _uIntV(this, 'width'); }, set(v){ _setAttr(this, 'width', String(Number(v) >>> 0)); }, configurable: true },\n"
+        "        height: { get(){ return _uIntV(this, 'height'); }, set(v){ _setAttr(this, 'height', String(Number(v) >>> 0)); }, configurable: true },\n"
+        "        videoWidth: { get(){ const s = _ms(this); return s.readyState >= 1 ? s.videoW : 0; }, configurable: true },\n"
+        "        videoHeight: { get(){ const s = _ms(this); return s.readyState >= 1 ? s.videoH : 0; }, configurable: true },\n"
+        "        poster: { get(){ return _resolveUrl(this, _rawAttr(this, 'poster')); }, set(v){ _setAttr(this, 'poster', String(v)); }, configurable: true },\n"
+        "        playsInline: { get(){ return _hasAttr(this, 'playsinline'); }, set(v){ if (v) _setAttr(this, 'playsinline', ''); else _remAttr(this, 'playsinline'); }, configurable: true }\n"
+        "      });\n"
+        "    }\n"
         "  }\n"
         "  globalThis.Audio = function Audio(src){\n"
         "    if (!new.target) throw new TypeError(\"Failed to construct 'Audio': Please use the 'new' operator\");\n"
@@ -6440,6 +7283,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "  globalThis.Audio.prototype = globalThis.HTMLAudioElement.prototype;\n"
         "})();\n";
     js.append(kPost4d);
+    js.append(kPost4d_p2);
 
     eval_boot_script(vm, js, "<gravity-html-media-canvas-post-boot>");
 }

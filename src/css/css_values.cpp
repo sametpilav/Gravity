@@ -632,7 +632,7 @@ bool parse_color_function(const std::vector<Token>& tokens,
     if (is_mix) {
         bool closed = false;
         const auto args = split_fn_args_by_comma(tokens, idx, closed);
-        if (!closed || args.size() != 3U) return false;
+        if (!closed || args.size() < 2U) return false;
 
         std::string space = "srgb";
         const auto space_toks = split_tokens_by_space(args[0]);
@@ -642,54 +642,85 @@ bool parse_color_function(const std::vector<Token>& tokens,
                 if (kw != "in") space = kw;
             }
         }
-        auto parse_mix_item = [&](const std::vector<Token>& item, GravityCssColor& c_out,
-                                  double& pct_out, bool& has_pct) -> bool {
-            has_pct = false;
-            pct_out = 0.0;
+        struct MixEntry {
+            GravityCssColor col{};
+            double pct = 0.0;
+            bool has_pct = false;
+        };
+        auto parse_mix_item = [&](const std::vector<Token>& item, MixEntry& entry) -> bool {
+            entry = MixEntry{};
             std::vector<Token> color_toks;
             for (const Token& tok : item) {
                 if (tok.kind == TokenKind::Percentage) {
-                    pct_out = tok.number_value;
-                    has_pct = true;
+                    if (entry.has_pct) return false;
+                    entry.pct = tok.number_value;
+                    entry.has_pct = true;
                 } else if (tok.kind != TokenKind::Whitespace) {
                     color_toks.push_back(tok);
                 }
             }
             return !color_toks.empty() &&
                    gravity::css_internal::parse_color_with_scheme(
-                       color_toks, current_color, prefers_dark, c_out, calc_ctx);
+                       color_toks, current_color, prefers_dark, entry.col, calc_ctx);
         };
-        GravityCssColor c1{};
-        GravityCssColor c2{};
-        double p1 = 0.0;
-        double p2 = 0.0;
-        bool has_p1 = false;
-        bool has_p2 = false;
-        if (!parse_mix_item(args[1], c1, p1, has_p1) || !parse_mix_item(args[2], c2, p2, has_p2)) {
-            return false;
+        std::vector<MixEntry> items;
+        items.reserve(args.size() - 1U);
+        double spec_sum = 0.0;
+        size_t missing_cnt = 0U;
+        for (size_t ai = 1U; ai < args.size(); ++ai) {
+            MixEntry me{};
+            if (!parse_mix_item(args[ai], me)) return false;
+            if (me.has_pct) {
+                if (me.pct < 0.0 || me.pct > kPercentDivisor) return false;
+                spec_sum += me.pct;
+            } else {
+                ++missing_cnt;
+            }
+            items.push_back(me);
         }
-        if (!has_p1 && !has_p2) { p1 = 50.0; p2 = 50.0; }
-        else if (has_p1 && !has_p2) { p2 = kPercentDivisor - p1; }
-        else if (!has_p1 && has_p2) { p1 = kPercentDivisor - p2; }
-        const double sum = p1 + p2;
-        if (sum <= 0.0) return false;
-        const double w1 = p1 / sum;
-        const double w2 = p2 / sum;
-        const double a_mix =
-            (static_cast<double>(c1.a) * w1 + static_cast<double>(c2.a) * w2) /
-            static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+        if (missing_cnt > 0U) {
+            const double rem = std::max(0.0, kPercentDivisor - spec_sum);
+            const double each = rem / static_cast<double>(missing_cnt);
+            for (auto& me : items) {
+                if (!me.has_pct) me.pct = each;
+            }
+        }
+        double total_pct = 0.0;
+        for (const auto& me : items) total_pct += me.pct;
+        if (total_pct <= 0.0) return false;
+        const double alpha_mult = (total_pct < kPercentDivisor) ? (total_pct / kPercentDivisor) : 1.0;
+        const double ch_max = static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
         if (space == "oklab" || space == "oklch") {
-            double l1 = 0.0, a1 = 0.0, b1 = 0.0;
-            double l2 = 0.0, a2 = 0.0, b2 = 0.0;
-            color_to_oklab(c1, l1, a1, b1);
-            color_to_oklab(c2, l2, a2, b2);
-            oklab_to_color(l1 * w1 + l2 * w2, a1 * w1 + a2 * w2, b1 * w1 + b2 * w2, a_mix, out);
+            double lm = 0.0, am = 0.0, bm = 0.0, a_mix = 0.0;
+            for (const auto& me : items) {
+                const double w = me.pct / total_pct;
+                double li = 0.0, ai = 0.0, bi = 0.0;
+                color_to_oklab(me.col, li, ai, bi);
+                lm += li * w;
+                am += ai * w;
+                bm += bi * w;
+                a_mix += (static_cast<double>(me.col.a) / ch_max) * w;
+            }
+            oklab_to_color(lm, am, bm, clamp_01(a_mix * alpha_mult), out);
         } else {
+            double pm_r = 0.0, pm_g = 0.0, pm_b = 0.0, a_mix = 0.0;
+            for (const auto& me : items) {
+                const double w = me.pct / total_pct;
+                const double ca = static_cast<double>(me.col.a) / ch_max;
+                pm_r += (static_cast<double>(me.col.r) / ch_max) * ca * w;
+                pm_g += (static_cast<double>(me.col.g) / ch_max) * ca * w;
+                pm_b += (static_cast<double>(me.col.b) / ch_max) * ca * w;
+                a_mix += ca * w;
+            }
+            constexpr double kAlphaUnpremultiplyEpsilon = 1e-12;
+            const double rr = (a_mix > kAlphaUnpremultiplyEpsilon) ? (pm_r / a_mix) : 0.0;
+            const double gg = (a_mix > kAlphaUnpremultiplyEpsilon) ? (pm_g / a_mix) : 0.0;
+            const double bb = (a_mix > kAlphaUnpremultiplyEpsilon) ? (pm_b / a_mix) : 0.0;
             out = GravityCssColor{
-                clamp_u8(static_cast<double>(c1.r) * w1 + static_cast<double>(c2.r) * w2),
-                clamp_u8(static_cast<double>(c1.g) * w1 + static_cast<double>(c2.g) * w2),
-                clamp_u8(static_cast<double>(c1.b) * w1 + static_cast<double>(c2.b) * w2),
-                clamp_u8(clamp_01(a_mix) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
+                clamp_u8(clamp_01(rr) * ch_max),
+                clamp_u8(clamp_01(gg) * ch_max),
+                clamp_u8(clamp_01(bb) * ch_max),
+                clamp_u8(clamp_01(a_mix * alpha_mult) * ch_max)};
         }
         return true;
     }
@@ -1013,7 +1044,7 @@ constexpr double kCmPerInch =
     static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM) /
     static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN);
 constexpr double kDppxPerDpi = static_cast<double>(GRAVITY_CSS_DPI_BASE);
-constexpr double kCanonRoundScale = 100000.0;
+constexpr double kCanonRoundScale = 1000000.0;
 constexpr double kCanonIntEps = 1e-6;
 constexpr double kCanonMaxExactInt = 1e15;
 constexpr size_t kCalcNumFmtBufSize = 48U;
@@ -1106,6 +1137,10 @@ bool try_parse_math_ident_const(std::string_view kw, double& out_val) noexcept {
 
 CalcDim collapse_pct_to_len(CalcDim d) noexcept {
     return CalcDim{static_cast<int8_t>(d.len + d.pct), 0, d.angle, d.time, d.res, d.fr};
+}
+
+CalcDim collapse_pct_to_angle(CalcDim d) noexcept {
+    return CalcDim{d.len, 0, static_cast<int8_t>(d.angle + d.pct), d.time, d.res, d.fr};
 }
 
 double css_pow_eval(double a, double b) noexcept {
@@ -2228,7 +2263,7 @@ bool resolve_relative_css_color(const std::vector<Token>& tokens,
     if (is_color_mix) {
         bool closed = false;
         const auto args = split_fn_args_by_comma(tokens, s, closed);
-        if (closed && args.size() == 3U) {
+        if (closed && args.size() >= 2U) {
             std::string space = "srgb";
             for (const auto& st : split_tokens_by_space(args[0])) {
                 if (!st.empty() && st[0].kind == TokenKind::Ident) {
@@ -2237,32 +2272,71 @@ bool resolve_relative_css_color(const std::vector<Token>& tokens,
                 }
             }
             if (space == "srgb") {
-                auto parse_mi = [&](const std::vector<Token>& item, GravityCssColor& co,
-                                    double& po, bool& hp) -> bool {
-                    hp = false; po = 0.0;
+                struct MixItem {
+                    GravityCssColor col{};
+                    double pct = 0.0;
+                    bool has_pct = false;
+                };
+                auto parse_mi = [&](const std::vector<Token>& item, MixItem& out_mi) -> bool {
+                    out_mi = MixItem{};
                     std::vector<Token> ct;
                     for (const Token& tk : item) {
-                        if (tk.kind == TokenKind::Percentage) { po = tk.number_value; hp = true; }
-                        else if (tk.kind != TokenKind::Whitespace) { ct.push_back(tk); }
+                        if (tk.kind == TokenKind::Percentage) {
+                            out_mi.pct = tk.number_value;
+                            out_mi.has_pct = true;
+                        } else if (tk.kind != TokenKind::Whitespace) {
+                            ct.push_back(tk);
+                        }
                     }
                     return !ct.empty() &&
-                           parse_color_with_scheme(ct, current_color, prefers_dark, co);
+                           parse_color_with_scheme(ct, current_color, prefers_dark, out_mi.col);
                 };
-                GravityCssColor c1{}, c2{};
-                double p1 = 0.0, p2 = 0.0;
-                bool h1 = false, h2 = false;
-                if (parse_mi(args[1], c1, p1, h1) && parse_mi(args[2], c2, p2, h2)) {
-                    if (!h1 && !h2) { p1 = 50.0; p2 = 50.0; }
-                    else if (h1 && !h2) { p2 = kPercentDivisor - p1; }
-                    else if (!h1 && h2) { p1 = kPercentDivisor - p2; }
-                    const double sm = p1 + p2;
-                    if (sm > 0.0) {
-                        const double w1 = p1 / sm, w2 = p2 / sm;
+                std::vector<MixItem> items;
+                items.reserve(args.size() - 1U);
+                bool all_ok = true;
+                double sum_spec = 0.0;
+                size_t miss_cnt = 0U;
+                for (size_t ai = 1U; ai < args.size(); ++ai) {
+                    MixItem mi{};
+                    if (!parse_mi(args[ai], mi)) {
+                        all_ok = false;
+                        break;
+                    }
+                    if (mi.has_pct) sum_spec += mi.pct;
+                    else ++miss_cnt;
+                    items.push_back(mi);
+                }
+                if (all_ok && !items.empty()) {
+                    if (miss_cnt > 0U) {
+                        const double rem = std::max(0.0, kPercentDivisor - sum_spec);
+                        const double fill_pct = rem / static_cast<double>(miss_cnt);
+                        for (auto& mi : items) {
+                            if (!mi.has_pct) mi.pct = fill_pct;
+                        }
+                    }
+                    double sum_p = 0.0;
+                    for (const auto& mi : items) sum_p += mi.pct;
+                    if (sum_p > 0.0) {
+                        const double alpha_mult =
+                            (sum_p < kPercentDivisor) ? (sum_p / kPercentDivisor) : 1.0;
                         const double inv255 = 1.0 / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
-                        out_srgb01[0] = (static_cast<double>(c1.r) * w1 + static_cast<double>(c2.r) * w2) * inv255;
-                        out_srgb01[1] = (static_cast<double>(c1.g) * w1 + static_cast<double>(c2.g) * w2) * inv255;
-                        out_srgb01[2] = (static_cast<double>(c1.b) * w1 + static_cast<double>(c2.b) * w2) * inv255;
-                        out_srgb01[3] = (static_cast<double>(c1.a) * w1 + static_cast<double>(c2.a) * w2) * inv255;
+                        double pr = 0.0, pg = 0.0, pb = 0.0, pa = 0.0;
+                        for (const auto& mi : items) {
+                            const double w = mi.pct / sum_p;
+                            const double a = static_cast<double>(mi.col.a) * inv255;
+                            pr += (static_cast<double>(mi.col.r) * inv255) * a * w;
+                            pg += (static_cast<double>(mi.col.g) * inv255) * a * w;
+                            pb += (static_cast<double>(mi.col.b) * inv255) * a * w;
+                            pa += a * w;
+                        }
+                        if (pa > 0.0) {
+                            out_srgb01[0] = pr / pa;
+                            out_srgb01[1] = pg / pa;
+                            out_srgb01[2] = pb / pa;
+                            out_srgb01[3] = pa * alpha_mult;
+                        } else {
+                            out_srgb01 = {0.0, 0.0, 0.0, 0.0};
+                        }
                     }
                 }
             }
@@ -2605,7 +2679,8 @@ bool combine_ast_dims(const CalcDim& a,
                       const CalcDim& b,
                       bool pct_resolves_to_len,
                       CalcDim& out_dim,
-                      bool& out_mixed_pct_len) noexcept {
+                      bool& out_mixed_pct_len,
+                      bool pct_resolves_to_angle = false) noexcept {
     if (a == b) {
         out_dim = a;
         return true;
@@ -2613,6 +2688,15 @@ bool combine_ast_dims(const CalcDim& a,
     if (pct_resolves_to_len) {
         const CalcDim ca = collapse_pct_to_len(a);
         const CalcDim cb = collapse_pct_to_len(b);
+        if (ca == cb && (a.pct != 0 || b.pct != 0)) {
+            out_dim = ca;
+            out_mixed_pct_len = true;
+            return true;
+        }
+    }
+    if (pct_resolves_to_angle) {
+        const CalcDim ca = collapse_pct_to_angle(a);
+        const CalcDim cb = collapse_pct_to_angle(b);
         if (ca == cb && (a.pct != 0 || b.pct != 0)) {
             out_dim = ca;
             out_mixed_pct_len = true;
@@ -2661,11 +2745,13 @@ public:
                   bool pct_to_len,
                   const GravityCssCalcContext* resolve_ctx = nullptr,
                   const CssFontMetricHint* metric_hint = nullptr,
-                  bool allow_size_kw = false)
+                  bool allow_size_kw = false,
+                  bool pct_to_angle = false)
         : tokens_(tokens),
           pos_(start),
           end_(end),
           pct_to_len_(pct_to_len),
+          pct_to_angle_(pct_to_angle),
           resolve_ctx_(resolve_ctx),
           metric_hint_(metric_hint),
           allow_size_kw_(allow_size_kw) {}
@@ -2699,7 +2785,7 @@ public:
                 ++pos_;
                 AstPtr rhs;
                 if (!parse_term(rhs, depth)) return false;
-                if (!combine_ast_dims(running_dim, rhs->dim, pct_to_len_, running_dim, saw_pct_operand_)) {
+                if (!combine_ast_dims(running_dim, rhs->dim, pct_to_len_, running_dim, saw_pct_operand_, pct_to_angle_)) {
                     return false;
                 }
                 if (op == '-') {
@@ -2874,7 +2960,7 @@ private:
                     if (!has_dim) {
                         udim = val_ast->dim;
                         has_dim = true;
-                    } else if (!combine_ast_dims(udim, val_ast->dim, pct_to_len_, udim, local_saw_pct)) {
+                    } else if (!combine_ast_dims(udim, val_ast->dim, pct_to_len_, udim, local_saw_pct, pct_to_angle_)) {
                         return false;
                     }
                     AstPtr w_ast;
@@ -3000,7 +3086,7 @@ private:
                 for (const AstPtr& a : args) {
                     if (a->kind == AstKind::NoneKw) continue;
                     if (!has) { out_d = a->dim; has = true; }
-                    else if (!combine_ast_dims(out_d, a->dim, pct_to_len_, out_d, saw_pct_operand_)) {
+                    else if (!combine_ast_dims(out_d, a->dim, pct_to_len_, out_d, saw_pct_operand_, pct_to_angle_)) {
                         return false;
                     }
                 }
@@ -3161,6 +3247,7 @@ private:
     size_t pos_;
     size_t end_;
     bool pct_to_len_ = true;
+    bool pct_to_angle_ = false;
     const GravityCssCalcContext* resolve_ctx_ = nullptr;
     const CssFontMetricHint* metric_hint_ = nullptr;
     bool allow_size_kw_ = false;
@@ -3904,7 +3991,8 @@ bool ast_matches_domain(const CalcDim& d,
         case CalcValueDomain::Percentage:
             return d.is_pure_pct();
         case CalcValueDomain::Angle:
-            return d.is_pure_angle();
+            if (d.is_pure_angle()) return allow_pct || !saw_pct_operand;
+            return allow_pct && (d.is_pure_pct() || collapse_pct_to_angle(d).is_pure_angle());
         case CalcValueDomain::Time:
             return d.is_pure_time();
         case CalcValueDomain::Resolution:
@@ -3968,7 +4056,8 @@ bool canonicalize_css_math_value(const std::vector<Token>& tokens,
     if (!is_css_math_function_name(outer_fn)) return false;
 
     const bool pct_to_len = (domain == CalcValueDomain::LengthPercentage && allow_pct);
-    CalcAstParser parser(tokens, s, e, pct_to_len);
+    const bool pct_to_angle = (domain == CalcValueDomain::Angle && allow_pct);
+    CalcAstParser parser(tokens, s, e, pct_to_len, nullptr, nullptr, false, pct_to_angle);
     AstPtr root;
     if (!parser.parse_expr(root, 0) || !parser.at_end() || !root) return false;
     if (!ast_matches_domain(root->dim, domain, allow_pct, parser.saw_pct_operand())) {
@@ -4926,7 +5015,8 @@ bool parse_grad_position_phrase(const std::vector<std::vector<Token>>& words,
                                 bool resolve_computed,
                                 float& out_cx_pct,
                                 float& out_cy_pct,
-                                std::string& out_str) {
+                                std::string& out_str,
+                                bool allow_three_value = false) {
     /* Consume 1..4 tokens following "at". Stop before "in". */
     const size_t start = wi;
     size_t end = wi;
@@ -5024,7 +5114,11 @@ bool parse_grad_position_phrase(const std::vector<std::vector<Token>>& words,
         float v0 = 0.0F, v1 = 0.0F;
         if (w0_kw && w1_kw) {
             if ((is_h_kw(k0) && is_h_kw(k1)) || (is_v_kw(k0) && is_v_kw(k1))) return false;
+            std::string hx = k0;
+            std::string vy = k1;
             if (is_v_kw(k0) || is_h_kw(k1)) {
+                hx = k1;
+                vy = k0;
                 out_cx_pct = axis_pct(k1);
                 out_cy_pct = axis_pct(k0);
             } else {
@@ -5033,7 +5127,7 @@ bool parse_grad_position_phrase(const std::vector<std::vector<Token>>& words,
             }
             out_str = resolve_computed
                           ? ("at " + fmt_grad_num(out_cx_pct) + "% " + fmt_grad_num(out_cy_pct) + "%")
-                          : ("at " + raw_join);
+                          : ("at " + hx + " " + vy);
             wi = end;
             return true;
         }
@@ -5069,6 +5163,7 @@ bool parse_grad_position_phrase(const std::vector<std::vector<Token>>& words,
     }
 
     if (count == 3U) {
+        if (!allow_three_value) return false;
         std::string k0, k1, k2;
         const bool w0_kw = is_pos_kw(words[start], k0);
         const bool w1_kw = is_pos_kw(words[start + 1U], k1);
@@ -5119,7 +5214,11 @@ bool parse_grad_position_phrase(const std::vector<std::vector<Token>>& words,
     if (is_h_kw(k0)) {
         out_str = resolve_computed ? ("at " + s1 + " " + s2) : ("at " + raw_join);
     } else {
-        out_str = resolve_computed ? ("at " + s2 + " " + s1) : ("at " + raw_join);
+        const std::string raw1 = serialize_token_slice(words[start + 1U], 0U, words[start + 1U].size());
+        const std::string raw3 = serialize_token_slice(words[start + 3U], 0U, words[start + 3U].size());
+        out_str = resolve_computed
+                      ? ("at " + s2 + " " + s1)
+                      : ("at " + k2 + " " + raw3 + " " + k0 + " " + raw1);
     }
     wi = end;
     return true;
@@ -5405,9 +5504,14 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
                     spec_parts.push_back("ellipse");
                 }
             }
-            for (const auto& sp : size_parts) spec_parts.push_back(sp);
-            if (has_pos) spec_parts.push_back(pos_str);
-            out.has_specifier = true;
+            for (const auto& sp : size_parts) {
+                if (resolve_computed && size_parts.size() == 1U && sp == "farthest-corner") continue;
+                spec_parts.push_back(sp);
+            }
+            if (has_pos && !(resolve_computed && pos_str == "at 50% 50%")) {
+                spec_parts.push_back(pos_str);
+            }
+            out.has_specifier = !spec_parts.empty();
         } else if (is_con) {
             bool has_from = false;
             bool has_pos = false;
@@ -5456,8 +5560,10 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
             }
             if (!has_from && !has_pos) return false;
             if (has_from) spec_parts.push_back(from_str);
-            if (has_pos) spec_parts.push_back(pos_str);
-            out.has_specifier = true;
+            if (has_pos && !(resolve_computed && pos_str == "at 50% 50%")) {
+                spec_parts.push_back(pos_str);
+            }
+            out.has_specifier = !spec_parts.empty();
         }
         for (size_t si = 0U; si < spec_parts.size(); ++si) {
             if (si > 0U) out.specifier_str.push_back(' ');
@@ -5591,6 +5697,26 @@ bool parse_gradient_ex_from_tokens(const std::vector<Token>& tokens,
                                is_pct_s) {
                         stop_positions.push_back(ParsedStopPos{
                             static_cast<float>(pct_s / kPercentDivisor), 0.0F, false});
+                    } else if (is_con) {
+                        /* CSS Images 4 §3.4: conic-gradient stops accept <angle-percentage> where 100% == 360deg. */
+                        constexpr double kConicPctToDeg = kHueCircleDeg / kPercentDivisor;
+                        std::vector<Token> angle_sub = math_toks;
+                        bool replaced_pct = false;
+                        for (Token& mt : angle_sub) {
+                            if (mt.kind == TokenKind::Percentage) {
+                                mt.kind = TokenKind::Dimension;
+                                mt.number_value *= kConicPctToDeg;
+                                mt.unit = "deg";
+                                replaced_pct = true;
+                            }
+                        }
+                        if (replaced_pct &&
+                            evaluate_angle_calc_deg(angle_sub, 0U, angle_sub.size(), stop_ctx, deg_s)) {
+                            stop_positions.push_back(ParsedStopPos{
+                                static_cast<float>(deg_s / kHueCircleDeg), 0.0F, false});
+                        } else {
+                            return false;
+                        }
                     } else if (!is_con &&
                                parse_length_from_tokens(math_toks, stop_ctx, false, len_m)) {
                         if (len_m.unit == GRAVITY_LEN_PX) {
@@ -5857,21 +5983,24 @@ bool format_gradient_string_impl(const std::vector<Token>& tokens,
                 ctoks, current_color, prefers_dark, c, &stop_ctx)) {
             return false;
         }
-        if (!ctoks.empty() && ctoks[0].kind == TokenKind::Function &&
-            ascii_lower(ctoks[0].text) == "color") {
-            std::array<double, 4> srgb01{};
-            GravityCssColor rc{};
-            if (resolve_relative_css_color(ctoks, current_color, prefers_dark, srgb01, rc)) {
-                out_c = "color(srgb ";
-                fmt_c01(srgb01[0], out_c); out_c.push_back(' ');
-                fmt_c01(srgb01[1], out_c); out_c.push_back(' ');
-                fmt_c01(srgb01[2], out_c);
-                if (srgb01[3] < 1.0 - 1e-5) {
-                    out_c.append(" / ");
-                    fmt_c01(srgb01[3], out_c);
+        if (!ctoks.empty() && ctoks[0].kind == TokenKind::Function) {
+            const std::string cfn = ascii_lower(ctoks[0].text);
+            if (cfn == "color" || cfn == "color-mix") {
+                std::array<double, 4> srgb01{};
+                GravityCssColor rc{};
+                if (resolve_relative_css_color(ctoks, current_color, prefers_dark, srgb01, rc)) {
+                    out_c = "color(srgb ";
+                    fmt_c01(srgb01[0], out_c); out_c.push_back(' ');
+                    fmt_c01(srgb01[1], out_c); out_c.push_back(' ');
+                    fmt_c01(srgb01[2], out_c);
+                    constexpr double kOpaqueAlphaEpsilon = 1e-5;
+                    if (srgb01[3] < 1.0 - kOpaqueAlphaEpsilon) {
+                        out_c.append(" / ");
+                        fmt_c01(srgb01[3], out_c);
+                    }
+                    out_c.push_back(')');
+                    return true;
                 }
-                out_c.push_back(')');
-                return true;
             }
         }
         if (c.a == GRAVITY_CSS_CHANNEL_MAX) {
@@ -5938,6 +6067,15 @@ bool format_gradient_string_impl(const std::vector<Token>& tokens,
                     }
                 }
             }
+            if (!resolve_computed && !p.empty() && p[0].kind == TokenKind::Function &&
+                is_css_math_function_name(ascii_lower(p[0].text))) {
+                std::string math_canon;
+                const CalcValueDomain mdom = is_con ? CalcValueDomain::Angle : CalcValueDomain::LengthPercentage;
+                if (canonicalize_css_math_value(p, mdom, true, true, math_canon)) {
+                    out_str.append(math_canon);
+                    continue;
+                }
+            }
             out_str.append(serialize_token_slice(p, 0U, p.size()));
         }
     }
@@ -5969,10 +6107,11 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
     out_xf = GravityCssTransform2D{false, kTransformIdentity, 0.0F, 0.0F, kTransformIdentity, 0.0F, 0.0F};
     out_xf3d = GravityCssTransform3D{};
     out_xf3d.m[0] = 1.0F; out_xf3d.m[5] = 1.0F; out_xf3d.m[10] = 1.0F; out_xf3d.m[15] = 1.0F;
-    for (size_t i = 0U; i < tokens.size(); ++i) {
-        if (tokens[i].kind == TokenKind::Ident && ascii_lower(tokens[i].text) == "none") {
-            return true;
-        }
+    size_t trim_s = 0U, trim_e = tokens.size();
+    if (!trim_token_range(tokens, trim_s, trim_e)) return false;
+    if (trim_e - trim_s == 1U && tokens[trim_s].kind == TokenKind::Ident &&
+        ascii_lower(tokens[trim_s].text) == "none") {
+        return true;
     }
 
     auto mul2d = [](const GravityCssTransform2D& m1, const GravityCssTransform2D& m2) {
@@ -6035,11 +6174,25 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
 
     bool any_fn = false;
     for (size_t i = 0U; i < tokens.size(); ++i) {
-        if (tokens[i].kind != TokenKind::Function) continue;
+        if (tokens[i].kind == TokenKind::Whitespace || tokens[i].kind == TokenKind::Eof) continue;
+        if (tokens[i].kind != TokenKind::Function) return false;
         const std::string fn = ascii_lower(tokens[i].text);
         bool closed = false;
         const auto args = split_fn_args_by_comma(tokens, i, closed);
-        if (!closed) {
+        if (closed) {
+            size_t depth = 1U;
+            size_t end_i = i + 1U;
+            for (; end_i < tokens.size(); ++end_i) {
+                if (tokens[end_i].kind == TokenKind::Function ||
+                    tokens[end_i].kind == TokenKind::LeftParen) {
+                    ++depth;
+                } else if (tokens[end_i].kind == TokenKind::RightParen) {
+                    --depth;
+                    if (depth == 0U) break;
+                }
+            }
+            i = end_i;
+        } else {
             /* CSS Syntax 3 §5.4.6: EOF closes an open function block cleanly. */
             if (i + 1U >= tokens.size()) return false;
             i = tokens.size() - 1U;
@@ -6068,45 +6221,84 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
             GravityCssLength lx{}, ly{}, lz{};
             if (args.empty()) return false;
             if (fn == "translatez") {
-                if (!parse_length_from_tokens(args[0], tctx, false, lz)) return false;
+                if (args.size() != 1U || !parse_length_from_tokens(args[0], tctx, false, lz)) return false;
+                if (lz.unit == GRAVITY_LEN_PERCENT) return false;
                 op4[11] = lz.value;
                 step_3d = true;
                 any_fn = true;
-            } else {
-                if (!parse_length_from_tokens(args[0], tctx, false, lx)) return false;
-                if (fn == "translatex") {
-                    extract_tr(lx, op.tx, frac_w);
-                } else if (fn == "translatey") {
-                    extract_tr(lx, op.ty, frac_h);
-                } else {
-                    extract_tr(lx, op.tx, frac_w);
-                    if (args.size() >= 2U && parse_length_from_tokens(args[1], tctx, false, ly)) {
-                        extract_tr(ly, op.ty, frac_h);
-                    }
-                    if (fn == "translate3d" && args.size() >= 3U &&
-                        parse_length_from_tokens(args[2], tctx, false, lz)) {
-                        op4[11] = lz.value;
-                        step_3d = true;
-                    }
+            } else if (fn == "translatex") {
+                if (args.size() != 1U || !parse_length_from_tokens(args[0], tctx, false, lx)) return false;
+                extract_tr(lx, op.tx, frac_w);
+                op4[3] = op.tx;
+                any_fn = true;
+            } else if (fn == "translatey") {
+                if (args.size() != 1U || !parse_length_from_tokens(args[0], tctx, false, lx)) return false;
+                extract_tr(lx, op.ty, frac_h);
+                op4[7] = op.ty;
+                any_fn = true;
+            } else if (fn == "translate") {
+                constexpr size_t kMaxTranslateArgs = 2U;
+                if (args.size() > kMaxTranslateArgs || !parse_length_from_tokens(args[0], tctx, false, lx)) {
+                    return false;
+                }
+                extract_tr(lx, op.tx, frac_w);
+                if (args.size() == kMaxTranslateArgs) {
+                    if (!parse_length_from_tokens(args[1], tctx, false, ly)) return false;
+                    extract_tr(ly, op.ty, frac_h);
                 }
                 op4[3] = op.tx;
                 op4[7] = op.ty;
+                any_fn = true;
+            } else {
+                constexpr size_t kTranslate3dArgs = 3U;
+                if (args.size() != kTranslate3dArgs ||
+                    !parse_length_from_tokens(args[0], tctx, false, lx) ||
+                    !parse_length_from_tokens(args[1], tctx, false, ly) ||
+                    !parse_length_from_tokens(args[2], tctx, false, lz) ||
+                    lz.unit == GRAVITY_LEN_PERCENT) {
+                    return false;
+                }
+                extract_tr(lx, op.tx, frac_w);
+                extract_tr(ly, op.ty, frac_h);
+                op4[3] = op.tx;
+                op4[7] = op.ty;
+                op4[11] = lz.value;
+                step_3d = true;
                 any_fn = true;
             }
         } else if (fn == "scale" || fn == "scalex" || fn == "scaley" || fn == "scale3d" ||
                    fn == "scalez") {
             float s1 = kTransformIdentity, s2 = kTransformIdentity, s3 = kTransformIdentity;
             if (args.empty() || !read_num(args[0], s1)) return false;
-            if (fn == "scalex") op.a = s1;
-            else if (fn == "scaley") op.d = s1;
-            else if (fn == "scalez") { op4[10] = s1; step_3d = true; }
-            else {
+            if (fn == "scalex") {
+                if (args.size() != 1U) return false;
                 op.a = s1;
-                op.d = (args.size() >= 2U && read_num(args[1], s2)) ? s2 : s1;
-                if (fn == "scale3d" && args.size() >= 3U && read_num(args[2], s3)) {
-                    op4[10] = s3;
-                    step_3d = true;
+            } else if (fn == "scaley") {
+                if (args.size() != 1U) return false;
+                op.d = s1;
+            } else if (fn == "scalez") {
+                if (args.size() != 1U) return false;
+                op4[10] = s1;
+                step_3d = true;
+            } else if (fn == "scale") {
+                constexpr size_t kMaxScaleArgs = 2U;
+                if (args.size() > kMaxScaleArgs) return false;
+                op.a = s1;
+                if (args.size() == kMaxScaleArgs) {
+                    if (!read_num(args[1], s2)) return false;
+                    op.d = s2;
+                } else {
+                    op.d = s1;
                 }
+            } else {
+                constexpr size_t kScale3dArgs = 3U;
+                if (args.size() != kScale3dArgs || !read_num(args[1], s2) || !read_num(args[2], s3)) {
+                    return false;
+                }
+                op.a = s1;
+                op.d = s2;
+                op4[10] = s3;
+                step_3d = true;
             }
             op4[0] = op.a;
             op4[5] = op.d;
@@ -6142,12 +6334,9 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
             step_3d = true;
             any_fn = true;
         } else if (fn == "rotate" || fn == "rotatez" || fn == "rotatex" || fn == "rotatey") {
+            if (args.size() != 1U) return false;
             double deg = 0.0;
-            bool ok = false;
-            if (!args.empty()) {
-                ok = evaluate_angle_calc_deg(args[0], 0U, args[0].size(), tctx, deg);
-            }
-            if (!ok) return false;
+            if (!evaluate_angle_calc_deg(args[0], 0U, args[0].size(), tctx, deg)) return false;
             if (!std::isfinite(deg)) deg = 0.0;
             const double rad = deg * (kPiConst / kHalfCircleDeg);
             const float c = static_cast<float>(std::cos(rad));
@@ -6166,24 +6355,45 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
             }
             any_fn = true;
         } else if (fn == "skew" || fn == "skewx" || fn == "skewy") {
+            constexpr size_t kMaxSkewArgs = 2U;
+            if (args.empty() || ((fn == "skewx" || fn == "skewy") && args.size() != 1U) ||
+                (fn == "skew" && args.size() > kMaxSkewArgs)) {
+                return false;
+            }
             double ax = 0.0, ay = 0.0;
-            if (args.empty() || !parse_angle_deg(args[0][0], ax)) return false;
+            if (!evaluate_angle_calc_deg(args[0], 0U, args[0].size(), tctx, ax)) return false;
             if (fn == "skewy") {
                 op.b = static_cast<float>(std::tan(ax * (kPiConst / kHalfCircleDeg)));
             } else {
                 op.c = static_cast<float>(std::tan(ax * (kPiConst / kHalfCircleDeg)));
-                if (fn == "skew" && args.size() >= 2U && !args[1].empty() &&
-                    parse_angle_deg(args[1][0], ay)) {
+                if (fn == "skew" && args.size() == kMaxSkewArgs) {
+                    if (!evaluate_angle_calc_deg(args[1], 0U, args[1].size(), tctx, ay)) return false;
                     op.b = static_cast<float>(std::tan(ay * (kPiConst / kHalfCircleDeg)));
                 }
             }
             op4[1] = op.c; op4[4] = op.b;
             any_fn = true;
         } else if (fn == "perspective") {
-            GravityCssLength pl{};
-            if (!args.empty() && parse_length_from_tokens(args[0], tctx, false, pl) && pl.value > 0.0F) {
-                op4[14] = -1.0F / pl.value;
-                out_xf3d.perspective_px = pl.value;
+            if (args.size() != 1U) return false;
+            size_t ps = 0U, pe = args[0].size();
+            if (!trim_token_range(args[0], ps, pe)) return false;
+            if (pe - ps == 1U && args[0][ps].kind == TokenKind::Ident &&
+                ascii_lower(args[0][ps].text) == "none") {
+                /* CSS Transforms 2 §11: perspective(none) is identity 2D matrix. */
+                any_fn = true;
+            } else {
+                if (pe - ps == 1U && args[0][ps].kind == TokenKind::Number &&
+                    args[0][ps].number_value != 0.0) {
+                    return false;
+                }
+                GravityCssLength pl{};
+                if (!parse_length_from_tokens(args[0], tctx, false, pl) ||
+                    pl.unit == GRAVITY_LEN_PERCENT || pl.value < 0.0F) {
+                    return false;
+                }
+                const float eff_p = std::max(1.0F, pl.value);
+                op4[14] = -1.0F / eff_p;
+                out_xf3d.perspective_px = eff_p;
                 step_3d = true;
                 any_fn = true;
             }
@@ -6215,6 +6425,8 @@ bool parse_transform_ex_from_tokens(const std::vector<Token>& tokens,
             op.a = op4[0]; op.b = op4[4]; op.c = op4[1]; op.d = op4[5]; op.tx = op4[3]; op.ty = op4[7];
             step_3d = true;
             any_fn = true;
+        } else {
+            return false;
         }
 
         if (any_fn) {
@@ -6350,7 +6562,20 @@ bool parse_clip_path_from_tokens(const std::vector<Token>& tokens,
         const std::string fn = ascii_lower(tokens[i].text);
         bool closed = false;
         const auto args = split_fn_args_by_comma(tokens, i, closed);
-        if (!closed) {
+        if (closed) {
+            size_t depth = 1U;
+            size_t end_i = i + 1U;
+            for (; end_i < tokens.size(); ++end_i) {
+                if (tokens[end_i].kind == TokenKind::Function ||
+                    tokens[end_i].kind == TokenKind::LeftParen) {
+                    ++depth;
+                } else if (tokens[end_i].kind == TokenKind::RightParen) {
+                    --depth;
+                    if (depth == 0U) break;
+                }
+            }
+            i = end_i;
+        } else {
             /* CSS Syntax 3 §5.4.6: EOF closes an open function block cleanly. */
             if (i + 1U >= tokens.size()) return false;
             i = tokens.size() - 1U;
