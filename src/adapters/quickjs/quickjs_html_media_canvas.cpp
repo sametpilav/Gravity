@@ -173,18 +173,18 @@ constexpr size_t kIsoBmffBoxOff = 4U;
 constexpr size_t kIsoBmffMinBytes = 8U;
 constexpr size_t kIsoBmffExtHdrBytes = 16U;
 constexpr int kMaxMediaBoxDepth = 16;
-constexpr size_t kMp4MvhdV0TimescaleOff = 20U;
-constexpr size_t kMp4MvhdV0DurationOff = 24U;
-constexpr size_t kMp4MvhdV0MinBytes = 28U;
-constexpr size_t kMp4MvhdV1TimescaleOff = 28U;
-constexpr size_t kMp4MvhdV1DurationOff = 32U;
-constexpr size_t kMp4MvhdV1MinBytes = 40U;
-constexpr size_t kMp4TkhdV0WidthOff = 84U;
-constexpr size_t kMp4TkhdV1WidthOff = 96U;
+constexpr size_t kMp4MvhdV0TimescaleOff = 12U; /* payload-relative (after box header) */
+constexpr size_t kMp4MvhdV0DurationOff = 16U;
+constexpr size_t kMp4MvhdV0MinBytes = 20U;
+constexpr size_t kMp4MvhdV1TimescaleOff = 20U;
+constexpr size_t kMp4MvhdV1DurationOff = 24U;
+constexpr size_t kMp4MvhdV1MinBytes = 32U;
+constexpr size_t kMp4TkhdV0WidthOff = 76U;
+constexpr size_t kMp4TkhdV1WidthOff = 88U;
 constexpr size_t kMp4TkhdDimBytes = 8U;
 constexpr uint32_t kMp4Fixed16Shift = 16U;
-constexpr size_t kMp4StsdCountOff = 12U;
-constexpr size_t kMp4StsdEntriesOff = 16U;
+constexpr size_t kMp4StsdCountOff = 4U;
+constexpr size_t kMp4StsdEntriesOff = 8U;
 constexpr size_t kMp4VisualEntryWidthOff = 32U;
 constexpr size_t kMp4VisualEntryHeightOff = 34U;
 constexpr size_t kMp4VisualEntryMinBytes = 36U;
@@ -192,6 +192,8 @@ constexpr uint32_t kMp4MaxStsdEntries = 16U;
 constexpr uint8_t kEbmlPixelWidthId = 0xB0U;
 constexpr uint8_t kEbmlPixelHeightId = 0xBAU;
 constexpr size_t kEbmlMaxScanBytes = 65536U;
+constexpr size_t kEbmlMinElementBytes = 3U;
+constexpr uint64_t kEbmlMaxU32Bytes = 4U;
 constexpr uint32_t kEbmlVintMaxLen = 8U;
 constexpr uint8_t kEbmlVintMsbMask = 0x80U;
 constexpr uint32_t kMaxSaneVideoDim = 16384U;
@@ -2647,22 +2649,25 @@ void parse_mp4_boxes(const uint8_t* data, size_t off, size_t end, int depth, Med
         }
         if (sz < hdr || sz > static_cast<uint64_t>(end - off)) break;
         const size_t box_end = off + static_cast<size_t>(sz);
+        const size_t body = off + hdr;
+        const size_t body_len = box_end - body;
         const char* tp = reinterpret_cast<const char*>(data + off + kIsoBmffBoxOff);
-        if (std::memcmp(tp, "mvhd", kFourCcLen) == 0 && box_end > off + hdr) {
-            const uint8_t ver = data[off + hdr];
-            if (ver == 0U && box_end >= off + kMp4MvhdV0MinBytes) {
-                const uint32_t ts = rd_be32(data + off + kMp4MvhdV0TimescaleOff);
-                const uint32_t dur = rd_be32(data + off + kMp4MvhdV0DurationOff);
+        if (std::memcmp(tp, "mvhd", kFourCcLen) == 0 && body_len > 0U) {
+            const uint8_t ver = data[body];
+            if (ver == 0U && body_len >= kMp4MvhdV0MinBytes) {
+                const uint32_t ts = rd_be32(data + body + kMp4MvhdV0TimescaleOff);
+                const uint32_t dur = rd_be32(data + body + kMp4MvhdV0DurationOff);
                 if (ts > 0U && dur > 0U) info.duration = static_cast<double>(dur) / static_cast<double>(ts);
-            } else if (ver == 1U && box_end >= off + kMp4MvhdV1MinBytes) {
-                const uint32_t ts = rd_be32(data + off + kMp4MvhdV1TimescaleOff);
-                const uint64_t dur = rd_be64(data + off + kMp4MvhdV1DurationOff);
+            } else if (ver == 1U && body_len >= kMp4MvhdV1MinBytes) {
+                const uint32_t ts = rd_be32(data + body + kMp4MvhdV1TimescaleOff);
+                const uint64_t dur = rd_be64(data + body + kMp4MvhdV1DurationOff);
                 if (ts > 0U && dur > 0U) info.duration = static_cast<double>(dur) / static_cast<double>(ts);
             }
-        } else if (std::memcmp(tp, "tkhd", kFourCcLen) == 0 && box_end > off + hdr) {
-            const uint8_t ver = data[off + hdr];
-            const size_t w_off = off + ((ver == 1U) ? kMp4TkhdV1WidthOff : kMp4TkhdV0WidthOff);
-            if (w_off + kMp4TkhdDimBytes <= box_end) {
+        } else if (std::memcmp(tp, "tkhd", kFourCcLen) == 0 && body_len > 0U) {
+            const uint8_t ver = data[body];
+            const size_t w_rel = (ver == 1U) ? kMp4TkhdV1WidthOff : kMp4TkhdV0WidthOff;
+            if (w_rel + kMp4TkhdDimBytes <= body_len) {
+                const size_t w_off = body + w_rel;
                 const uint32_t w = rd_be32(data + w_off) >> kMp4Fixed16Shift;
                 const uint32_t h = rd_be32(data + w_off + kFourCcLen) >> kMp4Fixed16Shift;
                 if (w > 0U && h > 0U && w <= kMaxSaneVideoDim && h <= kMaxSaneVideoDim && info.width == 0U) {
@@ -2670,9 +2675,9 @@ void parse_mp4_boxes(const uint8_t* data, size_t off, size_t end, int depth, Med
                     info.height = h;
                 }
             }
-        } else if (std::memcmp(tp, "stsd", kFourCcLen) == 0 && box_end >= off + kMp4StsdEntriesOff) {
-            const uint32_t cnt = std::min(rd_be32(data + off + kMp4StsdCountOff), kMp4MaxStsdEntries);
-            size_t eo = off + kMp4StsdEntriesOff;
+        } else if (std::memcmp(tp, "stsd", kFourCcLen) == 0 && body_len >= kMp4StsdEntriesOff) {
+            const uint32_t cnt = std::min(rd_be32(data + body + kMp4StsdCountOff), kMp4MaxStsdEntries);
+            size_t eo = body + kMp4StsdEntriesOff;
             for (uint32_t i = 0U; i < cnt && eo + kIsoBmffMinBytes <= box_end; ++i) {
                 const uint32_t esz = rd_be32(data + eo);
                 if (esz < kIsoBmffMinBytes || esz > box_end - eo) break;
@@ -2684,7 +2689,7 @@ void parse_mp4_boxes(const uint8_t* data, size_t off, size_t end, int depth, Med
                                     std::memcmp(etp, "vp09", kFourCcLen) == 0 ||
                                     std::memcmp(etp, "av01", kFourCcLen) == 0 ||
                                     std::memcmp(etp, "mp4v", kFourCcLen) == 0;
-                if (is_vis && eo + kMp4VisualEntryMinBytes <= box_end) {
+                if (is_vis && esz >= kMp4VisualEntryMinBytes) {
                     const uint16_t vw = rd_be16(data + eo + kMp4VisualEntryWidthOff);
                     const uint16_t vh = rd_be16(data + eo + kMp4VisualEntryHeightOff);
                     if (vw > 0U && vh > 0U) { info.width = vw; info.height = vh; }
@@ -2694,7 +2699,7 @@ void parse_mp4_boxes(const uint8_t* data, size_t off, size_t end, int depth, Med
         } else if (std::memcmp(tp, "moov", kFourCcLen) == 0 || std::memcmp(tp, "trak", kFourCcLen) == 0 ||
                    std::memcmp(tp, "mdia", kFourCcLen) == 0 || std::memcmp(tp, "minf", kFourCcLen) == 0 ||
                    std::memcmp(tp, "stbl", kFourCcLen) == 0) {
-            parse_mp4_boxes(data, off + hdr, box_end, depth + 1, info);
+            parse_mp4_boxes(data, body, box_end, depth + 1, info);
         }
         off = box_end;
     }
@@ -2717,13 +2722,13 @@ bool read_ebml_vint_size(const uint8_t* data, size_t pos, size_t end, uint64_t& 
 
 void parse_ebml_video_dims(const uint8_t* data, size_t len, MediaProbeInfo& info) noexcept {
     const size_t limit = std::min(len, kEbmlMaxScanBytes);
-    for (size_t i = kFourCcLen; i + 3U < limit; ++i) {
+    for (size_t i = kFourCcLen; i + kEbmlMinElementBytes <= limit; ++i) {
         const uint8_t b = data[i];
         if (b != kEbmlPixelWidthId && b != kEbmlPixelHeightId) continue;
         uint64_t vsz = 0U;
         size_t vlen = 0U;
         if (!read_ebml_vint_size(data, i + 1U, limit, vsz, vlen)) continue;
-        if (vsz < 1U || vsz > 4U || i + 1U + vlen + static_cast<size_t>(vsz) > limit) continue;
+        if (vsz < 1U || vsz > kEbmlMaxU32Bytes || i + 1U + vlen + static_cast<size_t>(vsz) > limit) continue;
         uint32_t val = 0U;
         for (size_t k = 0U; k < static_cast<size_t>(vsz); ++k) {
             val = (val << kBitsPerByte) | static_cast<uint32_t>(data[i + 1U + vlen + k]);
@@ -5731,9 +5736,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      st.currentSrc = sel.url;\n"
         "      if (!sel.url) { st.loading = false; st.flushed = true; st.loadedUrl = ''; st.natW = 0; st.natH = 0; _pendingImgSet.delete(img); return; }\n"
         "      const pr = _probeImgCached(sel.url);\n"
-        "      const isTrickle = sel.url.includes('trickle(');\n"
-        "      if (pr && pr.ok && !lazyNow && !isTrickle) _availImgs.set(_imgAvailKey(img, sel.url), pr);\n"
-        "      if (isTrickle && !_winLoadFired) return;\n"
+        "      if (pr && pr.ok && !lazyNow) _availImgs.set(_imgAvailKey(img, sel.url), pr);\n"
         "      const delayMs = (lazyNow && !_preLoadFlushed) ? 10 : 0;\n"
         "      globalThis.setTimeout(() => {\n"
         "        if (st.seq !== seq || !st.loading) return;\n"
@@ -6074,34 +6077,71 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "      loading: { get(){ return _asciiLower(_rawAttr(this, 'loading')) === 'lazy' ? 'lazy' : 'eager'; }, set(v){ _setAttr(this, 'loading', String(v)); }, configurable: true }\n"
         "    });\n"
         "  }\n"
+        "  const _isSameOriginUrl = (url) => {\n"
+        "    try {\n"
+        "      const pu = new globalThis.URL(String(url));\n"
+        "      const cur = globalThis.location && globalThis.location.origin;\n"
+        "      if (!cur || cur === 'null') return false;\n"
+        "      return pu.origin !== 'null' && pu.origin === cur;\n"
+        "    } catch(_) { return false; }\n"
+        "  };\n"
+        "  const _isHtmlOrSvgBody = (body) => {\n"
+        "    const b = String(body || '').trimStart().slice(0, 512).toLowerCase();\n"
+        "    return b.startsWith('<!doctype') || b.startsWith('<html') || b.startsWith('<head') || b.startsWith('<body') || b.startsWith('<script') || b.startsWith('<svg') || b.startsWith('<?xml') || b.includes('<script');\n"
+        "  };\n"
         "  const _evalSubdocHtml = (html, docUrl, isSandboxedNoOrigin) => {\n"
         "    if (!html) return;\n"
+        "    const isCrossOrigin = !!isSandboxedNoOrigin || !_isSameOriginUrl(docUrl);\n"
         "    const re = /<script\\b[^>]*>([\\s\\S]*?)<\\/script>/gi;\n"
         "    let m;\n"
-        "    const subLoc = (() => { try { const u = new globalThis.URL(docUrl); return { href: u.href, search: u.search, pathname: u.pathname, origin: u.origin, hash: u.hash, host: u.host, hostname: u.hostname, protocol: u.protocol, toString(){ return this.href; } }; } catch(_) { return { href: String(docUrl || ''), search: '', pathname: '', origin: 'null', hash: '', toString(){ return this.href; } }; } })();\n"
+        "    const subLoc = (() => { try { const u = new globalThis.URL(docUrl); return { href: u.href, search: u.search, pathname: u.pathname, origin: isSandboxedNoOrigin ? 'null' : u.origin, hash: u.hash, host: u.host, hostname: u.hostname, protocol: u.protocol, toString(){ return this.href; } }; } catch(_) { return { href: String(docUrl || ''), search: '', pathname: '', origin: 'null', hash: '', toString(){ return this.href; } }; } })();\n"
         "    const subParent = {\n"
         "      postMessage(msg, to){\n"
-        "        const orig = isSandboxedNoOrigin ? 'null' : ((globalThis.location && globalThis.location.origin) || 'null');\n"
+        "        const orig = isSandboxedNoOrigin ? 'null' : (subLoc.origin || 'null');\n"
         "        globalThis.setTimeout(() => {\n"
-        "          const ev = new globalThis.Event('message');\n"
-        "          ev.data = msg; ev.origin = orig; ev.source = null;\n"
-        "          globalThis.dispatchEvent(ev);\n"
+        "          const ev = (typeof globalThis.MessageEvent === 'function') ? new globalThis.MessageEvent('message', { data: msg, origin: orig, source: null }) : Object.assign(new globalThis.Event('message'), { data: msg, origin: orig, source: null });\n"
         "          if (typeof globalThis.onmessage === 'function') { try { globalThis.onmessage.call(globalThis, ev); } catch(_) {} }\n"
+        "          const m0 = (globalThis._gravityWinChLs && globalThis._gravityWinChLs.message) ? globalThis._gravityWinChLs.message : [];\n"
+        "          if (m0.length) { for (const fn of m0.slice()) { try { fn.call(globalThis, ev); } catch(_) {} } }\n"
+        "          else if (typeof globalThis.dispatchEvent === 'function') { try { globalThis.dispatchEvent(ev); } catch(_) {} }\n"
         "        }, 0);\n"
         "      }\n"
         "    };\n"
-        "    const pProxy = new Proxy(globalThis, {\n"
-        "      get(t, k){ if (k === 'postMessage') return subParent.postMessage; return Reflect.get(t, k, t); },\n"
-        "      set(t, k, v){ return Reflect.set(t, k, v, t); }\n"
-        "    });\n"
+        "    let pProxy;\n"
+        "    if (isCrossOrigin) {\n"
+        "      const _secErr = () => new globalThis.DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');\n"
+        "      const xoLoc = Object.freeze({ replace(){}, set href(_){} });\n"
+        "      pProxy = new Proxy(Object.create(null), {\n"
+        "        get(_, k){\n"
+        "          if (k === 'postMessage') return subParent.postMessage;\n"
+        "          if (k === 'closed') return false;\n"
+        "          if (k === 'length') return 0;\n"
+        "          if (k === 'opener') return null;\n"
+        "          if (k === 'window' || k === 'self' || k === 'frames' || k === 'parent' || k === 'top') return pProxy;\n"
+        "          if (k === 'blur' || k === 'close' || k === 'focus') return () => {};\n"
+        "          if (k === 'location') return xoLoc;\n"
+        "          if (k === Symbol.toStringTag) return 'Window';\n"
+        "          throw _secErr();\n"
+        "        },\n"
+        "        set(){ throw _secErr(); },\n"
+        "        has(_, k){ return k === 'postMessage' || k === 'closed' || k === 'length' || k === 'opener' || k === 'window' || k === 'self' || k === 'frames' || k === 'parent' || k === 'top' || k === 'blur' || k === 'close' || k === 'focus' || k === 'location'; },\n"
+        "        ownKeys(){ return ['window','self','location','close','closed','focus','blur','frames','length','top','opener','parent','postMessage']; }\n"
+        "      });\n"
+        "    } else {\n"
+        "      pProxy = new Proxy(globalThis, {\n"
+        "        get(t, k){ if (k === 'postMessage') return subParent.postMessage; return Reflect.get(t, k, t); },\n"
+        "        set(t, k, v){ return Reflect.set(t, k, v, t); }\n"
+        "      });\n"
+        "    }\n"
         "    const subWin = { parent: pProxy, top: pProxy, location: subLoc, document: { URL: subLoc.href, location: subLoc } };\n"
-        "    subWin.window = subWin; subWin.self = subWin;\n"
+        "    subWin.window = subWin; subWin.self = subWin; subWin.globalThis = subWin;\n"
         "    while ((m = re.exec(html)) !== null) {\n"
         "      const code = m[1];\n"
         "      if (!code || !code.trim()) continue;\n"
-        "      try { (new Function('window', 'self', 'parent', 'top', 'location', 'document', code)).call(subWin, subWin, subWin, pProxy, pProxy, subLoc, subWin.document); } catch(_) {}\n"
+        "      try { (new Function('window', 'self', 'parent', 'top', 'location', 'document', 'globalThis', code)).call(subWin, subWin, subWin, pProxy, pProxy, subLoc, subWin.document, subWin); } catch(_) {}\n"
         "    }\n"
         "  };\n"
+        "  globalThis._gravityEvalSubdocHtml = _evalSubdocHtml;\n"
         "  const _isInsideLoadedObject = el => {\n"
         "    for (let p = el && el.parentElement; p; p = p.parentElement) {\n"
         "      if (p.localName === 'video' || p.localName === 'audio') return true;\n"
@@ -6153,7 +6193,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        const res = globalThis._gravitySyncFetch('GET', url, null);\n"
         "        if (res && res.ok && res.status >= 200 && res.status < 300 && res.body) {\n"
         "          s.hasContent = true; s.w = 300; s.h = 150; s.loadedUrl = url;\n"
-        "          _evalSubdocHtml(res.body, url, false);\n"
+        "          if (_isSameOriginUrl(url) && _isHtmlOrSvgBody(res.body)) _evalSubdocHtml(res.body, url, false);\n"
         "          _fireElEvent(el, 'load');\n"
         "        }\n"
         "      }\n"
@@ -6208,7 +6248,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        ow.document = od;\n"
         "        _objWinMap.set(el, ow);\n"
         "        if (initName) { try { Object.defineProperty(globalThis, initName, { value: ow, writable: true, configurable: true }); } catch(_) {} }\n"
-        "        if (runScripts && res.body) _evalSubdocHtml(res.body, url, false);\n"
+        "        if (runScripts && res.body && _isSameOriginUrl(url) && _isHtmlOrSvgBody(res.body)) _evalSubdocHtml(res.body, url, false);\n"
         "        return;\n"
         "      }\n"
         "    }\n"

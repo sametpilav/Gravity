@@ -608,6 +608,8 @@ const frag = emptyCue.getCueAsHTML();
 assert(frag.childNodes.length === 0 || (frag.childNodes.length === 1 && frag.firstChild.nodeType === 3 && frag.firstChild.data === ''), 'empty VTTCue fragment');
 
 /* 4. HTMLMediaElement srcObject resets currentSrc & default track honors before play macrotask */
+let doneMask = 0;
+const markDone = bit => { doneMask |= bit; if (doneMask === 3) document.getElementById('out').textContent = 'PASS'; };
 const mv = document.getElementById('mv');
 mv.src = 'data:video/mp4;base64,AAAAGGZ0eXBpc29t';
 mv.srcObject = {};
@@ -619,9 +621,25 @@ mv.appendChild(tr);
 assert(tr.track.cues === null, 'track cues null before honor-user-prefs task');
 mv.onplay = () => {
   assert(tr.track.cues !== null && tr.track.mode === 'showing', 'default track enabled before play task');
-  document.getElementById('out').textContent = 'PASS';
+  markDone(1);
 };
 mv.play();
+
+/* 5. Sandboxed / cross-origin iframe parent isolation (HTML §7.2.3) */
+window.__parentSecret = 'secret-token';
+window.addEventListener('message', ev => {
+  assert(ev.origin === 'null', 'sandboxed postMessage origin is null');
+  assert(ev.data && ev.data.rBlocked === true, 'sandboxed parent.document read throws SecurityError');
+  assert(ev.data && ev.data.wBlocked === true, 'sandboxed parent write throws SecurityError');
+  assert(ev.data && ev.data.leakedGlobal === false, 'sandboxed globalThis isolated from parent');
+  assert(typeof window.__pwn === 'undefined', 'parent window not mutated by sandboxed subdoc');
+  markDone(2);
+});
+globalThis._gravityEvalSubdocHtml(
+  '<script>let rBlocked=false,wBlocked=false; try { void parent.document; } catch(e) { rBlocked=(e.name==="SecurityError"); } try { parent.__pwn=1; } catch(e) { wBlocked=(e.name==="SecurityError"); } parent.postMessage({ rBlocked, wBlocked, leakedGlobal: (typeof globalThis.__parentSecret !== "undefined") }, "*");<\/script>',
+  'https://example.org/sandboxed.html',
+  true
+);
 </script>
 </body></html>)HTML";
     const JsTestRun r = run_html_script_case(kHtml);

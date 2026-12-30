@@ -885,7 +885,14 @@ bool parse_color_channel_token(std::string_view tok, double& out_v) noexcept {
 
 /* HTML <input type=color> direct Display-P3 -> linear sRGB matrix + [0,1] clamp per CSS Color 4. */
 bool try_parse_display_p3_clamped_srgb(std::string_view trimmed, GravityCssColor& out_c) noexcept {
-    if (trimmed.size() < kDisplayP3FuncPrefixLen + 2U || trimmed.back() != ')') return false;
+    constexpr size_t kColorFuncMinTailLen = 2U; /* at least 1 inner char + ')' */
+    constexpr size_t kColorSpaceTokIdx = 0U;
+    constexpr size_t kColorRTokIdx = 1U;
+    constexpr size_t kColorGTokIdx = 2U;
+    constexpr size_t kColorBTokIdx = 3U;
+    constexpr size_t kColorSlashTokIdx = 4U;
+    constexpr size_t kColorAlphaTokIdx = 5U;
+    if (trimmed.size() < kDisplayP3FuncPrefixLen + kColorFuncMinTailLen || trimmed.back() != ')') return false;
     const std::string low_pfx = ascii_lower_str(trimmed.substr(0U, kDisplayP3FuncPrefixLen));
     if (low_pfx != "color(") return false;
     const std::string_view inner = trimmed.substr(kDisplayP3FuncPrefixLen, trimmed.size() - kDisplayP3FuncPrefixLen - 1U);
@@ -904,15 +911,15 @@ bool try_parse_display_p3_clamped_srgb(std::string_view trimmed, GravityCssColor
         toks.push_back(inner.substr(st, i - st));
     }
     if (toks.size() != kMinColorSpaceArgs && toks.size() != kAlphaColorSpaceArgs) return false;
-    if (ascii_lower_str(toks[0]) != "display-p3") return false;
+    if (ascii_lower_str(toks[kColorSpaceTokIdx]) != "display-p3") return false;
     double pr = 0.0, pg = 0.0, pb = 0.0, pa = 1.0;
-    if (!parse_color_channel_token(toks[1], pr) ||
-        !parse_color_channel_token(toks[2], pg) ||
-        !parse_color_channel_token(toks[3], pb)) {
+    if (!parse_color_channel_token(toks[kColorRTokIdx], pr) ||
+        !parse_color_channel_token(toks[kColorGTokIdx], pg) ||
+        !parse_color_channel_token(toks[kColorBTokIdx], pb)) {
         return false;
     }
     if (toks.size() == kAlphaColorSpaceArgs) {
-        if (toks[4] != "/" || !parse_color_channel_token(toks[5], pa)) return false;
+        if (toks[kColorSlashTokIdx] != "/" || !parse_color_channel_token(toks[kColorAlphaTokIdx], pa)) return false;
         pa = std::clamp(pa, 0.0, 1.0);
     }
     const double lr = srgb_to_linear_channel(pr);

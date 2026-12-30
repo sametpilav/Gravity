@@ -429,7 +429,7 @@ int test_w1d_quickjs_animations_and_composition() {
 int test_w2_quickjs_svg_cssom_anchor_and_smil() {
     constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html>
 <html><head><style>
-@font-face { font-family: "QFont"; src: url("N\"O") format("opentype"), local(two idents); font-width: 75%; }
+@font-face { font-family: "QFont"; src: url("N\"O\999999") format("opentype"), local(two idents); font-width: 75%; }
 #mc { column-wrap: nowrap; columns: 100px / 100px; }
 #ffv { font-family: QFont; }
 #hl { color: red; }
@@ -437,14 +437,20 @@ int test_w2_quickjs_svg_cssom_anchor_and_smil() {
 #hl::selection { color: currentcolor; }
 #svgbox { border-radius: 50%; }
 #ztxt { font: 20px/1 Ahem; zoom: 3; }
+#sm_cc { color: rgb(0, 128, 0); }
 </style></head><body style="margin:0">
 <div id="mc"></div>
 <div id="ls" style="letter-spacing:2px;font-size:12px;zoom:2">abc</div>
 <div id="hl">a <span id="hlc">b</span></div>
 <div id="tf" style="width:300px;height:200px;transform:translate(calc(30px + 20%), calc(-200px + 100%)) rotate(calc(1turn - 400grad)) scale(calc(5 + 2), calc(5 - 2));"></div>
+<div id="xss_anc" style="anchor-name:--xa;position:absolute;left:10px;top:10px;width:40px;height:40px"></div>
+<div id="xss_tgt" style="position:absolute;left:anchor(--xa calc((window.__cssXssFired=true, 50%)));position-anchor:ident(calc((window.__cssXssFired=true, 1)));"></div>
 <div id="shhost"></div>
 <svg id="svgbox" width="200" height="200" xmlns="http://www.w3.org/2000/svg">
   <g><rect id="r6" x="5" y="5" width="10" height="10" stroke="green" stroke-width="5"/></g>
+  <use id="u_cyc_a" href="#u_cyc_b"/><use id="u_cyc_b" href="#u_cyc_a"/>
+  <g id="g_cyc"><use href="#g_cyc"/></g>
+  <rect id="sm_cc" fill="rgb(200, 0, 0)" width="10" height="10"><animate attributeName="fill" to="currentColor" begin="0s" dur="2s" fill="freeze"/></rect>
   <text id="ztxt"><tspan id="ztsp" x="40" y="100">abc</tspan></text>
   <text dominant-baseline="hanging"><tspan id="htsp" x="50" y="150">abc</tspan></text>
   <rect id="smr" width="10" height="10" fill="red">
@@ -466,7 +472,12 @@ try {
   const st = document.querySelector('style').sheet;
   const ff = st.cssRules[0];
   assert(ff.style.getPropertyValue('font-stretch') === '75%', '@font-face font-stretch alias: ' + ff.style.getPropertyValue('font-stretch'));
-  assert(ff.cssText.indexOf('url("N\\"O")') >= 0 && ff.cssText.indexOf('local("two idents")') >= 0, '@font-face src quoting: ' + ff.cssText);
+  assert(ff.cssText.indexOf('url("N\\"O\uFFFD")') >= 0 && ff.cssText.indexOf('local("two idents")') >= 0, '@font-face src quoting & out-of-range hex escape: ' + ff.cssText);
+
+  /* 1b. CSS anchor(... calc(...)) & ident(calc(...)) XSS rejection */
+  window.__cssXssFired = false;
+  void getComputedStyle(document.getElementById('xss_tgt')).left;
+  assert(window.__cssXssFired === false, 'CSS anchor/ident calc must never execute arbitrary JS');
 
   /* 2. Zoomed letter-spacing unzoom + transform calc with % + matrix3d rounding */
   assert(getComputedStyle(document.getElementById('ls')).letterSpacing === '2px', 'zoomed letter-spacing');
@@ -519,6 +530,16 @@ try {
   assert(getComputedStyle(document.getElementById('sms')).fill === 'rgb(0, 0, 255)', 'smil inherited fill on <set>');
   svg.setCurrentTime(2);
   assert(getComputedStyle(document.getElementById('smp')).d === 'none', 'smil invalid to d -> none');
+  /* 7. 2-node & ancestor <use> cycle getBBox safety + non-recursive SMIL currentColor/to-animation */
+  const cycB = document.getElementById('u_cyc_a').getBBox();
+  const ancCycB = document.getElementById('g_cyc').getBBox();
+  assert(cycB.width === 0 && cycB.height === 0 && ancCycB.width === 0 && ancCycB.height === 0, 'use cycle getBBox returns empty rect without stack overflow');
+  svg.setCurrentTime(0);
+  assert(getComputedStyle(document.getElementById('sm_cc')).fill === 'rgb(200, 0, 0)', 'smil to-anim base fill at t=0: ' + getComputedStyle(document.getElementById('sm_cc')).fill);
+  svg.setCurrentTime(1);
+  assert(getComputedStyle(document.getElementById('sm_cc')).fill === 'rgb(100, 64, 0)', 'smil to-anim currentColor midpoint at t=1: ' + getComputedStyle(document.getElementById('sm_cc')).fill);
+  svg.setCurrentTime(2);
+  assert(getComputedStyle(document.getElementById('sm_cc')).fill === 'rgb(0, 128, 0)', 'smil to-anim CSS currentColor at t=2: ' + getComputedStyle(document.getElementById('sm_cc')).fill);
   console.log('PASS');
 } catch (e) { console.log('FAIL: ' + (e && e.message ? e.message : String(e))); }
 })();

@@ -2909,7 +2909,8 @@ void canonicalize_color_calc_str(std::string& cs) {
     }
     /* CSS Values 4 §10.10.2: sort additive calc terms with number literals before keyword idents (e.g., calc(0.1 + alpha)). */
     constexpr size_t kAddOpLen = 3U;
-    for (int pass = 0; pass < 4; ++pass) {
+    constexpr int kMaxAddSwapPasses = 4;
+    for (int pass = 0; pass < kMaxAddSwapPasses; ++pass) {
         bool changed = false;
         size_t pos = 0U;
         while ((pos = cs.find(" + ", pos)) != std::string::npos) {
@@ -2948,6 +2949,7 @@ void canonicalize_color_calc_str(std::string& cs) {
         constexpr double kRgbPctScale = 2.55;
         constexpr size_t kMinColorChans = 3U;
         constexpr size_t kMaxColorChans = 4U;
+        constexpr size_t kAlphaChanIdx = 3U;
         constexpr size_t kDegSuffixLen = 3U;
         constexpr size_t kLegacyAlphaPrefixLen = 5U;
         constexpr size_t kSlashSepLen = 3U;
@@ -2958,7 +2960,7 @@ void canonicalize_color_calc_str(std::string& cs) {
         constexpr double kAlphaChanMax = 1.0;
         auto norm_chan = [&](const std::string& p, size_t idx) -> std::string {
             if (p.find("calc(") != std::string::npos) return p;
-            if (idx == 3U) {
+            if (idx == kAlphaChanIdx) {
                 if (!p.empty() && p.back() == '%') {
                     double v = 0.0;
                     if (parse_strict_double_sv(std::string_view(p).substr(0U, p.size() - 1U), v)) {
@@ -2971,7 +2973,7 @@ void canonicalize_color_calc_str(std::string& cs) {
                     }
                 }
             }
-            if (is_rgb && idx < 3U) {
+            if (is_rgb && idx < kAlphaChanIdx) {
                 if (!p.empty() && p.back() == '%') {
                     double v = 0.0;
                     if (parse_strict_double_sv(std::string_view(p).substr(0U, p.size() - 1U), v)) {
@@ -3028,7 +3030,7 @@ void canonicalize_color_calc_str(std::string& cs) {
                 rebuilt.append(norm_chan(parts[1], 1U)).push_back(' ');
                 rebuilt.append(norm_chan(parts[2], 2U));
                 if (parts.size() == kMaxColorChans) {
-                    const std::string a = norm_chan(parts[3], 3U);
+                    const std::string a = norm_chan(parts[kAlphaChanIdx], kAlphaChanIdx);
                     if (a != "1") {
                         rebuilt.append(" / ").append(a);
                     }
@@ -3069,7 +3071,7 @@ void canonicalize_color_calc_str(std::string& cs) {
                     rebuilt.append(norm_chan(ch_parts[1], 1U)).push_back(' ');
                     rebuilt.append(norm_chan(ch_parts[2], 2U));
                     if (in_alpha && !alpha_part.empty()) {
-                        rebuilt.append(" / ").append(norm_chan(alpha_part, 3U));
+                        rebuilt.append(" / ").append(norm_chan(alpha_part, kAlphaChanIdx));
                     }
                     rebuilt.push_back(')');
                     cs = std::move(rebuilt);
