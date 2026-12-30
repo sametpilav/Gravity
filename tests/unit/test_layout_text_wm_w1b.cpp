@@ -2,6 +2,7 @@
 #include "gravity/core/spec_constants.h"
 #include "test_harness.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -451,6 +452,8 @@ int test_w1b_text3_4_alignment_bidi_spacing_and_transforms() {
         "#just_none { width: 200px; text-align-last: justify; text-justify: none; }"
         "#indent { width: 300px; text-indent: 40px each-line; }"
         "#wst { word-space-transform: ideographic-space; }"
+        "#wst_span { word-space-transform: ideographic-space; }"
+        "#wst_span span { padding: 0 10px; }"
         "#as_on { text-autospace: ideograph-alpha; }"
         "#as_off { text-autospace: no-autospace; }"
         "#trim { white-space-trim: discard-inner; }"
@@ -463,6 +466,7 @@ int test_w1b_text3_4_alignment_bidi_spacing_and_transforms() {
         "<div id='just_none'>AB</div>"
         "<div id='indent'>L1<br>L2</div>"
         "<div id='wst'>\xE3\x81\x82<wbr>\xE3\x81\x84\xE2\x80\x8B\xE3\x81\x86</div>"
+        "<div id='wst_span'><span>\xE3\x81\x82<wbr>\xE3\x81\x84</span></div>"
         "<div id='as_on'><div style='display:contents'>A\xE6\xB0\xB4</div></div>"
         "<div id='as_off'>A\xE6\xB0\xB4</div>"
         "<div id='trim'>  hello  </div>"
@@ -521,6 +525,36 @@ int test_w1b_text3_4_alignment_bidi_spacing_and_transforms() {
     constexpr float kWstMinTotalPx = 70.0F;
     GRAVITY_TEST_CHECK(wst_max_x > kWstMinTotalPx);
 
+    /* Inline <span> with horizontal padding + <wbr> under word-space-transform (regression for
+     * box-vector reallocation during recursive tokenize_inline_pieces). */
+    const GravityBoxId wst_span_b = fx.query_box_id("#wst_span");
+    GRAVITY_TEST_CHECK(wst_span_b != GRAVITY_BOX_INVALID);
+    float wst_span_max_x = kZeroPx;
+    for (size_t bi = 1U; bi <= nboxes; ++bi) {
+        GravityLayoutBoxView bv{};
+        if (!gravity_layout_get_box(fx.layout.handle(), static_cast<GravityBoxId>(bi), &bv)) continue;
+        if (bv.kind != GRAVITY_BOX_TEXT) continue;
+        for (GravityBoxId a = bv.parent; a != GRAVITY_BOX_INVALID;) {
+            if (a == wst_span_b) {
+                wst_span_max_x = std::max(wst_span_max_x, bv.content_box.x + bv.content_box.width);
+                break;
+            }
+            GravityLayoutBoxView av{};
+            if (!gravity_layout_get_box(fx.layout.handle(), a, &av)) break;
+            a = av.parent;
+        }
+    }
+    /* 10px start padding + 2 CJK chars + 1 ideographic space + 10px end padding >= 60px */
+    constexpr float kWstSpanMinPx = 60.0F;
+    GRAVITY_TEST_CHECK(wst_span_max_x >= kWstSpanMinPx);
+
+    /* white-space-trim: discard-inner strips leading/trailing spaces inside #trim */
+    const GravityBoxId trim_b = fx.query_box_id("#trim");
+    GRAVITY_TEST_CHECK(trim_b != GRAVITY_BOX_INVALID);
+    std::string trim_txt;
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(trim_b, &trim_txt) >= 1U);
+    GRAVITY_TEST_CHECK(trim_txt == "hello");
+
     /* text-autospace: ideograph-alpha (even through display:contents) adds 0.125em (2.5px) gap */
     const GravityBoxId as_on = fx.query_box_id("#as_on");
     const GravityBoxId as_off = fx.query_box_id("#as_off");
@@ -536,7 +570,6 @@ int test_w1b_text3_4_alignment_bidi_spacing_and_transforms() {
 }
 
 int test_w1b_overflow_clip_ellipsis_and_line_clamp() {
-    constexpr float kLineH = 20.0F;
     constexpr float kTwoLinesH = 40.0F;
     constexpr float kClipMarginPx = 12.0F;
 
@@ -556,6 +589,9 @@ int test_w1b_overflow_clip_ellipsis_and_line_clamp() {
         "#lc_abs .abs_in_outer { position: absolute; width: 20px; height: 20px; }"
         "#lc_auto { width: 300px; max-height: 40px; white-space: pre; line-clamp: auto; }"
         "#cont_disc { width: 300px; max-height: 40px; white-space: pre; continue: discard; }"
+        "#lc_be_none { width: 300px; white-space: pre; line-clamp: 2; block-ellipsis: none; }"
+        "#lc_wlc_wins { width: 300px; white-space: pre; display: -webkit-box;"
+        "               -webkit-box-orient: vertical; line-clamp: 1; -webkit-line-clamp: 2; }"
         "</style></head><body>"
         "<div id='clip_box'>clipped</div>"
         "<div id='to_box'>abcdefghijkl</div>"
@@ -565,6 +601,8 @@ int test_w1b_overflow_clip_ellipsis_and_line_clamp() {
         "<div><div id='a_keep' class='abs_in_outer'></div>L3</div></div>"
         "<div id='lc_auto'>A1\nA2\nA3\nA4</div>"
         "<div id='cont_disc'>D1\nD2\nD3</div>"
+        "<div id='lc_be_none'>N1\nN2\nN3</div>"
+        "<div id='lc_wlc_wins'>W1\nW2\nW3</div>"
         "</body></html>";
 
     LayoutFixture fx;
@@ -635,7 +673,20 @@ int test_w1b_overflow_clip_ellipsis_and_line_clamp() {
     std::string disc_txt;
     (void)fx.count_text_frags_under(fx.query_box_id("#cont_disc"), &disc_txt);
     GRAVITY_TEST_CHECK(disc_txt.find("\xE2\x80\xA6") == std::string::npos);
-    (void)kLineH;
+
+    /* Later block-ellipsis: none beats earlier line-clamp: 2 shorthand and suppresses ellipsis */
+    GRAVITY_TEST_CHECK(fx.query_box("#lc_be_none", v));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kTwoLinesH));
+    std::string be_none_txt;
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(fx.query_box_id("#lc_be_none"), &be_none_txt) == 2U);
+    GRAVITY_TEST_CHECK(be_none_txt.find("\xE2\x80\xA6") == std::string::npos);
+
+    /* Later -webkit-line-clamp: 2 beats earlier line-clamp: 1 in cascade order */
+    const GravityComputedStyleExt* wlc_ex = fx.query_ext("#lc_wlc_wins");
+    constexpr uint32_t kTwoClampedLines = 2U;
+    GRAVITY_TEST_CHECK(wlc_ex != nullptr && wlc_ex->line_clamp == kTwoClampedLines);
+    GRAVITY_TEST_CHECK(fx.query_box("#lc_wlc_wins", v));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kTwoLinesH));
     return 0;
 }
 

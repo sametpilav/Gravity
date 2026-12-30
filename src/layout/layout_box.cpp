@@ -1269,7 +1269,7 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
              tex->hanging_punctuation_flags != GRAVITY_HANGING_PUNCT_NONE)) {
             const GravityComputedStyleExt* base_tex = gravity_css_style_ext_for_node(styles, dom_node);
             GravityComputedStyleExt& syn_tex = tree->synthetic_exts[b];
-            syn_tex = (base_tex != nullptr) ? *base_tex : GravityComputedStyleExt{};
+            if (base_tex != nullptr) syn_tex = *base_tex;
             syn_tex.white_space_collapse = tex->white_space_collapse;
             syn_tex.word_break = tex->word_break;
             syn_tex.word_break_break_all = tex->word_break_break_all;

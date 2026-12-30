@@ -1624,12 +1624,14 @@ void apply_text_writing_inherited_and_logical(CascadeApplyContext& ctx) {
                                     const char* suffix) {
             auto it = prop_map.find(logical_prop);
             if (it == prop_map.end()) return;
+            /* Copy before inserting into prop_map so a rehash cannot invalidate `it`. */
+            const std::vector<CandidateDecl> src = it->second;
             std::string phys(prefix);
             if (prefix[0] != '\0') phys.push_back('-');
             phys.append(side);
             phys.append(suffix);
             auto& dst = prop_map[phys];
-            for (const CandidateDecl& cd : it->second) dst.push_back(cd);
+            for (const CandidateDecl& cd : src) dst.push_back(cd);
         };
         /* HTML §15.3.2: UA stylesheet default vertical block margins on flow elements (not <body>)
          * are logical margin-block-start/end and follow writing-mode block axis. */
@@ -1647,17 +1649,21 @@ void apply_text_writing_inherited_and_logical(CascadeApplyContext& ctx) {
                 auto move_ua_margin = [&](const char* src_prop, const char* dst_side) {
                     auto it = prop_map.find(src_prop);
                     if (it == prop_map.end()) return;
+                    /* Move source candidates out and erase by key before mutating prop_map. */
+                    std::vector<CandidateDecl> src = std::move(it->second);
+                    prop_map.erase(src_prop);
                     std::vector<CandidateDecl> kept;
                     const std::string dst_prop = std::string("margin-") + dst_side;
-                    for (CandidateDecl& cd : it->second) {
+                    for (CandidateDecl& cd : src) {
                         if (cd.key.tier == 0U) {
                             prop_map[dst_prop].push_back(std::move(cd));
                         } else {
                             kept.push_back(std::move(cd));
                         }
                     }
-                    if (kept.empty()) prop_map.erase(it);
-                    else it->second = std::move(kept);
+                    if (!kept.empty()) {
+                        prop_map[src_prop] = std::move(kept);
+                    }
                 };
                 move_ua_margin("margin-top", p_bs);
                 move_ua_margin("margin-bottom", p_be);
@@ -1713,6 +1719,8 @@ void apply_text_writing_inherited_and_logical(CascadeApplyContext& ctx) {
                                              const char* inl_side) {
             auto it = prop_map.find(logical_prop);
             if (it == prop_map.end()) return;
+            /* Copy before inserting into prop_map so a rehash cannot invalidate `it`. */
+            const std::vector<CandidateDecl> src = it->second;
             const char* vert_side = is_vert ? inl_side : blk_side;
             const char* horiz_side = is_vert ? blk_side : inl_side;
             std::string phys("border-");
@@ -1721,7 +1729,7 @@ void apply_text_writing_inherited_and_logical(CascadeApplyContext& ctx) {
             phys.append(horiz_side);
             phys.append("-radius");
             auto& dst = prop_map[phys];
-            for (const CandidateDecl& cd : it->second) {
+            for (const CandidateDecl& cd : src) {
                 CandidateDecl mapped = cd;
                 if (is_vert) {
                     const auto rparts = split_tokens_by_space(cd.tokens);
@@ -2197,7 +2205,7 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
         } else {
             /* CSS Overflow 3/4 §5.1: text-overflow accepts 1 or 2 values of clip | ellipsis | <string>. */
             const auto parts = split_tokens_by_space(w->tokens);
-            auto valid_to_part = [](const std::vector<Token>& pt) noexcept -> bool {
+            auto valid_to_part = [](const std::vector<Token>& pt) -> bool {
                 if (pt.size() != 1U) return false;
                 if (pt[0].kind == TokenKind::String) return true;
                 if (pt[0].kind == TokenKind::Ident) {
@@ -2655,22 +2663,43 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
 
     /* CSS Overflow 4 §5: block-ellipsis, line-clamp, and legacy -webkit-line-clamp. */
     {
+        auto candidate_beats = [&](const CandidateDecl& challenger,
+                                   const CandidateDecl& incumbent) -> bool {
+            /* select_winning_candidate sorts in-place and returns &pair[0]; tag tokens so the
+             * winner identity is preserved independently of element address. */
+            CandidateDecl c_inc = incumbent;
+            CandidateDecl c_chg = challenger;
+            c_inc.tokens = make_ident_toks("0");
+            c_chg.tokens = make_ident_toks("1");
+            std::vector<CandidateDecl> pair;
+            pair.reserve(2U);
+            pair.push_back(std::move(c_inc));
+            pair.push_back(std::move(c_chg));
+            const CandidateDecl* top = select_winning_candidate(pair);
+            return top != nullptr && !top->tokens.empty() && top->tokens[0].text == "1";
+        };
         if (auto it = prop_map.find("block-ellipsis"); it != prop_map.end()) {
             const CandidateDecl* w = select_winning_candidate(it->second);
             const int mode = eval_keyword("block-ellipsis", true, w);
             if (mode == 2) {
-                extra_vals.extra_inh_props.erase("block-ellipsis");
+                extra_vals.extra_inh_props["block-ellipsis"] = "none";
             } else if (mode == 0 && w != nullptr) {
                 const auto tr = trim_ws_token_edges(w->tokens);
                 if (tr.size() == 1U && tr[0].kind == TokenKind::Ident) {
                     const std::string kw = ascii_lower(tr[0].text);
-                    if (kw == "none") extra_vals.extra_inh_props.erase("block-ellipsis");
+                    if (kw == "none") extra_vals.extra_inh_props["block-ellipsis"] = "none";
                     else if (kw == "auto") extra_vals.extra_inh_props["block-ellipsis"] = "auto";
                 } else if (tr.size() == 1U && tr[0].kind == TokenKind::String) {
                     extra_vals.extra_inh_props["block-ellipsis"] = "\"" + tr[0].text + "\"";
                 }
             }
         }
+        auto explicit_be_beats = [&](const CandidateDecl& lc_decl) -> bool {
+            auto beit = prop_map.find("block-ellipsis");
+            if (beit == prop_map.end() || beit->second.empty()) return false;
+            const CandidateDecl* bew = select_winning_candidate(beit->second);
+            return bew != nullptr && candidate_beats(*bew, lc_decl);
+        };
         static constexpr uint32_t kLineClampAutoSentinel = UINT32_MAX;
         auto parse_lc = [&](const std::string& prop_name, bool require_webkit_box) -> bool {
             static constexpr double kMaxLineClampLines = 100000.0;
@@ -2713,12 +2742,16 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
                 const std::string kw = ascii_lower(parts[0][0].text);
                 if (kw == "none") {
                     ext.line_clamp = 0U;
-                    extra_vals.extra_inh_props.erase("block-ellipsis");
+                    if (!explicit_be_beats(*w)) {
+                        extra_vals.extra_inh_props.erase("block-ellipsis");
+                    }
                     return true;
                 }
                 if (!require_webkit_box && kw == "auto") {
                     ext.line_clamp = kLineClampAutoSentinel;
-                    extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                    if (!explicit_be_beats(*w)) {
+                        extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                    }
                     return true;
                 }
             }
@@ -2727,31 +2760,20 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
                 const double clamped_d = std::min(parts[0][0].number_value, kMaxLineClampLines);
                 ext.line_clamp = static_cast<uint32_t>(clamped_d);
                 if (!require_webkit_box && parts.size() >= 2U && parts[1].size() == 1U) {
-                    if (parts[1][0].kind == TokenKind::String) {
-                        extra_vals.extra_inh_props["block-ellipsis"] = "\"" + parts[1][0].text + "\"";
-                    } else if (parts[1][0].kind == TokenKind::Ident) {
-                        const std::string ekw = ascii_lower(parts[1][0].text);
-                        if (ekw == "none" || ekw == "no-ellipsis") {
-                            extra_vals.extra_inh_props["block-ellipsis"] = "none";
-                        } else if (ekw == "auto") {
-                            extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                    if (!explicit_be_beats(*w)) {
+                        if (parts[1][0].kind == TokenKind::String) {
+                            extra_vals.extra_inh_props["block-ellipsis"] = "\"" + parts[1][0].text + "\"";
+                        } else if (parts[1][0].kind == TokenKind::Ident) {
+                            const std::string ekw = ascii_lower(parts[1][0].text);
+                            if (ekw == "none" || ekw == "no-ellipsis") {
+                                extra_vals.extra_inh_props["block-ellipsis"] = "none";
+                            } else if (ekw == "auto") {
+                                extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                            }
                         }
                     }
-                } else {
-                    const bool explicit_be_wins = [&]() noexcept -> bool {
-                        auto beit = prop_map.find("block-ellipsis");
-                        if (beit == prop_map.end()) return false;
-                        const CandidateDecl* bew = select_winning_candidate(beit->second);
-                        if (bew == nullptr) return false;
-                        std::vector<CandidateDecl> cmp_list;
-                        cmp_list.push_back(*w);
-                        cmp_list.push_back(*bew);
-                        const CandidateDecl* top = select_winning_candidate(cmp_list);
-                        return top == &cmp_list[1];
-                    }();
-                    if (!explicit_be_wins) {
-                        extra_vals.extra_inh_props["block-ellipsis"] = "auto";
-                    }
+                } else if (!explicit_be_beats(*w)) {
+                    extra_vals.extra_inh_props["block-ellipsis"] = "auto";
                 }
                 return true;
             }
@@ -2768,11 +2790,7 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
                                                                   : nullptr;
         bool webkit_wins = false;
         if (w_lc != nullptr && w_wlc != nullptr) {
-            std::vector<CandidateDecl> cmp_lc;
-            cmp_lc.push_back(*w_lc);
-            cmp_lc.push_back(*w_wlc);
-            const CandidateDecl* top = select_winning_candidate(cmp_lc);
-            webkit_wins = (top == &cmp_lc[1]);
+            webkit_wins = candidate_beats(*w_wlc, *w_lc);
         } else if (w_wlc != nullptr) {
             webkit_wins = true;
         }
@@ -3174,15 +3192,18 @@ bool gravity_css_unicode_bidi_is_plaintext(const GravityStyleTree* tree,
 
 uint8_t gravity_css_word_space_transform_for_node(const GravityStyleTree* tree,
                                                   GravityNodeId node) {
-    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return 0U;
+    static constexpr uint8_t kWstNone = 0U;
+    static constexpr uint8_t kWstSpace = 1U;
+    static constexpr uint8_t kWstIdeographic = 2U;
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return kWstNone;
     const auto xit = tree->extra_css_values.find(node);
-    if (xit == tree->extra_css_values.end()) return 0U;
+    if (xit == tree->extra_css_values.end()) return kWstNone;
     const auto wit = xit->second.extra_inh_props.find("word-space-transform");
-    if (wit == xit->second.extra_inh_props.end() || wit->second.empty()) return 0U;
+    if (wit == xit->second.extra_inh_props.end() || wit->second.empty()) return kWstNone;
     const std::string_view sv(wit->second);
-    if (sv.starts_with("ideographic-space")) return 2U;
-    if (sv.starts_with("space")) return 1U;
-    return 0U;
+    if (sv.starts_with("ideographic-space")) return kWstIdeographic;
+    if (sv.starts_with("space")) return kWstSpace;
+    return kWstNone;
 }
 
 uint8_t gravity_css_white_space_trim_mask_for_node(const GravityStyleTree* tree,
