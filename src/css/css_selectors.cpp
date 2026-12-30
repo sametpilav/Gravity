@@ -778,17 +778,22 @@ bool parse_compound(const std::vector<Token>& tokens,
                     }
                     if (arg_toks.size() != 1U) return false;
                     bool ok_sb = false;
+                    std::string sb_arg;
                     if (arg_toks[0].kind == TokenKind::Delim && arg_toks[0].delim == '*') {
                         ok_sb = true;
+                        sb_arg = "*";
                     } else if (arg_toks[0].kind == TokenKind::Ident) {
                         const std::string dir_kw = ascii_lower(arg_toks[0].text);
                         ok_sb = (dir_kw == "up" || dir_kw == "down" ||
                                  dir_kw == "left" || dir_kw == "right" ||
                                  dir_kw == "block-start" || dir_kw == "block-end" ||
                                  dir_kw == "inline-start" || dir_kw == "inline-end");
+                        sb_arg = dir_kw;
                     }
                     if (!ok_sb) return false;
                     out.pseudo_element = PseudoElementKind::ScrollButton;
+                    out.webkit_pseudo_raw = std::move(sb_arg);
+                    out.part_pseudo_split = out.pseudos.size();
                     matched_any = true;
                     continue;
                 }
@@ -870,9 +875,12 @@ bool parse_compound(const std::vector<Token>& tokens,
                 const bool is_user_action =
                     (name == "hover" || name == "active" || name == "focus" ||
                      name == "focus-visible" || name == "focus-within");
+                const bool is_scroll_btn_state =
+                    (is_user_action || name == "disabled" || name == "enabled");
                 if (out.part_sub_pseudo != PseudoElementKind::None) return false;
                 if (out.pseudo_element != PseudoElementKind::None &&
                     out.pseudo_element != PseudoElementKind::Part &&
+                    !(out.pseudo_element == PseudoElementKind::ScrollButton && is_scroll_btn_state) &&
                     !(out.pseudo_element == PseudoElementKind::WebkitUnknown && is_user_action)) {
                     return false;
                 }
@@ -3630,6 +3638,7 @@ void serialize_compound(const gravity::css_internal::CompoundSelector& comp,
     };
     const bool split_part =
         (comp.pseudo_element == PseudoElementKind::Part ||
+         comp.pseudo_element == PseudoElementKind::ScrollButton ||
          comp.pseudo_element == PseudoElementKind::WebkitUnknown);
     const size_t split_idx = split_part ? std::min(comp.part_pseudo_split, comp.pseudos.size())
                                         : comp.pseudos.size();
@@ -3656,6 +3665,11 @@ void serialize_compound(const gravity::css_internal::CompoundSelector& comp,
                     if (pi > 0U) dst.push_back(' ');
                     dst.append(comp.part_names[pi]);
                 }
+                dst.push_back(')');
+                break;
+            case PseudoElementKind::ScrollButton:
+                dst.append("::scroll-button(");
+                dst.append(comp.webkit_pseudo_raw.empty() ? "*" : comp.webkit_pseudo_raw);
                 dst.push_back(')');
                 break;
             case PseudoElementKind::WebkitUnknown:
