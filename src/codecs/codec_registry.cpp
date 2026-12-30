@@ -931,6 +931,28 @@ GravityTextPort gravity_codecs_text_port(GravityCodecs* codecs) {
         return gravity::codecs_internal::font_engine_normal_line_height_family(
             c->font, fs, weight, fam, fam_len, italic);
     };
+    port.ex_height_family = [](float fs, uint16_t weight,
+                               const char* fam, size_t fam_len, bool italic,
+                               void* ctx) -> float {
+        const auto* c = static_cast<const GravityCodecs*>(ctx);
+        if (c == nullptr || c->font == nullptr ||
+            !gravity::codecs_internal::font_engine_has_font(c->font)) {
+            return 0.0F;
+        }
+        return gravity::codecs_internal::font_engine_x_height_family(
+            c->font, fs, weight, fam, fam_len, italic);
+    };
+    port.cap_height_family = [](float fs, uint16_t weight,
+                                const char* fam, size_t fam_len, bool italic,
+                                void* ctx) -> float {
+        const auto* c = static_cast<const GravityCodecs*>(ctx);
+        if (c == nullptr || c->font == nullptr ||
+            !gravity::codecs_internal::font_engine_has_font(c->font)) {
+            return 0.0F;
+        }
+        return gravity::codecs_internal::font_engine_cap_height_family(
+            c->font, fs, weight, fam, fam_len, italic);
+    };
 #else
     (void)codecs;
 #endif
@@ -1042,6 +1064,22 @@ GravityFontLoaderPort gravity_codecs_font_loader_port(const GravityAllocator* al
             const auto* w = static_cast<const LoadedFontFaceWrap*>(wctx);
             if (w == nullptr || w->font == nullptr) return 0.0F;
             return gravity::codecs_internal::font_engine_normal_line_height_family(
+                w->font, fs, wt, fam, fam_len, italic);
+        };
+        out_face->text_port.ex_height_family = [](float fs, uint16_t wt,
+                                                  const char* fam, size_t fam_len, bool italic,
+                                                  void* wctx) -> float {
+            const auto* w = static_cast<const LoadedFontFaceWrap*>(wctx);
+            if (w == nullptr || w->font == nullptr) return 0.0F;
+            return gravity::codecs_internal::font_engine_x_height_family(
+                w->font, fs, wt, fam, fam_len, italic);
+        };
+        out_face->text_port.cap_height_family = [](float fs, uint16_t wt,
+                                                   const char* fam, size_t fam_len, bool italic,
+                                                   void* wctx) -> float {
+            const auto* w = static_cast<const LoadedFontFaceWrap*>(wctx);
+            if (w == nullptr || w->font == nullptr) return 0.0F;
+            return gravity::codecs_internal::font_engine_cap_height_family(
                 w->font, fs, wt, fam, fam_len, italic);
         };
 

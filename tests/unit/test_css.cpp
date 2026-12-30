@@ -3087,6 +3087,46 @@ int test_visual_parity_scrollbar_gutter_font_face_pseudo_and_ua() {
     return 0;
 }
 
+int test_visual_parity_90_ex_cap_font_metric_callbacks() {
+    static constexpr float kVpW = 800.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr float kMockExRatio = 0.545F;
+    static constexpr float kMockCapRatio = 0.727F;
+    static constexpr float kExpectedRealEx2Px = 21.80F;
+    static constexpr float kExpectedRealCap2Px = 29.08F;
+    static constexpr float kExpectedAhemUnit2Px = 32.00F;
+    static constexpr float kTolPx = 0.05F;
+
+    const std::string_view html =
+        "<!doctype html><html><body>"
+        "  <div id='real' style='font-family:Verdana,sans-serif;font-size:20px;width:2ex;height:2cap;'></div>"
+        "  <div id='ahem' style='font-family:Ahem;font-size:20px;width:2ex;height:2cap;'></div>"
+        "</body></html>";
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+    GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+    opts.viewport_width_px = kVpW;
+    opts.viewport_height_px = kVpH;
+    opts.measure_ex_px = [](float fs, uint16_t, const char*, void*) -> float {
+        return fs * kMockExRatio;
+    };
+    opts.measure_cap_px = [](float fs, uint16_t, const char*, void*) -> float {
+        return fs * kMockCapRatio;
+    };
+    GravityStyleTree* tree = nullptr;
+    GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &opts, nullptr, &tree) == GRAVITY_OK && tree != nullptr);
+    const GravityComputedStyle* real_s = gravity_css_style_for_node(tree, gravity::CssSelector::parse("#real").query_first(doc));
+    const GravityComputedStyle* ahem_s = gravity_css_style_for_node(tree, gravity::CssSelector::parse("#ahem").query_first(doc));
+    GRAVITY_TEST_CHECK(real_s != nullptr && ahem_s != nullptr);
+    GRAVITY_TEST_CHECK(real_s->width.unit == GRAVITY_LEN_PX && std::fabs(real_s->width.value - kExpectedRealEx2Px) <= kTolPx);
+    GRAVITY_TEST_CHECK(real_s->height.unit == GRAVITY_LEN_PX && std::fabs(real_s->height.value - kExpectedRealCap2Px) <= kTolPx);
+    GRAVITY_TEST_CHECK(ahem_s->width.unit == GRAVITY_LEN_PX && std::fabs(ahem_s->width.value - kExpectedAhemUnit2Px) <= kTolPx);
+    GRAVITY_TEST_CHECK(ahem_s->height.unit == GRAVITY_LEN_PX && std::fabs(ahem_s->height.value - kExpectedAhemUnit2Px) <= kTolPx);
+    gravity_css_style_tree_destroy(tree);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3126,5 +3166,6 @@ int main() {
     GRAVITY_RUN_TEST(test_wave18_shadow_clip_bg_pos_and_discrete_props);
     GRAVITY_RUN_TEST(test_faz_a_d_color_anchor_columns_and_scroll_button);
     GRAVITY_RUN_TEST(test_visual_parity_scrollbar_gutter_font_face_pseudo_and_ua);
+    GRAVITY_RUN_TEST(test_visual_parity_90_ex_cap_font_metric_callbacks);
     GRAVITY_TEST_SUMMARY();
 }

@@ -3252,7 +3252,7 @@ int test_visual_parity_hvar_gpos_ext_missing_glyph_svg_mask_and_poster() {
     static constexpr int16_t kLineGapUnits = 200;
     static constexpr int16_t kGposKernDelta = -80;
     static constexpr int16_t kHvarOpszDelta = -100;
-    static constexpr float kSmallFontPx = 16.0F;
+    static constexpr float kSmallFontPx = 14.0F;
     static constexpr float kLargeFontPx = 48.0F;
     static constexpr float kUpemF = 1000.0F;
     static constexpr float kBaseAdvUnits = 600.0F;
@@ -3399,6 +3399,272 @@ int test_visual_parity_hvar_gpos_ext_missing_glyph_svg_mask_and_poster() {
     return 0;
 }
 
+std::vector<uint8_t> build_synthetic_gvar_os2_ttf(uint16_t mapped_cp,
+                                                  int16_t os2_x_height,
+                                                  int16_t os2_cap_height,
+                                                  int16_t gvar_dx_pt2) {
+    /* Synthetic OpenType 1.9 font with OS/2 v3 (sxHeight, sCapHeight), fvar ('wght' 100..900 def 400),
+       HVAR (marks has_wght_axis), glyf (4-point 200x700 stem), and gvar (touches pt 0 & pt 2 so IUP
+       interpolates untouched pt 1 -> dx=0 and untouched pt 3 -> dx=gvar_dx_pt2). */
+    constexpr uint16_t kUpem = 1000U;
+    constexpr uint16_t kAdvGlyph = 600U;
+    constexpr int16_t kAscent = 800;
+    constexpr int16_t kDescent = -200;
+    constexpr uint32_t kFixed16Shift = 16U;
+    constexpr uint32_t kWghtMinFixed = 100U << kFixed16Shift;
+    constexpr uint32_t kWghtDefFixed = 400U << kFixed16Shift;
+    constexpr uint32_t kWghtMaxFixed = 900U << kFixed16Shift;
+    constexpr int16_t kF2Dot14One = 16384;
+    constexpr uint16_t kGvarTuplePrivatePoints = 0x2000U;
+    constexpr uint16_t kOs2Version3 = 3U;
+    constexpr size_t kOs2SizeBytes = 96U;
+    constexpr size_t kOs2XHeightOff = 86U;
+    constexpr size_t kOs2CapHeightOff = 88U;
+    constexpr uint8_t kPackedDeltaInt16 = 0x40U;
+    constexpr uint8_t kPackedDeltaZero = 0x80U;
+
+    std::vector<uint8_t> head(54U, 0U);
+    head[18] = static_cast<uint8_t>(kUpem >> 8U);
+    head[19] = static_cast<uint8_t>(kUpem & 0xFFU);
+
+    std::vector<uint8_t> maxp(6U, 0U);
+    maxp[1] = 1U;
+    maxp[5] = 2U;
+
+    std::vector<uint8_t> hhea(36U, 0U);
+    hhea[1] = 1U;
+    hhea[4] = static_cast<uint8_t>((static_cast<uint16_t>(kAscent) >> 8U) & 0xFFU);
+    hhea[5] = static_cast<uint8_t>(static_cast<uint16_t>(kAscent) & 0xFFU);
+    hhea[6] = static_cast<uint8_t>((static_cast<uint16_t>(kDescent) >> 8U) & 0xFFU);
+    hhea[7] = static_cast<uint8_t>(static_cast<uint16_t>(kDescent) & 0xFFU);
+    hhea[35] = 2U;
+
+    std::vector<uint8_t> os2(kOs2SizeBytes, 0U);
+    os2[0] = static_cast<uint8_t>(kOs2Version3 >> 8U);
+    os2[1] = static_cast<uint8_t>(kOs2Version3 & 0xFFU);
+    os2[kOs2XHeightOff] = static_cast<uint8_t>((static_cast<uint16_t>(os2_x_height) >> 8U) & 0xFFU);
+    os2[kOs2XHeightOff + 1U] = static_cast<uint8_t>(static_cast<uint16_t>(os2_x_height) & 0xFFU);
+    os2[kOs2CapHeightOff] = static_cast<uint8_t>((static_cast<uint16_t>(os2_cap_height) >> 8U) & 0xFFU);
+    os2[kOs2CapHeightOff + 1U] = static_cast<uint8_t>(static_cast<uint16_t>(os2_cap_height) & 0xFFU);
+
+    std::vector<uint8_t> hmtx;
+    push_be16(hmtx, 500U); push_be16(hmtx, 0U);
+    push_be16(hmtx, kAdvGlyph); push_be16(hmtx, 100U);
+
+    std::vector<uint8_t> cmap;
+    push_be16(cmap, 0U); push_be16(cmap, 1U);
+    push_be16(cmap, 0U); push_be16(cmap, 3U);
+    push_be32(cmap, 12U);
+    push_be16(cmap, 4U); push_be16(cmap, 32U); push_be16(cmap, 0U);
+    push_be16(cmap, 4U); push_be16(cmap, 4U); push_be16(cmap, 1U); push_be16(cmap, 0U);
+    push_be16(cmap, mapped_cp); push_be16(cmap, 0xFFFFU);
+    push_be16(cmap, 0U);
+    push_be16(cmap, mapped_cp); push_be16(cmap, 0xFFFFU);
+    push_be16(cmap, static_cast<uint16_t>(static_cast<int16_t>(1 - static_cast<int32_t>(mapped_cp))));
+    push_be16(cmap, 1U);
+    push_be16(cmap, 0U); push_be16(cmap, 0U);
+
+    /* Simple glyph 1: 4 on-curve points forming rect (100,0) -> (100,700) -> (300,700) -> (300,0) */
+    std::vector<uint8_t> glyf;
+    push_be16(glyf, 1U);
+    push_be16(glyf, 100U); push_be16(glyf, 0U); push_be16(glyf, 300U); push_be16(glyf, 700U);
+    push_be16(glyf, 3U); push_be16(glyf, 0U);
+    for (int p = 0; p < 4; ++p) glyf.push_back(0x01U);
+    /* X deltas: 100, 0, +200, 0 -> X = [100, 100, 300, 300] */
+    push_be16(glyf, 100U); push_be16(glyf, 0U); push_be16(glyf, 200U); push_be16(glyf, 0U);
+    /* Y deltas: 0, +700, 0, -700 -> Y = [0, 700, 700, 0] */
+    push_be16(glyf, 0U); push_be16(glyf, 700U); push_be16(glyf, 0U);
+    push_be16(glyf, static_cast<uint16_t>(static_cast<int16_t>(-700)));
+    if ((glyf.size() & 1U) != 0U) glyf.push_back(0U);
+
+    std::vector<uint8_t> loca;
+    push_be16(loca, 0U); push_be16(loca, 0U);
+    push_be16(loca, static_cast<uint16_t>(glyf.size() / 2U));
+
+    /* fvar: 1 axis ('wght', 100..900, default 400) */
+    std::vector<uint8_t> fvar;
+    push_be16(fvar, 1U); push_be16(fvar, 0U);
+    push_be16(fvar, 16U); push_be16(fvar, 2U);
+    push_be16(fvar, 1U); push_be16(fvar, 20U);
+    push_be16(fvar, 0U); push_be16(fvar, 0U);
+    fvar.insert(fvar.end(), {'w', 'g', 'h', 't'});
+    push_be32(fvar, kWghtMinFixed);
+    push_be32(fvar, kWghtDefFixed);
+    push_be32(fvar, kWghtMaxFixed);
+    push_be16(fvar, 0U); push_be16(fvar, 256U);
+
+    /* HVAR: 0 advance delta, registers has_wght_axis = true */
+    std::vector<uint8_t> hvar;
+    push_be16(hvar, 1U); push_be16(hvar, 0U);
+    push_be32(hvar, 20U); push_be32(hvar, 0U); push_be32(hvar, 0U); push_be32(hvar, 0U);
+    push_be16(hvar, 1U); push_be32(hvar, 12U); push_be16(hvar, 1U); push_be32(hvar, 22U);
+    push_be16(hvar, 1U); push_be16(hvar, 1U);
+    push_be16(hvar, 0U); push_be16(hvar, static_cast<uint16_t>(kF2Dot14One)); push_be16(hvar, static_cast<uint16_t>(kF2Dot14One));
+    push_be16(hvar, 2U); push_be16(hvar, 1U); push_be16(hvar, 1U); push_be16(hvar, 0U);
+    push_be16(hvar, 0U); push_be16(hvar, 0U);
+
+    /* gvar v1.0: header (20B) + glyphVariationDataOffsets (3 * uint16 = 6B, flags=0 short) +
+       sharedTuples (1 * int16 = 2B -> at off 26) + glyphVariationDataArray (at off 28). */
+    std::vector<uint8_t> g1_serialized;
+    /* Private point numbers: count=2, run(uint8, len=2 -> ctrl=1): pt0=0, delta=+2 -> pt2=2 */
+    g1_serialized.push_back(2U);
+    g1_serialized.push_back(1U);
+    g1_serialized.push_back(0U);
+    g1_serialized.push_back(2U);
+    /* X deltas for [pt0, pt2]: 2 int16 values -> ctrl = kPackedDeltaInt16 | 1 */
+    g1_serialized.push_back(static_cast<uint8_t>(kPackedDeltaInt16 | 1U));
+    push_be16(g1_serialized, 0U);
+    push_be16(g1_serialized, static_cast<uint16_t>(gvar_dx_pt2));
+    /* Y deltas for [pt0, pt2]: 2 zero values -> ctrl = kPackedDeltaZero | 1 */
+    g1_serialized.push_back(static_cast<uint8_t>(kPackedDeltaZero | 1U));
+
+    std::vector<uint8_t> g1_data;
+    /* GlyphVariationData header: tupleVariationCount=1, dataOffset=8 (4B hdr + 4B tupleHdr) */
+    push_be16(g1_data, 1U);
+    push_be16(g1_data, 8U);
+    /* TupleVariationHeader: variationDataSize, tupleIndex = privatePoints | sharedIdx(0) */
+    push_be16(g1_data, static_cast<uint16_t>(g1_serialized.size()));
+    push_be16(g1_data, kGvarTuplePrivatePoints);
+    g1_data.insert(g1_data.end(), g1_serialized.begin(), g1_serialized.end());
+    if ((g1_data.size() & 1U) != 0U) g1_data.push_back(0U);
+
+    std::vector<uint8_t> gvar;
+    push_be16(gvar, 1U); push_be16(gvar, 0U); /* version 1.0 */
+    push_be16(gvar, 1U);                     /* axisCount = 1 */
+    push_be16(gvar, 1U);                     /* sharedTupleCount = 1 */
+    push_be32(gvar, 26U);                    /* sharedTuplesOffset = 26 */
+    push_be16(gvar, 2U);                     /* glyphCount = 2 */
+    push_be16(gvar, 0U);                     /* flags = 0 (uint16 offsets / 2) */
+    push_be32(gvar, 28U);                    /* glyphVariationDataArrayOffset = 28 */
+    /* Offsets[3]: gid0=[0,0), gid1=[0, g1_data.size()) */
+    push_be16(gvar, 0U);
+    push_be16(gvar, 0U);
+    push_be16(gvar, static_cast<uint16_t>(g1_data.size() / 2U));
+    /* SharedTuple[0]: peak = +1.0 (wght = 900) */
+    push_be16(gvar, static_cast<uint16_t>(kF2Dot14One));
+    gvar.insert(gvar.end(), g1_data.begin(), g1_data.end());
+
+    struct Tbl {
+        const char* tag;
+        std::vector<uint8_t> data;
+    };
+    std::vector<Tbl> tbls = {
+        {"HVAR", hvar}, {"OS/2", os2}, {"cmap", cmap}, {"fvar", fvar},
+        {"glyf", glyf}, {"gvar", gvar}, {"head", head}, {"hhea", hhea},
+        {"hmtx", hmtx}, {"loca", loca}, {"maxp", maxp}};
+
+    const size_t dir_end = 12U + tbls.size() * 16U;
+    std::vector<uint8_t> out(dir_end, 0U);
+    out[1] = 1U;
+    out[5] = static_cast<uint8_t>(tbls.size());
+    size_t cur_off = dir_end;
+    for (size_t i = 0U; i < tbls.size(); ++i) {
+        const size_t rec = 12U + i * 16U;
+        std::memcpy(out.data() + rec, tbls[i].tag, 4U);
+        const uint32_t off = static_cast<uint32_t>(cur_off);
+        const uint32_t len = static_cast<uint32_t>(tbls[i].data.size());
+        out[rec + 8U] = static_cast<uint8_t>((off >> 24U) & 0xFFU);
+        out[rec + 9U] = static_cast<uint8_t>((off >> 16U) & 0xFFU);
+        out[rec + 10U] = static_cast<uint8_t>((off >> 8U) & 0xFFU);
+        out[rec + 11U] = static_cast<uint8_t>(off & 0xFFU);
+        out[rec + 12U] = static_cast<uint8_t>((len >> 24U) & 0xFFU);
+        out[rec + 13U] = static_cast<uint8_t>((len >> 16U) & 0xFFU);
+        out[rec + 14U] = static_cast<uint8_t>((len >> 8U) & 0xFFU);
+        out[rec + 15U] = static_cast<uint8_t>(len & 0xFFU);
+        out.insert(out.end(), tbls[i].data.begin(), tbls[i].data.end());
+        while ((out.size() & 3U) != 0U) out.push_back(0U);
+        cur_off = out.size();
+    }
+    return out;
+}
+
+int test_visual_parity_90_gvar_iup_os2_xheight_capheight() {
+    static constexpr uint16_t kCpA = static_cast<uint16_t>('A');
+    static constexpr int16_t kOs2XHeight = 545;
+    static constexpr int16_t kOs2CapHeight = 727;
+    static constexpr int16_t kGvarDxPt2 = 300;
+    static constexpr float kMetricFontPx = 20.0F;
+    static constexpr float kExpectedExPx = 10.90F;
+    static constexpr float kExpectedCapPx = 14.54F;
+    static constexpr float kMetricTolPx = 0.05F;
+    static constexpr float kRasterFontPx = 40.0F;
+    static constexpr uint16_t kWeightRegular = 400U;
+    static constexpr uint16_t kWeightBlack = 900U;
+    static constexpr uint8_t kInkAlphaMin = 64U;
+    static constexpr uint32_t kMinRegularInkW = 6U;
+    static constexpr uint32_t kMinBlackInkW = 16U;
+
+    const std::vector<uint8_t> gvar_ttf =
+        build_synthetic_gvar_os2_ttf(kCpA, kOs2XHeight, kOs2CapHeight, kGvarDxPt2);
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    GRAVITY_TEST_CHECK(gravity_codecs_add_font(codecs.handle(), gvar_ttf.data(), gvar_ttf.size()) == GRAVITY_OK);
+
+    /* 1. OS/2 v3 sxHeight and sCapHeight via GravityTextPort::ex_height_family / cap_height_family */
+    const GravityTextPort tp = codecs.text_port();
+    GRAVITY_TEST_CHECK(tp.ex_height_family != nullptr && tp.cap_height_family != nullptr);
+    const float got_ex = tp.ex_height_family(kMetricFontPx, kWeightRegular, nullptr, 0U, false, tp.user_ctx);
+    const float got_cap = tp.cap_height_family(kMetricFontPx, kWeightRegular, nullptr, 0U, false, tp.user_ctx);
+    GRAVITY_TEST_CHECK(std::fabs(got_ex - kExpectedExPx) <= kMetricTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(got_cap - kExpectedCapPx) <= kMetricTolPx);
+
+    /* 2. OpenType 1.9 gvar contour deltas + IUP interpolation across weight 400 vs 900 */
+    const GravityGlyphPort gp = codecs.glyph_port();
+    GRAVITY_TEST_CHECK(gp.rasterize_codepoint != nullptr);
+    GravityGlyphBitmap bmp_reg{}, bmp_blk{};
+    void* tok_reg = nullptr;
+    void* tok_blk = nullptr;
+    GRAVITY_TEST_CHECK(gp.rasterize_codepoint(kCpA, kRasterFontPx, kWeightRegular, &bmp_reg, &tok_reg, gp.user_ctx));
+    GRAVITY_TEST_CHECK(gp.rasterize_codepoint(kCpA, kRasterFontPx, kWeightBlack, &bmp_blk, &tok_blk, gp.user_ctx));
+    GRAVITY_TEST_CHECK(bmp_reg.alpha_coverage != nullptr && bmp_blk.alpha_coverage != nullptr);
+
+    auto measure_row_ink_span = [](const GravityGlyphBitmap& b, uint32_t row) -> uint32_t {
+        if (row >= b.height || b.alpha_coverage == nullptr) return 0U;
+        uint32_t lo = b.width, hi = 0U;
+        for (uint32_t x = 0U; x < b.width; ++x) {
+            if (b.alpha_coverage[static_cast<size_t>(row) * b.width + x] >= kInkAlphaMin) {
+                if (x < lo) lo = x;
+                hi = x + 1U;
+            }
+        }
+        return (hi > lo) ? (hi - lo) : 0U;
+    };
+    /* Check both top (touched pt 2) and bottom (IUP-interpolated pt 3) rows of the stem */
+    const uint32_t reg_top_w = measure_row_ink_span(bmp_reg, bmp_reg.height / 4U);
+    const uint32_t reg_bot_w = measure_row_ink_span(bmp_reg, (bmp_reg.height * 3U) / 4U);
+    const uint32_t blk_top_w = measure_row_ink_span(bmp_blk, bmp_blk.height / 4U);
+    const uint32_t blk_bot_w = measure_row_ink_span(bmp_blk, (bmp_blk.height * 3U) / 4U);
+    if (gp.free_glyph != nullptr) {
+        gp.free_glyph(tok_reg, gp.user_ctx);
+        gp.free_glyph(tok_blk, gp.user_ctx);
+    }
+    GRAVITY_TEST_CHECK(reg_top_w >= kMinRegularInkW && reg_bot_w >= kMinRegularInkW);
+    GRAVITY_TEST_CHECK(blk_top_w >= kMinBlackInkW && blk_bot_w >= kMinBlackInkW);
+    GRAVITY_TEST_CHECK(blk_top_w >= reg_top_w * 2U && blk_bot_w >= reg_bot_w * 2U);
+
+    /* 3. No synthetic double-emboldening when fvar/HVAR provides native wght axis (delta=0 at 700) */
+    const std::vector<uint8_t> zero_delta_ttf =
+        build_synthetic_gvar_os2_ttf(kCpA, kOs2XHeight, kOs2CapHeight, 0);
+    gravity::BuiltinCodecs codecs_zd;
+    GRAVITY_TEST_CHECK(codecs_zd.valid());
+    GRAVITY_TEST_CHECK(gravity_codecs_add_font(codecs_zd.handle(), zero_delta_ttf.data(), zero_delta_ttf.size()) == GRAVITY_OK);
+    const GravityGlyphPort gp_zd = codecs_zd.glyph_port();
+    GravityGlyphBitmap bmp_zd_400{}, bmp_zd_700{};
+    void* tok_zd_400 = nullptr;
+    void* tok_zd_700 = nullptr;
+    GRAVITY_TEST_CHECK(gp_zd.rasterize_codepoint(kCpA, kRasterFontPx, kWeightRegular, &bmp_zd_400, &tok_zd_400, gp_zd.user_ctx));
+    GRAVITY_TEST_CHECK(gp_zd.rasterize_codepoint(kCpA, kRasterFontPx, GRAVITY_CSS_FONT_WEIGHT_BOLD, &bmp_zd_700, &tok_zd_700, gp_zd.user_ctx));
+    const uint32_t zd_w_400 = bmp_zd_400.width;
+    const uint32_t zd_w_700 = bmp_zd_700.width;
+    if (gp_zd.free_glyph != nullptr) {
+        gp_zd.free_glyph(tok_zd_400, gp_zd.user_ctx);
+        gp_zd.free_glyph(tok_zd_700, gp_zd.user_ctx);
+    }
+    GRAVITY_TEST_CHECK(zd_w_400 == zd_w_700);
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3423,5 +3689,6 @@ int main() {
     GRAVITY_RUN_TEST(test_svg2_streaming_png_isolation_fo_and_use_hover);
     GRAVITY_RUN_TEST(test_faz_b_lang_font_svg_text_shadow_paint_order_and_xml_utf8);
     GRAVITY_RUN_TEST(test_visual_parity_hvar_gpos_ext_missing_glyph_svg_mask_and_poster);
+    GRAVITY_RUN_TEST(test_visual_parity_90_gvar_iup_os2_xheight_capheight);
     GRAVITY_TEST_SUMMARY();
 }

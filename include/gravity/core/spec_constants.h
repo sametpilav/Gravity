@@ -377,7 +377,12 @@ enum GravityPhase36Constants {
     GRAVITY_PAGE_DEFAULT_MAX_SUBRESOURCE_WORKERS = 8,
     /* CSS Filter Effects / CSS Text Decoration 3: Gaussian blur sigma = blur_radius / 2. */
     GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_NUM = 1,
-    GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_DEN = 2
+    GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_DEN = 2,
+    /* CSS 2.1 §10.8.1 / CSS Inline 3: standard sub (-0.2em) and super (+0.4em) baseline shift ratios. */
+    GRAVITY_CSS_VERTICAL_ALIGN_SUB_NUM = 1,
+    GRAVITY_CSS_VERTICAL_ALIGN_SUB_DEN = 5,
+    GRAVITY_CSS_VERTICAL_ALIGN_SUPER_NUM = 2,
+    GRAVITY_CSS_VERTICAL_ALIGN_SUPER_DEN = 5
 };
 
 #ifdef __cplusplus

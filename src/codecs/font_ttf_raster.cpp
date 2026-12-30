@@ -93,6 +93,8 @@ struct ParsedTrueTypeFont {
     int16_t descent = -200;
     int16_t line_gap = 0;
     float normal_lh_units = 1000.0F;
+    int16_t x_height = 0;
+    int16_t cap_height = 0;
     uint16_t num_glyphs = 0U;
     uint16_t num_h_metrics = 0U;
     int16_t index_to_loc_format = 0;
@@ -238,6 +240,10 @@ bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont&
     constexpr size_t kOs2TypoAscenderOffset = 68U;
     constexpr size_t kOs2TypoDescenderOffset = 70U;
     constexpr size_t kOs2TypoLineGapOffset = 72U;
+    constexpr uint16_t kOs2VersionWithXCapHeight = 2U;
+    constexpr size_t kOs2XHeightOffset = 86U;
+    constexpr size_t kOs2CapHeightOffset = 88U;
+    constexpr size_t kOs2XCapEndOffset = 90U;
     font.is_bold = ((mac_style & kMacStyleBoldBit) != 0U);
     font.is_italic = ((mac_style & kMacStyleItalicBit) != 0U);
     font.weight_class = font.is_bold ? static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_BOLD)
@@ -248,6 +254,7 @@ bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont&
     int16_t typo_line_gap = 0;
     TableSlice os2_slice;
     if (find_table(d, n, "OS/2", os2_slice) && os2_slice.len >= 6U) {
+        const uint16_t os2_ver = be16(os2_slice.ptr);
         const uint16_t wc = be16(os2_slice.ptr + 4U);
         if (wc >= 100U && wc <= 1000U) {
             font.weight_class = wc;
@@ -263,6 +270,12 @@ bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont&
                 typo_line_gap = be_s16(os2_slice.ptr + kOs2TypoLineGapOffset);
                 use_typo_metrics = (typo_ascent > 0);
             }
+        }
+        if (os2_ver >= kOs2VersionWithXCapHeight && os2_slice.len >= kOs2XCapEndOffset) {
+            const int16_t sxh = be_s16(os2_slice.ptr + kOs2XHeightOffset);
+            const int16_t scap = be_s16(os2_slice.ptr + kOs2CapHeightOffset);
+            if (sxh > 0) font.x_height = sxh;
+            if (scap > 0) font.cap_height = scap;
         }
     }
     font.family_lower = parse_sfnt_family_lower(d, n);
@@ -413,7 +426,9 @@ bool extract_glyph_contours_poly(const ParsedTrueTypeFont& f,
                                  float ty,
                                  int depth,
                                  std::vector<GlyphEdge>* out_edges,
-                                 std::vector<gravity::codecs_internal::GlyphOutlineContour>* out_contours) {
+                                 std::vector<gravity::codecs_internal::GlyphOutlineContour>* out_contours,
+                                 float font_size_px = 0.0F,
+                                 uint16_t font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL) {
     if (depth > 8) return false;
     size_t gs = 0U, ge = 0U;
     if (!glyph_offset_range(f, gid, gs, ge)) return false;
@@ -466,7 +481,8 @@ bool extract_glyph_contours_poly(const ParsedTrueTypeFont& f,
             const float off_y = ((flags & kCompFlagArgsXyValues) != 0U) ? (dy_u * scale_px) : 0.0F;
             extract_glyph_contours_poly(
                 f, sub_gid, scale_px, a * ma + c * mb, b * ma + d * mb, a * mc + c * md,
-                b * mc + d * md, tx + off_x, ty + off_y, depth + 1, out_edges, out_contours);
+                b * mc + d * md, tx + off_x, ty + off_y, depth + 1, out_edges, out_contours,
+                font_size_px, font_weight);
             more = (flags & kCompFlagMoreComponents) != 0U;
         }
         return true;
@@ -527,6 +543,11 @@ bool extract_glyph_contours_poly(const ParsedTrueTypeFont& f,
         ys[i] = cur_y;
     }
 
+    std::vector<float> var_xs;
+    std::vector<float> var_ys;
+    const bool has_gvar = gravity::codecs_internal::apply_gvar_glyph_deltas(
+        f.shaping, gid, font_size_px, font_weight, end_pts, xs, ys, var_xs, var_ys);
+
     const float flat_tol = std::max(0.05F, kQuadFlatTol);
     size_t cstart = 0U;
     for (int16_t ci = 0; ci < num_contours; ++ci) {
@@ -534,8 +555,8 @@ bool extract_glyph_contours_poly(const ParsedTrueTypeFont& f,
         if (cend < cstart || cend >= npts) break;
         std::vector<FontPt> raw_pts;
         for (size_t pi = cstart; pi <= cend; ++pi) {
-            const float px_u = static_cast<float>(xs[pi]) * scale_px;
-            const float py_u = static_cast<float>(ys[pi]) * scale_px;
+            const float px_u = (has_gvar ? var_xs[pi] : static_cast<float>(xs[pi])) * scale_px;
+            const float py_u = (has_gvar ? var_ys[pi] : static_cast<float>(ys[pi])) * scale_px;
             const float fx = a * px_u + c * py_u + tx;
             const float fy = -(b * px_u + d * py_u + ty);
             raw_pts.push_back(FontPt{fx, fy, (flags[pi] & kGlyfFlagOnCurve) != 0U});
@@ -608,8 +629,11 @@ bool extract_glyph_contours(const ParsedTrueTypeFont& f,
                             float tx,
                             float ty,
                             int depth,
-                            std::vector<GlyphEdge>& out_edges) {
-    return extract_glyph_contours_poly(f, gid, scale_px, a, b, c, d, tx, ty, depth, &out_edges, nullptr);
+                            std::vector<GlyphEdge>& out_edges,
+                            float font_size_px = 0.0F,
+                            uint16_t font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL) {
+    return extract_glyph_contours_poly(f, gid, scale_px, a, b, c, d, tx, ty, depth, &out_edges,
+                                       nullptr, font_size_px, font_weight);
 }
 
 CachedGlyph apply_synthetic_bold(const CachedGlyph& src, float fs) {
@@ -640,12 +664,15 @@ CachedGlyph apply_synthetic_bold(const CachedGlyph& src, float fs) {
 CachedGlyph rasterize_ttf_glyph_by_id(const ParsedTrueTypeFont& f,
                                       uint16_t gid,
                                       float font_size_px,
-                                      bool synth_bold) {
+                                      bool synth_bold,
+                                      uint16_t font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL) {
     CachedGlyph out{};
     const float fs = font_size_px > 0.0F ? font_size_px
                                          : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
     const float scale = fs / static_cast<float>(f.units_per_em);
-    out.advance_px = glyph_advance_units(f, gid) * scale;
+    const float var_adv = gravity::codecs_internal::lookup_hvar_advance_delta(
+        f.shaping, gid, fs, font_weight);
+    out.advance_px = std::max(0.0F, (glyph_advance_units(f, gid) + var_adv) * scale);
 
     std::vector<GlyphEdge> edges;
     if (f.has_cff) {
@@ -660,7 +687,8 @@ CachedGlyph rasterize_ttf_glyph_by_id(const ParsedTrueTypeFont& f,
             }
         }
         if (edges.empty()) return out;
-    } else if (!extract_glyph_contours(f, gid, scale, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0, edges) ||
+    } else if (!extract_glyph_contours(f, gid, scale, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0,
+                                       edges, fs, font_weight) ||
                edges.empty()) {
         return out;
     }
@@ -902,9 +930,11 @@ uint32_t mirror_rtl_bracket(uint32_t cp) noexcept {
     }
 }
 
-uint64_t glyph_cache_key(uint16_t gid, float fs, bool synth_bold) noexcept {
-    const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F));
+uint64_t glyph_cache_key(uint16_t gid, float fs, bool synth_bold, uint16_t var_weight_q = 0U) noexcept {
+    const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F)) & 0xFFFFFU;
+    const uint64_t wq = static_cast<uint64_t>(var_weight_q & 0x7FU);
     return (static_cast<uint64_t>(qpx) << 33U) |
+           (wq << 53U) |
            (synth_bold ? (static_cast<uint64_t>(1U) << 32U) : 0ULL) |
            static_cast<uint64_t>(gid);
 }
@@ -958,7 +988,8 @@ size_t select_face_for_cp_family(const GravityLoadedFont* f,
                 const ParsedTrueTypeFont& chosen = f->faces[fam_best_idx]->font;
                 out_gid = fam_best_gid;
                 out_synth_bold =
-                    (want_bold && chosen.weight_class < kSynthBoldFaceMaxWeight && !chosen.is_bold);
+                    (want_bold && chosen.weight_class < kSynthBoldFaceMaxWeight &&
+                     !chosen.is_bold && !chosen.shaping.hvar.has_wght_axis);
                 return fam_best_idx;
             }
         }
@@ -986,7 +1017,8 @@ size_t select_face_for_cp_family(const GravityLoadedFont* f,
     }
     const ParsedTrueTypeFont& chosen = f->faces[best_idx]->font;
     out_gid = best_gid;
-    out_synth_bold = (want_bold && chosen.weight_class < kSynthBoldFaceMaxWeight && !chosen.is_bold);
+    out_synth_bold = (want_bold && chosen.weight_class < kSynthBoldFaceMaxWeight &&
+                      !chosen.is_bold && !chosen.shaping.hvar.has_wght_axis);
     return best_idx;
 }
 
@@ -1001,11 +1033,17 @@ size_t select_face_for_cp(const GravityLoadedFont* f,
 const CachedGlyph& get_or_rasterize_gid(FontFaceEntry& entry,
                                         uint16_t gid,
                                         float fs,
-                                        bool synth_bold) {
-    const uint64_t key = glyph_cache_key(gid, fs, synth_bold);
+                                        bool synth_bold,
+                                        uint16_t font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL) {
+    constexpr uint16_t kWeightQuantStep = 10U;
+    const uint16_t wq = entry.font.shaping.gvar.valid
+        ? static_cast<uint16_t>(std::clamp<uint16_t>(font_weight, 100U, 1000U) / kWeightQuantStep)
+        : 0U;
+    const uint64_t key = glyph_cache_key(gid, fs, synth_bold, wq);
     auto it = entry.glyph_cache.find(key);
     if (it == entry.glyph_cache.end()) {
-        it = entry.glyph_cache.emplace(key, rasterize_ttf_glyph_by_id(entry.font, gid, fs, synth_bold))
+        it = entry.glyph_cache
+                 .emplace(key, rasterize_ttf_glyph_by_id(entry.font, gid, fs, synth_bold, font_weight))
                  .first;
     }
     return it->second;
@@ -1247,7 +1285,7 @@ bool font_engine_rasterize_family(GravityLoadedFont* f,
     bool synth_bold = false;
     const size_t fi = select_face_for_cp_family(
         f, cp, weight, fam_cands.empty() ? nullptr : &fam_cands, italic, gid, synth_bold);
-    const CachedGlyph& cg = get_or_rasterize_gid(*f->faces[fi], gid, fs, synth_bold);
+    const CachedGlyph& cg = get_or_rasterize_gid(*f->faces[fi], gid, fs, synth_bold, weight);
     out_bmp->bearing_x = cg.bearing_x;
     out_bmp->bearing_y = cg.bearing_y;
     out_bmp->width = cg.width;
@@ -1328,6 +1366,50 @@ float font_engine_normal_line_height_family(const GravityLoadedFont* f,
     const ParsedTrueTypeFont& primary = f->faces[primary_idx]->font;
     if (primary.units_per_em == 0U || primary.normal_lh_units <= 0.0F) return 0.0F;
     return primary.normal_lh_units * (font_size_px / static_cast<float>(primary.units_per_em));
+}
+
+float font_engine_x_height_family(const GravityLoadedFont* f,
+                                  float font_size_px,
+                                  uint16_t font_weight,
+                                  const char* font_family_utf8,
+                                  size_t font_family_len,
+                                  bool italic) {
+    if (!font_engine_has_font(f) || font_size_px <= 0.0F) return 0.0F;
+    std::vector<std::string> fam_cands;
+    if (font_family_utf8 != nullptr && font_family_len > 0U) {
+        expand_css_family_candidates(std::string_view(font_family_utf8, font_family_len), fam_cands);
+    }
+    uint16_t probe_gid = 0U;
+    bool probe_sb = false;
+    const size_t primary_idx = select_face_for_cp_family(
+        f, static_cast<uint32_t>('x'), font_weight,
+        fam_cands.empty() ? nullptr : &fam_cands, italic, probe_gid, probe_sb);
+    const ParsedTrueTypeFont& primary = f->faces[primary_idx]->font;
+    if (primary.units_per_em == 0U || primary.x_height <= 0) return 0.0F;
+    return static_cast<float>(primary.x_height) *
+           (font_size_px / static_cast<float>(primary.units_per_em));
+}
+
+float font_engine_cap_height_family(const GravityLoadedFont* f,
+                                    float font_size_px,
+                                    uint16_t font_weight,
+                                    const char* font_family_utf8,
+                                    size_t font_family_len,
+                                    bool italic) {
+    if (!font_engine_has_font(f) || font_size_px <= 0.0F) return 0.0F;
+    std::vector<std::string> fam_cands;
+    if (font_family_utf8 != nullptr && font_family_len > 0U) {
+        expand_css_family_candidates(std::string_view(font_family_utf8, font_family_len), fam_cands);
+    }
+    uint16_t probe_gid = 0U;
+    bool probe_sb = false;
+    const size_t primary_idx = select_face_for_cp_family(
+        f, static_cast<uint32_t>('H'), font_weight,
+        fam_cands.empty() ? nullptr : &fam_cands, italic, probe_gid, probe_sb);
+    const ParsedTrueTypeFont& primary = f->faces[primary_idx]->font;
+    if (primary.units_per_em == 0U || primary.cap_height <= 0) return 0.0F;
+    return static_cast<float>(primary.cap_height) *
+           (font_size_px / static_cast<float>(primary.units_per_em));
 }
 
 namespace {
@@ -1659,7 +1741,8 @@ bool font_engine_rasterize_shaped_run_family(GravityLoadedFont* f,
     tok->glyphs.reserve(slots.size());
     tok->alpha_offsets.reserve(slots.size());
     for (const ShapedGlyphSlot& sl : slots) {
-        const CachedGlyph& cg = get_or_rasterize_gid(*f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold);
+        const CachedGlyph& cg = get_or_rasterize_gid(
+            *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight);
         tok->alpha_offsets.push_back(tok->alpha_buf.size());
         if (!cg.alpha.empty()) {
             tok->alpha_buf.insert(tok->alpha_buf.end(), cg.alpha.begin(), cg.alpha.end());

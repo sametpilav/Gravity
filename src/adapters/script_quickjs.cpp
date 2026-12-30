@@ -1246,17 +1246,16 @@ void maybe_notify_custom_attr_change(QuickJsVmState* vm,
     JS_FreeValue(ctx, args[2]);
 }
 
-void record_js_exception(QuickJsVmState* vm) {
-    if (vm == nullptr || vm->ctx == nullptr || vm->adapter == nullptr) return;
-    JSValue exc = JS_GetException(vm->ctx);
-    const char* msg = JS_ToCString(vm->ctx, exc);
+std::string format_js_error_value(JSContext* ctx, JSValueConst exc) {
+    static constexpr size_t kMaxStackFirstLineChars = 160U;
+    const char* msg = JS_ToCString(ctx, exc);
     std::string out = (msg != nullptr) ? std::string(msg) : std::string("JSException");
-    if (msg != nullptr) JS_FreeCString(vm->ctx, msg);
+    if (msg != nullptr) JS_FreeCString(ctx, msg);
 
     if (JS_IsObject(exc)) {
-        JSValue st_v = JS_GetPropertyStr(vm->ctx, exc, "stack");
+        JSValue st_v = JS_GetPropertyStr(ctx, exc, "stack");
         if (JS_IsString(st_v)) {
-            const char* st = JS_ToCString(vm->ctx, st_v);
+            const char* st = JS_ToCString(ctx, st_v);
             if (st != nullptr && st[0] != '\0') {
                 std::string_view sv(st);
                 while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n')) {
@@ -1266,15 +1265,26 @@ void record_js_exception(QuickJsVmState* vm) {
                 const std::string_view first_line = (eol != std::string_view::npos) ? sv.substr(0U, eol) : sv;
                 if (!first_line.empty()) {
                     out.append(" [");
-                    out.append(first_line.substr(0U, std::min<size_t>(first_line.size(), 160U)));
+                    out.append(first_line.substr(0U, std::min<size_t>(first_line.size(), kMaxStackFirstLineChars)));
                     out.push_back(']');
                 }
             }
-            if (st != nullptr) JS_FreeCString(vm->ctx, st);
+            if (st != nullptr) JS_FreeCString(ctx, st);
         }
-        JS_FreeValue(vm->ctx, st_v);
+        JS_FreeValue(ctx, st_v);
     }
-    vm->adapter->last_error = std::move(out);
+    return out;
+}
+
+void record_js_error_value(QuickJsVmState* vm, JSValueConst exc) {
+    if (vm == nullptr || vm->ctx == nullptr || vm->adapter == nullptr) return;
+    vm->adapter->last_error = format_js_error_value(vm->ctx, exc);
+}
+
+void record_js_exception(QuickJsVmState* vm) {
+    if (vm == nullptr || vm->ctx == nullptr || vm->adapter == nullptr) return;
+    JSValue exc = JS_GetException(vm->ctx);
+    record_js_error_value(vm, exc);
     JS_FreeValue(vm->ctx, exc);
 }
 
@@ -6932,7 +6942,8 @@ static JSValue ce_define_in_doc(QuickJsVmState* vm,
         JS_FreeValue(ctx, res_fn);
     }
     stored.when_defined_resolvers.clear();
-    pump_microtasks(vm);
+    /* WHATWG HTML §4.13.4 / §8.1.7.3: never flush microtasks re-entrantly inside customElements.define();
+       whenDefined() promise reactions execute at the next microtask checkpoint after the call stack unwinds. */
     return JS_UNDEFINED;
 }
 
@@ -8052,6 +8063,15 @@ JSValue js_console_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
     return JS_UNDEFINED;
 }
 
+JSValue js_console_noop(JSContext*, JSValueConst, int, JSValueConst*) {
+    return JS_UNDEFINED;
+}
+
+JSValue js_console_assert(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc > 0 && JS_ToBool(ctx, argv[0]) > 0) return JS_UNDEFINED;
+    return (argc > 1) ? js_console_log(ctx, this_val, argc - 1, argv + 1) : JS_UNDEFINED;
+}
+
 JSValue js_btoa(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 1) return JS_NewString(ctx, "");
     static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -9143,10 +9163,60 @@ JSValue make_storage_obj(JSContext* ctx, bool is_session) {
 }
 
 /* ---------- ES Module Loader ---------- */
-char* module_normalize_fn(JSContext* ctx, const char* base, const char* name, void*) {
-    if (name == nullptr) return nullptr;
+JSValue import_meta_resolve_fn(JSContext* ctx,
+                               JSValueConst,
+                               int argc,
+                               JSValueConst* argv,
+                               int,
+                               JSValueConst* func_data) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "import.meta.resolve requires a specifier");
+    const std::string spec = js_to_std_string(ctx, argv[0]);
+    const std::string base = js_to_std_string(ctx, func_data[0]);
     GravityUrl* b = nullptr;
-    if (base != nullptr && base[0] != '<') (void)gravity_url_parse(base, std::strlen(base), nullptr, nullptr, &b);
+    if (!base.empty() && base[0] != '<') {
+        (void)gravity_url_parse(base.data(), base.size(), nullptr, nullptr, &b);
+    }
+    GravityUrl* res = nullptr;
+    std::string out_str = spec;
+    if (gravity_url_parse(spec.data(), spec.size(), b, nullptr, &res) == GRAVITY_OK && res != nullptr) {
+        const GravityStrSpan href = gravity_url_href(res);
+        out_str.assign(href.data, href.length);
+        gravity_url_destroy(res);
+    }
+    gravity_url_destroy(b);
+    return JS_NewStringLen(ctx, out_str.data(), out_str.size());
+}
+
+/* WHATWG HTML §8.1.6.7.2: populate import.meta.url and import.meta.resolve for every ES module. */
+void set_module_import_meta(JSContext* ctx, JSModuleDef* m, const std::string& url) {
+    if (ctx == nullptr || m == nullptr) return;
+    JSValue meta = JS_GetImportMeta(ctx, m);
+    if (JS_IsException(meta)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    JSValue url_val = JS_NewStringLen(ctx, url.data(), url.size());
+    (void)JS_DefinePropertyValueStr(ctx, meta, "url", JS_DupValue(ctx, url_val), JS_PROP_C_W_E);
+    JSValue resolve_fn = JS_NewCFunctionData2(
+        ctx, &import_meta_resolve_fn, "resolve", 1, 0, 1, &url_val);
+    (void)JS_DefinePropertyValueStr(ctx, meta, "resolve", resolve_fn, JS_PROP_C_W_E);
+    JS_FreeValue(ctx, url_val);
+    JS_FreeValue(ctx, meta);
+}
+
+char* module_normalize_fn(JSContext* ctx, const char* base, const char* name, void* opaque) {
+    if (name == nullptr) return nullptr;
+    auto* vm = static_cast<QuickJsVmState*>(opaque);
+    GravityUrl* b = nullptr;
+    if (base != nullptr && base[0] != '<') {
+        (void)gravity_url_parse(base, std::strlen(base), nullptr, nullptr, &b);
+    }
+    if (b == nullptr && vm != nullptr && vm->host.get_page_url != nullptr) {
+        const GravityStrSpan purl = vm->host.get_page_url(vm->host.host_ctx);
+        if (purl.data != nullptr && purl.length > 0U) {
+            (void)gravity_url_parse(purl.data, purl.length, nullptr, nullptr, &b);
+        }
+    }
     GravityUrl* res = nullptr;
     std::string out_str(name);
     if (gravity_url_parse(name, std::strlen(name), b, nullptr, &res) == GRAVITY_OK && res != nullptr) {
@@ -9191,8 +9261,19 @@ JSModuleDef* module_loader_fn(JSContext* ctx, const char* module_name, void* opa
                                JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     if (JS_IsException(func_val)) return nullptr;
     auto* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func_val));
+    set_module_import_meta(ctx, m, murl);
     JS_FreeValue(ctx, func_val);
     return m;
+}
+
+void host_promise_rejection_tracker(JSContext*,
+                                    JSValueConst,
+                                    JSValueConst,
+                                    bool,
+                                    void*) {
+    /* Top-level ES module rejections are captured deterministically in eval_with_flags
+       after pump_microtasks(); transient rejections whose .catch() attaches later on the
+       same turn (e.g. fetch(..., { signal }).catch(...)) must not pollute last_error. */
 }
 
 void setup_dom_globals(QuickJsVmState* vm) {
@@ -9530,8 +9611,18 @@ void setup_dom_globals(QuickJsVmState* vm) {
 
     JSValue console_obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, console_obj, "log", JS_NewCFunction(ctx, &js_console_log, "log", 1));
+    JS_SetPropertyStr(ctx, console_obj, "info", JS_NewCFunction(ctx, &js_console_log, "info", 1));
     JS_SetPropertyStr(ctx, console_obj, "warn", JS_NewCFunction(ctx, &js_console_log, "warn", 1));
     JS_SetPropertyStr(ctx, console_obj, "error", JS_NewCFunction(ctx, &js_console_log, "error", 1));
+    JS_SetPropertyStr(ctx, console_obj, "assert", JS_NewCFunction(ctx, &js_console_assert, "assert", 1));
+    static constexpr const char* kConsoleNoopMethods[] = {
+        "debug", "trace", "dir", "dirxml", "table", "clear",
+        "count", "countReset", "group", "groupCollapsed", "groupEnd",
+        "time", "timeLog", "timeEnd", "timeStamp", "profile", "profileEnd"
+    };
+    for (const char* cname : kConsoleNoopMethods) {
+        JS_SetPropertyStr(ctx, console_obj, cname, JS_NewCFunction(ctx, &js_console_noop, cname, 0));
+    }
 
     JSValue perf_obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, perf_obj, "now", JS_NewCFunction(ctx, &js_perf_now, "now", 0));
@@ -13997,35 +14088,52 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  piP.removeAttribute = function(n){ if(arguments.length<1) throw new TypeError(); const nm=String(n); const m=_parsePseudoAtts(this.data); if(m.delete(nm)) this.data = _serPseudoAtts(m); };\n"
         "  piP.toggleAttribute = function(n, f){ if(arguments.length<1) throw new TypeError(); const nm=String(n); if(!globalThis._gravityIsXmlName(nm)) throw new DOMException('Invalid PI attribute','InvalidCharacterError'); const m=_parsePseudoAtts(this.data); const has=m.has(nm); if(f===true){ if(!has){ m.set(nm,''); this.data=_serPseudoAtts(m); } return true; } if(f===false){ if(has){ m.delete(nm); this.data=_serPseudoAtts(m); } return false; } if(has){ m.delete(nm); this.data=_serPseudoAtts(m); return false; } m.set(nm,''); this.data=_serPseudoAtts(m); return true; };\n"
         "  class XMLHttpRequest extends globalThis.EventTarget {\n"
-        "    constructor(){ super(); this.readyState=0; this.status=0; this.statusText=''; this.responseType=''; this.responseText=''; this.response=''; this.responseXML=null; this.onload=null; this.onerror=null; this.onreadystatechange=null; }\n"
-        "    open(m, u, async=true){ this._m=String(m||'GET').toUpperCase(); this._u=String(u||''); this._async=(async!==false); this.readyState=1; }\n"
-        "    setRequestHeader(){}\n"
+        "    constructor(){ super(); this.readyState=0; this.status=0; this.statusText=''; this.responseType=''; this.responseText=''; this.response=''; this.responseXML=null; this.withCredentials=false; this.timeout=0; this._reqHeaders={}; this._respHeaders=''; this._aborted=false; this.onload=null; this.onerror=null; this.onabort=null; this.onloadend=null; this.onreadystatechange=null; }\n"
+        "    open(m, u, async=true){ this._m=String(m||'GET').toUpperCase(); this._u=String(u||''); this._async=(async!==false); this._reqHeaders={}; this._aborted=false; this.readyState=1; }\n"
+        "    setRequestHeader(k, v){ if(k) this._reqHeaders[String(k)] = String(v); }\n"
+        "    getAllResponseHeaders(){ return this._respHeaders || ''; }\n"
+        "    getResponseHeader(k){ if(!k||!this._respHeaders) return null; const lk=String(k).toLowerCase()+':'; for(const ln of this._respHeaders.split('\\r\\n')){ if(ln.toLowerCase().startsWith(lk)) return ln.slice(lk.length).trim(); } return null; }\n"
         "    overrideMimeType(m){ this._mime=String(m); }\n"
+        "    abort(){ this._aborted=true; this.readyState=0; this.status=0; const ev=new globalThis.ProgressEvent('abort'); if(typeof this.onabort==='function') this.onabort(ev); this.dispatchEvent(ev); }\n"
+        "    _finishResponse(ok, status, text, url){\n"
+        "      if (this._aborted) return;\n"
+        "      if (ok) {\n"
+        "        this.status = status || 200; this.statusText = 'OK'; this.responseText = text || '';\n"
+        "        const lowU = url.split('?')[0].split('#')[0].toLowerCase();\n"
+        "        const mime = this._mime || (lowU.endsWith('.xhtml')?'application/xhtml+xml':(lowU.endsWith('.xml')?'application/xml':(lowU.endsWith('.svg')?'image/svg+xml':(lowU.endsWith('.json')?'application/json':'text/html'))));\n"
+        "        this._respHeaders = 'content-type: ' + mime + '\\r\\n';\n"
+        "        if (this.responseType==='document'||mime==='application/xml'||mime==='application/xhtml+xml'||mime==='image/svg+xml') {\n"
+        "          try{ this.responseXML = new globalThis.DOMParser().parseFromString(this.responseText, mime); }catch(_){ this.responseXML = null; }\n"
+        "        }\n"
+        "        if (this.responseType==='json') { try{ this.response = JSON.parse(this.responseText); }catch(_){ this.response = null; } }\n"
+        "        else { this.response = (this.responseType==='document') ? this.responseXML : this.responseText; }\n"
+        "        this.readyState = 4;\n"
+        "        const rsEv = new globalThis.Event('readystatechange'); if(typeof this.onreadystatechange==='function') this.onreadystatechange(rsEv); this.dispatchEvent(rsEv);\n"
+        "        const ldEv = new globalThis.ProgressEvent('load'); if(typeof this.onload==='function') this.onload(ldEv); this.dispatchEvent(ldEv);\n"
+        "        const leEv = new globalThis.ProgressEvent('loadend'); if(typeof this.onloadend==='function') this.onloadend(leEv); this.dispatchEvent(leEv);\n"
+        "      } else {\n"
+        "        this.status = status || 0; this.readyState = 4;\n"
+        "        const rsEv = new globalThis.Event('readystatechange'); if(typeof this.onreadystatechange==='function') this.onreadystatechange(rsEv); this.dispatchEvent(rsEv);\n"
+        "        const erEv = new globalThis.ProgressEvent('error'); if(typeof this.onerror==='function') this.onerror(erEv); this.dispatchEvent(erEv);\n"
+        "        const leEv = new globalThis.ProgressEvent('loadend'); if(typeof this.onloadend==='function') this.onloadend(leEv); this.dispatchEvent(leEv);\n"
+        "      }\n"
+        "    }\n"
         "    send(body=null){\n"
         "      let url = this._u;\n"
         "      try{ url = new URL(this._u, globalThis._gravityCurHref?globalThis._gravityCurHref():'about:blank').href; }catch(_){}\n"
-        "      const complete = () => {\n"
+        "      if (this._async && typeof globalThis.fetch === 'function') {\n"
+        "        const opts = { method: this._m, headers: this._reqHeaders, credentials: this.withCredentials ? 'include' : 'same-origin' };\n"
+        "        if (body !== null && body !== undefined && this._m !== 'GET' && this._m !== 'HEAD') opts.body = body;\n"
+        "        globalThis.fetch(url, opts).then(r => r.text().then(t => this._finishResponse(true, r.status, t, url))).catch(() => this._finishResponse(false, 0, '', url));\n"
+        "      } else {\n"
         "        const res = globalThis._gravitySyncFetch ? globalThis._gravitySyncFetch(this._m, url, body) : null;\n"
-        "        if (res && res.ok) {\n"
-        "          this.status = res.status || 200; this.statusText = 'OK'; this.responseText = res.body || '';\n"
-        "          const lowU = url.split('?')[0].split('#')[0].toLowerCase();\n"
-        "          const mime = this._mime || (lowU.endsWith('.xhtml')?'application/xhtml+xml':(lowU.endsWith('.xml')?'application/xml':(lowU.endsWith('.svg')?'image/svg+xml':'text/html')));\n"
-        "          if (this.responseType==='document'||mime==='application/xml'||mime==='application/xhtml+xml'||mime==='image/svg+xml') {\n"
-        "            try{ this.responseXML = new globalThis.DOMParser().parseFromString(this.responseText, mime); }catch(_){ this.responseXML = null; }\n"
-        "          }\n"
-        "          this.response = (this.responseType==='document') ? this.responseXML : this.responseText;\n"
-        "          this.readyState = 4;\n"
-        "          const rsEv = new globalThis.Event('readystatechange'); if(typeof this.onreadystatechange==='function') this.onreadystatechange(rsEv); this.dispatchEvent(rsEv);\n"
-        "          const ldEv = new globalThis.ProgressEvent('load'); if(typeof this.onload==='function') this.onload(ldEv); this.dispatchEvent(ldEv);\n"
-        "        } else {\n"
-        "          this.status = (res&&res.status)||0; this.readyState = 4;\n"
-        "          const rsEv = new globalThis.Event('readystatechange'); if(typeof this.onreadystatechange==='function') this.onreadystatechange(rsEv); this.dispatchEvent(rsEv);\n"
-        "          const erEv = new globalThis.ProgressEvent('error'); if(typeof this.onerror==='function') this.onerror(erEv); this.dispatchEvent(erEv);\n"
-        "        }\n"
-        "      };\n"
-        "      if (this._async) globalThis.setTimeout(complete, 0); else complete();\n"
+        "        this._finishResponse(!!(res && res.ok), (res && res.status) || 0, (res && res.body) || '', url);\n"
+        "      }\n"
         "    }\n"
         "  }\n"
+        "  XMLHttpRequest.UNSENT=0; XMLHttpRequest.OPENED=1; XMLHttpRequest.HEADERS_RECEIVED=2; XMLHttpRequest.LOADING=3; XMLHttpRequest.DONE=4;\n"
+        "  XMLHttpRequest.prototype.UNSENT=0; XMLHttpRequest.prototype.OPENED=1; XMLHttpRequest.prototype.HEADERS_RECEIVED=2; XMLHttpRequest.prototype.LOADING=3; XMLHttpRequest.prototype.DONE=4;\n"
+        "  XMLHttpRequest.prototype.withCredentials = false;\n"
         "  globalThis.XMLHttpRequest = XMLHttpRequest;\n"
         "  cpDesc(ep, globalThis.CharacterData.prototype, ['data','length','substringData','appendData','insertData','deleteData','replaceData','before','after','replaceWith','remove','previousElementSibling','nextElementSibling']);\n"
         "  const cdDataDesc = Object.getOwnPropertyDescriptor(globalThis.CharacterData.prototype, 'data');\n"
@@ -18100,6 +18208,7 @@ void* port_create_vm(const GravityScriptHostCallbacks* host, void* port_ctx) {
                                     : static_cast<size_t>(GRAVITY_QUICKJS_DEFAULT_MAX_STACK_BYTES));
     JS_SetInterruptHandler(vm->rt, &quickjs_interrupt_handler, vm);
     JS_SetModuleLoaderFunc(vm->rt, &module_normalize_fn, &module_loader_fn, vm);
+    JS_SetHostPromiseRejectionTracker(vm->rt, &host_promise_rejection_tracker, vm);
     vm->ctx = JS_NewContext(vm->rt);
     if (vm->ctx == nullptr) {
         JS_FreeRuntime(vm->rt);
@@ -18246,9 +18355,46 @@ GravityStatus eval_with_flags(void* raw_vm,
     }
     ScopedEvalBudget budget(vm);
     const std::string src(source_utf8, source_len);
-    const char* filename = source_url != nullptr ? source_url : "<inline>";
-    JSValue val = JS_Eval(vm->ctx, src.data(), src.size(), filename, eval_flags);
+    const bool is_module = ((eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE);
+    std::string filename_str;
+    if (source_url != nullptr && source_url[0] != '\0') {
+        filename_str = source_url;
+    } else if (is_module && vm->host.get_page_url != nullptr) {
+        const GravityStrSpan purl = vm->host.get_page_url(vm->host.host_ctx);
+        filename_str = (purl.data != nullptr && purl.length > 0U)
+                           ? std::string(purl.data, purl.length)
+                           : std::string("<inline>");
+    } else {
+        filename_str = "<inline>";
+    }
     GravityStatus st = GRAVITY_OK;
+    if (is_module) {
+        JSValue func_val = JS_Eval(vm->ctx, src.data(), src.size(), filename_str.c_str(),
+                                   eval_flags | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsException(func_val)) {
+            record_js_exception(vm);
+            return GRAVITY_ERR_SYNTAX;
+        }
+        auto* m = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func_val));
+        set_module_import_meta(vm->ctx, m, filename_str);
+        JSValue val = JS_EvalFunction(vm->ctx, func_val);
+        if (JS_IsException(val)) {
+            record_js_exception(vm);
+            st = GRAVITY_ERR_SYNTAX;
+        } else {
+            pump_microtasks(vm);
+            if (JS_IsPromise(val) && JS_PromiseState(vm->ctx, val) == JS_PROMISE_REJECTED) {
+                JSValue reason = JS_PromiseResult(vm->ctx, val);
+                JS_PromiseMarkAsHandled(vm->ctx, val);
+                record_js_error_value(vm, reason);
+                JS_FreeValue(vm->ctx, reason);
+                st = GRAVITY_ERR_SYNTAX;
+            }
+        }
+        JS_FreeValue(vm->ctx, val);
+        return st;
+    }
+    JSValue val = JS_Eval(vm->ctx, src.data(), src.size(), filename_str.c_str(), eval_flags);
     if (JS_IsException(val)) {
         record_js_exception(vm);
         st = GRAVITY_ERR_SYNTAX;

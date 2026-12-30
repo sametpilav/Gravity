@@ -1169,6 +1169,12 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     if (has_intr_size && eff_st.display != GRAVITY_DISPLAY_NONE) {
         if (eff_st.display == GRAVITY_DISPLAY_INLINE) eff_st.display = GRAVITY_DISPLAY_INLINE_BLOCK;
     }
+    /* HTML Living Standard §15.5.4: <button> with display:inline still forms an atomic inline-level box
+       so vertical padding, border, margin-bottom, and vertical-align contribute to the enclosing line box. */
+    if (eff_st.display == GRAVITY_DISPLAY_INLINE &&
+        gravity_dom_node_local_name(doc, dom_node) == GRAVITY_ATOM_BUTTON) {
+        eff_st.display = GRAVITY_DISPLAY_INLINE_BLOCK;
+    }
     if (eff_st.display == GRAVITY_DISPLAY_INLINE && parent_box != GRAVITY_BOX_INVALID &&
         gravity_dom_node_local_name(doc, dom_node) != GRAVITY_ATOM_BR) {
         const GravityComputedStyleExt* child_ex = gravity_css_style_ext_for_node(styles, dom_node);
@@ -1184,6 +1190,22 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
             (anc_ex != nullptr && is_vertical_writing_mode(anc_ex->writing_mode));
         if (child_vert != anc_vert) {
             eff_st.display = GRAVITY_DISPLAY_INLINE_BLOCK;
+        }
+    }
+    /* CSS Display 3 §2.7 / Grid 1 §4 / Flexbox 1 §4: blockify inline-level items whose
+       layout parent is a grid or flex container (including children promoted via display: contents). */
+    if (parent_box != GRAVITY_BOX_INVALID &&
+        (tree->boxes[parent_box].kind == GRAVITY_BOX_GRID ||
+         tree->boxes[parent_box].kind == GRAVITY_BOX_FLEX)) {
+        if (eff_st.display == GRAVITY_DISPLAY_INLINE ||
+            eff_st.display == GRAVITY_DISPLAY_INLINE_BLOCK) {
+            eff_st.display = GRAVITY_DISPLAY_BLOCK;
+        } else if (eff_st.display == GRAVITY_DISPLAY_INLINE_FLEX) {
+            eff_st.display = GRAVITY_DISPLAY_FLEX;
+        } else if (eff_st.display == GRAVITY_DISPLAY_INLINE_GRID) {
+            eff_st.display = GRAVITY_DISPLAY_GRID;
+        } else if (eff_st.display == GRAVITY_DISPLAY_INLINE_TABLE) {
+            eff_st.display = GRAVITY_DISPLAY_TABLE;
         }
     }
     const GravityBoxKind bkind = kind_for_display(eff_st.display);
@@ -2919,7 +2941,19 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
             measure_text(opts, b.text, b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch, ex).width_px;
         res.max_content_width = full_w;
         if (b.style.white_space == GRAVITY_WHITE_SPACE_NOWRAP) {
-            res.min_content_width = full_w;
+            /* CSS Text 3 §4.1.1 / CSS Sizing 3 §5.1: white-space:nowrap collapses and trims leading/trailing
+               spaces at line/block boundaries; min-content width excludes outer trimmable spaces so
+               shrink-to-fit inline-blocks (e.g. <button>) maintain min_content_width <= max_content_width. */
+            size_t lead_nw = 0U;
+            while (lead_nw < b.text.size() && is_ascii_space(b.text[lead_nw])) ++lead_nw;
+            size_t trail_nw = b.text.size();
+            while (trail_nw > lead_nw && is_ascii_space(b.text[trail_nw - 1U])) --trail_nw;
+            res.min_content_width =
+                (trail_nw > lead_nw)
+                    ? measure_text(opts, std::string_view(b.text.data() + lead_nw, trail_nw - lead_nw),
+                                   b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch, ex)
+                          .width_px
+                    : 0.0F;
             return res;
         }
         float max_word = 0.0F;

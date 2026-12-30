@@ -626,6 +626,9 @@ typedef struct GravityCssResolveOptions {
     size_t loaded_font_count;
     /* Optional CSS Inline 3 §2.2 normal line-height callback (shares measure_ch_user_ctx). */
     GravityCssMeasureChFn measure_normal_lh_px;
+    /* Optional OpenType OS/2 sxHeight (ex) & sCapHeight (cap) callbacks (share measure_ch_user_ctx). */
+    GravityCssMeasureChFn measure_ex_px;
+    GravityCssMeasureChFn measure_cap_px;
 } GravityCssResolveOptions;
 
 typedef enum GravityCssTextDecorationLine {

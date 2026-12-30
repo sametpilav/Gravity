@@ -5900,17 +5900,33 @@ void apply_resolved_properties(PropMap& prop_map,
                                               ext.font_family, opts.measure_ch_user_ctx);
         if (ch_w > 0.0F) default_ch_ratio = ch_w / style.font_size_px;
     }
+    float ex_ratio = is_ahem_font
+                         ? (static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
+                            static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
+                         : (static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
+                            static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN));
+    float cap_ratio = is_ahem_font
+                          ? (static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
+                             static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
+                          : (static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
+                             static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN));
+    if (!is_ahem_font && !is_unloaded_webfont && style.font_size_px > 0.0F) {
+        if (opts.measure_ex_px != nullptr) {
+            const float ex_h = opts.measure_ex_px(style.font_size_px, style.font_weight,
+                                                  ext.font_family, opts.measure_ch_user_ctx);
+            if (ex_h > 0.0F) ex_ratio = ex_h / style.font_size_px;
+        }
+        if (opts.measure_cap_px != nullptr) {
+            const float cap_h = opts.measure_cap_px(style.font_size_px, style.font_weight,
+                                                    ext.font_family, opts.measure_ch_user_ctx);
+            if (cap_h > 0.0F) cap_ratio = cap_h / style.font_size_px;
+        }
+    }
     CssFontMetricHint font_metric_hint{
         default_ch_ratio,
-        is_ahem_font ? (static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
-                        static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
-                     : (static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
-                        static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN)),
+        ex_ratio,
         1.0F,
-        is_ahem_font ? (static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
-                        static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
-                     : (static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_NUM) /
-                        static_cast<float>(GRAVITY_CSS_CAP_HEIGHT_RATIO_DEN)),
+        cap_ratio,
         parent_style.line_height_px * own_zoom,
         is_root_element ? (parent_style.line_height_px * own_zoom)
                         : (resolved_root_lh_px * root_zoom_rel)};

@@ -1373,6 +1373,7 @@ void parse_fvar_avar_hvar(const uint8_t* sfnt_bytes,
         va.min_value = static_cast<float>(static_cast<int32_t>(r_be32(rec + 4U))) / kFixed1616Divisor;
         va.default_value = static_cast<float>(static_cast<int32_t>(r_be32(rec + 8U))) / kFixed1616Divisor;
         va.max_value = static_cast<float>(static_cast<int32_t>(r_be32(rec + 12U))) / kFixed1616Divisor;
+        if (std::memcmp(va.tag, "wght", 4U) == 0) out.has_wght_axis = true;
         out.axes.push_back(std::move(va));
     }
 
@@ -1523,6 +1524,239 @@ void parse_fvar_avar_hvar(const uint8_t* sfnt_bytes,
         }
     }
     out.valid = !out.axes.empty() && !out.regions.empty() && !out.item_data.empty();
+}
+
+/* OpenType 1.9 Variable Font glyph outline variation table (gvar). */
+void parse_gvar_table(const uint8_t* sfnt_bytes,
+                      size_t sfnt_len,
+                      const FontShapingContext::HvarTable& fvar_axes,
+                      FontShapingContext::GvarTable& out) {
+    out = FontShapingContext::GvarTable{};
+    constexpr size_t kGvarHeaderMinBytes = 20U;
+    constexpr float kF2Dot14Divisor = 16384.0F;
+    constexpr uint16_t kGvarFlag32BitOffsets = 0x0001U;
+    constexpr size_t kMaxGvarDataBytes = 8U * 1024U * 1024U;
+    constexpr uint16_t kMaxSharedTuples = 4096U;
+    if (fvar_axes.axes.empty()) return;
+
+    const uint8_t* gp = nullptr;
+    size_t gl = 0U;
+    if (!find_sfnt_tbl(sfnt_bytes, sfnt_len, "gvar", gp, gl) || gl < kGvarHeaderMinBytes) {
+        return;
+    }
+    const uint16_t major = r_be16(gp);
+    const uint16_t axis_cnt = r_be16(gp + 4U);
+    const uint16_t shared_cnt = r_be16(gp + 6U);
+    const uint32_t shared_off = r_be32(gp + 8U);
+    const uint16_t glyph_cnt = r_be16(gp + 12U);
+    const uint16_t flags = r_be16(gp + 14U);
+    const uint32_t data_off = r_be32(gp + 16U);
+    if (major != 1U || axis_cnt == 0U || axis_cnt != fvar_axes.axes.size() ||
+        glyph_cnt == 0U || shared_cnt > kMaxSharedTuples ||
+        static_cast<size_t>(data_off) > gl || (gl - data_off) > kMaxGvarDataBytes) {
+        return;
+    }
+    const bool long_offs = ((flags & kGvarFlag32BitOffsets) != 0U);
+    const size_t off_entry_bytes = long_offs ? 4U : 2U;
+    const size_t offs_total = (static_cast<size_t>(glyph_cnt) + 1U) * off_entry_bytes;
+    if (kGvarHeaderMinBytes + offs_total > gl) return;
+
+    out.axis_count = axis_cnt;
+    out.shared_tuple_count = shared_cnt;
+    out.glyph_count = glyph_cnt;
+    if (shared_cnt > 0U) {
+        const size_t shared_bytes = static_cast<size_t>(shared_cnt) * axis_cnt * 2U;
+        if (static_cast<size_t>(shared_off) + shared_bytes > gl) return;
+        out.shared_tuples.resize(static_cast<size_t>(shared_cnt) * axis_cnt);
+        for (size_t i = 0U; i < out.shared_tuples.size(); ++i) {
+            out.shared_tuples[i] = static_cast<float>(r_bes16(gp + shared_off + i * 2U)) / kF2Dot14Divisor;
+        }
+    }
+    const size_t data_len = gl - data_off;
+    out.glyph_offsets.resize(static_cast<size_t>(glyph_cnt) + 1U);
+    for (size_t i = 0U; i <= glyph_cnt; ++i) {
+        const uint32_t raw_o = long_offs
+            ? r_be32(gp + kGvarHeaderMinBytes + i * 4U)
+            : (static_cast<uint32_t>(r_be16(gp + kGvarHeaderMinBytes + i * 2U)) * 2U);
+        if (static_cast<size_t>(raw_o) > data_len) return;
+        out.glyph_offsets[i] = raw_o;
+    }
+    out.glyph_data.assign(gp + data_off, gp + gl);
+    out.valid = !out.glyph_data.empty();
+}
+
+size_t compute_var_norm_coords(const FontShapingContext::HvarTable& hv,
+                               float font_size_px,
+                               uint16_t font_weight,
+                               float* norm_coords,
+                               size_t max_axes,
+                               bool& out_any_nonzero) noexcept {
+    out_any_nonzero = false;
+    const size_t n_axes = std::min(hv.axes.size(), max_axes);
+    for (size_t a = 0U; a < n_axes; ++a) {
+        const auto& ax = hv.axes[a];
+        float user_val = ax.default_value;
+        /* CSS Fonts 4 §4.6 / Blink+Gecko+WebKit parity: font-optical-sizing: auto maps used
+           font-size directly in CSS px onto the OpenType 'opsz' variation axis. */
+        if (std::memcmp(ax.tag, "opsz", 4U) == 0 && font_size_px > 0.0F) {
+            user_val = font_size_px;
+        } else if (std::memcmp(ax.tag, "wght", 4U) == 0 && font_weight > 0U) {
+            user_val = static_cast<float>(font_weight);
+        }
+        user_val = std::clamp(user_val, ax.min_value, ax.max_value);
+        float nc = 0.0F;
+        if (user_val < ax.default_value && ax.default_value > ax.min_value) {
+            nc = (user_val - ax.default_value) / (ax.default_value - ax.min_value);
+        } else if (user_val > ax.default_value && ax.max_value > ax.default_value) {
+            nc = (user_val - ax.default_value) / (ax.max_value - ax.default_value);
+        }
+        /* OpenType avar piecewise-linear axis normalization */
+        if (ax.avar_map.size() >= 2U) {
+            if (nc <= ax.avar_map.front().first) {
+                nc = ax.avar_map.front().second;
+            } else if (nc >= ax.avar_map.back().first) {
+                nc = ax.avar_map.back().second;
+            } else {
+                for (size_t m = 1U; m < ax.avar_map.size(); ++m) {
+                    const float x0 = ax.avar_map[m - 1U].first;
+                    const float x1 = ax.avar_map[m].first;
+                    if (nc <= x1) {
+                        const float y0 = ax.avar_map[m - 1U].second;
+                        const float y1 = ax.avar_map[m].second;
+                        const float span = x1 - x0;
+                        nc = (span > 0.0F) ? (y0 + (y1 - y0) * ((nc - x0) / span)) : y1;
+                        break;
+                    }
+                }
+            }
+        }
+        norm_coords[a] = std::clamp(nc, -1.0F, 1.0F);
+        if (norm_coords[a] != 0.0F) out_any_nonzero = true;
+    }
+    return n_axes;
+}
+
+bool decode_gvar_packed_points(const uint8_t* p,
+                               size_t len,
+                               size_t& pos,
+                               bool& out_all_points,
+                               std::vector<uint16_t>& out_pts) {
+    out_pts.clear();
+    out_all_points = false;
+    if (pos >= len) return false;
+    const uint8_t b0 = p[pos++];
+    if (b0 == 0U) {
+        out_all_points = true;
+        return true;
+    }
+    uint16_t count = b0;
+    if ((b0 & 0x80U) != 0U) {
+        if (pos >= len) return false;
+        count = static_cast<uint16_t>((static_cast<uint16_t>(b0 & 0x7FU) << 8U) | p[pos++]);
+    }
+    out_pts.reserve(count);
+    uint16_t cur = 0U;
+    while (out_pts.size() < count) {
+        if (pos >= len) return false;
+        const uint8_t ctrl = p[pos++];
+        const bool words = ((ctrl & 0x80U) != 0U);
+        const size_t run_len = static_cast<size_t>(ctrl & 0x7FU) + 1U;
+        for (size_t r = 0U; r < run_len && out_pts.size() < count; ++r) {
+            if (words) {
+                if (pos + 2U > len) return false;
+                cur = static_cast<uint16_t>(cur + r_be16(p + pos));
+                pos += 2U;
+            } else {
+                if (pos >= len) return false;
+                cur = static_cast<uint16_t>(cur + p[pos++]);
+            }
+            out_pts.push_back(cur);
+        }
+    }
+    return true;
+}
+
+bool decode_gvar_packed_deltas(const uint8_t* p,
+                               size_t len,
+                               size_t& pos,
+                               size_t expected_count,
+                               std::vector<int32_t>& out_deltas) {
+    out_deltas.clear();
+    out_deltas.reserve(expected_count);
+    constexpr uint8_t kDeltasAreZero = 0x80U;
+    constexpr uint8_t kDeltasAreWords = 0x40U;
+    constexpr uint8_t kDeltaRunMask = 0x3FU;
+    while (out_deltas.size() < expected_count) {
+        if (pos >= len) return false;
+        const uint8_t ctrl = p[pos++];
+        const size_t run_len = static_cast<size_t>(ctrl & kDeltaRunMask) + 1U;
+        if ((ctrl & kDeltasAreZero) != 0U) {
+            for (size_t r = 0U; r < run_len && out_deltas.size() < expected_count; ++r) {
+                out_deltas.push_back(0);
+            }
+        } else if ((ctrl & kDeltasAreWords) != 0U) {
+            if (pos + run_len * 2U > len) return false;
+            for (size_t r = 0U; r < run_len && out_deltas.size() < expected_count; ++r) {
+                out_deltas.push_back(static_cast<int32_t>(r_bes16(p + pos)));
+                pos += 2U;
+            }
+        } else {
+            if (pos + run_len > len) return false;
+            for (size_t r = 0U; r < run_len && out_deltas.size() < expected_count; ++r) {
+                out_deltas.push_back(static_cast<int32_t>(static_cast<int8_t>(p[pos++])));
+            }
+        }
+    }
+    return out_deltas.size() == expected_count;
+}
+
+void iup_contour_axis(size_t cstart,
+                      size_t cend,
+                      const std::vector<int32_t>& orig,
+                      const std::vector<uint8_t>& touched,
+                      std::vector<float>& delta) {
+    std::vector<size_t> t_idx;
+    t_idx.reserve(cend - cstart + 1U);
+    for (size_t i = cstart; i <= cend; ++i) {
+        if (touched[i] != 0U) t_idx.push_back(i);
+    }
+    if (t_idx.empty()) return;
+    if (t_idx.size() == 1U) {
+        const float d0 = delta[t_idx[0]];
+        for (size_t i = cstart; i <= cend; ++i) {
+            if (touched[i] == 0U) delta[i] = d0;
+        }
+        return;
+    }
+    const size_t m = t_idx.size();
+    const size_t clen = cend - cstart + 1U;
+    for (size_t ti = 0U; ti < m; ++ti) {
+        const size_t p1 = t_idx[ti];
+        const size_t p2 = t_idx[(ti + 1U) % m];
+        const float c1 = static_cast<float>(orig[p1]);
+        const float c2 = static_cast<float>(orig[p2]);
+        const float d1 = delta[p1];
+        const float d2 = delta[p2];
+        const float c_lo = (c1 <= c2) ? c1 : c2;
+        const float c_hi = (c1 <= c2) ? c2 : c1;
+        const float d_lo = (c1 <= c2) ? d1 : d2;
+        const float d_hi = (c1 <= c2) ? d2 : d1;
+        const float span = c_hi - c_lo;
+        size_t k = cstart + ((p1 - cstart + 1U) % clen);
+        while (k != p2) {
+            if (touched[k] == 0U) {
+                const float ck = static_cast<float>(orig[k]);
+                if (ck <= c_lo || span <= 0.0F) {
+                    delta[k] = d_lo;
+                } else if (ck >= c_hi) {
+                    delta[k] = d_hi;
+                } else {
+                    delta[k] = d_lo + (d_hi - d_lo) * ((ck - c_lo) / span);
+                }
+            }
+            k = cstart + ((k - cstart + 1U) % clen);
+        }
+    }
 }
 
 } /* namespace */
@@ -2139,6 +2373,7 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                   return a.comp_glyphs.size() > b.comp_glyphs.size();
               });
     parse_fvar_avar_hvar(sfnt_bytes, sfnt_len, out_ctx.hvar);
+    parse_gvar_table(sfnt_bytes, sfnt_len, out_ctx.hvar, out_ctx.gvar);
     out_ctx.valid = true;
 }
 
@@ -2173,53 +2408,11 @@ float lookup_hvar_advance_delta(const FontShapingContext& ctx,
     const auto& hv = ctx.hvar;
     if (!hv.valid || hv.axes.empty()) return 0.0F;
 
-    /* CSS Fonts 4 §4.6: font-optical-sizing: auto maps font-size in typographic points (px * 72 / 96). */
-    constexpr float kCssPtPerPx =
-        static_cast<float>(GRAVITY_CSS_POINTS_PER_INCH) /
-        static_cast<float>(GRAVITY_CSS_DPI_BASE);
     constexpr size_t kStackAxisMax = 64U;
     float norm_coords[kStackAxisMax]{};
-    const size_t n_axes = std::min(hv.axes.size(), kStackAxisMax);
     bool any_nonzero = false;
-
-    for (size_t a = 0U; a < n_axes; ++a) {
-        const auto& ax = hv.axes[a];
-        float user_val = ax.default_value;
-        if (std::memcmp(ax.tag, "opsz", 4U) == 0 && font_size_px > 0.0F) {
-            user_val = font_size_px * kCssPtPerPx;
-        } else if (std::memcmp(ax.tag, "wght", 4U) == 0 && font_weight > 0U) {
-            user_val = static_cast<float>(font_weight);
-        }
-        user_val = std::clamp(user_val, ax.min_value, ax.max_value);
-        float nc = 0.0F;
-        if (user_val < ax.default_value && ax.default_value > ax.min_value) {
-            nc = (user_val - ax.default_value) / (ax.default_value - ax.min_value);
-        } else if (user_val > ax.default_value && ax.max_value > ax.default_value) {
-            nc = (user_val - ax.default_value) / (ax.max_value - ax.default_value);
-        }
-        /* OpenType avar piecewise-linear axis normalization */
-        if (ax.avar_map.size() >= 2U) {
-            if (nc <= ax.avar_map.front().first) {
-                nc = ax.avar_map.front().second;
-            } else if (nc >= ax.avar_map.back().first) {
-                nc = ax.avar_map.back().second;
-            } else {
-                for (size_t m = 1U; m < ax.avar_map.size(); ++m) {
-                    const float x0 = ax.avar_map[m - 1U].first;
-                    const float x1 = ax.avar_map[m].first;
-                    if (nc <= x1) {
-                        const float y0 = ax.avar_map[m - 1U].second;
-                        const float y1 = ax.avar_map[m].second;
-                        const float span = x1 - x0;
-                        nc = (span > 0.0F) ? (y0 + (y1 - y0) * ((nc - x0) / span)) : y1;
-                        break;
-                    }
-                }
-            }
-        }
-        norm_coords[a] = std::clamp(nc, -1.0F, 1.0F);
-        if (norm_coords[a] != 0.0F) any_nonzero = true;
-    }
+    const size_t n_axes = compute_var_norm_coords(
+        hv, font_size_px, font_weight, norm_coords, kStackAxisMax, any_nonzero);
     if (!any_nonzero) return 0.0F;
 
     uint16_t outer_i = 0U;
@@ -2264,6 +2457,197 @@ float lookup_hvar_advance_delta(const FontShapingContext& ctx,
         }
     }
     return total_delta;
+}
+
+bool apply_gvar_glyph_deltas(const FontShapingContext& ctx,
+                             uint16_t gid,
+                             float font_size_px,
+                             uint16_t font_weight,
+                             const std::vector<uint16_t>& end_pts,
+                             const std::vector<int32_t>& in_xs,
+                             const std::vector<int32_t>& in_ys,
+                             std::vector<float>& out_fx,
+                             std::vector<float>& out_fy) {
+    const auto& gv = ctx.gvar;
+    const size_t npts = in_xs.size();
+    if (!gv.valid || npts == 0U || in_ys.size() != npts || gid >= gv.glyph_count ||
+        ctx.hvar.axes.size() != gv.axis_count) {
+        return false;
+    }
+    const uint32_t g_start = gv.glyph_offsets[gid];
+    const uint32_t g_end = gv.glyph_offsets[static_cast<size_t>(gid) + 1U];
+    if (g_end <= g_start + 4U || static_cast<size_t>(g_end) > gv.glyph_data.size()) {
+        return false;
+    }
+
+    constexpr size_t kStackAxisMax = 64U;
+    float norm_coords[kStackAxisMax]{};
+    bool any_nonzero = false;
+    const size_t n_axes = compute_var_norm_coords(
+        ctx.hvar, font_size_px, font_weight, norm_coords, kStackAxisMax, any_nonzero);
+    if (!any_nonzero || n_axes != gv.axis_count) return false;
+
+    const uint8_t* gd = gv.glyph_data.data() + g_start;
+    const size_t glen = static_cast<size_t>(g_end - g_start);
+    constexpr uint16_t kSharedPointNumbersBit = 0x8000U;
+    constexpr uint16_t kTupleCountMask = 0x0FFFU;
+    constexpr uint16_t kEmbeddedPeakTupleBit = 0x8000U;
+    constexpr uint16_t kIntermediateRegionBit = 0x4000U;
+    constexpr uint16_t kPrivatePointNumbersBit = 0x2000U;
+    constexpr uint16_t kTupleIndexMask = 0x0FFFU;
+    constexpr float kF2Dot14Divisor = 16384.0F;
+    constexpr size_t kPhantomPointCount = 4U;
+
+    const uint16_t tv_raw = r_be16(gd);
+    const bool has_shared_pts = ((tv_raw & kSharedPointNumbersBit) != 0U);
+    const uint16_t tuple_cnt = static_cast<uint16_t>(tv_raw & kTupleCountMask);
+    const uint16_t data_off = r_be16(gd + 2U);
+    if (tuple_cnt == 0U || static_cast<size_t>(data_off) > glen) return false;
+
+    size_t hdr_pos = 4U;
+    size_t ser_pos = data_off;
+    bool shared_all_pts = true;
+    std::vector<uint16_t> shared_pts;
+    if (has_shared_pts) {
+        if (!decode_gvar_packed_points(gd, glen, ser_pos, shared_all_pts, shared_pts)) {
+            return false;
+        }
+    }
+
+    std::vector<float> acc_dx(npts, 0.0F);
+    std::vector<float> acc_dy(npts, 0.0F);
+    const size_t total_glyph_pts = npts + kPhantomPointCount;
+    bool modified = false;
+
+    for (uint16_t ti = 0U; ti < tuple_cnt; ++ti) {
+        if (hdr_pos + 4U > data_off) break;
+        const uint16_t var_sz = r_be16(gd + hdr_pos);
+        const uint16_t tidx_raw = r_be16(gd + hdr_pos + 2U);
+        hdr_pos += 4U;
+
+        const bool embedded_peak = ((tidx_raw & kEmbeddedPeakTupleBit) != 0U);
+        const bool has_inter = ((tidx_raw & kIntermediateRegionBit) != 0U);
+        const bool private_pts = ((tidx_raw & kPrivatePointNumbersBit) != 0U);
+        const uint16_t shared_idx = static_cast<uint16_t>(tidx_raw & kTupleIndexMask);
+
+        float peak_buf[kStackAxisMax]{};
+        float start_buf[kStackAxisMax]{};
+        float end_buf[kStackAxisMax]{};
+        bool peak_ok = true;
+        if (embedded_peak) {
+            if (hdr_pos + n_axes * 2U > data_off) break;
+            for (size_t a = 0U; a < n_axes; ++a) {
+                peak_buf[a] = static_cast<float>(r_bes16(gd + hdr_pos)) / kF2Dot14Divisor;
+                hdr_pos += 2U;
+            }
+        } else if (shared_idx < gv.shared_tuple_count) {
+            const size_t sb = static_cast<size_t>(shared_idx) * n_axes;
+            for (size_t a = 0U; a < n_axes; ++a) peak_buf[a] = gv.shared_tuples[sb + a];
+        } else {
+            peak_ok = false;
+        }
+        if (has_inter) {
+            if (hdr_pos + n_axes * 4U > data_off) break;
+            for (size_t a = 0U; a < n_axes; ++a) {
+                start_buf[a] = static_cast<float>(r_bes16(gd + hdr_pos)) / kF2Dot14Divisor;
+                hdr_pos += 2U;
+            }
+            for (size_t a = 0U; a < n_axes; ++a) {
+                end_buf[a] = static_cast<float>(r_bes16(gd + hdr_pos)) / kF2Dot14Divisor;
+                hdr_pos += 2U;
+            }
+        }
+
+        const size_t tuple_ser_start = ser_pos;
+        const size_t tuple_ser_end = tuple_ser_start + var_sz;
+        if (tuple_ser_end > glen) break;
+        ser_pos = tuple_ser_end;
+        if (!peak_ok || var_sz == 0U) continue;
+
+        /* OpenType 1.9 §gvar tuple scalar computation */
+        float scalar = 1.0F;
+        for (size_t a = 0U; a < n_axes; ++a) {
+            const float p = peak_buf[a];
+            const float c = norm_coords[a];
+            if (p == 0.0F) continue;
+            if (has_inter) {
+                const float st = start_buf[a];
+                const float en = end_buf[a];
+                if (c < st || c > en) { scalar = 0.0F; break; }
+                if (c < p) {
+                    scalar *= (p > st) ? ((c - st) / (p - st)) : 1.0F;
+                } else if (c > p) {
+                    scalar *= (en > p) ? ((en - c) / (en - p)) : 1.0F;
+                }
+            } else {
+                if (c == 0.0F || (c < 0.0F && p > 0.0F) || (c > 0.0F && p < 0.0F)) {
+                    scalar = 0.0F;
+                    break;
+                }
+                if (std::fabs(c) > std::fabs(p)) {
+                    scalar = 0.0F;
+                    break;
+                }
+                scalar *= c / p;
+            }
+        }
+        if (scalar == 0.0F) continue;
+
+        size_t tpos = tuple_ser_start;
+        bool use_all = shared_all_pts;
+        std::vector<uint16_t> priv_pts;
+        const std::vector<uint16_t>* pts_ptr = &shared_pts;
+        if (private_pts) {
+            if (!decode_gvar_packed_points(gd, tuple_ser_end, tpos, use_all, priv_pts)) continue;
+            pts_ptr = &priv_pts;
+        }
+        const size_t delta_cnt = use_all ? total_glyph_pts : pts_ptr->size();
+        std::vector<int32_t> dx_raw, dy_raw;
+        if (!decode_gvar_packed_deltas(gd, tuple_ser_end, tpos, delta_cnt, dx_raw) ||
+            !decode_gvar_packed_deltas(gd, tuple_ser_end, tpos, delta_cnt, dy_raw)) {
+            continue;
+        }
+        if (use_all) {
+            for (size_t i = 0U; i < npts; ++i) {
+                acc_dx[i] += static_cast<float>(dx_raw[i]) * scalar;
+                acc_dy[i] += static_cast<float>(dy_raw[i]) * scalar;
+            }
+        } else {
+            std::vector<uint8_t> touched(npts, 0U);
+            std::vector<float> tdx(npts, 0.0F);
+            std::vector<float> tdy(npts, 0.0F);
+            for (size_t k = 0U; k < pts_ptr->size(); ++k) {
+                const uint16_t pi = (*pts_ptr)[k];
+                if (pi < npts) {
+                    touched[pi] = 1U;
+                    tdx[pi] = static_cast<float>(dx_raw[k]);
+                    tdy[pi] = static_cast<float>(dy_raw[k]);
+                }
+            }
+            size_t cstart = 0U;
+            for (const uint16_t cend_u16 : end_pts) {
+                const size_t cend = cend_u16;
+                if (cend < cstart || cend >= npts) break;
+                iup_contour_axis(cstart, cend, in_xs, touched, tdx);
+                iup_contour_axis(cstart, cend, in_ys, touched, tdy);
+                cstart = cend + 1U;
+            }
+            for (size_t i = 0U; i < npts; ++i) {
+                acc_dx[i] += tdx[i] * scalar;
+                acc_dy[i] += tdy[i] * scalar;
+            }
+        }
+        modified = true;
+    }
+
+    if (!modified) return false;
+    out_fx.resize(npts);
+    out_fy.resize(npts);
+    for (size_t i = 0U; i < npts; ++i) {
+        out_fx[i] = static_cast<float>(in_xs[i]) + acc_dx[i];
+        out_fy[i] = static_cast<float>(in_ys[i]) + acc_dy[i];
+    }
+    return true;
 }
 
 void apply_gsub_ligatures(const FontShapingContext& ctx, std::vector<uint16_t>& gids) {

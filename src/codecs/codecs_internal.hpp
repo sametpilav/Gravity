@@ -164,6 +164,17 @@ struct FontShapingContext {
         std::vector<VarItemData> item_data;
         bool has_adv_map = false;
         std::vector<uint32_t> adv_map_outer_inner; /* (outer << 16) | inner */
+        bool has_wght_axis = false;
+        bool valid = false;
+    };
+    /* OpenType 1.9 Variable Font glyph outline variation table (gvar). */
+    struct GvarTable {
+        uint16_t axis_count = 0U;
+        uint16_t shared_tuple_count = 0U;
+        uint16_t glyph_count = 0U;
+        std::vector<float> shared_tuples; /* shared_tuple_count * axis_count (F2Dot14 -> float) */
+        std::vector<uint32_t> glyph_offsets; /* glyph_count + 1 byte offsets into glyph_data */
+        std::vector<uint8_t> glyph_data;
         bool valid = false;
     };
     struct SingleSubst {
@@ -174,6 +185,7 @@ struct FontShapingContext {
     std::vector<KernPair> kern_pairs;
     std::vector<KernClassSubtable> kern_class_tables;
     HvarTable hvar;
+    GvarTable gvar;
     std::vector<LigatureEntry> ligatures;
     std::vector<SingleSubst> single_substs;
     bool has_gpos_mark = false;
@@ -190,6 +202,15 @@ float lookup_hvar_advance_delta(const FontShapingContext& ctx,
                                 uint16_t gid,
                                 float font_size_px,
                                 uint16_t font_weight) noexcept;
+bool apply_gvar_glyph_deltas(const FontShapingContext& ctx,
+                             uint16_t gid,
+                             float font_size_px,
+                             uint16_t font_weight,
+                             const std::vector<uint16_t>& end_pts,
+                             const std::vector<int32_t>& in_xs,
+                             const std::vector<int32_t>& in_ys,
+                             std::vector<float>& out_fx,
+                             std::vector<float>& out_fy);
 void apply_gsub_ligatures(const FontShapingContext& ctx,
                           std::vector<uint16_t>& gids);
 uint16_t lookup_gsub_feature_single(const FontShapingContext& ctx,
@@ -326,6 +347,18 @@ float font_engine_normal_line_height_family(const GravityLoadedFont* f,
                                             const char* font_family_utf8,
                                             size_t font_family_len,
                                             bool italic);
+float font_engine_x_height_family(const GravityLoadedFont* f,
+                                  float fs,
+                                  uint16_t weight,
+                                  const char* font_family_utf8,
+                                  size_t font_family_len,
+                                  bool italic);
+float font_engine_cap_height_family(const GravityLoadedFont* f,
+                                    float fs,
+                                    uint16_t weight,
+                                    const char* font_family_utf8,
+                                    size_t font_family_len,
+                                    bool italic);
 void font_engine_shape_run(const GravityLoadedFont* f,
                            const char* utf8,
                            size_t len,

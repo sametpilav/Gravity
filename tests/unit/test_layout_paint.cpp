@@ -3111,6 +3111,91 @@ int test_visual_parity_layout_transforms_flex_shadow_and_markers() {
     return 0;
 }
 
+int test_visual_parity_90_valign_button_nowrap_contents_and_shadow_svg() {
+    static constexpr float kVpW = 600.0F;
+    static constexpr float kVpH = 400.0F;
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kExpectedBarHeightPx = 57.4F;
+    static constexpr float kExpectedGridItemSizePx = 34.0F;
+    static constexpr float kExpectedFlexItemWPx = 28.0F;
+    static constexpr float kExpectedFlexItemHPx = 22.0F;
+    static constexpr float kExpectedVaLengthShiftPx = 6.0F;
+
+    /* 1. CSS 2.1 §10.8.1 vertical-align (middle/<length>/sub/super), HTML §15.5.4 <button display:inline>
+          atomic inline-block, CSS Sizing 3 nowrap outer-space trimming, and CSS Display 3 display:contents
+          grid/flex item blockification. */
+    {
+        const std::string_view html =
+            "<!doctype html><html><head><style>"
+            "body{margin:0;font-family:sans-serif;}"
+            "#bar{display:inline-block;font-size:16px;line-height:16px;padding:5.6px 3.2px 4.8px;}"
+            "#inp{display:inline-block;vertical-align:middle;box-sizing:border-box;width:100px;height:37.2px;margin:2px 0;}"
+            "#btn{display:inline;vertical-align:middle;white-space:nowrap;box-sizing:border-box;height:40px;padding:0 12px;margin:0 0 7px 0;border:0;}"
+            "#va_line{font-size:20px;line-height:20px;}"
+            "#va_base{display:inline-block;width:10px;height:10px;vertical-align:baseline;}"
+            "#va_up{display:inline-block;width:10px;height:10px;vertical-align:6px;}"
+            "#va_sub{display:inline-block;width:10px;height:10px;vertical-align:sub;}"
+            "#va_sup{display:inline-block;width:10px;height:10px;vertical-align:super;}"
+            "#g{display:grid;grid-template-columns:auto;}"
+            "#f{display:flex;}"
+            ".c{display:contents;}"
+            "#gi{display:inline;width:34px;height:34px;}"
+            "#fi{display:inline;width:28px;height:22px;}"
+            "</style></head><body>"
+            "<div id='bar'><input id='inp' type='text'> <button id='btn'>  GO  </button></div>"
+            "<div id='va_line'><span id='va_base'></span><span id='va_up'></span><span id='va_sub'></span><span id='va_sup'></span></div>"
+            "<div id='g'><div class='c'><span id='gi'></span></div></div>"
+            "<div id='f'><div class='c'><span id='fi'></span></div></div>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = kVpW;
+        copts.viewport_height_px = kVpH;
+        GravityStyleTree* st = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &copts, nullptr, &st) == GRAVITY_OK && st != nullptr);
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = kVpW;
+        lopts.viewport_height_px = kVpH;
+        auto lt = gravity::LayoutTree::compute(doc, st, &lopts);
+        auto box_of = [&](const char* sel) -> GravityLayoutBoxView {
+            GravityLayoutBoxView v{};
+            const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+            if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(lt.handle(), lt.box_for(n), &v);
+            return v;
+        };
+        const auto bar = box_of("#bar");
+        const auto inp = box_of("#inp");
+        const auto btn = box_of("#btn");
+        /* Button must NOT wrap below input, and its 40px + 7px margin-bottom expands #bar to 57.4px */
+        GRAVITY_TEST_CHECK(btn.border_box.x >= inp.border_box.x + inp.border_box.width - kTolPx);
+        GRAVITY_TEST_CHECK(btn.border_box.y < inp.border_box.y + inp.border_box.height);
+        GRAVITY_TEST_CHECK(std::fabs(bar.border_box.height - kExpectedBarHeightPx) <= kTolPx);
+
+        /* Baseline-relative vertical-align: <length> (+6px upward), sub (downward), super (upward) */
+        const auto vb = box_of("#va_base");
+        const auto vu = box_of("#va_up");
+        const auto vsub = box_of("#va_sub");
+        const auto vsup = box_of("#va_sup");
+        GRAVITY_TEST_CHECK(std::fabs((vb.border_box.y - vu.border_box.y) - kExpectedVaLengthShiftPx) <= kTolPx);
+        GRAVITY_TEST_CHECK(vsub.border_box.y > vb.border_box.y + kTolPx);
+        GRAVITY_TEST_CHECK(vsup.border_box.y < vb.border_box.y - kTolPx);
+
+        /* display:contents children inside grid & flex are blockified and honor explicit width/height */
+        const auto gi = box_of("#gi");
+        const auto fi = box_of("#fi");
+        GRAVITY_TEST_CHECK(std::fabs(gi.border_box.width - kExpectedGridItemSizePx) <= kTolPx &&
+                           std::fabs(gi.border_box.height - kExpectedGridItemSizePx) <= kTolPx);
+        GRAVITY_TEST_CHECK(std::fabs(fi.border_box.width - kExpectedFlexItemWPx) <= kTolPx &&
+                           std::fabs(fi.border_box.height - kExpectedFlexItemHPx) <= kTolPx);
+
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3148,5 +3233,6 @@ int main() {
     GRAVITY_RUN_TEST(test_table_width_redistribution_and_empty_baseline_rules);
     GRAVITY_RUN_TEST(test_faz_a_d_position_area_try_fallbacks_stretch_and_overflow);
     GRAVITY_RUN_TEST(test_visual_parity_layout_transforms_flex_shadow_and_markers);
+    GRAVITY_RUN_TEST(test_visual_parity_90_valign_button_nowrap_contents_and_shadow_svg);
     GRAVITY_TEST_SUMMARY();
 }

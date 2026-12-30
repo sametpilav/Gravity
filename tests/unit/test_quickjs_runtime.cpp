@@ -1067,6 +1067,228 @@ int test_visual_parity_url_ready_state_matchmedia_svg_fonts_and_date() {
     return 0;
 }
 
+int test_visual_parity_90_esm_import_meta_tla_console_ce_and_xhr() {
+    static constexpr uint32_t kVpW = 200U;
+    static constexpr uint32_t kVpH = 120U;
+    static constexpr uint32_t kTickMs = 16U;
+    static constexpr uint16_t kHttpOk = 200U;
+    static constexpr uint32_t kMockImgDim = 2U;
+    static constexpr size_t kRgbaStride = 4U;
+    static constexpr uint8_t kGreenMin = 180U;
+    static constexpr uint8_t kOtherMax = 40U;
+
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    struct MockState {
+        std::string main_js;
+        std::string dep_js;
+        std::string chunk_js;
+        std::string api_a;
+        std::string api_b;
+        std::string fail_js;
+        std::string img_payload;
+        bool saw_svg_current_color_attr = false;
+        bool saw_shadow_dynamic_img = false;
+    } ms;
+    ms.dep_js = "export const depUrl = import.meta.url; export const val = 21;";
+    ms.chunk_js = "export const mult = 2;";
+    ms.main_js =
+        "import { depUrl, val } from './dep.js';\n"
+        "console.debug('dbg-ok'); console.trace('tr-ok'); console.assert(true, 'no');\n"
+        "const dyn = await import('./chunk.js');\n"
+        "const resolved = import.meta.resolve('./dep.js');\n"
+        "window.__esmRes = [import.meta.url.endsWith('/app/main.js'), depUrl.endsWith('/app/dep.js'), resolved === depUrl, val * dyn.mult === 42].join(',');\n";
+    ms.api_a = "{\"k\":\"A\"}";
+    ms.api_b = "{\"k\":\"B\"}";
+    ms.fail_js = "await Promise.resolve(); throw new Error('esm-tla-boom');";
+    ms.img_payload = "MOCK_GREEN_IMG";
+
+    GravityImageDecoderPort mock_img{};
+    mock_img.user_ctx = &ms;
+    mock_img.decode_image = [](const uint8_t* bytes,
+                               size_t len,
+                               uint32_t* out_w,
+                               uint32_t* out_h,
+                               uint8_t** out_rgba,
+                               size_t* out_rgba_len,
+                               void* uctx) -> GravityStatus {
+        auto* st = static_cast<MockState*>(uctx);
+        const std::string_view sv(reinterpret_cast<const char*>(bytes), len);
+        if (sv == st->img_payload) {
+            st->saw_shadow_dynamic_img = true;
+        } else if (sv.find("<svg") != std::string_view::npos &&
+                   sv.find("color=\"rgb(0,220,0)\"") != std::string_view::npos) {
+            st->saw_svg_current_color_attr = true;
+        } else {
+            return GRAVITY_ERR_SYNTAX;
+        }
+        const size_t nbytes = static_cast<size_t>(kMockImgDim) * kMockImgDim * kRgbaStride;
+        auto* buf = new uint8_t[nbytes];
+        for (size_t i = 0U; i < nbytes; i += kRgbaStride) {
+            buf[i] = 0U;
+            buf[i + 1U] = 220U;
+            buf[i + 2U] = 0U;
+            buf[i + 3U] = 255U;
+        }
+        *out_w = kMockImgDim;
+        *out_h = kMockImgDim;
+        *out_rgba = buf;
+        *out_rgba_len = nbytes;
+        return GRAVITY_OK;
+    };
+    mock_img.free_image = [](uint8_t* rgba, size_t, void*) { delete[] rgba; };
+
+    GravityTransportPort tr{};
+    tr.user_ctx = &ms;
+    tr.execute = [](const GravityTransportRequest* req, GravityTransportResponse* out_resp, void* uctx) -> GravityStatus {
+        const auto* st = static_cast<const MockState*>(uctx);
+        const GravityStrSpan hsp = gravity_url_href(req->url);
+        const std::string_view u(hsp.data != nullptr ? hsp.data : "", hsp.length);
+        std::memset(out_resp, 0, sizeof(*out_resp));
+        out_resp->status_code = kHttpOk;
+        static const GravityHttpHeaderView kJsHdrs[] = {
+            {{"Content-Type", 12U}, {"application/javascript", 22U}},
+            {{"Access-Control-Allow-Origin", 27U}, {"*", 1U}},
+        };
+        static const GravityHttpHeaderView kJsonHdrs[] = {
+            {{"Content-Type", 12U}, {"application/json", 16U}},
+            {{"Access-Control-Allow-Origin", 27U}, {"*", 1U}},
+        };
+        static const GravityHttpHeaderView kPngHdrs[] = {
+            {{"Content-Type", 12U}, {"image/png", 9U}},
+            {{"Access-Control-Allow-Origin", 27U}, {"*", 1U}},
+        };
+        if (u.find("/app/main.js") != std::string_view::npos) {
+            out_resp->headers = const_cast<GravityHttpHeaderView*>(kJsHdrs);
+            out_resp->header_count = 2U;
+            out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(st->main_js.data()));
+            out_resp->body_len = st->main_js.size();
+        } else if (u.find("/app/dep.js") != std::string_view::npos) {
+            out_resp->headers = const_cast<GravityHttpHeaderView*>(kJsHdrs);
+            out_resp->header_count = 2U;
+            out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(st->dep_js.data()));
+            out_resp->body_len = st->dep_js.size();
+        } else if (u.find("/app/chunk.js") != std::string_view::npos) {
+            out_resp->headers = const_cast<GravityHttpHeaderView*>(kJsHdrs);
+            out_resp->header_count = 2U;
+            out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(st->chunk_js.data()));
+            out_resp->body_len = st->chunk_js.size();
+        } else if (u.find("/app/fail.js") != std::string_view::npos) {
+            out_resp->headers = const_cast<GravityHttpHeaderView*>(kJsHdrs);
+            out_resp->header_count = 2U;
+            out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(st->fail_js.data()));
+            out_resp->body_len = st->fail_js.size();
+        } else if (u.find("/api/a") != std::string_view::npos) {
+            out_resp->headers = const_cast<GravityHttpHeaderView*>(kJsonHdrs);
+            out_resp->header_count = 2U;
+            out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(st->api_a.data()));
+            out_resp->body_len = st->api_a.size();
+        } else if (u.find("/api/b") != std::string_view::npos) {
+            out_resp->headers = const_cast<GravityHttpHeaderView*>(kJsonHdrs);
+            out_resp->header_count = 2U;
+            out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(st->api_b.data()));
+            out_resp->body_len = st->api_b.size();
+        } else if (u.find("/pimg/green") != std::string_view::npos) {
+            out_resp->headers = const_cast<GravityHttpHeaderView*>(kPngHdrs);
+            out_resp->header_count = 2U;
+            out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(st->img_payload.data()));
+            out_resp->body_len = st->img_payload.size();
+        } else {
+            out_resp->status_code = 404U;
+        }
+        return GRAVITY_OK;
+    };
+
+    /* 1. ES module import.meta + TLA + dynamic import + non-reentrant customElements.define +
+          XHR withCredentials & parallel async fetch + Shadow DOM dynamic <img> & currentColor <svg> */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kVpW;
+        cfg.viewport_height = kVpH;
+        cfg.script_port = qjs.port();
+        cfg.transport = tr;
+        cfg.image_port = mock_img;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+
+        static constexpr std::string_view kHtml =
+            "<!doctype html><html><body style='margin:0;background:#000000;'>"
+            "<x-card id='card' style='display:block;color:rgb(0,220,0);'></x-card>"
+            "<script type='module' src='https://app.local/app/main.js'></script>"
+            "<script>"
+            "const order = [];"
+            "customElements.whenDefined('x-card').then(() => order.push('whenDefined'));"
+            "class XCard extends HTMLElement {"
+            "  connectedCallback() {"
+            "    const sr = this.attachShadow({ mode: 'open' });"
+            "    sr.innerHTML = \"<img src='/pimg/green' width='40' height='40' style='position:absolute;left:0;top:0;width:40px;height:40px;'>\" +"
+            "      \"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40' viewBox='0 0 40 40' style='position:absolute;left:60px;top:0;width:40px;height:40px;'><rect x='0' y='0' width='40' height='40' fill='currentColor'/></svg>\";"
+            "  }"
+            "}"
+            "customElements.define('x-card', XCard);"
+            "order.push('after-define');"
+            "const xhrA = new XMLHttpRequest(), xhrB = new XMLHttpRequest();"
+            "const xhrMetaOk = ('withCredentials' in xhrA) && XMLHttpRequest.DONE === 4 && xhrA.DONE === 4;"
+            "let gotA = '', gotB = '', logged = false;"
+            "function maybeLog() {"
+            "  if (!logged && gotA && gotB && window.__esmRes) {"
+            "    logged = true;"
+            "    console.log([window.__esmRes, order.join('>'), xhrMetaOk, gotA + gotB].join('|'));"
+            "  }"
+            "}"
+            "xhrA.onload = () => { gotA = JSON.parse(xhrA.responseText).k; maybeLog(); };"
+            "xhrB.onload = () => { gotB = JSON.parse(xhrB.responseText).k; maybeLog(); };"
+            "xhrA.open('GET', 'https://app.local/api/a'); xhrA.send();"
+            "xhrB.open('GET', 'https://app.local/api/b'); xhrB.send();"
+            "setTimeout(maybeLog, 40);"
+            "</script></body></html>";
+
+        GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://app.local/index.html") == GRAVITY_OK);
+        for (int i = 0; i < 6; ++i) {
+            (void)gravity_page_tick(page.handle(), kTickMs);
+        }
+        GRAVITY_TEST_CHECK(qjs.last_error().empty());
+        const std::string_view log = qjs.console_log();
+        constexpr std::string_view kExpected = "true,true,true,true|after-define>whenDefined|true|AB";
+        if (log.find(kExpected) == std::string_view::npos) {
+            std::fprintf(stderr, "visual_parity_90 console: %.*s\n", static_cast<int>(log.size()), log.data());
+        }
+        GRAVITY_TEST_CHECK(log.find(kExpected) != std::string_view::npos);
+
+        /* Verify both Shadow DOM dynamic <img> (20,20) and <svg fill='currentColor'> (80,20) painted green */
+        GRAVITY_TEST_CHECK(gravity_page_render(page.handle()) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(ms.saw_shadow_dynamic_img);
+        GRAVITY_TEST_CHECK(ms.saw_svg_current_color_attr);
+        size_t fb_len = 0U;
+        const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(px != nullptr && fb_len == static_cast<size_t>(kVpW) * kVpH * kRgbaStride);
+        const size_t img_i = (static_cast<size_t>(20U) * kVpW + 20U) * kRgbaStride;
+        const size_t svg_i = (static_cast<size_t>(20U) * kVpW + 80U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px[img_i + 1U] >= kGreenMin && px[img_i] <= kOtherMax && px[img_i + 2U] <= kOtherMax);
+        GRAVITY_TEST_CHECK(px[svg_i + 1U] >= kGreenMin && px[svg_i] <= kOtherMax && px[svg_i + 2U] <= kOtherMax);
+    }
+
+    /* 2. Rejected top-level-await ES module surfaces its error in last_error() */
+    {
+        gravity::QuickJsRuntime qjs_err;
+        GRAVITY_TEST_CHECK(qjs_err.valid());
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kVpW;
+        cfg.viewport_height = kVpH;
+        cfg.script_port = qjs_err.port();
+        cfg.transport = tr;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        static constexpr std::string_view kFailHtml =
+            "<!doctype html><html><body><script type='module' src='https://app.local/app/fail.js'></script></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kFailHtml, "https://app.local/fail.html") == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(qjs_err.last_error().find("esm-tla-boom") != std::string_view::npos);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1086,5 +1308,6 @@ int main() {
     GRAVITY_RUN_TEST(test_wave17_18_shadow_mask_position_fsa_and_aspect_ratio);
     GRAVITY_RUN_TEST(test_faz_c_animations_url_clip_transform_om_and_commit_styles);
     GRAVITY_RUN_TEST(test_visual_parity_url_ready_state_matchmedia_svg_fonts_and_date);
+    GRAVITY_RUN_TEST(test_visual_parity_90_esm_import_meta_tla_console_ce_and_xhr);
     GRAVITY_TEST_SUMMARY();
 }

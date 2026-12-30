@@ -475,7 +475,68 @@ struct LinePiece {
     bool is_ib_block = false;
     float inline_left_inset = 0.0F;
     float inline_right_inset = 0.0F;
+    float vertical_align_px = 0.0F;
 };
+
+constexpr uint8_t kVaBaseline = 0U;
+constexpr uint8_t kVaTop = 1U;
+constexpr uint8_t kVaMiddle = 2U;
+constexpr uint8_t kVaBottom = 3U;
+constexpr uint8_t kVaTextTop = 4U;
+constexpr uint8_t kVaTextBottom = 5U;
+constexpr uint8_t kVaLength = 6U;
+constexpr uint8_t kVaSub = 7U;
+constexpr uint8_t kVaSuper = 8U;
+
+float compute_parent_x_height_px(const GravityLayoutTree* tree,
+                                 GravityBoxId container_box,
+                                 const GravityLayoutOptions& opts) noexcept {
+    if (tree == nullptr || container_box == GRAVITY_BOX_INVALID || container_box >= tree->boxes.size()) {
+        return 0.0F;
+    }
+    const BoxRecord& cbox = tree->boxes[container_box];
+    if (cbox.style.font_size_px <= 0.0F) return 0.0F;
+    const GravityComputedStyleExt* pex = box_ext(tree, container_box);
+    const bool p_ahem = !font_is_explicit_non_ahem(pex);
+    if (p_ahem) {
+        return cbox.style.font_size_px *
+               static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
+               static_cast<float>(GRAVITY_AHEM_ASCENT_DEN);
+    }
+    if (opts.text_port.ex_height_family != nullptr) {
+        const char* fam = (pex != nullptr && pex->font_family[0] != '\0') ? pex->font_family : nullptr;
+        const size_t flen = fam != nullptr ? std::strlen(fam) : 0U;
+        const float real_ex = opts.text_port.ex_height_family(
+            cbox.style.font_size_px, cbox.style.font_weight, fam, flen, false, opts.text_port.user_ctx);
+        if (real_ex > 0.0F) return real_ex;
+    }
+    return cbox.style.font_size_px *
+           static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_NUM) /
+           static_cast<float>(GRAVITY_CSS_EX_HEIGHT_RATIO_DEN);
+}
+
+float compute_valign_baseline_shift_px(const BoxRecord& item_box,
+                                       const GravityComputedStyleExt* item_ex,
+                                       uint8_t valign,
+                                       float piece_va_px,
+                                       float parent_font_size_px) noexcept {
+    if (valign == kVaLength) {
+        if (item_ex != nullptr && item_ex->vertical_align == kVaLength) {
+            return resolve_length_px(item_ex->vertical_align_length, item_box.style.line_height_px, 0.0F);
+        }
+        return piece_va_px;
+    }
+    const float ref_fs = parent_font_size_px > 0.0F ? parent_font_size_px : item_box.style.font_size_px;
+    if (valign == kVaSub) {
+        return -(ref_fs * static_cast<float>(GRAVITY_CSS_VERTICAL_ALIGN_SUB_NUM) /
+                 static_cast<float>(GRAVITY_CSS_VERTICAL_ALIGN_SUB_DEN));
+    }
+    if (valign == kVaSuper) {
+        return ref_fs * static_cast<float>(GRAVITY_CSS_VERTICAL_ALIGN_SUPER_NUM) /
+               static_cast<float>(GRAVITY_CSS_VERTICAL_ALIGN_SUPER_DEN);
+    }
+    return 0.0F;
+}
 
 float text_piece_ascent(const BoxRecord& b, float piece_h) noexcept {
     const float fs = b.style.font_size_px;
@@ -619,7 +680,8 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                             std::vector<LinePiece>& out_pieces,
                             uint8_t inherited_valign = 0U,
                             float avail_height = 0.0F,
-                            std::vector<GravityBoxId>* out_inline_floats = nullptr) {
+                            std::vector<GravityBoxId>* out_inline_floats = nullptr,
+                            float inherited_valign_px = 0.0F) {
     const BoxRecord& b = tree->boxes[box];
     if (is_out_of_flow(b)) {
         if (!tree->boxes[box].oof_queued) {
@@ -770,7 +832,8 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                 }
                 out_pieces.push_back(LinePiece{box, frag, measure_frag(frag), b.style.line_height_px,
                                                rtl_piece, false, false, false, bidi_ov, lvl, txt_asc,
-                                               false, inherited_valign});
+                                               false, inherited_valign, false, 0.0F, 0.0F,
+                                               inherited_valign_px});
             }
             return;
         }
@@ -807,7 +870,8 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                 out_pieces.push_back(LinePiece{box, std::string(frag), measure_frag(frag),
                                                b.style.line_height_px, rtl_p, false, false, true,
                                                bidi_ov, static_cast<uint8_t>(rtl_p ? 1U : 0U),
-                                               txt_asc, false, inherited_valign});
+                                               txt_asc, false, inherited_valign, false, 0.0F, 0.0F,
+                                               inherited_valign_px});
                 continue;
             }
 
@@ -867,7 +931,8 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
             }
             out_pieces.push_back(LinePiece{box, frag, measure_frag(frag), b.style.line_height_px,
                                            rtl_piece, false, false, false, bidi_ov, lvl, txt_asc,
-                                           false, inherited_valign});
+                                           false, inherited_valign, false, 0.0F, 0.0F,
+                                           inherited_valign_px});
         }
         return;
     }
@@ -888,7 +953,7 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
             (after.parent != GRAVITY_BOX_INVALID) ? box_ext(tree, after.parent) : nullptr;
         const bool p_vert = (pex != nullptr && is_vertical_writing_mode(pex->writing_mode));
         float atomic_asc = 0.0F;
-        if (valign == 0U) {
+        if (valign == kVaBaseline || valign == kVaLength || valign == kVaSub || valign == kVaSuper) {
             const bool use_last = (after.kind == GRAVITY_BOX_INLINE_BLOCK);
             if (p_vert) {
                 const bool over_is_left = (pex->writing_mode == GRAVITY_WM_SIDEWAYS_LR);
@@ -898,13 +963,17 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                     after.margin.top + compute_box_baseline_offset(tree, box, use_last, nullptr);
             }
         }
+        const float atomic_va_px =
+            (valign == kVaLength && aex != nullptr)
+                ? resolve_length_px(aex->vertical_align_length, after.style.line_height_px, 0.0F)
+                : 0.0F;
         out_pieces.push_back(LinePiece{box, "", tot_w, tot_h,
                                        after.style.direction == GRAVITY_DIRECTION_RTL, true, false,
                                        false, false,
                                        static_cast<uint8_t>(after.style.direction == GRAVITY_DIRECTION_RTL
                                                                 ? GRAVITY_BIDI_LEVEL_RTL
                                                                 : GRAVITY_BIDI_LEVEL_LTR),
-                                       atomic_asc});
+                                       atomic_asc, false, valign, false, 0.0F, 0.0F, atomic_va_px});
         return;
     }
 
@@ -947,10 +1016,15 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                                        false, false, 0U});
         return;
     }
-    const uint8_t next_valign =
-        (b.kind == GRAVITY_BOX_INLINE && cur_ex != nullptr && cur_ex->vertical_align != 0U)
-            ? cur_ex->vertical_align
-            : inherited_valign;
+    const bool has_own_valign =
+        (b.kind == GRAVITY_BOX_INLINE && cur_ex != nullptr && cur_ex->vertical_align != kVaBaseline);
+    const uint8_t next_valign = has_own_valign ? cur_ex->vertical_align : inherited_valign;
+    const float next_valign_px =
+        has_own_valign
+            ? ((cur_ex->vertical_align == kVaLength)
+                   ? resolve_length_px(cur_ex->vertical_align_length, b.style.line_height_px, 0.0F)
+                   : 0.0F)
+            : inherited_valign_px;
     float edge_start = 0.0F;
     float edge_end = 0.0F;
     bool inl_vert = false;
@@ -974,7 +1048,7 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
     const size_t start_idx = out_pieces.size();
     for (GravityBoxId ch = b.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
         tokenize_inline_pieces(tree, styles, ch, avail_width, opts, depth, inherited_floats,
-                               out_pieces, next_valign, avail_height, out_inline_floats);
+                               out_pieces, next_valign, avail_height, out_inline_floats, next_valign_px);
     }
     if (b.kind == GRAVITY_BOX_INLINE && (edge_start != 0.0F || edge_end != 0.0F)) {
         size_t first_in_flow = SIZE_MAX;
@@ -1833,24 +1907,41 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
                 seen_logical_in_flow = true;
                 const GravityComputedStyleExt* aex = it.p.is_atomic ? box_ext(tree, it.p.box) : nullptr;
                 const uint8_t valign =
-                    it.p.is_atomic ? (aex != nullptr ? aex->vertical_align : 0U) : it.p.vertical_align;
-                if (valign == 0U) {
-                    const float item_cross =
-                        (is_vert_wm && it.p.is_atomic)
-                            ? (tree->boxes[it.p.box].border_box.width +
-                               tree->boxes[it.p.box].margin.left +
-                               tree->boxes[it.p.box].margin.right)
-                            : it.p.height;
-                    const float item_asc = it.p.ascent;
-                    const float item_desc = item_cross - it.p.ascent;
+                    it.p.is_atomic ? (aex != nullptr ? aex->vertical_align : kVaBaseline) : it.p.vertical_align;
+                const float item_cross =
+                    (is_vert_wm && it.p.is_atomic)
+                        ? (tree->boxes[it.p.box].border_box.width +
+                           tree->boxes[it.p.box].margin.left +
+                           tree->boxes[it.p.box].margin.right)
+                        : it.p.height;
+                const float parent_fs =
+                    (container_box != GRAVITY_BOX_INVALID && container_box < tree->boxes.size())
+                        ? tree->boxes[container_box].style.font_size_px
+                        : 0.0F;
+                auto update_baseline_bounds = [&](float asc, float desc) noexcept {
                     if (!has_baseline_bounds) {
-                        cur_line.max_ascent = item_asc;
-                        cur_line.max_descent = item_desc;
+                        cur_line.max_ascent = asc;
+                        cur_line.max_descent = desc;
                         has_baseline_bounds = true;
                     } else {
-                        cur_line.max_ascent = std::max(cur_line.max_ascent, item_asc);
-                        cur_line.max_descent = std::max(cur_line.max_descent, item_desc);
+                        cur_line.max_ascent = std::max(cur_line.max_ascent, asc);
+                        cur_line.max_descent = std::max(cur_line.max_descent, desc);
                     }
+                };
+                if (valign == kVaBaseline) {
+                    update_baseline_bounds(it.p.ascent, item_cross - it.p.ascent);
+                } else if (!is_vert_wm &&
+                           (valign == kVaLength || valign == kVaSub || valign == kVaSuper)) {
+                    /* CSS 2.1 §10.8.1: baseline-relative vertical-align shifts both ascent and descent. */
+                    const float va_shift = compute_valign_baseline_shift_px(
+                        tree->boxes[it.p.box], aex, valign, it.p.vertical_align_px, parent_fs);
+                    update_baseline_bounds(it.p.ascent + va_shift, (item_cross - it.p.ascent) - va_shift);
+                } else if (!is_vert_wm && valign == kVaMiddle && parent_fs > 0.0F) {
+                    /* CSS 2.1 §10.8.1: vertical-align: middle centers box on baseline + x-height / 2. */
+                    const float x_h = compute_parent_x_height_px(tree, container_box, opts);
+                    const float half_x = x_h * kHalf;
+                    const float half_h = item_cross * kHalf;
+                    update_baseline_bounds(half_h + half_x, half_h - half_x);
                 } else {
                     non_base_h = std::max(non_base_h, it.p.height);
                 }
@@ -2441,25 +2532,18 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
             if (pp.p.is_atomic) {
                 const float target_bx = pp.rel_x + b.margin.left;
                 const GravityComputedStyleExt* aex = box_ext(tree, pp.p.box);
-                const uint8_t valign = aex != nullptr ? aex->vertical_align : 0U;
+                const uint8_t valign = aex != nullptr ? aex->vertical_align : kVaBaseline;
                 const float box_h = b.border_box.height + b.margin.top + b.margin.bottom;
+                const float parent_fs =
+                    (container_box != GRAVITY_BOX_INVALID && container_box < tree->boxes.size())
+                        ? tree->boxes[container_box].style.font_size_px
+                        : 0.0F;
                 float target_by = ln.y + (ln.max_ascent - pp.p.ascent) + b.margin.top;
-                if (valign == 1U || valign == 4U) {
+                if (valign == kVaTop || valign == kVaTextTop) {
                     target_by = ln.y + b.margin.top;
-                } else if (valign == 2U) {
-                    const BoxRecord* cbox_ptr =
-                        (container_box != GRAVITY_BOX_INVALID && container_box < tree->boxes.size())
-                            ? &tree->boxes[container_box]
-                            : nullptr;
-                    const GravityComputedStyleExt* pex =
-                        (container_box != GRAVITY_BOX_INVALID) ? box_ext(tree, container_box) : nullptr;
-                    if (cbox_ptr != nullptr && ln.max_ascent > 0.0F && cbox_ptr->style.font_size_px > 0.0F) {
-                        const bool p_ahem = !font_is_explicit_non_ahem(pex);
-                        const float x_h =
-                            p_ahem ? (cbox_ptr->style.font_size_px *
-                                      static_cast<float>(GRAVITY_AHEM_ASCENT_NUM) /
-                                      static_cast<float>(GRAVITY_AHEM_ASCENT_DEN))
-                                   : (cbox_ptr->style.font_size_px * kHalf);
+                } else if (valign == kVaMiddle) {
+                    if (ln.max_ascent > 0.0F && parent_fs > 0.0F) {
+                        const float x_h = compute_parent_x_height_px(tree, container_box, opts);
                         target_by = std::clamp(
                             ln.y + ln.max_ascent - (x_h * kHalf) - (box_h * kHalf) + b.margin.top,
                             ln.y + b.margin.top,
@@ -2467,23 +2551,43 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
                     } else {
                         target_by = ln.y + std::max(0.0F, (ln.height - box_h) * kHalf) + b.margin.top;
                     }
-                } else if (valign == 3U || valign == 5U) {
+                } else if (valign == kVaBottom || valign == kVaTextBottom) {
                     target_by = ln.y + (ln.height - box_h) + b.margin.top;
+                } else if (valign == kVaLength || valign == kVaSub || valign == kVaSuper) {
+                    const float va_shift = compute_valign_baseline_shift_px(
+                        b, aex, valign, pp.p.vertical_align_px, parent_fs);
+                    target_by = ln.y + (ln.max_ascent - pp.p.ascent - va_shift) + b.margin.top;
                 }
                 shift_box_subtree(tree, pp.p.box, target_bx - b.border_box.x, target_by - b.border_box.y);
                 frag_r = tree->boxes[pp.p.box].border_box;
             } else {
                 const float px0 = pp.rel_x + pp.p.inline_left_inset;
                 const float pw0 = std::max(0.0F, pp.p.width - pp.p.inline_left_inset - pp.p.inline_right_inset);
+                const float parent_fs =
+                    (container_box != GRAVITY_BOX_INVALID && container_box < tree->boxes.size())
+                        ? tree->boxes[container_box].style.font_size_px
+                        : 0.0F;
                 float py0 = (ln.max_ascent > pp.p.ascent && pp.p.ascent > 0.0F)
                                 ? (ln.y + (ln.max_ascent - pp.p.ascent))
                                 : ln.y;
-                if (pp.p.vertical_align == 1U) {
+                if (pp.p.vertical_align == kVaTop || pp.p.vertical_align == kVaTextTop) {
                     py0 = ln.y;
-                } else if (pp.p.vertical_align == 2U) {
-                    py0 = ln.y + std::max(0.0F, (ln.height - pp.p.height) * kHalf);
-                } else if (pp.p.vertical_align == 3U) {
+                } else if (pp.p.vertical_align == kVaMiddle) {
+                    if (ln.max_ascent > 0.0F && parent_fs > 0.0F) {
+                        const float x_h = compute_parent_x_height_px(tree, container_box, opts);
+                        py0 = std::clamp(
+                            ln.y + ln.max_ascent - (x_h * kHalf) - (pp.p.height * kHalf),
+                            ln.y, ln.y + std::max(0.0F, ln.height - pp.p.height));
+                    } else {
+                        py0 = ln.y + std::max(0.0F, (ln.height - pp.p.height) * kHalf);
+                    }
+                } else if (pp.p.vertical_align == kVaBottom || pp.p.vertical_align == kVaTextBottom) {
                     py0 = ln.y + std::max(0.0F, ln.height - pp.p.height);
+                } else if (pp.p.vertical_align == kVaLength || pp.p.vertical_align == kVaSub ||
+                           pp.p.vertical_align == kVaSuper) {
+                    const float va_shift = compute_valign_baseline_shift_px(
+                        b, nullptr, pp.p.vertical_align, pp.p.vertical_align_px, parent_fs);
+                    py0 = ln.y + (ln.max_ascent - pp.p.ascent - va_shift);
                 }
                 frag_r = GravityRect{px0, py0, pw0, pp.p.height};
                 if (first_line_style != nullptr && li == 0U && b.kind == GRAVITY_BOX_TEXT) {

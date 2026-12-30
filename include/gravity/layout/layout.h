@@ -85,6 +85,9 @@ typedef struct GravityTextPort {
     GravityMeasureTextFamilyFn measure_text_family;
     /* Optional CSS Inline 3 §2.2 / OpenType 1.9 normal line-height (ascent + descent + lineGap). */
     GravityNormalLineHeightFamilyFn normal_line_height_family;
+    /* Optional OpenType OS/2 sxHeight (ex) & sCapHeight (cap) metric callbacks. */
+    GravityNormalLineHeightFamilyFn ex_height_family;
+    GravityNormalLineHeightFamilyFn cap_height_family;
 } GravityTextPort;
 
 typedef void (*GravityShapeTextFn)(const char* utf8,
