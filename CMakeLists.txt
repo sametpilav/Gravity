@@ -123,7 +123,10 @@ add_library(gravity_css STATIC
     src/css/css_selectors.cpp
     src/css/css_color.cpp
     src/css/css_values.cpp
-    src/css/css_cascade.cpp
+    src/css/css_cascade_core.cpp
+    src/css/css_cascade_box_layout.cpp
+    src/css/css_cascade_text_writing.cpp
+    src/css/css_cascade_visual_fx.cpp
 )
 target_include_directories(gravity_css PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
