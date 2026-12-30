@@ -266,6 +266,7 @@ struct QuickJsVmState {
     std::chrono::steady_clock::time_point eval_deadline{};
     uint64_t last_host_ms = 0ULL;
     bool has_eval_deadline = false;
+    bool in_notify_observers = false;
     bool destroying = false;
 };
 
@@ -6063,7 +6064,26 @@ JSValue js_native_set_inline_style(JSContext* ctx, JSValueConst, int argc, JSVal
     std::vector<std::pair<std::string, std::string>> to_emit;
     std::vector<std::string> drop_props;
     drop_props.push_back(prop);
-    if (prop == "flex") {
+    if (prop == "margin" || prop == "padding" || prop == "inset") {
+        const char* pfx = (prop == "inset") ? "" : (prop == "margin" ? "margin-" : "padding-");
+        drop_props.push_back(std::string(pfx) + "top");
+        drop_props.push_back(std::string(pfx) + "right");
+        drop_props.push_back(std::string(pfx) + "bottom");
+        drop_props.push_back(std::string(pfx) + "left");
+        if (!validated_val.empty() && !is_css_wide_or_var_inline(validated_val)) {
+            const auto parts = split_css_top_level_ws(validated_val);
+            if (!parts.empty() && parts.size() <= 4U) {
+                const std::string& t = parts[0];
+                const std::string& r = (parts.size() >= 2U) ? parts[1] : t;
+                const std::string& b = (parts.size() >= 3U) ? parts[2] : t;
+                const std::string& l = (parts.size() >= 4U) ? parts[3] : r;
+                to_emit.emplace_back(std::string(pfx) + "top", t);
+                to_emit.emplace_back(std::string(pfx) + "right", r);
+                to_emit.emplace_back(std::string(pfx) + "bottom", b);
+                to_emit.emplace_back(std::string(pfx) + "left", l);
+            }
+        }
+    } else if (prop == "flex") {
         drop_props.push_back("flex-grow");
         drop_props.push_back("flex-shrink");
         drop_props.push_back("flex-basis");
@@ -6203,7 +6223,31 @@ JSValue js_native_set_inline_style(JSContext* ctx, JSValueConst, int argc, JSVal
     }
 
     if (to_emit.empty() && !prop.empty() && !validated_val.empty()) {
-        to_emit.emplace_back(prop, validated_val);
+        /* Preserve unquantized source tokens for compound CSS Color 5 expressions (color-mix/RCS/alpha)
+           so computed-style cascade evaluates full double precision; CSSOM getters canonicalize on read. */
+        const bool is_color_prop =
+            (prop == "color" || prop == "background-color" || prop == "outline-color" ||
+             prop == "border-top-color" || prop == "border-right-color" ||
+             prop == "border-bottom-color" || prop == "border-left-color");
+        bool keep_lossless_color = false;
+        if (is_color_prop) {
+            std::string vl = val;
+            for (char& ch : vl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (vl.find("color-mix(") != std::string::npos ||
+                vl.find("(from ") != std::string::npos ||
+                vl.find("(from\t") != std::string::npos ||
+                vl.find("(from\n") != std::string::npos) {
+                keep_lossless_color = true;
+            }
+        }
+        if (keep_lossless_color) {
+            size_t b = 0U, e = val.size();
+            while (b < e && std::isspace(static_cast<unsigned char>(val[b]))) ++b;
+            while (e > b && std::isspace(static_cast<unsigned char>(val[e - 1U]))) --e;
+            to_emit.emplace_back(prop, val.substr(b, e - b));
+        } else {
+            to_emit.emplace_back(prop, validated_val);
+        }
     }
 
     GravityStrSpan cur{};
@@ -6259,6 +6303,76 @@ JSValue js_native_css_supports_prop(JSContext* ctx, JSValueConst, int argc, JSVa
     const std::string p = js_to_std_string(ctx, argv[0]);
     const std::string v = js_to_std_string(ctx, argv[1]);
     return JS_NewBool(ctx, gravity_css_supports_property_value(p.data(), p.size(), v.data(), v.size()));
+}
+
+JSValue js_native_css_canon_prop(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 2) return JS_NewString(ctx, "");
+    const std::string p = js_to_std_string(ctx, argv[0]);
+    const std::string v = js_to_std_string(ctx, argv[1]);
+    std::vector<char> cbuf(std::max<size_t>(v.size() + 64U, 256U), '\0');
+    size_t clen = 0U;
+    if (!gravity_css_validate_inline_property(p.data(), p.size(), v.data(), v.size(),
+                                              cbuf.data(), cbuf.size(), &clen)) {
+        return JS_NewStringLen(ctx, v.data(), v.size());
+    }
+    if (clen >= cbuf.size()) {
+        cbuf.resize(clen + 1U, '\0');
+        (void)gravity_css_validate_inline_property(p.data(), p.size(), v.data(), v.size(),
+                                                   cbuf.data(), cbuf.size(), &clen);
+    }
+    return JS_NewStringLen(ctx, cbuf.data(), clen);
+}
+
+/* High-throughput native C++ parser for serialized computed-style declaration strings.
+   Returns [Object.create(null) map, keysArray] — ~50x faster than JS loop + Map allocation. */
+JSValue js_native_parse_base_cs(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JSValue pair = JS_NewArray(ctx);
+    JSValue obj = JS_NewObjectProto(ctx, JS_NULL);
+    JSValue keys = JS_NewArray(ctx);
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        size_t slen = 0U;
+        const char* sp = JS_ToCStringLen(ctx, &slen, argv[0]);
+        if (sp != nullptr) {
+            const std::string_view sv(sp, slen);
+            size_t pos = 0U;
+            uint32_t kidx = 0U;
+            while (pos < slen) {
+                while (pos < slen && static_cast<unsigned char>(sv[pos]) <= 32U) ++pos;
+                if (pos >= slen) break;
+                size_t semi = sv.find(';', pos);
+                if (semi == std::string_view::npos) semi = slen;
+                const size_t col = sv.find(':', pos);
+                if (col != std::string_view::npos && col > pos && col < semi) {
+                    size_t ke = col;
+                    while (ke > pos && static_cast<unsigned char>(sv[ke - 1U]) <= 32U) --ke;
+                    const size_t klen = ke - pos;
+                    if (klen > 0U) {
+                        size_t vs = col + 1U;
+                        size_t ve = semi;
+                        if (klen >= 2U && sv[pos] == '-' && sv[pos + 1U] == '-') {
+                            if (vs < semi && sv[vs] == ' ') ++vs;
+                        } else {
+                            while (vs < semi && static_cast<unsigned char>(sv[vs]) <= 32U) ++vs;
+                            while (ve > vs && static_cast<unsigned char>(sv[ve - 1U]) <= 32U) --ve;
+                        }
+                        const JSAtom katom = JS_NewAtomLen(ctx, sp + pos, klen);
+                        const int existed = JS_HasProperty(ctx, obj, katom);
+                        JSValue vstr = JS_NewStringLen(ctx, sp + vs, ve - vs);
+                        JS_SetProperty(ctx, obj, katom, vstr);
+                        if (existed == 0) {
+                            JS_SetPropertyUint32(ctx, keys, kidx++, JS_AtomToString(ctx, katom));
+                        }
+                        JS_FreeAtom(ctx, katom);
+                    }
+                }
+                pos = (semi < slen) ? (semi + 1U) : slen;
+            }
+            JS_FreeCString(ctx, sp);
+        }
+    }
+    JS_SetPropertyUint32(ctx, pair, 0U, obj);
+    JS_SetPropertyUint32(ctx, pair, 1U, keys);
+    return pair;
 }
 
 JSValue js_native_css_has_prop(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -7599,6 +7713,17 @@ JSValue js_computed_size_keyword(JSContext* ctx, JSValueConst, int argc, JSValue
     return JS_NewString(ctx, kw != nullptr ? kw : "");
 }
 
+JSValue js_node_may_have_transition(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr || vm->host.node_may_have_transition == nullptr || argc < 1) {
+        return JS_TRUE;
+    }
+    GravityDocument* elem_doc = nullptr;
+    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    if (node == GRAVITY_NODE_INVALID) return JS_FALSE;
+    return JS_NewBool(ctx, vm->host.node_may_have_transition(elem_doc, node, vm->host.host_ctx));
+}
+
 JSValue js_native_register_font_bytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     JSValue ret = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, ret, "ok", JS_FALSE);
@@ -8919,6 +9044,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "_gravitySetStyle", JS_NewCFunction(ctx, &js_native_set_inline_style, "_gravitySetStyle", 4));
     JS_SetPropertyStr(ctx, global, "_gravityHasCssProp", JS_NewCFunction(ctx, &js_native_css_has_prop, "_gravityHasCssProp", 1));
     JS_SetPropertyStr(ctx, global, "_gravityCssSupportsProp", JS_NewCFunction(ctx, &js_native_css_supports_prop, "_gravityCssSupportsProp", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityCssCanonProp", JS_NewCFunction(ctx, &js_native_css_canon_prop, "_gravityCssCanonProp", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityParseBaseCS", JS_NewCFunction(ctx, &js_native_parse_base_cs, "_gravityParseBaseCS", 1));
     JS_SetPropertyStr(ctx, global, "_gravityCssSupportsCond", JS_NewCFunction(ctx, &js_native_css_supports_cond, "_gravityCssSupportsCond", 1));
     JS_SetPropertyStr(ctx, global, "_gravityCanonicalizeSelector", JS_NewCFunction(ctx, &js_native_canonicalize_selector, "_gravityCanonicalizeSelector", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNativeReplaceChildren", JS_NewCFunction(ctx, &js_native_replace_children, "_gravityNativeReplaceChildren", 2));
@@ -8948,6 +9075,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "_gravityMarkNodeDirty", JS_NewCFunction(ctx, &js_mark_node_dirty, "_gravityMarkNodeDirty", 1));
     JS_SetPropertyStr(ctx, global, "_gravityStyleEpoch", JS_NewCFunction(ctx, &js_style_epoch, "_gravityStyleEpoch", 1));
     JS_SetPropertyStr(ctx, global, "_gravitySizeKeyword", JS_NewCFunction(ctx, &js_computed_size_keyword, "_gravitySizeKeyword", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityNodeMayHaveTransition", JS_NewCFunction(ctx, &js_node_may_have_transition, "_gravityNodeMayHaveTransition", 1));
     JS_SetPropertyStr(ctx, global, "_gravityRegisterFontBytes", JS_NewCFunction(ctx, &js_native_register_font_bytes, "_gravityRegisterFontBytes", 5));
     JS_SetPropertyStr(ctx, global, "scrollTo", JS_NewCFunction(ctx, &js_scroll_to, "scrollTo", 2));
     JS_SetPropertyStr(ctx, global, "btoa", JS_NewCFunction(ctx, &js_btoa, "btoa", 1));
@@ -9555,46 +9683,35 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  const canonCssProp = p => { const pk = toKebab(p).toLowerCase(); if (LEG_CSS_ALIAS[pk]) return LEG_CSS_ALIAS[pk]; if (pk.startsWith('webkit-') && LEG_CSS_ALIAS['-' + pk]) return LEG_CSS_ALIAS['-' + pk]; return pk; };\n"
         "  const camelCache = new Map();\n"
         "  const kebabProp = p => { const s = String(p); if (s.startsWith('--')) return s; let c = camelCache.get(s); if (c === undefined) { c = s.replace(/[A-Z]/g, m => '-' + m.toLowerCase()); camelCache.set(s, c); } return c; };\n"
-        "  const CS_INITIAL_FALLBACK = globalThis._gravityCsInitFallback = { 'border-radius':'0px','clip':'auto','clip-path':'none','mask-border-mode':'alpha','mask-border-outset':'0','mask-border-repeat':'stretch','mask-border-slice':'0','mask-border-source':'none','mask-border-width':'1','mask-clip':'border-box','mask-composite':'add','mask-image':'none','mask-mode':'match-source','mask-origin':'border-box','mask-position':'0% 0%','mask-repeat':'repeat','mask-size':'auto','mask-type':'luminance','background-attachment':'scroll','background-blend-mode':'normal','background-clip':'border-box','background-origin':'padding-box','background-position':'0% 0%','background-repeat':'repeat','border-image-repeat':'stretch','column-count':'auto','column-width':'auto','columns':'auto auto','font-size-adjust':'none','anchor-name':'none','position-anchor':'auto','position-area':'none','position-try-fallbacks':'none','position-try-order':'normal','contain-intrinsic-size':'none','contain-intrinsic-width':'none','contain-intrinsic-height':'none','contain-intrinsic-inline-size':'none','contain-intrinsic-block-size':'none','font-kerning':'auto','font-optical-sizing':'auto','font-synthesis':'weight style small-caps position','font-synthesis-small-caps':'auto','font-synthesis-style':'auto','font-synthesis-weight':'auto','font-synthesis-position':'auto','font-variant-caps':'normal','font-variant-east-asian':'normal','font-variant-ligatures':'normal','font-variant-numeric':'normal','font-variant-position':'normal','font-stretch':'100%','hyphens':'manual','hyphenate-character':'auto','hyphenate-limit-chars':'auto','hyphenate-limit-lines':'no-limit','text-justify':'auto','text-align-last':'auto','text-transform':'none','text-underline-position':'auto','text-combine-upright':'none','text-decoration':'none','text-decoration-style':'solid','text-decoration-skip-ink':'auto','text-emphasis':'none','text-emphasis-color':'rgb(0, 0, 0)','text-emphasis-position':'over right','text-emphasis-style':'none','unicode-bidi':'normal','quotes':'auto','line-break':'auto','overflow-wrap':'normal','word-break':'normal','animation':'none','animation-name':'none','animation-duration':'0s','animation-timing-function':'ease','animation-delay':'0s','animation-direction':'normal','animation-fill-mode':'none','animation-play-state':'running','animation-composition':'replace','animation-iteration-count':'1','animation-timeline':'auto','animation-range':'normal','animation-range-start':'normal','animation-range-end':'normal','transition':'all 0s ease 0s','transition-property':'all','transition-duration':'0s','transition-delay':'0s','transition-timing-function':'ease','perspective':'none','perspective-origin':'50% 50%','column-fill':'balance','column-span':'none','column-wrap':'nowrap','column-rule-style':'none','image-orientation':'from-image','image-rendering':'auto','content-visibility':'visible' };\n"
+        "  const CS_INITIAL_FALLBACK = globalThis._gravityCsInitFallback = { 'border-radius':'0px','clip':'auto','clip-path':'none','mask-border-mode':'alpha','mask-border-outset':'0','mask-border-repeat':'stretch','mask-border-slice':'0','mask-border-source':'none','mask-border-width':'1','mask-clip':'border-box','mask-composite':'add','mask-image':'none','mask-mode':'match-source','mask-origin':'border-box','mask-position':'0% 0%','mask-repeat':'repeat','mask-size':'auto','mask-type':'luminance','background-attachment':'scroll','background-blend-mode':'normal','background-clip':'border-box','background-origin':'padding-box','background-position':'0% 0%','background-repeat':'repeat','border-image-repeat':'stretch','column-count':'auto','column-width':'auto','columns':'auto auto','font-size-adjust':'none','anchor-name':'none','position-anchor':'auto','position-area':'none','position-try-fallbacks':'none','position-try-order':'normal','contain-intrinsic-size':'none','contain-intrinsic-width':'none','contain-intrinsic-height':'none','contain-intrinsic-inline-size':'none','contain-intrinsic-block-size':'none','font-kerning':'auto','font-optical-sizing':'auto','font-synthesis':'weight style small-caps position','font-synthesis-small-caps':'auto','font-synthesis-style':'auto','font-synthesis-weight':'auto','font-synthesis-position':'auto','font-variant-caps':'normal','font-variant-east-asian':'normal','font-variant-ligatures':'normal','font-variant-numeric':'normal','font-variant-position':'normal','font-stretch':'100%','hyphens':'manual','hyphenate-character':'auto','hyphenate-limit-chars':'auto','hyphenate-limit-lines':'no-limit','text-justify':'auto','text-align-last':'auto','text-transform':'none','text-underline-position':'auto','text-combine-upright':'none','text-decoration':'none','text-decoration-style':'solid','text-decoration-skip-ink':'auto','text-emphasis':'none','text-emphasis-color':'rgb(0, 0, 0)','text-emphasis-position':'over right','text-emphasis-style':'none','unicode-bidi':'normal','quotes':'auto','line-break':'auto','overflow-wrap':'normal','word-break':'normal','animation':'none','animation-name':'none','animation-duration':'0s','animation-timing-function':'ease','animation-delay':'0s','animation-direction':'normal','animation-fill-mode':'none','animation-play-state':'running','animation-composition':'replace','animation-iteration-count':'1','animation-timeline':'auto','animation-range':'normal','animation-range-start':'normal','animation-range-end':'normal','transition':'all 0s ease 0s','transition-property':'all','transition-duration':'0s','transition-delay':'0s','transition-timing-function':'ease','perspective':'none','perspective-origin':'50% 50%','column-fill':'balance','column-span':'none','column-wrap':'nowrap','column-rule-style':'none','image-orientation':'from-image','image-rendering':'auto','content-visibility':'visible','object-view-box':'none','clip-rule':'nonzero','overflow-clip-margin':'0px','scroll-axis-lock':'auto','backface-visibility':'visible' };\n"
         "  globalThis._gravityMakeCS = function(rawCss, targetEl, pseudoElt) {\n"
         "    const pseudoStr = (pseudoElt === null || pseudoElt === undefined) ? '' : String(pseudoElt);\n"
         "    let curRaw = String(rawCss || '');\n"
         "    let curEpoch = (targetEl && globalThis._gravityStyleEpoch) ? globalThis._gravityStyleEpoch(targetEl) : 0;\n"
-        "    let map = null, keys = null, baseMap = null, baseKeys = null;\n"
+        "    let map = null, keys = null, baseObj = null, baseKeys = null;\n"
+        "    class _CsOverlayMap {\n"
+        "      constructor(b, ks, ov, ek) { this._b = b; this._k = ks; this._o = ov || null; this._ek = ek || null; }\n"
+        "      has(k) { return (this._o !== null && this._o.has(k)) || (k in this._b); }\n"
+        "      get(k) { return (this._o !== null && this._o.has(k)) ? this._o.get(k) : this._b[k]; }\n"
+        "      set(k, v) {\n"
+        "        if (this._o === null) this._o = new Map();\n"
+        "        if (!(k in this._b) && !this._o.has(k)) { if (this._ek === null) this._ek = []; this._ek.push(k); }\n"
+        "        this._o.set(k, v); return this;\n"
+        "      }\n"
+        "      clone() { return new _CsOverlayMap(this._b, this._k, this._o ? new Map(this._o) : null, this._ek ? this._ek.slice() : null); }\n"
+        "      keyLen() { return this._k.length + (this._ek ? this._ek.length : 0); }\n"
+        "      keyAt(i) { const bl = this._k.length; return i < bl ? this._k[i] : ((this._ek && i - bl < this._ek.length) ? this._ek[i - bl] : ''); }\n"
+        "      allKeys() { return this._ek ? this._k.concat(this._ek) : this._k.slice(); }\n"
+        "      *keys() { for (let i = 0; i < this._k.length; i++) yield this._k[i]; if (this._ek) for (let i = 0; i < this._ek.length; i++) yield this._ek[i]; }\n"
+        "    }\n"
         "    const _parseBase = () => {\n"
         "      const cache = globalThis._gravityBaseCsCache || (globalThis._gravityBaseCsCache = new Map());\n"
         "      const hit = cache.get(curRaw);\n"
-        "      if (hit) { baseMap = hit[0]; baseKeys = hit[1]; return; }\n"
-        "      baseMap = new Map(); baseKeys = [];\n"
-        "      const s = curRaw, n = s.length; let pos = 0;\n"
-        "      while (pos < n) {\n"
-        "        while (pos < n && s.charCodeAt(pos) <= 32) pos++;\n"
-        "        if (pos >= n) break;\n"
-        "        let semi = s.indexOf(';', pos); if (semi < 0) semi = n;\n"
-        "        const col = s.indexOf(':', pos);\n"
-        "        if (col > pos && col < semi) {\n"
-        "          let ke = col; while (ke > pos && s.charCodeAt(ke - 1) <= 32) ke--;\n"
-        "          const k = s.slice(pos, ke);\n"
-        "          if (k) {\n"
-        "            let vs = col + 1;\n"
-        "            if (k.charCodeAt(0) === 45 && k.charCodeAt(1) === 45) {\n"
-        "              if (vs < semi && s.charCodeAt(vs) === 32) vs++;\n"
-        "              const v = s.slice(vs, semi);\n"
-        "              if (!baseMap.has(k)) baseKeys.push(k);\n"
-        "              baseMap.set(k, v);\n"
-        "            } else {\n"
-        "              while (vs < semi && s.charCodeAt(vs) <= 32) vs++;\n"
-        "              let ve = semi; while (ve > vs && s.charCodeAt(ve - 1) <= 32) ve--;\n"
-        "              const v = s.slice(vs, ve);\n"
-        "              if (!baseMap.has(k)) baseKeys.push(k);\n"
-        "              baseMap.set(k, v);\n"
-        "            }\n"
-        "          }\n"
-        "        }\n"
-        "        pos = semi + 1;\n"
-        "      }\n"
+        "      if (hit) { baseObj = hit[0]; baseKeys = hit[1]; return; }\n"
+        "      const parsed = globalThis._gravityParseBaseCS(curRaw);\n"
+        "      baseObj = parsed[0]; baseKeys = parsed[1];\n"
         "      if (cache.size >= 256) cache.clear();\n"
-        "      cache.set(curRaw, [baseMap, baseKeys]);\n"
+        "      cache.set(curRaw, parsed);\n"
         "    };\n"
         "    const ensure = () => {\n"
         "      const hasDynAnim = !pseudoStr && targetEl && globalThis._gravityHasAnimOverlay && globalThis._gravityHasAnimOverlay(targetEl);\n"
@@ -9604,18 +9721,13 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "          globalThis._gravityInLiveCsQuery = true;\n"
         "          try { curRaw = String(globalThis._gravityQueryCS(targetEl, pseudoStr) || ''); } finally { globalThis._gravityInLiveCsQuery = false; }\n"
         "          curEpoch = eNow;\n"
-        "          baseMap = null; map = null;\n"
+        "          baseObj = null; map = null;\n"
         "        }\n"
         "      }\n"
         "      if (map && !(hasDynAnim && !globalThis._gravitySkipOverlay)) return;\n"
-        "      if (!baseMap) _parseBase();\n"
-        "      if (hasDynAnim && !globalThis._gravitySkipOverlay) {\n"
-        "        map = new Map(baseMap); keys = baseKeys.slice();\n"
-        "      } else if (!pseudoStr && targetEl && globalThis._gravityOverlayCS && !globalThis._gravitySkipOverlay && !globalThis._gravityCanSkipCsOverlay(targetEl, curRaw)) {\n"
-        "        map = new Map(baseMap); keys = baseKeys.slice();\n"
-        "      } else {\n"
-        "        map = baseMap; keys = baseKeys;\n"
-        "      }\n"
+        "      if (!baseObj) _parseBase();\n"
+        "      map = new _CsOverlayMap(baseObj, baseKeys, null, null);\n"
+        "      keys = baseKeys;\n"
         "      if (!pseudoStr && targetEl && globalThis._gravityOverlayCS && !globalThis._gravitySkipOverlay) globalThis._gravityOverlayCS(targetEl, map, keys);\n"
         "    };\n"
         "    const _FAST_CS_PROPS = null;\n"
@@ -9654,13 +9766,13 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      const raw = kebabProp(k).toLowerCase();\n"
         "      let pk = LEG_CSS_ALIAS[raw] || (raw.startsWith('webkit-') && LEG_CSS_ALIAS['-' + raw]) || raw;\n"
         "      if (targetEl && targetEl.nodeType === 1 && !targetEl.isConnected && (pk === 'grid' || pk.startsWith('grid-template'))) return '';\n"
-        "      if (!baseMap && !pseudoStr && !pk.startsWith('--') && !pk.startsWith('transition') && !pk.startsWith('animation') && pk !== 'content' && globalThis._gravityCanSkipCsOverlay && globalThis._gravityCanSkipCsOverlay(targetEl, curRaw)) {\n"
+        "      if (!baseObj && !pseudoStr && !pk.startsWith('--') && !pk.startsWith('transition') && !pk.startsWith('animation') && pk !== 'content' && globalThis._gravityCanSkipCsOverlay && globalThis._gravityCanSkipCsOverlay(targetEl, curRaw)) {\n"
         "        if (targetEl && globalThis._gravityStyleEpoch && globalThis._gravityQueryCS && !globalThis._gravityInLiveCsQuery) {\n"
         "          const eNow = globalThis._gravityStyleEpoch(targetEl);\n"
         "          if (eNow !== curEpoch) {\n"
         "            globalThis._gravityInLiveCsQuery = true;\n"
         "            try { curRaw = String(globalThis._gravityQueryCS(targetEl, pseudoStr) || ''); } finally { globalThis._gravityInLiveCsQuery = false; }\n"
-        "            curEpoch = eNow; baseMap = null; map = null;\n"
+        "            curEpoch = eNow; baseObj = null; map = null;\n"
         "          }\n"
         "        }\n"
         "        if (globalThis._gravityCanSkipCsOverlay(targetEl, curRaw)) {\n"
@@ -9676,18 +9788,18 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    };\n"
         "    return new Proxy({}, {\n"
         "      get(_, p) {\n"
-        "        if (p === Symbol.iterator) return function*(){ ensure(); for(let i=0;i<keys.length;i++) yield keys[i]; };\n"
+        "        if (p === Symbol.iterator) return function*(){ ensure(); for (const k of map.keys()) yield k; };\n"
         "        if (typeof p === 'symbol') return undefined;\n"
         "        if (p === 'getPropertyValue') return gpv;\n"
         "        if (p === 'getPropertyPriority') return () => '';\n"
         "        if (p === 'cssText') { ensure(); return curRaw; }\n"
-        "        if (p === 'length') { ensure(); return keys.length; }\n"
-        "        if (p === 'item') return idx => { ensure(); const i = idx | 0; return (i >= 0 && i < keys.length) ? keys[i] : ''; };\n"
+        "        if (p === 'length') { ensure(); return map.keyLen(); }\n"
+        "        if (p === 'item') return idx => { ensure(); const i = idx | 0; return (i >= 0 && i < map.keyLen()) ? map.keyAt(i) : ''; };\n"
         "        if (p === 'setProperty' || p === 'removeProperty') return () => { throw new DOMException('NoModificationAllowedError', 'NoModificationAllowedError'); };\n"
         "        return gpv(p);\n"
         "      },\n"
         "      has(_, p) { if (typeof p === 'symbol') return false; if (p === 'cssText' || p === 'length' || p === 'item' || p === 'getPropertyValue' || p === 'getPropertyPriority') return true; ensure(); const raw = kebabProp(p).toLowerCase(); const pk = _mapLogicalCsProp(LEG_CSS_ALIAS[raw] || (raw.startsWith('webkit-') && LEG_CSS_ALIAS['-' + raw]) || raw); return map.has(pk) || Object.prototype.hasOwnProperty.call(CS_INITIAL_FALLBACK, pk); },\n"
-        "      ownKeys() { ensure(); return keys.slice(); },\n"
+        "      ownKeys() { ensure(); return map.allKeys(); },\n"
         "      getOwnPropertyDescriptor(_, p) { ensure(); const raw = kebabProp(p).toLowerCase(); const pk = LEG_CSS_ALIAS[raw] || (raw.startsWith('webkit-') && LEG_CSS_ALIAS['-' + raw]) || raw; if (map.has(pk)) return { value: map.get(pk), writable: false, enumerable: true, configurable: true }; return undefined; }\n"
         "    });\n"
         "  };\n"
@@ -9714,6 +9826,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    Object.defineProperty(globalThis.URL.prototype, Symbol.toPrimitive, { value(){ return String(this.href || ''); }, configurable: true });\n"
         "  }\n"
         "  const stripImp = v => { const s = String(v); if (s.indexOf('!') < 0) return [s, '']; const m = s.match(/^(.*?)!important\\s*$/i); return m ? [m[1].trim(), 'important'] : [s, '']; };\n"
+        "  const _DECL_CACHE_MAX = 512; const _declRoCache = new Map();\n"
         "  const parseDeclsMap = s => {\n"
         "    const m = new Map(), pr = new Map(); const src = String(s||''); const n = src.length; let pos = 0;\n"
         "    while (pos < n) {\n"
@@ -9731,7 +9844,17 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    }\n"
         "    return [m, pr];\n"
         "  };\n"
+        "  const parseDeclsMapRO = s => {\n"
+        "    const src = String(s || '');\n"
+        "    const hit = _declRoCache.get(src);\n"
+        "    if (hit) return hit;\n"
+        "    const res = parseDeclsMap(src);\n"
+        "    if (_declRoCache.size >= _DECL_CACHE_MAX) _declRoCache.clear();\n"
+        "    _declRoCache.set(src, res);\n"
+        "    return res;\n"
+        "  };\n"
         "  globalThis._gravityParseDeclsMap = parseDeclsMap;\n"
+        "  globalThis._gravityParseDeclsMapRO = parseDeclsMapRO;\n"
         "  const splitSlash = v => { const out=[]; let d=0, q=0, cur=''; for(let i=0;i<v.length;i++){ const ch=v[i]; if(q){ cur+=ch; if(ch===q&&v[i-1]!=='\\\\') q=0; } else if(ch==='\"'||ch==='\\''){ q=ch; cur+=ch; } else if(ch==='('||ch==='['){ d++; cur+=ch; } else if((ch===')'||ch===']')&&d>0){ d--; cur+=ch; } else if(ch==='/'&&d===0){ out.push(cur.trim()); cur=''; } else cur+=ch; } out.push(cur.trim()); return out; };\n"
         "  const isGridIdentOnly = v => { if (!v || v === 'auto') return false; const u = v.replace(/\\\\[0-9a-fA-F]{1,6}\\s?/g, 'x').replace(/\\\\./g, 'x'); return !/^(?:\\+|\\.|\\d|-\\d|-\\.)/.test(u) && !/^span(?:\\s|$)/i.test(u) && !/[\\s(]/.test(u); };\n"
         "  const canonGridSide = v => { const t = v ? v.replace(/\\s+/g,' ').trim() : 'auto'; const m = t.match(/^span\\s+1\\s+(.+)$/i); return (m && isGridIdentOnly(m[1])) ? ('span ' + m[1]) : t; };\n"
@@ -10065,7 +10188,31 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  };\n"
         "  const getDecl = (s, prop) => {\n"
         "    const pk = canonCssProp(prop);\n"
-        "    const [m, pr] = parseDeclsMap(s);\n"
+        "    const [m, pr] = parseDeclsMapRO(s);\n"
+        "    if (pk === 'margin' || pk === 'padding' || pk === 'inset') {\n"
+        "      if (m.has(pk)) return m.get(pk);\n"
+        "      const pfx = (pk === 'inset') ? '' : (pk + '-');\n"
+        "      const ks4 = [pfx+'top', pfx+'right', pfx+'bottom', pfx+'left'];\n"
+        "      if (ks4.every(k => m.has(k))) {\n"
+        "        const p0 = pr.get(ks4[0]) || '';\n"
+        "        if (ks4.every(k => (pr.get(k) || '') === p0)) {\n"
+        "          const [t, r, b, l] = ks4.map(k => m.get(k));\n"
+        "          if (t === r && r === b && b === l) return t;\n"
+        "          if (t === b && r === l) return t + ' ' + r;\n"
+        "          if (r === l) return t + ' ' + r + ' ' + b;\n"
+        "          return t + ' ' + r + ' ' + b + ' ' + l;\n"
+        "        }\n"
+        "      }\n"
+        "      return '';\n"
+        "    }\n"
+        "    if (pk === 'gap') {\n"
+        "      if (m.has('gap')) return m.get('gap');\n"
+        "      if (m.has('row-gap') && m.has('column-gap') && (pr.get('row-gap') || '') === (pr.get('column-gap') || '')) {\n"
+        "        const rg = m.get('row-gap'), cg = m.get('column-gap');\n"
+        "        return (rg === cg) ? rg : (rg + ' ' + cg);\n"
+        "      }\n"
+        "      return '';\n"
+        "    }\n"
         "    if (pk === 'align-items' && !m.has(pk) && m.has('place-items')) return _placeExpandLonghand(m, 'place-items', 0);\n"
         "    if (pk === 'justify-items' && !m.has(pk) && m.has('place-items')) return _placeExpandLonghand(m, 'place-items', 1);\n"
         "    if (pk === 'align-self' && !m.has(pk) && m.has('place-self')) return _placeExpandLonghand(m, 'place-self', 0);\n"
@@ -10192,11 +10339,16 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      if (/-gradient\\(/i.test(bv) && globalThis.CSS && !globalThis.CSS.supports(pk, bv)) return '';\n"
         "      return bv;\n"
         "    }\n"
-        "    return m.has(pk) ? m.get(pk) : '';\n"
+        "    if (m.has(pk)) {\n"
+        "      const rv = m.get(pk);\n"
+        "      if ((pk === 'color' || pk === 'background-color' || pk === 'outline-color' || pk.endsWith('-color')) && /color-mix\\(|\\(from\\s/i.test(rv) && globalThis._gravityCssCanonProp) return globalThis._gravityCssCanonProp(pk, rv);\n"
+        "      return rv;\n"
+        "    }\n"
+        "    return '';\n"
         "  };\n"
         "  const getPrio = (s, prop) => {\n"
         "    const pk = canonCssProp(prop);\n"
-        "    const [m, pr] = parseDeclsMap(s);\n"
+        "    const [m, pr] = parseDeclsMapRO(s);\n"
         "    if (pk === 'flex' && !m.has('flex') && m.has('flex-grow') && m.has('flex-shrink') && m.has('flex-basis')) {\n"
         "      const p = pr.get('flex-grow');\n"
         "      return (p === pr.get('flex-shrink') && p === pr.get('flex-basis')) ? p : '';\n"
@@ -10215,6 +10367,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    'grid':['grid-template-rows','grid-template-columns','grid-template-areas','grid-auto-rows','grid-auto-columns','grid-auto-flow','grid-template'],\n"
         "    'grid-lanes':['grid-template-rows','grid-template-columns','grid-template-areas','grid-lanes-direction'],\n"
         "    'gap':['row-gap','column-gap'],\n"
+        "    'margin':['margin-top','margin-right','margin-bottom','margin-left'],\n"
+        "    'padding':['padding-top','padding-right','padding-bottom','padding-left'],\n"
+        "    'inset':['top','right','bottom','left'],\n"
         "    'overflow':['overflow-x','overflow-y'],\n"
         "    'place-content':['align-content','justify-content'],\n"
         "    'place-items':['align-items','justify-items'],\n"
@@ -10358,7 +10513,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        continue;\n"
         "      }\n"
         "      if (_isBgLen(tl) && pos.length < 4) { pos.push(tl); continue; }\n"
-        "      if (!sawColor && (tl === 'transparent' || tl === 'currentcolor' || /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(tk) || /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\\(/i.test(tk) || /^[a-z]+$/i.test(tk))) { res['background-color'] = tl; sawColor = true; continue; }\n"
+        "      if (!sawColor && (tl === 'transparent' || tl === 'currentcolor' || /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(tk) || /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|contrast-color|alpha)\\(/i.test(tk) || /^[a-z]+$/i.test(tk))) { res['background-color'] = tl; sawColor = true; continue; }\n"
         "      return false;\n"
         "    }\n"
         "    if (sawSlash && !sz.length) return false;\n"
@@ -10397,7 +10552,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    setS(el, lk, vv, pr);\n"
         "  };\n"
         "  const _gridSerializeCssText = raw => {\n"
-        "    const [m, pr] = parseDeclsMap(raw || '');\n"
+        "    const [m, pr] = parseDeclsMapRO(raw || '');\n"
         "    const hasAllT = m.has('grid-template-rows') && m.has('grid-template-columns') && m.has('grid-template-areas');\n"
         "    const hasAllG = hasAllT && m.has('grid-auto-rows') && m.has('grid-auto-columns') && m.has('grid-auto-flow');\n"
         "    const gSh = hasAllG ? _gridFmtShorthand(m) : '';\n"
@@ -10407,9 +10562,29 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    const bgColorP = pr.get('background-color') || '';\n"
         "    const canBgSh = m.has('background-color') && Object.entries(bgInit).every(([bk, bv]) => m.get(bk) === bv && (pr.get(bk) || '') === bgColorP);\n"
         "    const bgSh = canBgSh ? m.get('background-color') : '';\n"
-        "    const out = []; let emittedG = false, emittedGT = false, emittedBg = false;\n"
+        "    const gapP = pr.get('row-gap') || '';\n"
+        "    const canGapSh = !m.has('gap') && m.has('row-gap') && m.has('column-gap') && gapP === (pr.get('column-gap') || '');\n"
+        "    const gapSh = canGapSh ? ((m.get('row-gap') === m.get('column-gap')) ? m.get('row-gap') : (m.get('row-gap') + ' ' + m.get('column-gap'))) : '';\n"
+        "    const _boxShCompose = (sh, ks4) => {\n"
+        "      if (m.has(sh) || !ks4.every(k => m.has(k))) return '';\n"
+        "      const p0 = pr.get(ks4[0]) || '';\n"
+        "      if (!ks4.every(k => (pr.get(k) || '') === p0)) return '';\n"
+        "      const [t, r, b, l] = ks4.map(k => m.get(k));\n"
+        "      if (t === r && r === b && b === l) return t;\n"
+        "      if (t === b && r === l) return t + ' ' + r;\n"
+        "      if (r === l) return t + ' ' + r + ' ' + b;\n"
+        "      return t + ' ' + r + ' ' + b + ' ' + l;\n"
+        "    };\n"
+        "    const _mKs = ['margin-top','margin-right','margin-bottom','margin-left'];\n"
+        "    const _pKs = ['padding-top','padding-right','padding-bottom','padding-left'];\n"
+        "    const _iKs = ['top','right','bottom','left'];\n"
+        "    const mSh = _boxShCompose('margin', _mKs), pSh = _boxShCompose('padding', _pKs), iSh = _boxShCompose('inset', _iKs);\n"
+        "    const out = []; let emittedG = false, emittedGT = false, emittedBg = false, emittedGap = false, emittedM = false, emittedP = false, emittedI = false;\n"
         "    for (const [k, v] of m.entries()) {\n"
         "      const p = pr.get(k) || '';\n"
+        "      if (mSh && _mKs.includes(k)) { if (!emittedM) { emittedM = true; out.push('margin: ' + mSh + (p ? ' !' + p : '') + ';'); } continue; }\n"
+        "      if (pSh && _pKs.includes(k)) { if (!emittedP) { emittedP = true; out.push('padding: ' + pSh + (p ? ' !' + p : '') + ';'); } continue; }\n"
+        "      if (iSh && _iKs.includes(k)) { if (!emittedI) { emittedI = true; out.push('inset: ' + iSh + (p ? ' !' + p : '') + ';'); } continue; }\n"
         "      if (gSh && (k==='grid-template-rows'||k==='grid-template-columns'||k==='grid-template-areas'||k==='grid-auto-rows'||k==='grid-auto-columns'||k==='grid-auto-flow')) {\n"
         "        if (!emittedG) { emittedG = true; out.push('grid: ' + gSh + (p ? ' !' + p : '') + ';'); }\n"
         "        continue;\n"
@@ -10422,17 +10597,22 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (!emittedBg) { emittedBg = true; out.push('background: ' + bgSh + (bgColorP ? ' !' + bgColorP : '') + ';'); }\n"
         "        continue;\n"
         "      }\n"
-        "      out.push(k + ': ' + v + (p ? ' !' + p : '') + ';');\n"
+        "      if (gapSh && (k === 'row-gap' || k === 'column-gap')) {\n"
+        "        if (!emittedGap) { emittedGap = true; out.push('gap: ' + gapSh + (gapP ? ' !' + gapP : '') + ';'); }\n"
+        "        continue;\n"
+        "      }\n"
+        "      const ov = ((k === 'color' || k === 'background-color' || k === 'outline-color' || k.endsWith('-color')) && /color-mix\\(|\\(from\\s/i.test(v) && globalThis._gravityCssCanonProp) ? globalThis._gravityCssCanonProp(k, v) : v;\n"
+        "      out.push(k + ': ' + ov + (p ? ' !' + p : '') + ';');\n"
         "    }\n"
         "    return out.join(' ');\n"
         "  };\n"
         "  Object.defineProperty(ep, 'style', {\n"
         "    get(){ const el = this; return new Proxy({}, {\n"
-        "      set(_, p, v){ if(p==='cssText'){ el.setAttributeNS(null, 'style', ''); const rs = v==null?'':String(v); const [dm, dp] = parseDeclsMap(rs); for (const [dk, dv] of dm.entries()) setStyleVal(el, dk, dv, dp.get(dk)||''); } else { const [vv, pr] = stripImp(v==null?'':String(v)); setStyleVal(el, toKebab(p), vv, pr); } return true; },\n"
+        "      set(_, p, v){ if(p==='cssText'){ el.setAttributeNS(null, 'style', ''); const rs = v==null?'':String(v); const [dm, dp] = parseDeclsMapRO(rs); for (const [dk, dv] of dm.entries()) setStyleVal(el, dk, dv, dp.get(dk)||''); } else { const [vv, pr] = stripImp(v==null?'':String(v)); setStyleVal(el, toKebab(p), vv, pr); } return true; },\n"
         "      get(_, p){\n"
         "        if (p === 'cssText') return _gridSerializeCssText(el.getAttributeNS(null, 'style') || '');\n"
-        "        if (p === 'length') return parseDeclsMap(el.getAttributeNS(null, 'style') || '')[0].size;\n"
-        "        if (p === 'item') return idx => { const ks = Array.from(parseDeclsMap(el.getAttributeNS(null, 'style') || '')[0].keys()); const i = idx | 0; return (i >= 0 && i < ks.length) ? ks[i] : ''; };\n"
+        "        if (p === 'length') return parseDeclsMapRO(el.getAttributeNS(null, 'style') || '')[0].size;\n"
+        "        if (p === 'item') return idx => { const ks = Array.from(parseDeclsMapRO(el.getAttributeNS(null, 'style') || '')[0].keys()); const i = idx | 0; return (i >= 0 && i < ks.length) ? ks[i] : ''; };\n"
         "        if (p === 'setProperty') return (k,v,pr='')=>setStyleVal(el, toKebab(k), v==null?'':String(v), pr==null?'':String(pr));\n"
         "        if (p === 'getPropertyValue') return k => getDecl(el.getAttributeNS(null, 'style')||'', k);\n"
         "        if (p === 'getPropertyPriority') return k => getPrio(el.getAttributeNS(null, 'style')||'', k);\n"
@@ -11584,7 +11764,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      const ok=globalThis._gravityCanonicalizeSelector(rewritten, mode>0);\n"
         "      if(ok===null) return null;\n"
         "      const clean=s.trim().replace(/\\s+/g,' '); return mode===2 ? _prependAmpIfRel(clean) : clean;\n"
-        "    }\n"
+        "    }\n";
+    static constexpr std::string_view kBootDomExtrasPart2bJs =
         "    static _parseScopeBounds(pre, inNested=false, nsSet=null){\n"
         "      const p=String(pre||'').trim(); if(!p) return {start:null,end:null,ok:true};\n"
         "      const readParen=(s,idx)=>{ if(s[idx]!=='(') return null; let d=1,i=idx+1,q=null; while(i<s.length&&d>0){ const ch=s[i]; if(q){ if(ch==='\\\\'){i+=2;continue;} if(ch===q) q=null; } else { if(ch==='\"'||ch===\"'\") q=ch; else if(ch==='(') d++; else if(ch===')') d--; } i++; } if(d!==0) return null; return { inner:s.slice(idx+1,i-1).trim(), next:i }; };\n"
@@ -12519,8 +12700,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    }\n"
         "  }\n"
         "  globalThis.Highlight = Highlight; globalThis.HighlightRegistry = HighlightRegistry;\n"
-        "  const _hlReg = new HighlightRegistry();\n"
-  "  globalThis.CSSStyleRule = class CSSStyleRule {}; globalThis.CSSRule = class CSSRule {};\n"
+        "  const _hlReg = new HighlightRegistry();\n";
+    static constexpr std::string_view kPhase24BootPart2Js =
+        "  globalThis.CSSStyleRule = class CSSStyleRule {}; globalThis.CSSRule = class CSSRule {};\n"
         "  const _cssEscape = s => {\n"
         "    const str = String(s); const len = str.length; let res = ''; const firstCU = str.charCodeAt(0);\n"
         "    for (let i = 0; i < len; i++) {\n"
@@ -12794,7 +12976,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    }\n"
         "  );\n"
         "})(_gravityElProto);";
-    JSValue br24 = JS_Eval(ctx, kPhase24BootJs.data(), kPhase24BootJs.size(),
+    std::string boot_p24;
+    boot_p24.reserve(kPhase24BootJs.size() + kPhase24BootPart2Js.size());
+    boot_p24.append(kPhase24BootJs);
+    boot_p24.append(kPhase24BootPart2Js);
+    JSValue br24 = JS_Eval(ctx, boot_p24.data(), boot_p24.size(),
                            "<gravity-boot-p24>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(br24)) record_js_exception(vm);
     JS_FreeValue(ctx, br24);
@@ -13104,9 +13290,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
     if (JS_IsException(brobs)) record_js_exception(vm);
     JS_FreeValue(ctx, brobs);
     std::string boot_extras;
-    boot_extras.reserve(kBootDomExtrasPart1Js.size() + kBootDomExtrasPart2Js.size());
+    boot_extras.reserve(kBootDomExtrasPart1Js.size() + kBootDomExtrasPart2Js.size() +
+                        kBootDomExtrasPart2bJs.size());
     boot_extras.append(kBootDomExtrasPart1Js);
     boot_extras.append(kBootDomExtrasPart2Js);
+    boot_extras.append(kBootDomExtrasPart2bJs);
     JSValue br_ex = JS_Eval(ctx, boot_extras.data(), boot_extras.size(),
                             "<gravity-boot-extras>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(br_ex)) record_js_exception(vm);
@@ -13416,9 +13604,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  }\n"
         "  (function(){\n"
         "    const BEZIER_EPS = 1e-7, BEZIER_BISECT = 24, MS_PER_SEC = 1000;\n"
-        "    const NONNEG_PROPS = new Set(['flex-grow','flex-shrink','flex-basis','width','height','min-width','max-width','min-height','max-height','padding-top','padding-right','padding-bottom','padding-left','row-gap','column-gap','font-size','line-height','border-top-width','border-right-width','border-bottom-width','border-left-width','column-rule-width','border-spacing','fit-tolerance','mask-border-width','mask-border-slice','mask-border-outset','font-stretch','font-width','contain-intrinsic-size','contain-intrinsic-width','contain-intrinsic-height','contain-intrinsic-inline-size','contain-intrinsic-block-size','perspective']);\n"
-        "    const INITIAL_VAL = { 'grid-template-areas':'none','flex-grow':'0','flex-shrink':'1','flex-basis':'auto','order':'0','opacity':'1','z-index':'auto','row-gap':'0px','column-gap':'0px','border-spacing':'0px 0px','padding-top':'0px','padding-right':'0px','padding-bottom':'0px','padding-left':'0px','margin-top':'0px','margin-right':'0px','margin-bottom':'0px','margin-left':'0px','clip-path':'none','clip':'auto','background-attachment':'scroll','background-blend-mode':'normal','background-clip':'border-box','background-origin':'padding-box','background-position':'0% 0%','background-position-x':'0%','background-position-y':'0%','background-repeat':'repeat','border-image-repeat':'stretch','column-count':'auto','column-width':'auto','column-rule-width':'3px','columns':'auto auto','font-size-adjust':'none','mask-image':'none','mask-position':'0% 0%','mask-border-width':'1','mask-border-slice':'0','mask-border-outset':'0','mask-border-source':'none','mask-border-repeat':'stretch','anchor-name':'none','position-anchor':'auto','position-area':'none','position-try-fallbacks':'none','position-try-order':'normal','font-stretch':'100%','font-width':'100%','contain-intrinsic-size':'none','contain-intrinsic-width':'none','contain-intrinsic-height':'none','contain-intrinsic-inline-size':'none','contain-intrinsic-block-size':'none','perspective':'none','perspective-origin':'50% 50%','transform-origin':'50% 50%','column-fill':'balance','column-span':'none','column-wrap':'nowrap','column-rule-style':'none','image-orientation':'from-image','image-rendering':'auto','content-visibility':'visible','rotate':'none','translate':'none','scale':'none' };\n"
-        "    const INHERITED_PROPS = new Set(['border-spacing','border-collapse','caption-side','empty-cells','color','cursor','direction','font-family','font-size','font-style','font-variant','font-weight','letter-spacing','line-height','list-style-type','quotes','text-align','text-indent','text-transform','visibility','white-space','word-spacing','writing-mode']);\n"
+        "    const NONNEG_PROPS = new Set(['flex-grow','flex-shrink','flex-basis','width','height','min-width','max-width','min-height','max-height','padding-top','padding-right','padding-bottom','padding-left','row-gap','column-gap','column-width','column-height','font-size','line-height','border-top-width','border-right-width','border-bottom-width','border-left-width','column-rule-width','border-spacing','fit-tolerance','mask-border-width','mask-border-slice','mask-border-outset','font-stretch','font-width','contain-intrinsic-size','contain-intrinsic-width','contain-intrinsic-height','contain-intrinsic-inline-size','contain-intrinsic-block-size','perspective']);\n"
+        "    const INITIAL_VAL = { 'grid-template-areas':'none','flex-grow':'0','flex-shrink':'1','flex-basis':'auto','order':'0','opacity':'1','z-index':'auto','row-gap':'normal','column-gap':'normal','letter-spacing':'normal','line-break':'auto','text-autospace':'normal','print-color-adjust':'economy','color-adjust':'economy','border-spacing':'0px 0px','padding-top':'0px','padding-right':'0px','padding-bottom':'0px','padding-left':'0px','margin-top':'0px','margin-right':'0px','margin-bottom':'0px','margin-left':'0px','clip-path':'none','clip':'auto','background-attachment':'scroll','background-blend-mode':'normal','background-clip':'border-box','background-origin':'padding-box','background-position':'0% 0%','background-position-x':'0%','background-position-y':'0%','background-repeat':'repeat','border-image-repeat':'stretch','column-count':'auto','column-width':'auto','column-rule-width':'3px','columns':'auto auto','font-size-adjust':'none','mask-image':'none','mask-position':'0% 0%','mask-border-width':'1','mask-border-slice':'0','mask-border-outset':'0','mask-border-source':'none','mask-border-repeat':'stretch','anchor-name':'none','position-anchor':'auto','position-area':'none','position-try-fallbacks':'none','position-try-order':'normal','font-stretch':'100%','font-width':'100%','contain-intrinsic-size':'none','contain-intrinsic-width':'none','contain-intrinsic-height':'none','contain-intrinsic-inline-size':'none','contain-intrinsic-block-size':'none','perspective':'none','perspective-origin':'50% 50%','transform-origin':'50% 50%','column-fill':'balance','column-span':'none','column-wrap':'nowrap','column-rule-style':'none','image-orientation':'from-image','image-rendering':'auto','content-visibility':'visible','object-view-box':'none','clip-rule':'nonzero','overflow-clip-margin':'0px','scroll-axis-lock':'auto','backface-visibility':'visible','rotate':'none','translate':'none','scale':'none' };\n"
+        "    const INHERITED_PROPS = new Set(['border-spacing','border-collapse','caption-side','empty-cells','color','cursor','direction','font-family','font-size','font-style','font-variant','font-weight','font-variation-settings','font-palette','clip-rule','line-break','text-autospace','print-color-adjust','color-adjust','letter-spacing','line-height','list-style-type','quotes','text-align','text-indent','text-transform','visibility','white-space','word-spacing','writing-mode']);\n"
         "    const INT_PROPS = new Set(['order','z-index']);\n"
         "    const NAMED_COLORS = { transparent:[0,0,0,0], black:[0,0,0,1], white:[255,255,255,1], red:[255,0,0,1], lime:[0,255,0,1], blue:[0,0,255,1], green:[0,128,0,1], yellow:[255,255,0,1], orange:[255,165,0,1], purple:[128,0,128,1], rebeccapurple:[102,51,153,1], gray:[128,128,128,1], grey:[128,128,128,1] };\n"
         "    const toKebab = k => { let s=String(k); if(s==='cssOffset') return 'offset'; if(s==='cssFloat') return 'float'; return s.startsWith('--')?s:s.replace(/[A-Z]/g,m=>'-'+m.toLowerCase()); };\n"
@@ -13510,7 +13698,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (d.unit === '%') return { px: 0, pct: d.num };\n"
         "        return null;\n"
         "      }\n"
-        "      const m = String(v).trim().match(/^calc\\(\\s*([^\\s+-]+)\\s*([+-])\\s*([^\\s)]+)\\s*\\)$/i);\n"
+        "      const m = String(v).trim().match(/^calc\\(\\s*([+-]?[^\\s+-]+)\\s*([+-])\\s*([^\\s)]+)\\s*\\)$/i);\n"
         "      if (!m) return null;\n"
         "      const a = parseDimVal(m[1]), b = parseDimVal(m[3]);\n"
         "      if (!a || !b) return null;\n"
@@ -13537,7 +13725,19 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    const _FONT_STRETCH_KW = { 'normal':'100%','ultra-condensed':'50%','extra-condensed':'62.5%','condensed':'75%','semi-condensed':'87.5%','semi-expanded':'112.5%','expanded':'125%','extra-expanded':'150%','ultra-expanded':'200%' };\n"
         "    const _LINE_WIDTH_KW = { 'thin':'1px','medium':'3px','thick':'5px' };\n"
         "    const _isLineWidthProp = p => p==='column-rule-width'||p==='outline-width'||p==='border-top-width'||p==='border-right-width'||p==='border-bottom-width'||p==='border-left-width';\n"
-        "    const normKfVal = (prop, v) => { const s=String(v).trim().toLowerCase(); if (prop==='font-size' && _FONT_SIZE_KW[s]) return _FONT_SIZE_KW[s]; if ((prop==='font-stretch'||prop==='font-width') && _FONT_STRETCH_KW[s]) return _FONT_STRETCH_KW[s]; if (_isLineWidthProp(prop) && _LINE_WIDTH_KW[s]) return _LINE_WIDTH_KW[s]; return ((s==='initial'||(s==='unset'&&!INHERITED_PROPS.has(prop))) && INITIAL_VAL[prop]!==undefined) ? INITIAL_VAL[prop] : v; };\n"
+        "    const _NKF_CACHE_MAX = 1024; const _nkfCache = new Map();\n"
+        "    const normKfVal = (prop, v) => {\n"
+        "      const ck = prop + '\\x00' + v;\n"
+        "      const hit = _nkfCache.get(ck); if (hit !== undefined) return hit;\n"
+        "      const s = String(v).trim().toLowerCase();\n"
+        "      let res = v;\n"
+        "      if (prop === 'font-size' && _FONT_SIZE_KW[s]) res = _FONT_SIZE_KW[s];\n"
+        "      else if ((prop === 'font-stretch' || prop === 'font-width') && _FONT_STRETCH_KW[s]) res = _FONT_STRETCH_KW[s];\n"
+        "      else if (_isLineWidthProp(prop) && _LINE_WIDTH_KW[s]) res = _LINE_WIDTH_KW[s];\n"
+        "      else if ((s === 'initial' || (s === 'unset' && !INHERITED_PROPS.has(prop))) && INITIAL_VAL[prop] !== undefined) res = INITIAL_VAL[prop];\n"
+        "      if (_nkfCache.size >= _NKF_CACHE_MAX) _nkfCache.clear();\n"
+        "      _nkfCache.set(ck, res); return res;\n"
+        "    };\n"
         "    const _parseTrackList = s => {\n"
         "      const str = String(s || '').trim(); if (!str || str === 'none') return null;\n"
         "      const toks = []; let i = 0;\n"
@@ -13695,6 +13895,20 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      if (si < 0) { const h = _expandBox4(toks); return { h, v: h.slice(), hasV: false }; }\n"
         "      return { h: _expandBox4(toks.slice(0, si)), v: _expandBox4(toks.slice(si + 1)), hasV: true };\n"
         "    };\n"
+        "    const _shapeLenToLin = x => {\n"
+        "      const cl = parseCalcLin(x); if (cl) return { pct: cl.pct, px: cl.px };\n"
+        "      const d = parseDimVal(x); if (!d) return null;\n"
+        "      if (d.unit === '%') return { pct: d.num, px: 0 };\n"
+        "      if (d.unit === 'px' || (d.unit === '' && d.num === 0)) return { pct: 0, px: d.num };\n"
+        "      return null;\n"
+        "    };\n"
+        "    const _fmtShapeLin = (pct, px) => {\n"
+        "      const zPct = Math.abs(pct) < 1e-6, zPx = Math.abs(px) < 1e-6;\n"
+        "      if (zPct && zPx) return '0px';\n"
+        "      if (zPct) return fmtNum(px) + 'px';\n"
+        "      if (zPx) return fmtNum(pct) + '%';\n"
+        "      return 'calc(' + fmtNum(pct) + '% ' + (px < 0 ? '- ' + fmtNum(-px) : '+ ' + fmtNum(px)) + 'px)';\n"
+        "    };\n"
         "    const _parseBasicShape = s => {\n"
         "      const m = String(s || '').trim().match(/^([a-z-]+)\\s*\\(([\\s\\S]*)\\)$/i);\n"
         "      if (!m) return null;\n"
@@ -13704,10 +13918,28 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        const ri = toks.findIndex(t => t.toLowerCase() === 'round');\n"
         "        const main = ri >= 0 ? toks.slice(0, ri) : toks;\n"
         "        const rnd = ri >= 0 ? _parseRoundPart(toks.slice(ri + 1)) : { h: ['0px','0px','0px','0px'], v: ['0px','0px','0px','0px'], hasV: false };\n"
-        "        const nums = fn === 'inset' ? _expandBox4(main) : main;\n"
-        "        if (nums.length !== 4) return null;\n"
-        "        if (nums.some(x => !parseDimVal(x) && !parseCalcLin(x))) return null;\n"
-        "        return { fn, nums, rnd, hasRnd: ri >= 0 };\n"
+        "        if (fn === 'inset') {\n"
+        "          const nums = _expandBox4(main);\n"
+        "          if (nums.length !== 4 || nums.some(x => !parseDimVal(x) && !parseCalcLin(x))) return null;\n"
+        "          return { fn: 'inset', nums, rnd, hasRnd: ri >= 0 };\n"
+        "        }\n"
+        "        if (main.length !== 4) return null;\n"
+        "        if (fn === 'rect') {\n"
+        "          /* CSS Shapes 1 §2.1: rect(t r b l) computes & interpolates as equivalent inset(). */\n"
+        "          const convStart = v => v.toLowerCase() === 'auto' ? '0%' : v;\n"
+        "          const convEnd = v => {\n"
+        "            if (v.toLowerCase() === 'auto') return '0%';\n"
+        "            const ln = _shapeLenToLin(v); return ln ? _fmtShapeLin(100 - ln.pct, -ln.px) : null;\n"
+        "          };\n"
+        "          const t = convStart(main[0]), r = convEnd(main[1]), b = convEnd(main[2]), l = convStart(main[3]);\n"
+        "          if (!t || !r || !b || !l || (!parseDimVal(t) && !parseCalcLin(t)) || (!parseDimVal(l) && !parseCalcLin(l))) return null;\n"
+        "          return { fn: 'inset', nums: [t, r, b, l], rnd, hasRnd: ri >= 0 };\n"
+        "        }\n"
+        "        /* CSS Shapes 1 §2.1: xywh(x y w h) -> inset(y (100%-x-w) (100%-y-h) x). */\n"
+        "        const lx = _shapeLenToLin(main[0]), ly = _shapeLenToLin(main[1]), lw = _shapeLenToLin(main[2]), lh = _shapeLenToLin(main[3]);\n"
+        "        if (!lx || !ly || !lw || !lh) return null;\n"
+        "        const nums = [_fmtShapeLin(ly.pct, ly.px), _fmtShapeLin(100 - lx.pct - lw.pct, -(lx.px + lw.px)), _fmtShapeLin(100 - ly.pct - lh.pct, -(ly.px + lh.px)), _fmtShapeLin(lx.pct, lx.px)];\n"
+        "        return { fn: 'inset', nums, rnd, hasRnd: ri >= 0 };\n"
         "      }\n"
         "      if (fn === 'circle' || fn === 'ellipse') {\n"
         "        const atM = body.match(/^([\\s\\S]*?)(?:\\bat\\b([\\s\\S]+))?$/i);\n"
@@ -13725,11 +13957,17 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        const parts = []; let d = 0, st = 0;\n"
         "        for (let i = 0; i < body.length; i++) { const c = body[i]; if (c === '(') d++; else if (c === ')' && d > 0) d--; else if (c === ',' && d === 0) { parts.push(body.slice(st, i).trim()); st = i + 1; } }\n"
         "        if (st <= body.length) parts.push(body.slice(st).trim());\n"
-        "        let rule = 'nonzero', hasRule = false;\n"
-        "        if (parts.length && /^(?:nonzero|evenodd)$/i.test(parts[0])) { rule = parts.shift().toLowerCase(); hasRule = true; }\n"
+        "        let rule = 'nonzero', hasRule = false, roundLen = '0px', hasRound = false;\n"
+        "        if (parts.length) {\n"
+        "          const hToks = parts[0].match(/(?:calc|min|max|clamp)\\([^)]*\\)|\\S+/gi) || [];\n"
+        "          if (hToks.length === 1 && /^(?:nonzero|evenodd)$/i.test(hToks[0])) { rule = hToks[0].toLowerCase(); hasRule = true; parts.shift(); }\n"
+        "          else if (hToks.length === 2 && hToks[0].toLowerCase() === 'round' && (parseDimVal(hToks[1]) || parseCalcLin(hToks[1]))) { roundLen = hToks[1]; hasRound = true; parts.shift(); }\n"
+        "          else if (hToks.length === 3 && /^(?:nonzero|evenodd)$/i.test(hToks[0]) && hToks[1].toLowerCase() === 'round' && (parseDimVal(hToks[2]) || parseCalcLin(hToks[2]))) { rule = hToks[0].toLowerCase(); hasRule = true; roundLen = hToks[2]; hasRound = true; parts.shift(); }\n"
+        "          else if (hToks.length === 3 && hToks[0].toLowerCase() === 'round' && (parseDimVal(hToks[1]) || parseCalcLin(hToks[1])) && /^(?:nonzero|evenodd)$/i.test(hToks[2])) { roundLen = hToks[1]; hasRound = true; rule = hToks[2].toLowerCase(); hasRule = true; parts.shift(); }\n"
+        "        }\n"
         "        const pts = parts.map(pt => pt.match(/(?:calc|min|max|clamp)\\([^)]*\\)|\\S+/gi) || []);\n"
         "        if (!pts.length || pts.some(pt => pt.length !== 2 || (!parseDimVal(pt[0]) && !parseCalcLin(pt[0])) || (!parseDimVal(pt[1]) && !parseCalcLin(pt[1])))) return null;\n"
-        "        return { fn, rule, hasRule, pts };\n"
+        "        return { fn, rule, hasRule, roundLen, hasRound, pts };\n"
         "      }\n"
         "      return null;\n"
         "    };\n"
@@ -13739,11 +13977,30 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      if (m) return { shape: m[1].trim(), box: m[2].toLowerCase() };\n"
         "      return { shape: s, box: 'border-box' };\n"
         "    };\n"
+        "    const _canonBasicShapeRect = raw => {\n"
+        "      const sb = _splitShapeAndBox(raw);\n"
+        "      if (!/^(?:xywh|rect)\\(/i.test(sb.shape)) return raw;\n"
+        "      const a = _parseBasicShape(sb.shape);\n"
+        "      if (!a || a.fn !== 'inset') return raw;\n"
+        "      let s = 'inset(' + _compactBox4(a.nums).join(' ');\n"
+        "      if (a.hasRnd) {\n"
+        "        const ch = _compactBox4(a.rnd.h), cv = _compactBox4(a.rnd.v);\n"
+        "        s += ' round ' + ch.join(' ') + ((a.rnd.hasV || cv.join(' ') !== ch.join(' ')) ? (' / ' + cv.join(' ')) : '');\n"
+        "      }\n"
+        "      return s + ')' + (sb.box === 'border-box' ? '' : (' ' + sb.box));\n"
+        "    };\n"
         "    const _interpShapeFn = (fromShape, toShape, p) => {\n"
         "      const ma = fromShape.match(/^shape\\(([\\s\\S]*)\\)$/i), mb = toShape.match(/^shape\\(([\\s\\S]*)\\)$/i);\n"
         "      if (!ma || !mb) return null;\n"
         "      const pa = ma[1].split(',').map(x => x.trim()), pb = mb[1].split(',').map(x => x.trim());\n"
         "      if (pa.length !== pb.length || !pa.length) return null;\n"
+        "      const normKw = tk => {\n"
+        "        const lw = tk.toLowerCase();\n"
+        "        if (lw === 'top' || lw === 'left') return '0%';\n"
+        "        if (lw === 'bottom' || lw === 'right') return '100%';\n"
+        "        if (lw === 'center') return '50%';\n"
+        "        return tk;\n"
+        "      };\n"
         "      const out = [];\n"
         "      for (let i = 0; i < pa.length; i++) {\n"
         "        const ta = pa[i].match(/(?:calc|min|max|clamp)\\([^)]*\\)|\\S+/gi) || [];\n"
@@ -13751,8 +14008,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (ta.length !== tb.length) return null;\n"
         "        const row = [];\n"
         "        for (let j = 0; j < ta.length; j++) {\n"
-        "          if (ta[j].toLowerCase() === tb[j].toLowerCase() && !parseDimVal(ta[j]) && !parseCalcLin(ta[j])) { row.push(ta[j]); continue; }\n"
-        "          const v = _interpShapeLen(ta[j], tb[j], p, false); if (!v) return null;\n"
+        "          const al = ta[j].toLowerCase(), bl = tb[j].toLowerCase();\n"
+        "          const na = normKw(ta[j]), nb = normKw(tb[j]);\n"
+        "          if (al === bl && na === ta[j] && nb === tb[j] && !parseDimVal(ta[j]) && !parseCalcLin(ta[j])) { row.push(ta[j]); continue; }\n"
+        "          if (al === bl && na !== ta[j]) { row.push(ta[j]); continue; }\n"
+        "          const v = _interpShapeLen(na, nb, p, false); if (!v) return null;\n"
         "          row.push(v);\n"
         "        }\n"
         "        out.push(row.join(' '));\n"
@@ -13797,7 +14057,14 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "          if (!x || !y) return null;\n"
         "          op.push(x + ' ' + y);\n"
         "        }\n"
-        "        return 'polygon(' + (a.hasRule || b.hasRule ? (a.rule + ', ') : '') + op.join(', ') + ')' + boxSuffix;\n"
+        "        let hdr = '';\n"
+        "        if (a.hasRule || b.hasRule) hdr += a.rule;\n"
+        "        if (a.hasRound || b.hasRound) {\n"
+        "          const rl = _interpShapeLen(a.roundLen || '0px', b.roundLen || '0px', p, true);\n"
+        "          if (!rl) return null;\n"
+        "          if (parseFloat(rl) > 0 || rl.indexOf('%') >= 0) hdr += (hdr ? ' ' : '') + 'round ' + rl;\n"
+        "        }\n"
+        "        return 'polygon(' + (hdr ? (hdr + ', ') : '') + op.join(', ') + ')' + boxSuffix;\n"
         "      }\n"
         "      return null;\n"
         "    };\n"
@@ -14094,16 +14361,28 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      if (fn === 'perspective') return 'perspective';\n"
         "      return fn;\n"
         "    };\n"
-        "    const _tfFnToMat4 = item => {\n"
+        "    const _tfFnToMat4 = (item, box) => {\n"
         "      const fn = item.fn, a = item.args;\n"
-        "      const numPx = x => { const d = parseDimVal(x); return (d && (d.unit==='px'||d.unit===''&&d.num===0)) ? d.num : null; };\n"
+        "      const bw = (box && Number.isFinite(box.w)) ? box.w : NaN;\n"
+        "      const bh = (box && Number.isFinite(box.h)) ? box.h : NaN;\n"
+        "      const fs = (box && Number.isFinite(box.fs) && box.fs > 0) ? box.fs : 16;\n"
+        "      const numPx = (x, basis) => {\n"
+        "        const cl = parseCalcLin(x);\n"
+        "        if (cl && Math.abs(cl.pct) > TF_EPS) return Number.isFinite(basis) ? (cl.px + basis * cl.pct * 0.01) : null;\n"
+        "        const d = parseDimVal(x);\n"
+        "        if (!d) return null;\n"
+        "        if (d.unit === 'px' || (d.unit === '' && d.num === 0)) return d.num;\n"
+        "        if (d.unit === '%') return Number.isFinite(basis) ? (basis * d.num * 0.01) : null;\n"
+        "        if (d.unit === 'em' || d.unit === 'rem') return d.num * fs;\n"
+        "        return null;\n"
+        "      };\n"
         "      const numOnly = x => { const n = Number(x); return Number.isFinite(n) ? n : null; };\n"
         "      if (fn === 'matrix') { const n = a.map(numOnly); return (n.length===6 && n.every(v=>v!==null)) ? [n[0],n[1],0,0, n[2],n[3],0,0, 0,0,1,0, n[4],n[5],0,1] : null; }\n"
         "      if (fn === 'matrix3d') { const n = a.map(numOnly); return (n.length===16 && n.every(v=>v!==null)) ? n : null; }\n"
         "      if (fn === 'translate' || fn === 'translatex' || fn === 'translatey' || fn === 'translatez' || fn === 'translate3d') {\n"
-        "        const tx = fn==='translatey'||fn==='translatez' ? 0 : numPx(a[0]||'0px');\n"
-        "        const ty = fn==='translatey' ? numPx(a[0]||'0px') : (fn==='translate'||fn==='translate3d' ? numPx(a[1]||'0px') : 0);\n"
-        "        const tz = fn==='translatez' ? numPx(a[0]||'0px') : (fn==='translate3d' ? numPx(a[2]||'0px') : 0);\n"
+        "        const tx = fn==='translatey'||fn==='translatez' ? 0 : numPx(a[0]||'0px', bw);\n"
+        "        const ty = fn==='translatey' ? numPx(a[0]||'0px', bh) : (fn==='translate'||fn==='translate3d' ? numPx(a[1]||'0px', bh) : 0);\n"
+        "        const tz = fn==='translatez' ? numPx(a[0]||'0px', NaN) : (fn==='translate3d' ? numPx(a[2]||'0px', NaN) : 0);\n"
         "        if (tx===null||ty===null||tz===null) return null;\n"
         "        return [1,0,0,0, 0,1,0,0, 0,0,1,0, tx,ty,tz,1];\n"
         "      }\n"
@@ -14125,10 +14404,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      if (fn === 'skewx') { const r=_angToRad(a[0]); return r===null?null:[1,0,0,0, Math.tan(r),1,0,0, 0,0,1,0, 0,0,0,1]; }\n"
         "      if (fn === 'skewy') { const r=_angToRad(a[0]); return r===null?null:[1,Math.tan(r),0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }\n"
         "      if (fn === 'skew') { const rx=_angToRad(a[0]), ry=_angToRad(a[1]||'0deg'); return (rx===null||ry===null)?null:[1,Math.tan(ry),0,0, Math.tan(rx),1,0,0, 0,0,1,0, 0,0,0,1]; }\n"
-        "      if (fn === 'perspective') { const d=numPx(a[0]); if (d===null||d<=0) return null; return [1,0,0,0, 0,1,0,0, 0,0,1,-1/d, 0,0,0,1]; }\n"
+        "      if (fn === 'perspective') { if (String(a[0]||'').trim().toLowerCase() === 'none') return _mat4Id(); const d=numPx(a[0], NaN); if (d===null||d<=0) return null; return [1,0,0,0, 0,1,0,0, 0,0,1,-1/d, 0,0,0,1]; }\n"
         "      return null;\n"
         "    };\n"
-        "    const _tfListToMat4 = list => { let M = _mat4Id(); for (const it of list) { const f = _tfFnToMat4(it); if (!f) return null; M = _mat4Mul(M, f); } return M; };\n"
+        "    const _tfListToMat4 = (list, box) => { let M = _mat4Id(); for (const it of list) { const f = _tfFnToMat4(it, box); if (!f) return null; M = _mat4Mul(M, f); } return M; };\n"
         "    const _tfTo3D = item => {\n"
         "      const fn = item.fn, a = item.args;\n"
         "      if (fn === 'translatex') return { g:'translate', v:[a[0]||'0px','0px','0px'] };\n"
@@ -14192,16 +14471,123 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      return 'matrix3d(' + rm.map(_fmtTfNum).join(', ') + ')';\n"
         "    };\n"
-        "    const _fmtTfComputed = s => {\n"
+        "    const _fmtTfComputed = (s, box) => {\n"
         "      const t = String(s||'').trim();\n"
         "      if (!t || t === 'none') return 'none';\n"
         "      if (/^matrix(?:3d)?\\([^)]*\\)$/i.test(t)) return t;\n"
         "      const l = _parseTfList(t); if (!l) return t;\n"
-        "      const M = _tfListToMat4(l); if (!M) return t;\n"
+        "      const M = _tfListToMat4(l, box); if (!M) return t;\n"
         "      const is2d = Math.abs(M[2])<TF_EPS && Math.abs(M[3])<TF_EPS && Math.abs(M[6])<TF_EPS && Math.abs(M[7])<TF_EPS && Math.abs(M[8])<TF_EPS && Math.abs(M[9])<TF_EPS && Math.abs(M[10]-1)<TF_EPS && Math.abs(M[11])<TF_EPS && Math.abs(M[14])<TF_EPS && Math.abs(M[15]-1)<TF_EPS;\n"
         "      return is2d ? ('matrix(' + [_fmtTfNum(M[0]),_fmtTfNum(M[1]),_fmtTfNum(M[4]),_fmtTfNum(M[5]),_fmtTfNum(M[12]),_fmtTfNum(M[13])].join(', ') + ')') : ('matrix3d(' + M.map(_fmtTfNum).join(', ') + ')');\n"
         "    };\n"
-        "    const _interpTransform = (fromStr, toStr, p) => {\n"
+        "    const _interpTransformInline = (fromStr, toStr, p) => {\n"
+        "      const f = String(fromStr||'').trim(), t = String(toStr||'').trim();\n"
+        "      if (f === 'none' && t === 'none') return 'none';\n"
+        "      const l0 = _parseTfList(f), l1 = _parseTfList(t);\n"
+        "      if (!l0 || !l1 || l0.length !== l1.length || !l0.length) return _interpTransform(fromStr, toStr, p);\n"
+        "      const is3dFn = fn => /^(?:translatez|translate3d|scalez|scale3d|rotatex|rotatey|rotatez|rotate3d|matrix3d)$/.test(fn);\n"
+        "      const out = [];\n"
+        "      for (let i = 0; i < l0.length; i++) {\n"
+        "        const a = l0[i], b = l1[i], g0 = _tfGroup(a.fn), g1 = _tfGroup(b.fn);\n"
+        "        if (g0 !== g1) return _interpTransform(fromStr, toStr, p);\n"
+        "        if (g0 === 'translate') {\n"
+        "          const t0 = _tfTo3D(a), t1 = _tfTo3D(b); if (!t0 || !t1) return null;\n"
+        "          const iv = [0,1,2].map(k => _interpShapeLen(t0.v[k], t1.v[k], p, false));\n"
+        "          if (iv.some(x => !x)) return null;\n"
+        "          if (a.fn === 'translatex' && b.fn === 'translatex') out.push(`translateX(${iv[0]})`);\n"
+        "          else if (a.fn === 'translatey' && b.fn === 'translatey') out.push(`translateY(${iv[1]})`);\n"
+        "          else if (a.fn === 'translatez' && b.fn === 'translatez') out.push(`translateZ(${iv[2]})`);\n"
+        "          else if (is3dFn(a.fn) || is3dFn(b.fn)) out.push(`translate3d(${iv[0]}, ${iv[1]}, ${iv[2]})`);\n"
+        "          else out.push((iv[1] === '0px' || iv[1] === '0%') ? `translate(${iv[0]})` : `translate(${iv[0]}, ${iv[1]})`);\n"
+        "        } else if (g0 === 'scale') {\n"
+        "          const s0 = _tfTo3D(a), s1 = _tfTo3D(b); if (!s0 || !s1) return null;\n"
+        "          const v = [0,1,2].map(k => _fmtTfNum(s0.v[k] + p*(s1.v[k] - s0.v[k])));\n"
+        "          if (a.fn === 'scalex' && b.fn === 'scalex') out.push(`scaleX(${v[0]})`);\n"
+        "          else if (a.fn === 'scaley' && b.fn === 'scaley') out.push(`scaleY(${v[1]})`);\n"
+        "          else if (a.fn === 'scalez' && b.fn === 'scalez') out.push(`scaleZ(${v[2]})`);\n"
+        "          else if (is3dFn(a.fn) || is3dFn(b.fn)) out.push(`scale3d(${v[0]}, ${v[1]}, ${v[2]})`);\n"
+        "          else out.push(v[0] === v[1] ? `scale(${v[0]})` : `scale(${v[0]}, ${v[1]})`);\n"
+        "        } else if (g0 === 'rotate') {\n"
+        "          const toAx = it => {\n"
+        "            if (it.fn === 'rotate' || it.fn === 'rotatez') return { x:0, y:0, z:1, d:_angToDeg(it.args[0]) };\n"
+        "            if (it.fn === 'rotatex') return { x:1, y:0, z:0, d:_angToDeg(it.args[0]) };\n"
+        "            if (it.fn === 'rotatey') return { x:0, y:1, z:0, d:_angToDeg(it.args[0]) };\n"
+        "            if (it.fn === 'rotate3d') return { x:Number(it.args[0]), y:Number(it.args[1]), z:Number(it.args[2]), d:_angToDeg(it.args[3]) };\n"
+        "            return null;\n"
+        "          };\n"
+        "          const r0 = toAx(a), r1 = toAx(b); if (!r0 || !r1 || r0.d===null || r1.d===null) return null;\n"
+        "          const ang = _fmtTfNum(r0.d + p*(r1.d - r0.d));\n"
+        "          if (a.fn === b.fn && a.fn !== 'rotate3d') {\n"
+        "            const cname = a.fn === 'rotatex' ? 'rotateX' : a.fn === 'rotatey' ? 'rotateY' : a.fn === 'rotatez' ? 'rotateZ' : 'rotate';\n"
+        "            out.push(`${cname}(${ang}deg)`);\n"
+        "          } else {\n"
+        "            const ax = (Math.abs(r0.d) < TF_EPS) ? r1 : r0;\n"
+        "            out.push(`rotate3d(${_fmtTfNum(ax.x)}, ${_fmtTfNum(ax.y)}, ${_fmtTfNum(ax.z)}, ${ang}deg)`);\n"
+        "          }\n"
+        "        } else if (g0 === 'skew') {\n"
+        "          if (a.fn === 'skewx' && b.fn === 'skewx') out.push(`skewX(${_fmtTfNum(_angToDeg(a.args[0]) + p*(_angToDeg(b.args[0]) - _angToDeg(a.args[0])))}deg)`);\n"
+        "          else if (a.fn === 'skewy' && b.fn === 'skewy') out.push(`skewY(${_fmtTfNum(_angToDeg(a.args[0]) + p*(_angToDeg(b.args[0]) - _angToDeg(a.args[0])))}deg)`);\n"
+        "          else { const ax0=_angToDeg(a.args[0]), ay0=_angToDeg(a.args[1]||'0deg'), ax1=_angToDeg(b.args[0]), ay1=_angToDeg(b.args[1]||'0deg'); const sx=_fmtTfNum(ax0+p*(ax1-ax0)), sy=_fmtTfNum(ay0+p*(ay1-ay0)); out.push(sy==='0'?`skew(${sx}deg)`:`skew(${sx}deg, ${sy}deg)`); }\n"
+        "        } else if (g0 === 'perspective') {\n"
+        "          const s0 = String(a.args[0]||'').trim().toLowerCase(), s1 = String(b.args[0]||'').trim().toLowerCase();\n"
+        "          if (s0 === 'none' && s1 === 'none') out.push('perspective(none)');\n"
+        "          else { const invD = s => s==='none' ? 0 : (1 / parseDimVal(s).num); const iv = invD(s0) + p*(invD(s1) - invD(s0)); out.push(iv > TF_EPS ? `perspective(${_fmtTfNum(1/iv)}px)` : 'perspective(none)'); }\n"
+        "        } else {\n"
+        "          return _interpTransform(fromStr, toStr, p);\n"
+        "        }\n"
+        "      }\n"
+        "      return out.join(' ');\n"
+        "    };\n"
+        "    const _interpTransformOm = (fromStr, toStr, p) => {\n"
+        "      const f = String(fromStr||'').trim(), t = String(toStr||'').trim();\n"
+        "      if (f === 'none' && t === 'none') return 'none';\n"
+        "      const l0 = _parseTfList(f), l1 = _parseTfList(t);\n"
+        "      if (!l0 || !l1 || l0.length !== l1.length || !l0.length) return _interpTransform(fromStr, toStr, p);\n"
+        "      const is3dFn = fn => /^(?:translatez|translate3d|scalez|scale3d|rotatex|rotatey|rotatez|rotate3d|matrix3d)$/.test(fn);\n"
+        "      const out = [];\n"
+        "      for (let i = 0; i < l0.length; i++) {\n"
+        "        const a = l0[i], b = l1[i], g0 = _tfGroup(a.fn), g1 = _tfGroup(b.fn);\n"
+        "        if (g0 !== g1) return _interpTransform(fromStr, toStr, p);\n"
+        "        const any3d = is3dFn(a.fn) || is3dFn(b.fn);\n"
+        "        if (g0 === 'translate') {\n"
+        "          const t0 = _tfTo3D(a), t1 = _tfTo3D(b); if (!t0 || !t1) return null;\n"
+        "          const iv = [0,1,2].map(k => _interpShapeLen(t0.v[k], t1.v[k], p, false));\n"
+        "          if (iv.some(x => !x)) return null;\n"
+        "          out.push(any3d ? `translate3d(${iv[0]}, ${iv[1]}, ${iv[2]})` : `translate(${iv[0]}, ${iv[1]})`);\n"
+        "        } else if (g0 === 'scale') {\n"
+        "          const s0 = _tfTo3D(a), s1 = _tfTo3D(b); if (!s0 || !s1) return null;\n"
+        "          const v = [0,1,2].map(k => _fmtTfNum(s0.v[k] + p*(s1.v[k] - s0.v[k])));\n"
+        "          out.push(any3d ? `scale3d(${v[0]}, ${v[1]}, ${v[2]})` : `scale(${v[0]}, ${v[1]})`);\n"
+        "        } else if (g0 === 'rotate') {\n"
+        "          const toAx = it => {\n"
+        "            if (it.fn === 'rotate' || it.fn === 'rotatez') return { x:0, y:0, z:1, d:_angToDeg(it.args[0]) };\n"
+        "            if (it.fn === 'rotatex') return { x:1, y:0, z:0, d:_angToDeg(it.args[0]) };\n"
+        "            if (it.fn === 'rotatey') return { x:0, y:1, z:0, d:_angToDeg(it.args[0]) };\n"
+        "            if (it.fn === 'rotate3d') return { x:Number(it.args[0]), y:Number(it.args[1]), z:Number(it.args[2]), d:_angToDeg(it.args[3]) };\n"
+        "            return null;\n"
+        "          };\n"
+        "          const r0 = toAx(a), r1 = toAx(b); if (!r0 || !r1 || r0.d===null || r1.d===null) return null;\n"
+        "          if (!any3d && a.fn === 'rotate' && b.fn === 'rotate') { out.push(`rotate(${_fmtTfNum(r0.d + p*(r1.d - r0.d))}deg)`); }\n"
+        "          else {\n"
+        "            const ax = (Math.abs(r0.d) < TF_EPS) ? r1 : r0;\n"
+        "            const ang = _fmtTfNum(r0.d + p*(r1.d - r0.d));\n"
+        "            out.push(`rotate3d(${_fmtTfNum(ax.x)}, ${_fmtTfNum(ax.y)}, ${_fmtTfNum(ax.z)}, ${ang}deg)`);\n"
+        "          }\n"
+        "        } else if (g0 === 'skew') {\n"
+        "          if (a.fn === 'skewx' && b.fn === 'skewx') { out.push(`skewX(${_fmtTfNum(_angToDeg(a.args[0]) + p*(_angToDeg(b.args[0]) - _angToDeg(a.args[0])))}deg)`); }\n"
+        "          else if (a.fn === 'skewy' && b.fn === 'skewy') { out.push(`skewY(${_fmtTfNum(_angToDeg(a.args[0]) + p*(_angToDeg(b.args[0]) - _angToDeg(a.args[0])))}deg)`); }\n"
+        "          else { const ax0=_angToDeg(a.args[0]), ay0=_angToDeg(a.args[1]||'0deg'), ax1=_angToDeg(b.args[0]), ay1=_angToDeg(b.args[1]||'0deg'); out.push(`skew(${_fmtTfNum(ax0+p*(ax1-ax0))}deg, ${_fmtTfNum(ay0+p*(ay1-ay0))}deg)`); }\n"
+        "        } else if (g0 === 'perspective') {\n"
+        "          const s0 = String(a.args[0]||'').trim().toLowerCase(), s1 = String(b.args[0]||'').trim().toLowerCase();\n"
+        "          if (s0 === 'none' && s1 === 'none') { out.push('perspective(none)'); }\n"
+        "          else { const invD = s => s==='none' ? 0 : (1 / parseDimVal(s).num); const iv = invD(s0) + p*(invD(s1) - invD(s0)); out.push(iv > TF_EPS ? `perspective(${_fmtTfNum(1/iv)}px)` : 'perspective(none)'); }\n"
+        "        } else {\n"
+        "          return _interpTransform(fromStr, toStr, p);\n"
+        "        }\n"
+        "      }\n"
+        "      return out.join(' ');\n"
+        "    };\n"
+        "    const _interpTransform = (fromStr, toStr, p, box) => {\n"
         "      const f = String(fromStr||'').trim(), t = String(toStr||'').trim();\n"
         "      if (f === 'none' && t === 'none') return 'none';\n"
         "      const pm0 = _parseMat4(f), pm1 = _parseMat4(t);\n"
@@ -14218,16 +14604,16 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      const l0 = _parseTfList(f), l1 = _parseTfList(t);\n"
         "      if (!l0 || !l1) return null;\n"
-        "      if (!l0.length) { const o = l1.map(fn => _interpTfPair(null, fn, p)); return o.every(Boolean) ? _fmtTfComputed(o.join(' ')) : null; }\n"
-        "      if (!l1.length) { const o = l0.map(fn => _interpTfPair(fn, null, p)); return o.every(Boolean) ? _fmtTfComputed(o.join(' ')) : null; }\n"
+        "      if (!l0.length) { const o = l1.map(fn => _interpTfPair(null, fn, p)); return o.every(Boolean) ? _fmtTfComputed(o.join(' '), box) : null; }\n"
+        "      if (!l1.length) { const o = l0.map(fn => _interpTfPair(fn, null, p)); return o.every(Boolean) ? _fmtTfComputed(o.join(' '), box) : null; }\n"
         "      const n = Math.min(l0.length, l1.length), out = []; let k = 0;\n"
         "      for (; k < n; k++) { const s = _interpTfPair(l0[k], l1[k], p); if (!s) break; out.push(s); }\n"
-        "      if (k === l0.length && k === l1.length) return _fmtTfComputed(out.join(' '));\n"
-        "      if (k === l0.length) { let ok=true; for (let j=k;j<l1.length;j++){ const s=_interpTfPair(null,l1[j],p); if(!s){ok=false;break;} out.push(s);} if(ok) return _fmtTfComputed(out.join(' ')); }\n"
-        "      if (k === l1.length) { let ok=true; for (let j=k;j<l0.length;j++){ const s=_interpTfPair(l0[j],null,p); if(!s){ok=false;break;} out.push(s);} if(ok) return _fmtTfComputed(out.join(' ')); }\n"
+        "      if (k === l0.length && k === l1.length) return _fmtTfComputed(out.join(' '), box);\n"
+        "      if (k === l0.length) { let ok=true; for (let j=k;j<l1.length;j++){ const s=_interpTfPair(null,l1[j],p); if(!s){ok=false;break;} out.push(s);} if(ok) return _fmtTfComputed(out.join(' '), box); }\n"
+        "      if (k === l1.length) { let ok=true; for (let j=k;j<l0.length;j++){ const s=_interpTfPair(l0[j],null,p); if(!s){ok=false;break;} out.push(s);} if(ok) return _fmtTfComputed(out.join(' '), box); }\n"
         "      const _has3dTail = l0.slice(k).concat(l1.slice(k)).some(it => /^(?:matrix3d|translatez|translate3d|scalez|scale3d|rotatex|rotatey|rotate3d|perspective)$/.test(it.fn));\n"
-        "      const m0 = _tfListToMat4(l0.slice(k)), m1 = _tfListToMat4(l1.slice(k));\n"
-        "      if (m0 && m1) { const ms = _interpMat4Pair(m0, m1, p, _has3dTail); if (ms) { out.push(ms); return _fmtTfComputed(out.join(' ')); } }\n"
+        "      const m0 = _tfListToMat4(l0.slice(k), box), m1 = _tfListToMat4(l1.slice(k), box);\n"
+        "      if (m0 && m1) { const ms = _interpMat4Pair(m0, m1, p, _has3dTail); if (ms) { out.push(ms); return _fmtTfComputed(out.join(' '), box); } }\n"
         "      return null;\n"
         "    };\n"
         "    const _composeRotateVal = (baseStr, addStr) => {\n"
@@ -14285,8 +14671,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      return null;\n"
         "    };\n"
-        "    const _parseBoxShadowList = s => {\n"
+        "    const _parseBoxShadowList = (s, defaultColStr) => {\n"
         "      const t = String(s||'').trim(); if (!t || t === 'none') return [];\n"
+        "      const defCol = (defaultColStr && parseColorVal(defaultColStr)) || [0,0,0,1];\n"
         "      const parts = []; let d = 0, st = 0;\n"
         "      for (let i = 0; i < t.length; i++) { const c = t[i]; if (c==='(') d++; else if (c===')'&&d>0) d--; else if (c===','&&d===0) { parts.push(t.slice(st,i).trim()); st=i+1; } }\n"
         "      parts.push(t.slice(st).trim());\n"
@@ -14294,10 +14681,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      for (const seg of parts) {\n"
         "        const toks = seg.match(/(?:rgba?|hsla?)\\([^)]*\\)|\\S+/gi) || [];\n"
         "        if (!toks.length) return null;\n"
-        "        let inset = false, col = [0,0,0,1], lens = [];\n"
+        "        let inset = false, col = defCol.slice(), lens = [];\n"
         "        for (const tk of toks) {\n"
         "          const tl = tk.toLowerCase();\n"
         "          if (tl === 'inset') { inset = true; continue; }\n"
+        "          if (tl === 'currentcolor') { col = defCol.slice(); continue; }\n"
         "          const cv = parseColorVal(tk); if (cv) { col = cv; continue; }\n"
         "          const dv = parseDimVal(tk); if (dv && (dv.unit==='px'||(dv.unit===''&&dv.num===0))) { lens.push(dv.num); continue; }\n"
         "          return null;\n"
@@ -14315,8 +14703,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      const cs = clA >= 1 ? `rgb(${clC(r)}, ${clC(g)}, ${clC(b)})` : `rgba(${clC(r)}, ${clC(g)}, ${clC(b)}, ${fmtNum(clA)})`;\n"
         "      return cs + ' ' + sh.lens.map(x => fmtNum(x) + 'px').join(' ') + (sh.inset ? ' inset' : '');\n"
         "    };\n"
-        "    const _interpBoxShadow = (fromStr, toStr, p) => {\n"
-        "      const a = _parseBoxShadowList(fromStr), b = _parseBoxShadowList(toStr);\n"
+        "    const _interpBoxShadow = (fromStr, toStr, p, curCol) => {\n"
+        "      const a = _parseBoxShadowList(fromStr, curCol), b = _parseBoxShadowList(toStr, curCol);\n"
         "      if (!a || !b) return null;\n"
         "      const n = Math.max(a.length, b.length); if (!n) return 'none';\n"
         "      const ALPHA_EPS = 1e-6;\n"
@@ -14337,8 +14725,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      return out.join(', ');\n"
         "    };\n"
-        "    const _composeBoxShadow = (baseStr, addStr, mode) => {\n"
-        "      const a = _parseBoxShadowList(baseStr), b = _parseBoxShadowList(addStr);\n"
+        "    const _composeBoxShadow = (baseStr, addStr, mode, curCol) => {\n"
+        "      const a = _parseBoxShadowList(baseStr, curCol), b = _parseBoxShadowList(addStr, curCol);\n"
         "      if (!a || !b) return null;\n"
         "      if (!a.length) return b.length ? b.map(_fmtBoxShadowOne).join(', ') : 'none';\n"
         "      if (!b.length) return a.map(_fmtBoxShadowOne).join(', ');\n"
@@ -14422,12 +14810,21 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    const _interpStretch = (a, b, p) => { const ma = String(a||'').trim().match(/^stretch\\(([\\s\\S]*)\\)$/i), mb = String(b||'').trim().match(/^stretch\\(([\\s\\S]*)\\)$/i); if (!ma || !mb) return null; const v = _interpShapeLen(ma[1].trim(), mb[1].trim(), p, false); return v ? ('stretch(' + v + ')') : null; };\n"
         "    const interpVal = (prop, fromStr, toStr, p) => {\n"
         "      fromStr = normKfVal(prop, fromStr); toStr = normKfVal(prop, toStr);\n"
+        "      if (prop === 'overflow-clip-margin') return p < 0.5 ? fromStr : toStr;\n"
         "      if (fromStr === toStr) {\n"
         "        if (prop === 'border-spacing') { const sp = String(fromStr).trim().split(/\\s+/); if (sp.length === 2 && sp[0] === sp[1]) return sp[0]; }\n"
         "        if (prop === 'background-position' || prop === 'mask-position' || prop === 'object-position') { const pl = _interpPosList(fromStr, toStr, 0); if (pl !== null) return pl; }\n"
         "        if (prop === 'background-position-x' || prop === 'background-position-y') { const pa = _interpPosAxis(fromStr, toStr, 0); if (pa !== null) return pa; }\n"
         "        if (prop === 'hyphenate-limit-chars') { const hl = _interpHyphenateLimitChars(fromStr, toStr, 0); if (hl !== null) return hl; }\n"
         "        return fromStr;\n"
+        "      }\n"
+        "      if (prop === 'letter-spacing' && (fromStr === 'normal' || toStr === 'normal')) {\n"
+        "        const a = (fromStr === 'normal') ? '0px' : fromStr;\n"
+        "        const b = (toStr === 'normal') ? '0px' : toStr;\n"
+        "        if (p === 0 && fromStr === 'normal') return 'normal';\n"
+        "        if (p === 1 && toStr === 'normal') return 'normal';\n"
+        "        const da = parseDimVal(a), db = parseDimVal(b);\n"
+        "        if (da && db && da.unit === db.unit) return fmtNum(da.num + p * (db.num - da.num)) + da.unit;\n"
         "      }\n"
         "      if (prop === 'box-shadow') { const bs = _interpBoxShadow(fromStr, toStr, p); if (bs !== null) return bs; }\n"
         "      if (prop === 'rotate') { const r = _interpRotate(fromStr, toStr, p); if (r !== null) return r; return p < 0.5 ? fromStr : toStr; }\n"
@@ -14440,10 +14837,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "        if (toStr === 'hidden' && fromStr !== 'hidden') return p < 1 ? fromStr : 'hidden';\n"
         "        return p < 0.5 ? fromStr : toStr;\n"
         "      }\n"
-        "      if (prop === 'clip-path' || prop === 'shape-outside') {\n"
+        "      if (prop === 'clip-path' || prop === 'shape-outside' || prop === 'object-view-box') {\n"
         "        const bs = _interpBasicShape(fromStr, toStr, p);\n"
         "        if (bs !== null) return bs;\n"
-        "        const pick = p < 0.5 ? fromStr : toStr;\n"
+        "        const pick = _canonBasicShapeRect(p < 0.5 ? fromStr : toStr);\n"
         "        return prop === 'clip-path' ? String(pick).replace(/\\s+border-box$/i, '') : pick;\n"
         "      }\n"
         "      if (prop === 'clip') {\n"
@@ -14684,7 +15081,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      }\n"
         "      return { auto: false, vals };\n"
         "    };\n"
-        "    const _fmtClipRect = r => r.auto ? 'auto' : ('rect(' + r.vals.map(v => v === null ? 'auto' : (fmtNum(v) + 'px')).join(' ') + ')');\n"
+        "    const _fmtClipRect = r => r.auto ? 'auto' : ('rect(' + r.vals.map(v => v === null ? 'auto' : (fmtNum(v) + 'px')).join(', ') + ')');\n"
         "    const _interpClip = (a, b, p) => {\n"
         "      const ra = _parseClipRect(a), rb = _parseClipRect(b);\n"
         "      if (!ra || !rb) return null;\n"
@@ -14730,41 +15127,40 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    };\n"
         "    const _parseColumns = s => {\n"
         "      const raw = String(s||'').trim(); if (!raw) return null;\n"
-        "      if (raw.indexOf('/') >= 0) {\n"
-        "        const sp = raw.split('/').map(x => x.trim()); if (sp.length !== 2) return null;\n"
-        "        const dw = sp[0] === 'auto' ? 'auto' : parseDimVal(sp[0]);\n"
-        "        const dh = sp[1] === 'auto' ? 'auto' : parseDimVal(sp[1]);\n"
-        "        if (dw === null || dh === null) return null;\n"
-        "        if ((dw !== 'auto' && dw.unit !== 'px') || (dh !== 'auto' && dh.unit !== 'px')) return null;\n"
-        "        return { slash: true, w: dw === 'auto' ? 'auto' : (fmtNum(Math.max(0, dw.num)) + 'px'), h: dh === 'auto' ? 'auto' : (fmtNum(Math.max(0, dh.num)) + 'px') };\n"
-        "      }\n"
-        "      const toks = raw.split(/\\s+/).filter(Boolean);\n"
-        "      if (!toks.length || toks.length > 2) return null;\n"
-        "      let w = 'auto', c = 'auto';\n"
-        "      for (const tk of toks) {\n"
+        "      const slashParts = raw.split('/').map(x => x.trim());\n"
+        "      if (slashParts.length > 2) return null;\n"
+        "      let w = 'auto', c = 'auto', h = 'auto';\n"
+        "      const lhsToks = slashParts[0].split(/\\s+/).filter(Boolean);\n"
+        "      if (!lhsToks.length || lhsToks.length > 2) return null;\n"
+        "      for (const tk of lhsToks) {\n"
         "        if (tk.toLowerCase() === 'auto') continue;\n"
         "        const d = parseDimVal(tk); if (!d) return null;\n"
         "        if (d.unit === '') c = String(Math.max(_MIN_COL_COUNT, Math.round(d.num)));\n"
         "        else if (d.unit === 'px') w = fmtNum(Math.max(0, d.num)) + 'px';\n"
         "        else return null;\n"
         "      }\n"
-        "      return { slash: false, w, c };\n"
+        "      if (slashParts.length === 2) {\n"
+        "        const ht = slashParts[1];\n"
+        "        if (!ht) return null;\n"
+        "        if (ht.toLowerCase() !== 'auto') {\n"
+        "          const dh = parseDimVal(ht); if (!dh || (dh.unit !== 'px' && !(dh.unit === '' && dh.num === 0))) return null;\n"
+        "          h = fmtNum(Math.max(0, dh.num)) + 'px';\n"
+        "        }\n"
+        "      }\n"
+        "      return { w, c, h };\n"
         "    };\n"
         "    const _interpColumns = (a, b, p) => {\n"
         "      const ca = _parseColumns(a), cb = _parseColumns(b);\n"
         "      if (!ca || !cb) return null;\n"
-        "      if (ca.slash || cb.slash) {\n"
-        "        if (!ca.slash || !cb.slash) return p < 0.5 ? a : b;\n"
-        "        const iw = (ca.w !== 'auto' && cb.w !== 'auto') ? (fmtNum(Math.max(0, parseDimVal(ca.w).num + p*(parseDimVal(cb.w).num - parseDimVal(ca.w).num))) + 'px') : (p < 0.5 ? ca.w : cb.w);\n"
-        "        const ih = (ca.h !== 'auto' && cb.h !== 'auto') ? (fmtNum(Math.max(0, parseDimVal(ca.h).num + p*(parseDimVal(cb.h).num - parseDimVal(ca.h).num))) + 'px') : (p < 0.5 ? ca.h : cb.h);\n"
-        "        return iw + ' / ' + ih;\n"
-        "      }\n"
-        "      const iw = (ca.w !== 'auto' && cb.w !== 'auto') ? (fmtNum(Math.max(0, parseDimVal(ca.w).num + p*(parseDimVal(cb.w).num - parseDimVal(ca.w).num))) + 'px') : (p < 0.5 ? ca.w : cb.w);\n"
-        "      const ic = (ca.c !== 'auto' && cb.c !== 'auto') ? String(Math.max(_MIN_COL_COUNT, Math.round(parseFloat(ca.c) + p*(parseFloat(cb.c) - parseFloat(ca.c))))) : (p < 0.5 ? ca.c : cb.c);\n"
-        "      if (iw === 'auto' && ic === 'auto') return 'auto auto';\n"
-        "      if (iw === 'auto') return ic;\n"
-        "      if (ic === 'auto') return iw;\n"
-        "      return iw + ' ' + ic;\n"
+        "      const canW = ca.w !== 'auto' && cb.w !== 'auto';\n"
+        "      const canC = ca.c !== 'auto' && cb.c !== 'auto';\n"
+        "      const canH = ca.h !== 'auto' && cb.h !== 'auto';\n"
+        "      if (!canW && !canC && !canH) return null;\n"
+        "      const iw = canW ? (fmtNum(Math.max(0, parseDimVal(ca.w).num + p*(parseDimVal(cb.w).num - parseDimVal(ca.w).num))) + 'px') : (p < 0.5 ? ca.w : cb.w);\n"
+        "      const ic = canC ? String(Math.max(_MIN_COL_COUNT, Math.round(parseFloat(ca.c) + p*(parseFloat(cb.c) - parseFloat(ca.c))))) : (p < 0.5 ? ca.c : cb.c);\n"
+        "      const ih = canH ? (fmtNum(Math.max(0, parseDimVal(ca.h).num + p*(parseDimVal(cb.h).num - parseDimVal(ca.h).num))) + 'px') : (p < 0.5 ? ca.h : cb.h);\n"
+        "      const lhs = (iw === 'auto' && ic === 'auto') ? 'auto auto' : (iw === 'auto' ? ic : (ic === 'auto' ? iw : (iw + ' ' + ic)));\n"
+        "      return ih !== 'auto' ? (lhs + ' / ' + ih) : lhs;\n"
         "    };\n"
         "    const _parseFsa = s => {\n"
         "      const t = String(s||'').trim().toLowerCase();\n"
@@ -14834,22 +15230,60 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      const parts = _splitTopComma(s); if (!parts.length) return null;\n"
         "      const out = []; for (const pt of parts) { const v = _parseBgSizeOne(pt); if (!v) return null; out.push(v); } return out;\n"
         "    };\n"
-        "    const _fmtBgSizeOne = b => b.kw ? b.kw : (b.w + ' ' + b.h);\n"
+        "    const _fmtBgSizeOne = b => b.kw ? b.kw : ((b.w.toLowerCase() === 'auto' && b.h.toLowerCase() === 'auto') ? 'auto' : (b.w + ' ' + b.h));\n"
+        "    const _parseFvsMap = s => {\n"
+        "      const t = String(s||'').trim(); if (!t || t.toLowerCase() === 'normal') return null;\n"
+        "      const mp = new Map();\n"
+        "      for (const part of t.split(',')) {\n"
+        "        const m = part.trim().match(/^['\"]([^'\"]{4})['\"]\\s+(-?\\d*\\.?\\d+(?:e[+-]?\\d+)?)$/i);\n"
+        "        if (!m) return null;\n"
+        "        mp.set(m[1], parseFloat(m[2]));\n"
+        "      }\n"
+        "      return mp.size ? Array.from(mp.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) : null;\n"
+        "    };\n"
+        "    const _canonFvs = s => { const m = _parseFvsMap(s); return m ? m.map(x => '\"' + x[0] + '\" ' + fmtNum(x[1])).join(', ') : String(s||'').trim(); };\n"
+        "    const _interpFontVarSettings = (fromStr, toStr, p) => {\n"
+        "      const f0 = _parseFvsMap(fromStr), f1 = _parseFvsMap(toStr);\n"
+        "      if (f0 && f1 && f0.length === f1.length && f0.every((x, i) => x[0] === f1[i][0])) {\n"
+        "        return f0.map((x, i) => '\"' + x[0] + '\" ' + fmtNum(x[1] + p * (f1[i][1] - x[1]))).join(', ');\n"
+        "      }\n"
+        "      return null;\n"
+        "    };\n"
+        "    const _composeFontVarSettings = (baseStr, addStr) => {\n"
+        "      const f0 = _parseFvsMap(baseStr), f1 = _parseFvsMap(addStr);\n"
+        "      if (f0 && f1 && f0.length === f1.length && f0.every((x, i) => x[0] === f1[i][0])) {\n"
+        "        return f0.map((x, i) => '\"' + x[0] + '\" ' + fmtNum(x[1] + f1[i][1])).join(', ');\n"
+        "      }\n"
+        "      return null;\n"
+        "    };\n"
+        "    const _resolveCssUrls = s => {\n"
+        "      const str = String(s || '');\n"
+        "      if (str.indexOf('url(') < 0 && str.indexOf('URL(') < 0) return str;\n"
+        "      const base = (globalThis.document && globalThis.document.baseURI) || (globalThis._gravityCurHref ? globalThis._gravityCurHref() : 'https://wpt.test/');\n"
+        "      return str.replace(/url\\(\\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\\s]+))\\s*\\)/gi, (m, q1, q2, q3) => {\n"
+        "        const raw = q1 !== undefined ? q1 : (q2 !== undefined ? q2 : (q3 || ''));\n"
+        "        if (!raw || raw.startsWith('#') || /^[a-z][a-z0-9+.-]*:/i.test(raw)) return 'url(\"' + raw + '\")';\n"
+        "        try { return 'url(\"' + new URL(raw, base).href + '\")'; } catch (_) { return m; }\n"
+        "      });\n"
+        "    };\n"
         "    const _interpBgSizeList = (fromStr, toStr, p) => {\n"
         "      const a = _parseBgSizeList(fromStr), b = _parseBgSizeList(toStr);\n"
         "      if (!a || !b) return null;\n"
         "      const n = (a.length === b.length) ? a.length : _lcm(a.length, b.length);\n"
         "      if (!n || n > 64) return null;\n"
-        "      const out = [];\n"
+        "      const out = []; let anyInterp = false;\n"
         "      for (let i = 0; i < n; i++) {\n"
         "        const s0 = a[i % a.length], s1 = b[i % b.length];\n"
-        "        if (s0.kw || s1.kw) { out.push(p < 0.5 ? _fmtBgSizeOne(s0) : _fmtBgSizeOne(s1)); continue; }\n"
+        "        if (s0.kw || s1.kw) { if (s0.kw && s0.kw === s1.kw) { out.push(s0.kw); anyInterp = true; } else { out.push(p < 0.5 ? _fmtBgSizeOne(s0) : _fmtBgSizeOne(s1)); } continue; }\n"
         "        const simpPct = x => { const l = parseCalcLin(x); return (l && Math.abs(l.px) < _POS_EPS && Math.abs(l.pct) > _POS_EPS && String(x).startsWith('calc(')) ? (fmtNum(Math.max(0, l.pct)) + '%') : x; };\n"
-        "        const iw = (s0.w.toLowerCase() === 'auto' || s1.w.toLowerCase() === 'auto') ? (p < 0.5 ? s0.w : s1.w) : simpPct(_interpShapeLen(s0.w, s1.w, p, true) || (p < 0.5 ? s0.w : s1.w));\n"
-        "        const ih = (s0.h.toLowerCase() === 'auto' || s1.h.toLowerCase() === 'auto') ? (p < 0.5 ? s0.h : s1.h) : simpPct(_interpShapeLen(s0.h, s1.h, p, true) || (p < 0.5 ? s0.h : s1.h));\n"
-        "        out.push(iw + ' ' + ih);\n"
+        "        const wA0 = s0.w.toLowerCase() === 'auto', wA1 = s1.w.toLowerCase() === 'auto';\n"
+        "        const hA0 = s0.h.toLowerCase() === 'auto', hA1 = s1.h.toLowerCase() === 'auto';\n"
+        "        if ((!wA0 && !wA1) || (!hA0 && !hA1)) anyInterp = true;\n"
+        "        const iw = (wA0 || wA1) ? (p < 0.5 ? s0.w : s1.w) : simpPct(_interpShapeLen(s0.w, s1.w, p, true) || (p < 0.5 ? s0.w : s1.w));\n"
+        "        const ih = (hA0 || hA1) ? (p < 0.5 ? s0.h : s1.h) : simpPct(_interpShapeLen(s0.h, s1.h, p, true) || (p < 0.5 ? s0.h : s1.h));\n"
+        "        out.push((iw.toLowerCase() === 'auto' && ih.toLowerCase() === 'auto') ? 'auto' : (iw + ' ' + ih));\n"
         "      }\n"
-        "      return out.join(', ');\n"
+        "      return anyInterp ? out.join(', ') : null;\n"
         "    };\n"
         "    const _composeBgSizeList = (baseStr, addStr) => {\n"
         "      const a = _parseBgSizeList(baseStr), b = _parseBgSizeList(addStr);\n"
@@ -14896,11 +15330,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      if (prop === 'perspective-origin' || prop === 'transform-origin') { const po = _interpPosList(fromStr, toStr, p); if (po !== null) return po; }\n"
         "      if (SIZE_PROPS.has(prop)) { const st = _interpStretch(fromStr, toStr, p); if (st !== null) return st; }\n"
         "      if (prop === 'font-variation-settings') {\n"
-        "        const parseFvs = s => { const out=[]; for (const part of String(s||'').split(',')) { const m=part.trim().match(/^['\"]([^'\"]{4})['\"]\\s+(-?\\d*\\.?\\d+(?:e[+-]?\\d+)?)$/i); if(!m) return null; out.push([m[1], parseFloat(m[2])]); } return out.length?out:null; };\n"
-        "        const f0 = parseFvs(fromStr), f1 = parseFvs(toStr);\n"
-        "        if (f0 && f1 && f0.length === f1.length && f0.every((x,i) => x[0] === f1[i][0])) {\n"
-        "          return f0.map((x,i) => '\"' + x[0] + '\" ' + fmtNum(x[1] + p*(f1[i][1] - x[1]))).join(', ');\n"
-        "        }\n"
+        "        const fvOut = _interpFontVarSettings(fromStr, toStr, p);\n"
+        "        if (fvOut !== null) return fvOut;\n"
+        "        return _canonFvs(p < 0.5 ? fromStr : toStr);\n"
         "      }\n"
         "      if (prop === 'font-palette') {\n"
         "        const normPal = s => {\n"
@@ -15224,6 +15656,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "    const SIZE_RES_CACHE_LIMIT = 512;\n"
     "    const sizeResCache = new Map();\n"
     "    const resolveCssValDirect = (el, pr, v, selfFontPx) => {\n"
+    "      if (pr === 'background-image' || pr === 'mask-image' || pr === 'mask-border-source' || pr === 'border-image-source' || pr === 'list-style-image') {\n"
+    "        v = _resolveCssUrls(v);\n"
+    "      }\n"
+    "      if (pr === 'font-variation-settings') v = _canonFvs(v);\n"
+    "      if (pr === 'clip-path' || pr === 'object-view-box') v = _canonBasicShapeRect(v);\n"
     "      if (selfFontPx && pr && pr.startsWith('font-') && /\\dem\\b/i.test(String(v || ''))) {\n"
     "        const sf = parseFloat(selfFontPx);\n"
     "        if (Number.isFinite(sf) && sf > 0) v = String(v).replace(/(-?\\d*\\.?\\d+)em\\b/gi, (_, n) => (parseFloat(n) * sf) + 'px');\n"
@@ -15284,7 +15721,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      return v;\n"
     "    };\n";
     static constexpr std::string_view kBootDomTraversalPart1cJs =
-    "    const animMap = new WeakMap(); const transMap = new WeakMap(); const snapMap = new WeakMap(); const kwSnapMap = new WeakMap(); const rawSizeMap = new WeakMap(); const rawTfMap = new WeakMap();\n"
+    "    const animMap = new WeakMap(); const transMap = new WeakMap(); const snapMap = new WeakMap(); const noTrMap = new WeakMap(); const kwSnapMap = new WeakMap(); const rawSizeMap = new WeakMap(); const rawTfMap = new WeakMap();\n"
     "    const captureSizeKws = el => {\n"
     "      const m = new Map();\n"
     "      if (globalThis._gravitySizeKeyword) {\n"
@@ -15313,7 +15750,21 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      if (_isTfSet) { const rv = String(nextRaw || '').trim(); if (rv) rawTfMap.set(el, rv); else rawTfMap.delete(el); }\n"
     "      if (!prop || prop.startsWith('animation') || prop.startsWith('transition')) return;\n"
     "      let snap = snapMap.get(el);\n"
-    "      if (!snap && el && el.isConnected && typeof globalThis.getComputedStyle === 'function') { const _cs0 = globalThis.getComputedStyle(el); if (_cs0 && typeof _cs0.getPropertyValue === 'function') _cs0.getPropertyValue('transition-duration'); snap = snapMap.get(el); }\n"
+    "      if (!snap && el && el.isConnected && typeof globalThis.getComputedStyle === 'function') {\n"
+    "        const rawSt = el.getAttributeNS(null, 'style') || '';\n"
+    "        const hasInlineTr = rawSt.indexOf('transition') >= 0;\n"
+    "        const curTrVer = String(globalThis._gravityStyleTextVer || 0) + '|' + ((document && document.adoptedStyleSheets) ? document.adoptedStyleSheets.length : 0);\n"
+    "        const curNoTrKey = (el.getAttribute('class') || '') + '|' + (el.getAttribute('id') || '') + '|' + curTrVer;\n"
+    "        if (hasInlineTr || noTrMap.get(el) !== curNoTrKey) {\n"
+    "          const mayTr = hasInlineTr || !globalThis._gravityNodeMayHaveTransition || globalThis._gravityNodeMayHaveTransition(el) || (curTrVer !== '0|0' && globalThis._gravityDocHasTransition && globalThis._gravityDocHasTransition());\n"
+    "          if (mayTr) {\n"
+    "            const _cs0 = globalThis.getComputedStyle(el);\n"
+    "            if (_cs0 && typeof _cs0.getPropertyValue === 'function') _cs0.getPropertyValue('transition-duration');\n"
+    "            snap = snapMap.get(el);\n"
+    "          }\n"
+    "          if (!snap && !hasInlineTr) noTrMap.set(el, curNoTrKey);\n"
+    "        }\n"
+    "      }\n"
     "      if (!snap) return;\n"
     "      let tp = el.style.getPropertyValue('transition-property') || snap.get('transition-property') || '';\n"
     "      let td = parseTimeMs(el.style.getPropertyValue('transition-duration') || snap.get('transition-duration') || '');\n"
@@ -15342,8 +15793,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      const _isSzCompPair = COMP_SIZE_PROPS.has(prop) && !!_parseAffineSize(prevRaw || prevN, el, prop) && (!nextRaw || !!_parseAffineSize(nextRaw || nextN, el, prop));\n"
     "      const _isCalcSzTr = _isSzSet && (parseSizeBasis(prevRaw || prevN).calcSize || parseSizeBasis(nextRaw || nextN).calcSize);\n"
     "      const _d0t = parseDimVal(prevN), _d1t = parseDimVal(nextN);\n"
-    "      const _dimCompat = !!(_d0t && _d1t && (_d0t.unit === _d1t.unit || (_d0t.unit === '' && _d0t.num === 0) || (_d1t.unit === '' && _d1t.num === 0) || ((_d0t.unit === 'px' || _d1t.unit === 'px') && _d0t.unit !== '%' && _d1t.unit !== '%' && (_d0t.num === 0 || _d1t.num === 0))));\n"
-    "      const isNumOrCol = !!(parseColorVal(prevN) && parseColorVal(nextN)) || _dimCompat || !!(parseCalcLin(prevN) && parseCalcLin(nextN)) || ((_isInfCalc(prevN) || _isInfCalc(nextN)) && (!!_d0t || _isInfCalc(prevN)) && (!!_d1t || _isInfCalc(nextN))) || (_isGridTrackProp(prop) && _canInterpTrackLists(prevN, nextN)) || ((prop === 'clip-path' || prop === 'shape-outside') && _canInterpBasicShape(prevN, nextN)) || (prop === 'clip' && _interpClip(prevN, nextN, 0.5) !== null) || (prop === 'mask-border-slice' && _interpMbs(prevN, nextN, 0.5) !== null) || (prop === 'columns' && _interpColumns(prevN, nextN, 0.5) !== null) || (prop === 'font-size-adjust' && _interpFsa(prevN, nextN, 0.5) !== null) || (prop === 'aspect-ratio' && _interpAspectRatio(prevN, nextN, 0.5) !== null) || (prop === 'text-indent' && _interpTextIndent(prevN, nextN, 0.5) !== null) || (prop === 'hyphenate-limit-chars' && _interpHyphenateLimitChars(prevN, nextN, 0.5) !== null) || ((prop === 'background-position-x' || prop === 'background-position-y') && _interpPosAxis(prevN, nextN, 0.5) !== null) || ((prop === 'background-position' || prop === 'mask-position' || prop === 'object-position' || prop === 'transform-origin' || prop === 'perspective-origin') && _interpPosList(prevN, nextN, 0.5) !== null) || (prop === 'box-shadow' && _interpBoxShadow(prevN, nextN, 0.5) !== null) || (prop === 'font-style' && _interpFontStyle(prevN, nextN, 0.5) !== null) || (SIZE_PROPS.has(prop) && _interpStretch(prevN, nextN, 0.5) !== null) || (prop === 'rotate' && _interpRotate(prevN, nextN, 0.5) !== null) || (prop === 'translate' && _interpTranslate(prevN, nextN, 0.5) !== null) || (prop === 'scale' && _interpScale(prevN, nextN, 0.5) !== null) || (prop === 'transform' && _interpTransform(prevN, nextN, 0.5) !== null) || _isSzCompPair || _isCalcSzTr;\n"
+    "      const _dimCompat = (prop !== 'overflow-clip-margin') && !!(_d0t && _d1t && (_d0t.unit === _d1t.unit || (_d0t.unit === '' && _d0t.num === 0) || (_d1t.unit === '' && _d1t.num === 0) || ((_d0t.unit === 'px' || _d1t.unit === 'px') && _d0t.unit !== '%' && _d1t.unit !== '%' && (_d0t.num === 0 || _d1t.num === 0))));\n"
+    "      const isNumOrCol = !!(parseColorVal(prevN) && parseColorVal(nextN)) || _dimCompat || !!(parseCalcLin(prevN) && parseCalcLin(nextN)) || ((_isInfCalc(prevN) || _isInfCalc(nextN)) && (!!_d0t || _isInfCalc(prevN)) && (!!_d1t || _isInfCalc(nextN))) || (_isGridTrackProp(prop) && _canInterpTrackLists(prevN, nextN)) || ((prop === 'clip-path' || prop === 'shape-outside' || prop === 'object-view-box') && _canInterpBasicShape(prevN, nextN)) || (prop === 'clip' && _interpClip(prevN, nextN, 0.5) !== null) || (prop === 'mask-border-slice' && _interpMbs(prevN, nextN, 0.5) !== null) || (prop === 'columns' && _interpColumns(prevN, nextN, 0.5) !== null) || (prop === 'font-size-adjust' && _interpFsa(prevN, nextN, 0.5) !== null) || (prop === 'font-variation-settings' && _interpFontVarSettings(prevN, nextN, 0.5) !== null) || (prop === 'font-palette' && !!prevN && !!nextN && prevN !== nextN) || ((prop === 'background-size' || prop === 'mask-size') && _interpBgSizeList(prevN, nextN, 0.5) !== null) || (prop === 'aspect-ratio' && _interpAspectRatio(prevN, nextN, 0.5) !== null) || (prop === 'text-indent' && _interpTextIndent(prevN, nextN, 0.5) !== null) || (prop === 'hyphenate-limit-chars' && _interpHyphenateLimitChars(prevN, nextN, 0.5) !== null) || ((prop === 'background-position-x' || prop === 'background-position-y') && _interpPosAxis(prevN, nextN, 0.5) !== null) || ((prop === 'background-position' || prop === 'mask-position' || prop === 'object-position' || prop === 'transform-origin' || prop === 'perspective-origin') && _interpPosList(prevN, nextN, 0.5) !== null) || (prop === 'box-shadow' && _interpBoxShadow(prevN, nextN, 0.5) !== null) || (prop === 'font-style' && _interpFontStyle(prevN, nextN, 0.5) !== null) || (SIZE_PROPS.has(prop) && _interpStretch(prevN, nextN, 0.5) !== null) || (prop === 'rotate' && _interpRotate(prevN, nextN, 0.5) !== null) || (prop === 'translate' && _interpTranslate(prevN, nextN, 0.5) !== null) || (prop === 'scale' && _interpScale(prevN, nextN, 0.5) !== null) || (prop === 'transform' && _interpTransform(prevN, nextN, 0.5) !== null) || _isSzCompPair || _isCalcSzTr;\n"
     "      if (!isNumOrCol && !allowDisc) return;\n"
     "      const delay = parseTimeMs(el.style.getPropertyValue('transition-delay') || snap.get('transition-delay') || shDelay);\n"
     "      const easing = el.style.getPropertyValue('transition-timing-function') || snap.get('transition-timing-function') || shEase || 'ease';\n"
@@ -15669,6 +16120,21 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "            const cs = _omParseCS(raw, fp);\n"
     "            if (cs) { const s = _omFmtCS(cs); return { toString(){ return s; } }; }\n"
     "          }\n"
+    "          if (pr === 'transform') {\n"
+    "            const anims = animMap.get(el) || [];\n"
+    "            for (let ai = anims.length - 1; ai >= 0; ai--) {\n"
+    "              const an = anims[ai];\n"
+    "              if (an && an.playState !== 'idle' && an._dur > 0 && an._kfs && an._kfs.length >= 2) {\n"
+    "                const rawT = Math.max(0, Math.min(1, (an._ct - (an._delay || 0)) / an._dur));\n"
+    "                const f0 = an._kfs[0].props && an._kfs[0].props['transform'];\n"
+    "                const f1 = an._kfs[an._kfs.length - 1].props && an._kfs[an._kfs.length - 1].props['transform'];\n"
+    "                if (f0 !== undefined && f1 !== undefined) {\n"
+    "                  const om = _interpTransformOm(f0, f1, evalEasing(an._kfs[0].easing || an._easing || 'linear', rawT));\n"
+    "                  if (om !== null) return { toString(){ return om; } };\n"
+    "                }\n"
+    "              }\n"
+    "            }\n"
+    "          }\n"
     "          const v = globalThis.getComputedStyle ? globalThis.getComputedStyle(el).getPropertyValue(pr) : '';\n"
     "          const m = String(v || '').trim().match(/^([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)([a-z%]*)$/i);\n"
     "          if (m && globalThis.CSSUnitValue) return new globalThis.CSSUnitValue(parseFloat(m[1]), m[2] === '%' ? 'percent' : (m[2] || 'number'));\n"
@@ -15728,8 +16194,25 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "        },\n"
     "        _dur: dur, _delay: delay, _easing: easing, _kfs: _normKfs(keyframes),\n"
     "        pause(){ this.playState='paused'; }, play(){ this.playState='running'; },\n"
+    "        commitStyles(){\n"
+    "          if (!this._el || !this._el.style || !this._kfs || this._kfs.length < 2 || this._dur <= 0) return;\n"
+    "          const rawT = Math.max(0, Math.min(1, (this._ct - (this._delay || 0)) / this._dur));\n"
+    "          const p = evalEasing(this._kfs[0].easing || this._easing || 'linear', rawT);\n"
+    "          const k0 = this._kfs[0].props || {}, k1 = this._kfs[this._kfs.length - 1].props || {};\n"
+    "          const keys = new Set(Object.keys(k0).concat(Object.keys(k1)));\n"
+    "          for (const prop of keys) {\n"
+    "            if (prop === 'transform' && k0[prop] !== undefined && k1[prop] !== undefined) {\n"
+    "              const iv = _interpTransformInline(k0[prop], k1[prop], p);\n"
+    "              if (iv !== null) { this._el.style.setProperty('transform', iv); continue; }\n"
+    "            }\n"
+    "            const cs = globalThis.getComputedStyle ? globalThis.getComputedStyle(this._el) : null;\n"
+    "            const v = cs ? cs.getPropertyValue(prop) : '';\n"
+    "            if (v) this._el.style.setProperty(prop, v);\n"
+    "          }\n"
+    "        },\n"
     "        cancel(){ const a=animMap.get(this._el); if(a){ const i=a.indexOf(this); if(i>=0) a.splice(i,1); } this.playState='idle'; },\n"
-    "        finish(){ this.currentTime = dur + delay; this.playState='finished'; },\n"
+    "        finish(){ this.currentTime = dur + delay; this.playState='finished'; },\n";
+    static constexpr std::string_view kBootDomTraversalPart1dJs =
     "        effect: null,\n"
     "        _el: this };\n"
     "      anim.effect = { getTiming(){ return o; }, getComputedTiming(){ return { duration: dur, delay, fill: o.fill||'none' }; }, getKeyframes(){ return anim._kfs; }, setKeyframes(nk){ anim._kfs=_normKfs(nk); if(globalThis._gravityMarkNodeDirty) globalThis._gravityMarkNodeDirty(anim._el); } };\n"
@@ -15779,29 +16262,30 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      };\n"
     "    }\n"
     "    let _inPreClassSnap = false, _trScanVer = -1, _trScanAdopted = -1, _trInDoc = false;\n"
+    "    globalThis._gravityDocHasTransition = () => {\n"
+    "      const curVer = globalThis._gravityStyleTextVer;\n"
+    "      const curAd = (document && document.adoptedStyleSheets) ? document.adoptedStyleSheets.length : 0;\n"
+    "      if (curVer !== _trScanVer || curAd !== _trScanAdopted) {\n"
+    "        _trInDoc = false;\n"
+    "        if (document && document.querySelectorAll) {\n"
+    "          for (const st of document.querySelectorAll('style')) {\n"
+    "            if ((st.textContent || '').indexOf('transition') >= 0) { _trInDoc = true; break; }\n"
+    "          }\n"
+    "        }\n"
+    "        if (!_trInDoc && document && document.adoptedStyleSheets) {\n"
+    "          for (const sh of document.adoptedStyleSheets) {\n"
+    "            if (sh && sh._css && sh._css.indexOf('transition') >= 0) { _trInDoc = true; break; }\n"
+    "          }\n"
+    "        }\n"
+    "        _trScanVer = curVer; _trScanAdopted = curAd;\n"
+    "      }\n"
+    "      return _trInDoc;\n"
+    "    };\n"
     "    globalThis._gravityPreClassSnap = el => {\n"
     "      if (!el || !el.isConnected || !globalThis.getComputedStyle) return false;\n"
     "      if (snapMap.has(el)) return true;\n"
     "      let hasTr = !!(el.style && el.style.getPropertyValue('transition'));\n"
-    "      if (!hasTr) {\n"
-    "        const curVer = globalThis._gravityStyleTextVer;\n"
-    "        const curAd = (document && document.adoptedStyleSheets) ? document.adoptedStyleSheets.length : 0;\n"
-    "        if (curVer !== _trScanVer || curAd !== _trScanAdopted) {\n"
-    "          _trInDoc = false;\n"
-    "          if (document && document.querySelectorAll) {\n"
-    "            for (const st of document.querySelectorAll('style')) {\n"
-    "              if ((st.textContent || '').indexOf('transition') >= 0) { _trInDoc = true; break; }\n"
-    "            }\n"
-    "          }\n"
-    "          if (!_trInDoc && document && document.adoptedStyleSheets) {\n"
-    "            for (const sh of document.adoptedStyleSheets) {\n"
-    "              if (sh && sh._css && sh._css.indexOf('transition') >= 0) { _trInDoc = true; break; }\n"
-    "            }\n"
-    "          }\n"
-    "          _trScanVer = curVer; _trScanAdopted = curAd;\n"
-    "        }\n"
-    "        hasTr = _trInDoc;\n"
-    "      }\n"
+    "      if (!hasTr) hasTr = globalThis._gravityDocHasTransition();\n"
     "      if (hasTr) { _inPreClassSnap = true; try { globalThis.getComputedStyle(el).getPropertyValue('transition-duration'); } finally { _inPreClassSnap = false; } }\n"
     "      return snapMap.has(el);\n"
     "    };\n"
@@ -15832,9 +16316,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      const curKw = _needKwCap ? captureSizeKws(el) : null;\n"
     "      if (trStyleNone && !_inPreClassSnap) { transMap.delete(el); snapMap.delete(el); kwSnapMap.delete(el); }\n"
     "      else if (_inPreClassSnap || transMap.has(el) || parseTimeMs(map.get('transition-duration') || '0s') > 0 || (el.style && (el.style.getPropertyValue('transition') || el.style.getPropertyValue('transition-duration')))) {\n"
-    "        snapMap.set(el, new Map(map)); if (curKw) kwSnapMap.set(el, curKw);\n"
+    "        snapMap.set(el, typeof map.clone === 'function' ? map.clone() : new Map(map)); if (curKw) kwSnapMap.set(el, curKw);\n"
     "      }\n"
-    "      const setOut = (k, v) => { if (!map.has(k)) keys.push(k); map.set(k, v); };\n"
+    "      const setOut = (k, v) => { map.set(k, v); };\n"
     "      if (prevSnap && !trStyleNone) {\n"
     "        const tdMs = parseTimeMs(map.get('transition-duration') || prevSnap.get('transition-duration') || '0s');\n"
     "        const tpRaw = String(map.get('transition-property') || prevSnap.get('transition-property') || 'all').trim();\n"
@@ -15857,7 +16341,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "            const isPairDim = (a, b) => { const pa=String(a).trim().split(/\\s+/), pb=String(b).trim().split(/\\s+/); const ax=(pa.length===1&&cp==='border-spacing')?[pa[0],pa[0]]:pa, bx=(pb.length===1&&cp==='border-spacing')?[pb[0],pb[0]]:pb; return ax.length>1 && ax.length===bx.length && ax.every((x,i)=>!!parseDimVal(x)&&!!parseDimVal(bx[i])); };\n"
     "            const _d0c = parseDimVal(pv), _d1c = parseDimVal(nv);\n"
     "            const _dimCompatC = !!(_d0c && _d1c && (_d0c.unit === _d1c.unit || (_d0c.unit === '' && _d0c.num === 0) || (_d1c.unit === '' && _d1c.num === 0) || ((_d0c.unit === 'px' || _d1c.unit === 'px') && _d0c.unit !== '%' && _d1c.unit !== '%' && (_d0c.num === 0 || _d1c.num === 0))));\n"
-    "            const isNumOrCol = !!(parseColorVal(pv) && parseColorVal(nv)) || _dimCompatC || isPairDim(pv, nv) || (_isGridTrackProp(cp) && _canInterpTrackLists(pv, nv)) || ((cp === 'clip-path' || cp === 'shape-outside') && _canInterpBasicShape(pv, nv)) || (cp === 'clip' && _interpClip(pv, nv, 0.5) !== null) || (cp === 'mask-border-slice' && _interpMbs(pv, nv, 0.5) !== null) || (cp === 'columns' && _interpColumns(pv, nv, 0.5) !== null) || (cp === 'font-size-adjust' && _interpFsa(pv, nv, 0.5) !== null) || (cp === 'aspect-ratio' && _interpAspectRatio(pv, nv, 0.5) !== null) || (cp === 'text-indent' && _interpTextIndent(pv, nv, 0.5) !== null) || (cp === 'hyphenate-limit-chars' && _interpHyphenateLimitChars(pv, nv, 0.5) !== null) || ((cp === 'background-position-x' || cp === 'background-position-y') && _interpPosAxis(pv, nv, 0.5) !== null) || ((cp === 'background-position' || cp === 'mask-position' || cp === 'object-position' || cp === 'transform-origin' || cp === 'perspective-origin') && _interpPosList(pv, nv, 0.5) !== null) || (cp === 'box-shadow' && _interpBoxShadow(pv, nv, 0.5) !== null) || (cp === 'font-style' && _interpFontStyle(pv, nv, 0.5) !== null) || (SIZE_PROPS.has(cp) && _interpStretch(pv, nv, 0.5) !== null) || (cp === 'rotate' && _interpRotate(pv, nv, 0.5) !== null) || (cp === 'translate' && _interpTranslate(pv, nv, 0.5) !== null) || (cp === 'scale' && _interpScale(pv, nv, 0.5) !== null) || (cp === 'transform' && _interpTransform(pv, nv, 0.5) !== null);\n"
+    "            const isNumOrCol = !!(parseColorVal(pv) && parseColorVal(nv)) || (cp !== 'overflow-clip-margin' && _dimCompatC) || isPairDim(pv, nv) || (_isGridTrackProp(cp) && _canInterpTrackLists(pv, nv)) || ((cp === 'clip-path' || cp === 'shape-outside' || cp === 'object-view-box') && _canInterpBasicShape(pv, nv)) || (cp === 'clip' && _interpClip(pv, nv, 0.5) !== null) || (cp === 'mask-border-slice' && _interpMbs(pv, nv, 0.5) !== null) || (cp === 'columns' && _interpColumns(pv, nv, 0.5) !== null) || (cp === 'font-size-adjust' && _interpFsa(pv, nv, 0.5) !== null) || (cp === 'font-variation-settings' && _interpFontVarSettings(pv, nv, 0.5) !== null) || (cp === 'font-palette' && !!pv && !!nv && pv !== nv) || ((cp === 'background-size' || cp === 'mask-size') && _interpBgSizeList(pv, nv, 0.5) !== null) || (cp === 'aspect-ratio' && _interpAspectRatio(pv, nv, 0.5) !== null) || (cp === 'text-indent' && _interpTextIndent(pv, nv, 0.5) !== null) || (cp === 'hyphenate-limit-chars' && _interpHyphenateLimitChars(pv, nv, 0.5) !== null) || ((cp === 'background-position-x' || cp === 'background-position-y') && _interpPosAxis(pv, nv, 0.5) !== null) || ((cp === 'background-position' || cp === 'mask-position' || cp === 'object-position' || cp === 'transform-origin' || cp === 'perspective-origin') && _interpPosList(pv, nv, 0.5) !== null) || (cp === 'box-shadow' && _interpBoxShadow(pv, nv, 0.5) !== null) || (cp === 'font-style' && _interpFontStyle(pv, nv, 0.5) !== null) || (SIZE_PROPS.has(cp) && _interpStretch(pv, nv, 0.5) !== null) || (cp === 'rotate' && _interpRotate(pv, nv, 0.5) !== null) || (cp === 'translate' && _interpTranslate(pv, nv, 0.5) !== null) || (cp === 'scale' && _interpScale(pv, nv, 0.5) !== null) || (cp === 'transform' && _interpTransform(pv, nv, 0.5) !== null);\n"
     "            if (!isNumOrCol && !allowDisc) continue;\n"
     "            if (!curTrs.some(t => t.prop === cp && (t.to === nv || (SIZE_PROPS.has(cp) && (parseSizeBasis(t.toRaw).calcSize || parseSizeBasis(t.fromRaw).calcSize) && t.from === pv)))) {\n"
     "              const idx = curTrs.findIndex(t => t.prop === cp);\n"
@@ -15874,7 +16358,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "      }\n"
     "      const trs = transMap.get(el);\n"
     "      const _nowTr = globalThis.performance.now();\n"
-    "      if (trs) { for (const tr of trs) { if (!tr.dur || tr.prop === 'interpolate-size') continue; const rawT = (tr.delay < 0) ? ((-tr.delay) / tr.dur) : (Math.max(0, (_nowTr - (tr.startTime !== undefined ? tr.startTime : _nowTr)) - tr.delay) / tr.dur); if (rawT >= 0 && rawT < 1) { const p = evalEasing(tr.easing, rawT); if (tr.prop === 'transform' && tr.fromRaw && tr.toRaw) { const _tfO = _interpTransform(tr.fromRaw, tr.toRaw, p); if (_tfO !== null) { setOut('transform', _tfO); continue; } } const compTo = map.has(tr.prop)?map.get(tr.prop):''; const tb = parseSizeBasis(tr.to); const _toIsPctPx = (String(tr.to).indexOf('%') >= 0 && parseDimVal(compTo)?.unit === 'px'); const toV = (!tr.to || isKw(tr.to) || tb.kind==='kw' || tb.calcSize || _toIsPctPx || _isInfCalc(tr.to)) ? compTo : (parseColorVal(compTo)&&!parseColorVal(tr.to)?compTo:tr.to); if (tr.prop === 'transform-origin' || tr.prop === 'perspective-origin') { const _f0 = _resolveOriginPctForEl(el, tr.from), _t1 = _resolveOriginPctForEl(el, toV); const _oi = (tr.prop === 'transform-origin') ? _interpTfOrigin3(_f0, _t1, p, el) : _interpPosList(_f0, _t1, p); if (_oi !== null) { setOut(tr.prop, _resolveOriginPctForEl(el, _oi)); continue; } } const _trAllowKw = (map.get('interpolate-size') === 'allow-keywords'); const _isCompSzTr = COMP_SIZE_PROPS.has(tr.prop); const _af0 = _isCompSzTr ? _parseAffineSize(tr.fromRaw || tr.from, el, tr.prop) : null; const _af1 = _isCompSzTr ? _parseAffineSize(tr.toRaw || ((curKw && curKw.has(tr.prop)) ? curKw.get(tr.prop) : '') || toV, el, tr.prop) : null; if (_isCompSzTr && _af0 && _af1 && (_af0.basis !== 'any' || _af1.basis !== 'any')) { const _okB = (_af0.basis === _af1.basis) || (_af0.basis === 'any') || (_af1.basis === 'any'); const _afHasC = !!(_af0.fromCalc || _af1.fromCalc); if (!_okB || ((_af0.kwOnly || _af1.kwOnly) && !_afHasC && !_trAllowKw)) { const _trAllowD = (map.get('transition-behavior') === 'allow-discrete' || (el.style && el.style.getPropertyValue('transition-behavior') === 'allow-discrete')); if (_trAllowD) setOut(tr.prop, p < 0.5 ? tr.from : toV); else continue; } else { setOut(tr.prop, _interpAffineSize(_af0, _af1, p, _trAllowKw, el, tr.prop)); } } else if (tr.prop === 'overlay') { const ovKeepAuto = (tr.from === 'auto' && p < 1) || (toV === 'auto' && p > 0); setOut(tr.prop, ovKeepAuto ? 'auto' : 'none'); } else if (_isGridTrackProp(tr.prop) && tr.fromRaw && tr.toRaw && (tr.fromRaw.indexOf('repeat(') >= 0 || tr.toRaw.indexOf('repeat(') >= 0) && !_canInterpTrackLists(tr.fromRaw, tr.toRaw)) { setOut(tr.prop, p < 0.5 ? tr.from : toV); } else if (!canInterpolateSize(el, tr.prop, tr.fromRaw||'', tr.toRaw||tr.to||'', map)) { const _trAllowD = (map.get('transition-behavior') === 'allow-discrete' || (el.style && el.style.getPropertyValue('transition-behavior') === 'allow-discrete')); if (_trAllowD) setOut(tr.prop, p < 0.5 ? tr.from : toV); else continue; } else { const outVal = interpVal(tr.prop, tr.from, toV, p); setOut(tr.prop, outVal); if (tr.prop === 'line-height') { const curLh = parseFloat(outVal), endLh = parseFloat(compTo); if (curLh > 0 && endLh > 0 && Math.abs(curLh - endLh) > 1e-4) { let rawCssTxt = (el.style && el.style.cssText) || ''; if (el.ownerDocument && el.ownerDocument.querySelectorAll) { for (const stEl of el.ownerDocument.querySelectorAll('style')) rawCssTxt += '\\n' + (stEl.textContent || ''); } for (const lp of ['width','height','min-width','min-height','max-width','max-height']) { const reLh = new RegExp('(?:^|[;{\\\\s])' + lp + '\\\\s*:\\\\s*(-?\\\\d*(?:\\\\.\\\\d+)?)\\\\s*lh\\\\b', 'i'); const lm = rawCssTxt.match(reLh); if (lm) { const mul = parseFloat(lm[1]); if (Number.isFinite(mul)) setOut(lp, (mul * curLh) + 'px'); } } } } } if (tr.prop.startsWith('--') && p < 0.5 && (tr.from === '' || tr.fromTainted) && map.get('background-image') && map.get('background-image') !== 'none') { setOut('background-image', 'none'); } } } }\n"
+    "      if (trs) { for (const tr of trs) { if (!tr.dur || tr.prop === 'interpolate-size') continue; const rawT = (tr.delay < 0) ? ((-tr.delay) / tr.dur) : (Math.max(0, (_nowTr - (tr.startTime !== undefined ? tr.startTime : _nowTr)) - tr.delay) / tr.dur); if (rawT >= 0 && rawT < 1) { const p = evalEasing(tr.easing, rawT); if (tr.prop === 'transform' && tr.fromRaw && tr.toRaw) { const _tfBox = { w: (el.offsetWidth > 0 ? el.offsetWidth : parseFloat(map.get('width'))), h: (el.offsetHeight > 0 ? el.offsetHeight : parseFloat(map.get('height'))), fs: parseFloat(map.get('font-size')) || 16 }; const _tfO = _interpTransform(tr.fromRaw, tr.toRaw, p, _tfBox); if (_tfO !== null) { setOut('transform', _tfO); continue; } } if (tr.prop === 'box-shadow') { const _bsO = _interpBoxShadow(tr.from, map.has('box-shadow') ? map.get('box-shadow') : tr.to, p, map.get('color')); if (_bsO !== null) { setOut('box-shadow', _bsO); continue; } } const compTo = map.has(tr.prop)?map.get(tr.prop):''; const tb = parseSizeBasis(tr.to); const _toIsPctPx = (String(tr.to).indexOf('%') >= 0 && parseDimVal(compTo)?.unit === 'px'); const toV = (!tr.to || isKw(tr.to) || tb.kind==='kw' || tb.calcSize || _toIsPctPx || _isInfCalc(tr.to)) ? compTo : (parseColorVal(compTo)&&!parseColorVal(tr.to)?compTo:tr.to); if (tr.prop === 'transform-origin' || tr.prop === 'perspective-origin') { const _f0 = _resolveOriginPctForEl(el, tr.from), _t1 = _resolveOriginPctForEl(el, toV); const _oi = (tr.prop === 'transform-origin') ? _interpTfOrigin3(_f0, _t1, p, el) : _interpPosList(_f0, _t1, p); if (_oi !== null) { setOut(tr.prop, _resolveOriginPctForEl(el, _oi)); continue; } } const _trAllowKw = (map.get('interpolate-size') === 'allow-keywords'); const _isCompSzTr = COMP_SIZE_PROPS.has(tr.prop); const _af0 = _isCompSzTr ? _parseAffineSize(tr.fromRaw || tr.from, el, tr.prop) : null; const _af1 = _isCompSzTr ? _parseAffineSize(tr.toRaw || ((curKw && curKw.has(tr.prop)) ? curKw.get(tr.prop) : '') || toV, el, tr.prop) : null; if (_isCompSzTr && _af0 && _af1 && (_af0.basis !== 'any' || _af1.basis !== 'any')) { const _okB = (_af0.basis === _af1.basis) || (_af0.basis === 'any') || (_af1.basis === 'any'); const _afHasC = !!(_af0.fromCalc || _af1.fromCalc); if (!_okB || ((_af0.kwOnly || _af1.kwOnly) && !_afHasC && !_trAllowKw)) { const _trAllowD = (map.get('transition-behavior') === 'allow-discrete' || (el.style && el.style.getPropertyValue('transition-behavior') === 'allow-discrete')); if (_trAllowD) setOut(tr.prop, p < 0.5 ? tr.from : toV); else continue; } else { setOut(tr.prop, _interpAffineSize(_af0, _af1, p, _trAllowKw, el, tr.prop)); } } else if (tr.prop === 'overlay') { const ovKeepAuto = (tr.from === 'auto' && p < 1) || (toV === 'auto' && p > 0); setOut(tr.prop, ovKeepAuto ? 'auto' : 'none'); } else if (_isGridTrackProp(tr.prop) && tr.fromRaw && tr.toRaw && (tr.fromRaw.indexOf('repeat(') >= 0 || tr.toRaw.indexOf('repeat(') >= 0) && !_canInterpTrackLists(tr.fromRaw, tr.toRaw)) { setOut(tr.prop, p < 0.5 ? tr.from : toV); } else if (!canInterpolateSize(el, tr.prop, tr.fromRaw||'', tr.toRaw||tr.to||'', map)) { const _trAllowD = (map.get('transition-behavior') === 'allow-discrete' || (el.style && el.style.getPropertyValue('transition-behavior') === 'allow-discrete')); if (_trAllowD) setOut(tr.prop, p < 0.5 ? tr.from : toV); else continue; } else { const outVal = interpVal(tr.prop, tr.from, toV, p); setOut(tr.prop, outVal); if (tr.prop === 'line-height') { const curLh = parseFloat(outVal), endLh = parseFloat(compTo); if (curLh > 0 && endLh > 0 && Math.abs(curLh - endLh) > 1e-4) { let rawCssTxt = (el.style && el.style.cssText) || ''; if (el.ownerDocument && el.ownerDocument.querySelectorAll) { for (const stEl of el.ownerDocument.querySelectorAll('style')) rawCssTxt += '\\n' + (stEl.textContent || ''); } for (const lp of ['width','height','min-width','min-height','max-width','max-height']) { const reLh = new RegExp('(?:^|[;{\\\\s])' + lp + '\\\\s*:\\\\s*(-?\\\\d*(?:\\\\.\\\\d+)?)\\\\s*lh\\\\b', 'i'); const lm = rawCssTxt.match(reLh); if (lm) { const mul = parseFloat(lm[1]); if (Number.isFinite(mul)) setOut(lp, (mul * curLh) + 'px'); } } } } } if (tr.prop.startsWith('--') && p < 0.5 && (tr.from === '' || tr.fromTainted) && map.get('background-image') && map.get('background-image') !== 'none') { setOut('background-image', 'none'); } } } }\n"
     "      if (trs && trs.length) {\n"
     "        for (const sh of ['padding','margin','inset','border-width']) {\n"
     "          const ls = _BOX_SH_MAP[sh];\n"
@@ -16011,13 +16495,14 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "            v1 = resolveCssValDirect(el, pr, v1, _emCtx);\n"
     "            const _canComp = (p, u, v, bU, bK, kRaw) => _isGridTrackProp(p) ? (!!_parseTrackList(u) && !!_parseTrackList(v)) : ((_isSzPr && !_canAddSz(bU, bK, kRaw)) ? false : (!!parseCalcLin(u) && !!parseCalcLin(v)));\n"
     "            if (pr === 'box-shadow' && ((has0 && (c0 === 'add' || c0 === 'accumulate')) || (has1 && (c1 === 'add' || c1 === 'accumulate')))) {\n"
+    "              const _bCol = map.get('color') || 'rgb(0, 0, 0)';\n"
     "              const _bU = under || 'none';\n"
-    "              const _b0 = (has0 && (c0 === 'add' || c0 === 'accumulate')) ? (_composeBoxShadow(_bU, raw0, c0) || raw0) : (has0 ? raw0 : _bU);\n"
-    "              const _b1 = (has1 && (c1 === 'add' || c1 === 'accumulate')) ? (_composeBoxShadow(_bU, raw1, c1) || raw1) : (has1 ? raw1 : _bU);\n"
-    "              const _bo = _interpBoxShadow(_b0, _b1, p);\n"
+    "              const _b0 = (has0 && (c0 === 'add' || c0 === 'accumulate')) ? (_composeBoxShadow(_bU, raw0, c0, _bCol) || raw0) : (has0 ? raw0 : _bU);\n"
+    "              const _b1 = (has1 && (c1 === 'add' || c1 === 'accumulate')) ? (_composeBoxShadow(_bU, raw1, c1, _bCol) || raw1) : (has1 ? raw1 : _bU);\n"
+    "              const _bo = _interpBoxShadow(_b0, _b1, p, _bCol);\n"
     "              if (_bo !== null) { setOut('box-shadow', _bo); continue; }\n"
     "            }\n"
-    "            if (pr === 'box-shadow' && has0 && has1) { const _bo = _interpBoxShadow(raw0, raw1, p); if (_bo !== null) { setOut('box-shadow', _bo); continue; } }\n"
+    "            if (pr === 'box-shadow' && has0 && has1) { const _bo = _interpBoxShadow(raw0, raw1, p, map.get('color') || 'rgb(0, 0, 0)'); if (_bo !== null) { setOut('box-shadow', _bo); continue; } }\n"
     "            if (pr === 'rotate' && ((has0 && (c0 === 'add' || c0 === 'accumulate')) || (has1 && (c1 === 'add' || c1 === 'accumulate')))) {\n"
     "              const _rU = under || 'none';\n"
     "              const _r0 = (has0 && (c0 === 'add' || c0 === 'accumulate')) ? (_composeRotateVal(_rU, v0) || v0) : (has0 ? v0 : _rU);\n"
@@ -16077,6 +16562,12 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "              const _a1 = (has1 && (c1 === 'add' || c1 === 'accumulate')) ? _aU : (has1 ? v1 : _aU);\n"
     "              setOut('aspect-ratio', interpVal('aspect-ratio', _a0, _a1, p)); continue;\n"
     "            }\n"
+    "            if (pr === 'font-variation-settings' && ((has0 && (c0 === 'add' || c0 === 'accumulate')) || (has1 && (c1 === 'add' || c1 === 'accumulate')))) {\n"
+    "              const _fvU = under || 'normal';\n"
+    "              const _fv0 = (has0 && (c0 === 'add' || c0 === 'accumulate')) ? (_composeFontVarSettings(_fvU, raw0) || raw0) : (has0 ? raw0 : _fvU);\n"
+    "              const _fv1 = (has1 && (c1 === 'add' || c1 === 'accumulate')) ? (_composeFontVarSettings(_fvU, raw1) || raw1) : (has1 ? raw1 : _fvU);\n"
+    "              setOut(pr, interpVal(pr, _fv0, _fv1, p)); continue;\n"
+    "            }\n"
     "            if (pr === 'font-size-adjust' && ((has0 && (c0 === 'add' || c0 === 'accumulate')) || (has1 && (c1 === 'add' || c1 === 'accumulate')))) {\n"
     "              const _fU = under || 'none';\n"
     "              const _f0 = (has0 && (c0 === 'add' || c0 === 'accumulate')) ? (_composeFsa(_fU, raw0) || raw0) : (has0 ? raw0 : _fU);\n"
@@ -16102,15 +16593,17 @@ void setup_dom_globals(QuickJsVmState* vm) {
     "              if (_po !== null) { setOut(pr, pr === 'perspective-origin' ? _resolveOriginPctForEl(el, _po) : _po); continue; }\n"
     "            }\n"
     "            if (pr === 'transform' && (has0 && (c0 === 'add' || c0 === 'accumulate') || has1 && (c1 === 'add' || c1 === 'accumulate'))) {\n"
+    "              const _tfBox = { w: (el.offsetWidth > 0 ? el.offsetWidth : parseFloat(map.get('width'))), h: (el.offsetHeight > 0 ? el.offsetHeight : parseFloat(map.get('height'))), fs: parseFloat(map.get('font-size')) || 16 };\n"
     "              const _tU = (el.style && el.style.getPropertyValue('transform')) || under || 'none';\n"
     "              const _t0 = (has0 && (c0 === 'add' || c0 === 'accumulate')) ? _composeTransformVal(_tU, raw0, c0) : (has0 ? raw0 : _tU);\n"
     "              const _t1 = (has1 && (c1 === 'add' || c1 === 'accumulate')) ? _composeTransformVal(_tU, raw1, c1) : (has1 ? raw1 : _tU);\n"
-    "              const _trOut = _interpTransform(_t0, _t1, p);\n"
+    "              const _trOut = _interpTransform(_t0, _t1, p, _tfBox);\n"
     "              if (_trOut !== null) { setOut(pr, _trOut); continue; }\n"
-    "              setOut(pr, _fmtTfComputed(p < 0.5 ? _t0 : _t1)); continue;\n"
+    "              setOut(pr, _fmtTfComputed(p < 0.5 ? _t0 : _t1, _tfBox)); continue;\n"
     "            }\n"
     "            if (pr === 'transform' && has0 && has1) {\n"
-    "              const _trRaw = _interpTransform(raw0, raw1, p);\n"
+    "              const _tfBox = { w: (el.offsetWidth > 0 ? el.offsetWidth : parseFloat(map.get('width'))), h: (el.offsetHeight > 0 ? el.offsetHeight : parseFloat(map.get('height'))), fs: parseFloat(map.get('font-size')) || 16 };\n"
+    "              const _trRaw = _interpTransform(raw0, raw1, p, _tfBox);\n"
     "              if (_trRaw !== null) { setOut(pr, _trRaw); continue; }\n"
     "            }\n"
     "            if (has0 && (c0 === 'add' || c0 === 'accumulate') && under && _canComp(pr, under, v0, _bU, _bR0, raw0)) v0 = composeVal(pr, under, v0);\n"
@@ -16895,12 +17388,14 @@ void setup_dom_globals(QuickJsVmState* vm) {
     boot_trav.reserve(kBootDomTraversalPart1aJs.size() + kBootDomTransformJs.size() +
                       kBootDomCssInterpExtrasJs.size() +
                       kBootDomTraversalPart1bJs.size() + kBootDomTraversalPart1cJs.size() +
+                      kBootDomTraversalPart1dJs.size() +
                       kBootDomTraversalPart2Js.size());
     boot_trav.append(kBootDomTraversalPart1aJs);
     boot_trav.append(kBootDomCssInterpExtrasJs);
     boot_trav.append(kBootDomTransformJs);
     boot_trav.append(kBootDomTraversalPart1bJs);
     boot_trav.append(kBootDomTraversalPart1cJs);
+    boot_trav.append(kBootDomTraversalPart1dJs);
     boot_trav.append(kBootDomTraversalPart2Js);
     JSValue br_tr = JS_Eval(ctx, boot_trav.data(), boot_trav.size(),
                             "<gravity-boot-traversal>", JS_EVAL_TYPE_GLOBAL);
@@ -17187,6 +17682,7 @@ GravityStatus port_dispatch_event(void* raw_vm,
                                   void*) {
     auto* vm = static_cast<QuickJsVmState*>(raw_vm);
     if (vm == nullptr || vm->ctx == nullptr || event_name == nullptr) return GRAVITY_ERR_INVALID_ARG;
+    ScopedEvalBudget budget(vm);
     const std::string_view ev_sv(event_name);
     if ((ev_sv == "blur" || ev_sv == "focusout") && target != GRAVITY_NODE_INVALID) {
         JSContext* ctx = vm->ctx;
@@ -17411,6 +17907,7 @@ void port_resolve_fetch(void* raw_vm,
                         void*) {
     auto* vm = static_cast<QuickJsVmState*>(raw_vm);
     if (vm == nullptr || vm->ctx == nullptr) return;
+    ScopedEvalBudget budget(vm);
     auto it = vm->pending_fetches.find(callback_id);
     if (it == vm->pending_fetches.end()) return;
     JSValue res_fn = it->second.resolve_fn;
@@ -17434,15 +17931,24 @@ void port_resolve_fetch(void* raw_vm,
 }
 
 void port_pump_microtasks(void* raw_vm, void*) {
-    pump_microtasks(static_cast<QuickJsVmState*>(raw_vm));
+    auto* vm = static_cast<QuickJsVmState*>(raw_vm);
+    if (vm == nullptr || vm->ctx == nullptr || vm->destroying) return;
+    ScopedEvalBudget budget(vm);
+    pump_microtasks(vm);
 }
 
 void port_notify_layout_observers(void* raw_vm, void*) {
     auto* vm = static_cast<QuickJsVmState*>(raw_vm);
-    if (vm == nullptr || vm->ctx == nullptr || vm->destroying ||
+    if (vm == nullptr || vm->ctx == nullptr || vm->destroying || vm->in_notify_observers ||
         !JS_IsFunction(vm->ctx, vm->notify_observers_fn)) {
         return;
     }
+    struct NotifyGuard {
+        bool& flag;
+        explicit NotifyGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~NotifyGuard() { flag = false; }
+    } nguard(vm->in_notify_observers);
+    ScopedEvalBudget budget(vm);
     JSValue r = JS_Call(vm->ctx, vm->notify_observers_fn, JS_UNDEFINED, 0, nullptr);
     if (JS_IsException(r)) record_js_exception(vm);
     JS_FreeValue(vm->ctx, r);
@@ -17462,6 +17968,7 @@ void port_dispatch_message(void* raw_vm,
         !JS_IsFunction(vm->ctx, vm->dispatch_channel_fn)) {
         return;
     }
+    ScopedEvalBudget budget(vm);
     JSValue wobj = JS_NULL;
     if (channel_kind == 0U && worker_id != 0U) {
         wobj = make_element_js(vm->ctx, static_cast<GravityNodeId>(worker_id));
@@ -17494,6 +18001,7 @@ void port_upgrade_custom_element(void* raw_vm,
                                  void*) {
     auto* vm = static_cast<QuickJsVmState*>(raw_vm);
     if (vm == nullptr || doc == nullptr || node == GRAVITY_NODE_INVALID) return;
+    ScopedEvalBudget budget(vm);
     upgrade_node_if_custom(vm, doc, node);
 }
 

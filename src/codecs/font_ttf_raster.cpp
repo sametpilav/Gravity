@@ -631,6 +631,7 @@ namespace gravity::codecs_internal {
 
 struct FontFaceEntry {
     ParsedTrueTypeFont font{};
+    std::string lang_tag;
     std::unordered_map<uint64_t, CachedGlyph> glyph_cache;
 };
 
@@ -701,6 +702,7 @@ size_t select_face_for_cp(const GravityLoadedFont* f,
     uint16_t best_gid = 0U;
     int best_score = 0x7FFFFFFF;
     for (size_t i = 0U; i < f->faces.size(); ++i) {
+        if (!f->faces[i]->lang_tag.empty()) continue;
         const ParsedTrueTypeFont& pf = f->faces[i]->font;
         if (!pf.valid) continue;
         const uint16_t gid = lookup_glyph_index(pf, cp);
@@ -766,8 +768,107 @@ GravityStatus font_engine_add(GravityLoadedFont* f, const uint8_t* bytes, size_t
     return GRAVITY_OK;
 }
 
+GravityStatus font_engine_add_for_lang(GravityLoadedFont* f,
+                                       const uint8_t* bytes,
+                                       size_t len,
+                                       const char* lang_tag_utf8,
+                                       size_t lang_tag_len) {
+    if (f == nullptr || bytes == nullptr || len == 0U) return GRAVITY_ERR_INVALID_ARG;
+    auto entry = std::make_unique<FontFaceEntry>();
+    if (!load_truetype(bytes, len, entry->font)) return GRAVITY_ERR_SYNTAX;
+    if (lang_tag_utf8 != nullptr && lang_tag_len > 0U) {
+        entry->lang_tag.reserve(lang_tag_len);
+        for (size_t i = 0U; i < lang_tag_len; ++i) {
+            char ch = lang_tag_utf8[i];
+            if (ch == '_') ch = '-';
+            else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+            entry->lang_tag.push_back(ch);
+        }
+    }
+    f->faces.push_back(std::move(entry));
+    return GRAVITY_OK;
+}
+
+bool font_engine_rasterize_for_lang(const GravityLoadedFont* f,
+                                    uint32_t cp,
+                                    float fs,
+                                    const char* lang_tag_utf8,
+                                    size_t lang_tag_len,
+                                    std::vector<uint8_t>& out_alpha,
+                                    uint32_t& out_w,
+                                    uint32_t& out_h,
+                                    int32_t& out_bearing_x,
+                                    int32_t& out_bearing_y) {
+    out_alpha.clear();
+    out_w = 0U;
+    out_h = 0U;
+    out_bearing_x = 0;
+    out_bearing_y = 0;
+    if (f == nullptr || f->faces.empty() || lang_tag_utf8 == nullptr || lang_tag_len == 0U) {
+        return false;
+    }
+    std::string want;
+    want.reserve(lang_tag_len);
+    for (size_t i = 0U; i < lang_tag_len; ++i) {
+        char ch = lang_tag_utf8[i];
+        if (ch == '_') ch = '-';
+        else if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        want.push_back(ch);
+    }
+    const size_t dash = want.find('-');
+    const std::string_view want_primary =
+        (dash == std::string::npos) ? std::string_view(want) : std::string_view(want).substr(0U, dash);
+
+    size_t best_idx = SIZE_MAX;
+    uint16_t best_gid = 0U;
+    int best_rank = 0;
+    for (size_t i = 0U; i < f->faces.size(); ++i) {
+        const FontFaceEntry& fe = *f->faces[i];
+        if (!fe.font.valid || fe.lang_tag.empty()) continue;
+        int rank = 0;
+        if (fe.lang_tag == want) {
+            rank = 3;
+        } else {
+            const size_t fd = fe.lang_tag.find('-');
+            const std::string_view fp = (fd == std::string::npos)
+                                            ? std::string_view(fe.lang_tag)
+                                            : std::string_view(fe.lang_tag).substr(0U, fd);
+            if (fp == want_primary) {
+                rank = (fd == std::string::npos) ? 2 : 1;
+            }
+        }
+        if (rank <= best_rank) continue;
+        const uint16_t gid = lookup_glyph_index(fe.font, cp);
+        if (gid == 0U) continue;
+        best_idx = i;
+        best_gid = gid;
+        best_rank = rank;
+    }
+    if (best_idx == SIZE_MAX || best_gid == 0U) return false;
+    const CachedGlyph cg = rasterize_ttf_glyph_by_id(f->faces[best_idx]->font, best_gid, fs, false);
+    if (cg.width == 0U || cg.height == 0U || cg.alpha.empty()) return false;
+    out_alpha = cg.alpha;
+    out_w = cg.width;
+    out_h = cg.height;
+    out_bearing_x = cg.bearing_x;
+    out_bearing_y = cg.bearing_y;
+    return true;
+}
+
 bool font_engine_has_font(const GravityLoadedFont* f) noexcept {
-    return f != nullptr && !f->faces.empty() && f->faces[0]->font.valid;
+    if (f == nullptr) return false;
+    for (const auto& fe : f->faces) {
+        if (fe != nullptr && fe->font.valid && fe->lang_tag.empty()) return true;
+    }
+    return false;
+}
+
+bool font_engine_has_any_font(const GravityLoadedFont* f) noexcept {
+    if (f == nullptr) return false;
+    for (const auto& fe : f->faces) {
+        if (fe != nullptr && fe->font.valid) return true;
+    }
+    return false;
 }
 
 bool font_engine_glyph_advance_em(const GravityLoadedFont* f,

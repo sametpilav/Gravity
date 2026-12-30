@@ -4334,6 +4334,8 @@ void layout_flex_container(GravityLayoutTree* tree,
         }
         tree->boxes[container].scroll_width = std::max(content_width, max_right - cbox.content_box.x);
         tree->boxes[container].scroll_height = std::max(out_used_height, max_bottom - cbox.content_box.y);
+        apply_transformed_scrollable_overflow(tree, container, content_width,
+                                              has_definite_height ? content_height : out_used_height, true);
     }
     {
         const float flex_h = has_definite_height ? content_height : out_used_height;
@@ -9136,6 +9138,8 @@ void layout_grid_container(GravityLayoutTree* tree,
             tree->boxes[container].scroll_width = std::max(content_width, max_right - cbox.content_box.x);
         }
         tree->boxes[container].scroll_height = std::max(out_used_height, max_bottom - cbox.content_box.y);
+        apply_transformed_scrollable_overflow(tree, container, content_width,
+                                              has_definite_height ? content_height : out_used_height, false);
     }
 
     /* Direct abspos children of the grid container (CSS Grid §10.1 & §10.2) */

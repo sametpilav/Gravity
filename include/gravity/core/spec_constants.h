@@ -371,6 +371,15 @@ enum GravityPngEncoderConstants {
 #define GRAVITY_PNG_CRC32_POLY 0xEDB88320U
 #define GRAVITY_PNG_CRC32_INIT 0xFFFFFFFFU
 
+enum GravityPhase36Constants {
+    /* Bounded live-page subresource prefetch budget (ms) & concurrency cap (0 = unlimited). */
+    GRAVITY_PAGE_DEFAULT_SUBRESOURCE_BUDGET_MS = 12000,
+    GRAVITY_PAGE_DEFAULT_MAX_SUBRESOURCE_WORKERS = 8,
+    /* CSS Filter Effects / CSS Text Decoration 3: Gaussian blur sigma = blur_radius / 2. */
+    GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_NUM = 1,
+    GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_DEN = 2
+};
+
 #ifdef __cplusplus
 }
 #endif

@@ -713,7 +713,7 @@ GravityImageDecoderPort gravity_codecs_image_port(GravityCodecs* codecs) {
         auto* c = static_cast<GravityCodecs*>(ctx);
         if (c == nullptr || bytes == nullptr || len == 0U) return GRAVITY_ERR_INVALID_ARG;
         if (gravity::codecs_internal::looks_like_svg(bytes, len) &&
-            gravity::codecs_internal::font_engine_has_font(c->font)) {
+            gravity::codecs_internal::font_engine_has_any_font(c->font)) {
             gravity::codecs_internal::DecodedImageFrame df;
             const GravityStatus st = gravity::codecs_internal::decode_svg_vector(
                 bytes, len, df.width, df.height, df.rgba, c->font);
@@ -775,6 +775,28 @@ GravityStatus gravity_codecs_add_font(GravityCodecs* codecs,
     (void)codecs;
     (void)font_bytes;
     (void)font_len;
+    return GRAVITY_ERR_UNSUPPORTED_ENCODING;
+#endif
+}
+
+GravityStatus gravity_codecs_add_font_for_lang(GravityCodecs* codecs,
+                                               const uint8_t* font_bytes,
+                                               size_t font_len,
+                                               const char* lang_tag_utf8,
+                                               size_t lang_tag_len) {
+#ifdef GRAVITY_HAVE_CODEC_FONT
+    if (codecs == nullptr || font_bytes == nullptr || font_len == 0U || codecs->font == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> lock(codecs->font_mutex);
+    return gravity::codecs_internal::font_engine_add_for_lang(
+        codecs->font, font_bytes, font_len, lang_tag_utf8, lang_tag_len);
+#else
+    (void)codecs;
+    (void)font_bytes;
+    (void)font_len;
+    (void)lang_tag_utf8;
+    (void)lang_tag_len;
     return GRAVITY_ERR_UNSUPPORTED_ENCODING;
 #endif
 }

@@ -37,8 +37,9 @@ constexpr size_t kDefaultSamplePerSuite = 25U;
 constexpr size_t kMaxWorkersCap = 64U;
 constexpr size_t kQuickJsTestMemLimitBytes = 32U * 1024U * 1024U;
 constexpr size_t kQuickJsLongTestMemLimitBytes = 128U * 1024U * 1024U;
-/* WPT harness defaults: 10 s for normal tests, 60 s for `<meta name=timeout content=long>`. */
-constexpr uint32_t kWptEvalTimeoutMs = 10000U;
+/* WPT harness defaults: 45 s for normal tests (28-way QuickJS interpreter contention on
+   3000+ subtest files), 60 s for `<meta name=timeout content=long>`. */
+constexpr uint32_t kWptEvalTimeoutMs = 45000U;
 constexpr uint32_t kWptLongEvalTimeoutMs = 60000U;
 constexpr size_t kHeaderPeekBytes = 8192U;
 constexpr std::string_view kWptResMarker = "__WPT_RES__:";
@@ -51,13 +52,19 @@ constexpr std::string_view kAhemFontCss =
 struct WptSuiteDef {
     const char* name;
     const char* rel_dir;
+    bool is_core;
 };
 
 constexpr WptSuiteDef kSuites[] = {
-    {"dom", "dom"},
-    {"html", "html/syntax/parsing"},
-    {"fetch", "fetch"},
-    {"css", "css"},
+    {"dom", "dom", true},
+    {"html", "html/syntax/parsing", true},
+    {"fetch", "fetch", true},
+    {"css", "css", true},
+    {"url", "url", false},
+    {"compat", "compat", false},
+    {"html-embedded", "html/semantics/embedded-content", false},
+    {"html-forms", "html/semantics/forms", false},
+    {"svg", "svg", false},
 };
 
 bool read_file_bytes(const fs::path& p, std::string& out) {
@@ -705,6 +712,9 @@ SingleWptOutcome run_single_wpt_js_file(const fs::path& wpt_root,
     };
     const bool is_long = ci_find(html, "name=timeout content=long") ||
                          ci_find(html, "name=\"timeout\" content=\"long\"") ||
+                         ci_find(html, "name='timeout' content='long'") ||
+                         ci_find(html, "content=\"long\" name=\"timeout\"") ||
+                         ci_find(html, "content=long name=timeout") ||
                          rel_path.find("Range-mutations-") != std::string::npos;
 
     GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
@@ -928,7 +938,13 @@ std::vector<DiscoveredWptTarget> discover_wpt_js_tests(
     if (out_excluded_testdriver != nullptr) *out_excluded_testdriver = 0U;
     if (out_excluded_tentative != nullptr) *out_excluded_tentative = 0U;
     for (const auto& s : kSuites) {
-        if (!suite_filter.empty() && suite_filter != "all" && suite_filter != s.name) continue;
+        if (!suite_filter.empty() && suite_filter != "all") {
+            if (suite_filter == "core") {
+                if (!s.is_core) continue;
+            } else if (suite_filter != s.name) {
+                continue;
+            }
+        }
         const fs::path dir = wpt_root / fs::path(s.rel_dir);
         std::error_code ec;
         if (!fs::exists(dir, ec)) {
@@ -960,11 +976,80 @@ std::vector<DiscoveredWptTarget> discover_wpt_js_tests(
                     if (read_file_bytes(ent.path(), body)) {
                         const std::string_view head =
                             std::string_view(body).substr(0U, std::min(body.size(), kHeaderPeekBytes));
-                        if (head.find("testharness.js") != std::string_view::npos) {
+                        auto has_testharness_script = [](std::string_view sv) noexcept -> bool {
+                            size_t pos = 0U;
+                            while (pos < sv.size()) {
+                                const size_t lt = sv.find('<', pos);
+                                if (lt == std::string_view::npos) break;
+                                if (sv.substr(lt).starts_with("<!--")) {
+                                    const size_t ce = sv.find("-->", lt + 4U);
+                                    if (ce == std::string_view::npos) break;
+                                    pos = ce + 3U;
+                                    continue;
+                                }
+                                const size_t gt = sv.find('>', lt + 1U);
+                                if (gt == std::string_view::npos) break;
+                                const std::string_view tag = sv.substr(lt, gt - lt + 1U);
+                                if (tag.size() >= 7U &&
+                                    (tag[1] == 's' || tag[1] == 'S') &&
+                                    (tag[2] == 'c' || tag[2] == 'C') &&
+                                    (tag[3] == 'r' || tag[3] == 'R') &&
+                                    (tag[4] == 'i' || tag[4] == 'I') &&
+                                    (tag[5] == 'p' || tag[5] == 'P') &&
+                                    (tag[6] == 't' || tag[6] == 'T') &&
+                                    tag.find("testharness.js") != std::string_view::npos) {
+                                    return true;
+                                }
+                                pos = gt + 1U;
+                            }
+                            return false;
+                        };
+                        if (has_testharness_script(head)) {
                             const bool uses_td =
                                 (body.find("testdriver.js") != std::string::npos);
                             const fs::path relp = ent.path().lexically_relative(wpt_root);
                             const std::string rel_u8 = path_to_utf8(relp);
+                            if (!s.is_core) {
+                                static constexpr std::string_view kSkipHelperSegs[] = {
+                                    "/support/", "/resources/", "/reference/", "/references/", "/ref/"
+                                };
+                                bool is_helper_file = false;
+                                for (const std::string_view seg : kSkipHelperSegs) {
+                                    if (rel_u8.find(seg) != std::string::npos) {
+                                        is_helper_file = true;
+                                        break;
+                                    }
+                                }
+                                if (is_helper_file) {
+                                    it.increment(dir_ec);
+                                    if (dir_ec) dir_ec.clear();
+                                    continue;
+                                }
+                            }
+                            /* Support-only sparse checkouts pulled root files from these parent dirs;
+                               keep CSS suite apples-to-apples on the configured CSS test suites. */
+                            if (std::string_view(s.name) == "css") {
+                                static constexpr std::string_view kCssSupportOnlyDirs[] = {
+                                    "css/css-animations/",
+                                    "css/css-conditional/",
+                                    "css/css-scroll-snap/",
+                                    "css/css-transitions/",
+                                    "css/css-typed-om/",
+                                    "css/mediaqueries/",
+                                };
+                                bool skip_support_dir = false;
+                                for (const std::string_view pfx : kCssSupportOnlyDirs) {
+                                    if (rel_u8.starts_with(pfx)) {
+                                        skip_support_dir = true;
+                                        break;
+                                    }
+                                }
+                                if (skip_support_dir) {
+                                    it.increment(dir_ec);
+                                    if (dir_ec) dir_ec.clear();
+                                    continue;
+                                }
+                            }
                             const bool is_tent =
                                 (fname.find(".tentative.") != std::string::npos ||
                                  rel_u8.find("/tentative/") != std::string::npos);
@@ -1218,7 +1303,7 @@ int main(int argc, char** argv) {
                 const double cf_pct = cf_tot > 0 ? (100.0 * cf_pass / cf_tot) : 0.0;
                 const double cs_pct = cs_tot > 0 ? (100.0 * cs_pass / cs_tot) : 0.0;
                 const double nf_pct = nf_tot > 0 ? (100.0 * nf_pass / nf_tot) : 0.0;
-                std::printf("[wpt-testharness] %-8s %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d (%.2f%%) files, %5d/%5d (%.2f%%) subtests | norm: %4d/%4d (%.2f%%)\n",
+                std::printf("[wpt-testharness] %-13s %4d / %4d files  (%5d / %5d subtests) | core: %4d/%4d (%.2f%%) files, %5d/%5d (%.2f%%) subtests | norm: %4d/%4d (%.2f%%)\n",
                             s.name, f_pass, f_tot, s_pass, s_tot,
                             cf_pass, cf_tot, cf_pct, cs_pass, cs_tot, cs_pct,
                             nf_pass, nf_tot, nf_pct);

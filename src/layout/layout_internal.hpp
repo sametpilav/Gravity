@@ -286,7 +286,7 @@ void layout_block_children(GravityLayoutTree* tree,
 void layout_inline_run_boxes(GravityLayoutTree* tree,
                              const GravityStyleTree* styles,
                              const std::vector<GravityBoxId>& inline_boxes,
-                             const FloatTracker& floats,
+                             FloatTracker& floats,
                              float content_x,
                              float& cur_y,
                              float content_width,
@@ -306,6 +306,20 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
 
 void apply_sticky_offsets_pass(GravityLayoutTree* tree,
                                const GravityLayoutOptions& opts) noexcept;
+
+void compute_stretch_effective_margins(const GravityLayoutTree* tree,
+                                       GravityBoxId box,
+                                       bool is_width,
+                                       float raw_m_start,
+                                       float raw_m_end,
+                                       float& out_m_start,
+                                       float& out_m_end) noexcept;
+
+void apply_transformed_scrollable_overflow(GravityLayoutTree* tree,
+                                           GravityBoxId container,
+                                           float content_width,
+                                           float content_height,
+                                           bool is_flex_container) noexcept;
 
 void layout_flex_container(GravityLayoutTree* tree,
                            const GravityStyleTree* styles,

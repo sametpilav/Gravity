@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -36,7 +37,6 @@ constexpr float kPi = 3.14159265358979323846F;
 constexpr float kTwoPi = 2.0F * kPi;
 constexpr float kHalfPi = 0.5F * kPi;
 constexpr float kDegToRad = kPi / 180.0F;
-constexpr float kRadToGrad = 200.0F / kPi;
 constexpr float kCircleKappa = 0.5522847498307936F; /* 4 * (sqrt(2) - 1) / 3 */
 constexpr float kBezierFlatTol = 0.1F;
 constexpr float kSmallCircleRadiusPx = 4.0F;
@@ -51,17 +51,19 @@ constexpr float kAhemAscentRatio = 0.8F;
 constexpr float kAhemDescentRatio = 0.2F;
 constexpr float kAhemXHeightRatio = 0.8F;
 constexpr float kDefaultSansAscentRatio = 0.8F;
+constexpr float kDefaultSansCapHeightRatio = 0.72F;
 constexpr float kDefaultSansDescentRatio = 0.2F;
 constexpr float kDefaultSansAdvanceRatio = 0.6F;
 constexpr float kDefaultSansStrokeRatio = 0.09F;
 constexpr float kDefaultLineHeightFactor = 1.2F;
 constexpr float kTypoAscentRatio = 0.8F;
 constexpr float kTypoDescentRatio = 0.2F;
-constexpr float kVerticalSidewaysDescRatio = 0.3F;
 constexpr float kQuarterTurnDeg = 90.0F;
-constexpr float kTextShadowSigmaFactor = 0.5F;
-constexpr float kTextShadowBoxDivisor = 3.0F;
-constexpr int kTextShadowBlurPasses = 3;
+constexpr float kTextShadowSigmaFactor =
+    static_cast<float>(GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_NUM) /
+    static_cast<float>(GRAVITY_CSS_BLUR_RADIUS_TO_SIGMA_DEN);
+constexpr float kTextShadowSigmaRadiusMult = 3.0F;
+constexpr float kTextShadowMinSigma = 0.5F;
 constexpr int kMaxTextShadowBlurRadius = 64;
 constexpr size_t kMaxSvgTextGlyphs = 4096U;
 constexpr size_t kMaxSvgTextDepth = 16U;
@@ -1856,6 +1858,7 @@ struct PaintState {
     PaintSpec stroke{PaintKind::None, {0U, 0U, 0U, 0U}, {}, false, false, {0U, 0U, 0U, 0U}};
     GravityCssColor current_color{0U, 0U, 0U, kChannelMaxU8};
     std::unordered_map<std::string, std::string> custom_vars;
+    std::string lang;
     float fill_opacity = 1.0F;
     float stroke_opacity = 1.0F;
     float stroke_width = kDefaultStrokeWidth;
@@ -2077,8 +2080,8 @@ PropLookup compute_node_props(const SvgDom& dom,
 std::string resolve_css_vars(std::string_view raw,
                              const std::unordered_map<std::string, std::string>& vars,
                              int depth = 0) {
-    if (depth >= kMaxVarDepth || raw.find("var(") == std::string_view::npos &&
-                                     raw.find("VAR(") == std::string_view::npos) {
+    if (depth >= kMaxVarDepth || (raw.find("var(") == std::string_view::npos &&
+                                  raw.find("VAR(") == std::string_view::npos)) {
         return std::string(raw);
     }
     std::string out;
@@ -2243,6 +2246,15 @@ PaintState derive_state(const SvgDom& dom,
     const std::string_view vis = trim_ws(vis_raw);
     if (eq_ci(vis, "hidden") || eq_ci(vis, "collapse")) st.visible = false;
     else if (eq_ci(vis, "visible")) st.visible = true;
+
+    /* SVG 2 §5.10.2 / XML 1.0 §2.12: inherit xml:lang (higher precedence) or lang. */
+    const std::string xml_lang = dom.attr_str(node_idx, "xml:lang");
+    if (!xml_lang.empty()) {
+        st.lang = std::string(trim_ws(xml_lang));
+    } else {
+        const std::string html_lang = dom.attr_str(node_idx, "lang");
+        if (!html_lang.empty()) st.lang = std::string(trim_ws(html_lang));
+    }
 
     /* CSS font shorthand (e.g. "100px/1 Ahem", "bold 16px sans-serif"). */
     const std::string font_sh = get_styled_or_attr_resolved(dom, node_idx, props, st, "font");
@@ -4480,7 +4492,7 @@ struct RenderContext {
                                 const std::string low = ascii_lower(sv);
                                 size_t pos = low.find(std::string(" ") + attr_lc + "=");
                                 if (pos != std::string::npos) {
-                                    size_t q = pos + strlen(attr_lc) + 2U;
+                                    size_t q = pos + std::strlen(attr_lc) + 2U;
                                     while (q < sv.size() && is_ws(sv[q])) ++q;
                                     if (q < sv.size() && (sv[q] == '"' || sv[q] == '\'')) {
                                         const char qc = sv[q];
@@ -4536,7 +4548,7 @@ struct RenderContext {
                                     const std::string low = ascii_lower(sv);
                                     const size_t pos = low.find(std::string(" ") + lc + "=");
                                     if (pos != std::string::npos) {
-                                        size_t q = pos + strlen(lc) + 2U;
+                                        size_t q = pos + std::strlen(lc) + 2U;
                                         while (q < sv.size() && is_ws(sv[q])) ++q;
                                         if (q < sv.size() && (sv[q] == '"' || sv[q] == '\'')) {
                                             const size_t qe = sv.find(sv[q], q + 1U);
@@ -5454,8 +5466,17 @@ struct RenderContext {
         out_blur = 0.0F;
         out_color = st.current_color;
         if (raw.empty() || eq_ci(trim_ws(raw), "none")) return false;
-        /* Use first shadow layer (comma-separated). */
-        const size_t comma = raw.find(',');
+        /* Use first shadow layer (split at first top-level comma outside parentheses, preserving rgb()/rgba()). */
+        size_t comma = std::string_view::npos;
+        int paren_d = 0;
+        for (size_t ci = 0U; ci < raw.size(); ++ci) {
+            if (raw[ci] == '(') ++paren_d;
+            else if (raw[ci] == ')' && paren_d > 0) --paren_d;
+            else if (raw[ci] == ',' && paren_d == 0) {
+                comma = ci;
+                break;
+            }
+        }
         const std::string_view s = trim_ws(comma == std::string_view::npos ? raw : raw.substr(0U, comma));
         std::vector<float> lens;
         bool has_color = false;
@@ -5488,49 +5509,51 @@ struct RenderContext {
         return true;
     }
 
-    static void box_blur_alpha_1d(const std::vector<float>& src,
-                                  std::vector<float>& dst,
-                                  uint32_t w,
-                                  uint32_t h,
-                                  int radius,
-                                  bool horizontal) {
-        if (radius <= 0) {
-            dst = src;
-            return;
+    /* Separable exact 1D Gaussian convolution matching HTML rasterizer.cpp (CSS Backgrounds 3 §7.1.1). */
+    static void gaussian_blur_alpha_2d(std::vector<float>& mask,
+                                       uint32_t w,
+                                       uint32_t h,
+                                       float sigma) {
+        if (w == 0U || h == 0U || sigma <= 0.0F) return;
+        const float eff_sigma = std::max(kTextShadowMinSigma, sigma);
+        const int rad = std::clamp(
+            static_cast<int>(std::ceil(eff_sigma * kTextShadowSigmaRadiusMult)),
+            1, kMaxTextShadowBlurRadius);
+        std::vector<float> kern(static_cast<size_t>(rad * 2 + 1));
+        float ksum = 0.0F;
+        const float inv_2s2 = kHalf / (eff_sigma * eff_sigma);
+        for (int k = -rad; k <= rad; ++k) {
+            const float kv = std::exp(-static_cast<float>(k * k) * inv_2s2);
+            kern[static_cast<size_t>(k + rad)] = kv;
+            ksum += kv;
         }
-        dst.assign(static_cast<size_t>(w) * h, 0.0F);
-        const float inv = 1.0F / static_cast<float>(radius * 2 + 1);
-        if (horizontal) {
-            for (uint32_t y = 0U; y < h; ++y) {
-                const size_t row = static_cast<size_t>(y) * w;
-                float sum = 0.0F;
-                for (int k = -radius; k <= radius; ++k) {
-                    const int sx = std::clamp(k, 0, static_cast<int>(w) - 1);
-                    sum += src[row + static_cast<size_t>(sx)];
+        if (ksum > 0.0F) {
+            for (float& kv : kern) kv /= ksum;
+        }
+        const int wi = static_cast<int>(w);
+        const int hi = static_cast<int>(h);
+        std::vector<float> pass1(static_cast<size_t>(w) * h, 0.0F);
+        for (int y = 0; y < hi; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < wi; ++x) {
+                float acc = 0.0F;
+                for (int k = -rad; k <= rad; ++k) {
+                    const int sx = std::clamp(x + k, 0, wi - 1);
+                    acc += mask[row + static_cast<size_t>(sx)] * kern[static_cast<size_t>(k + rad)];
                 }
-                dst[row] = sum * inv;
-                for (uint32_t x = 1U; x < w; ++x) {
-                    const int add_x = std::min(static_cast<int>(x) + radius, static_cast<int>(w) - 1);
-                    const int sub_x = std::max(static_cast<int>(x) - radius - 1, 0);
-                    sum += src[row + static_cast<size_t>(add_x)] - src[row + static_cast<size_t>(sub_x)];
-                    dst[row + x] = sum * inv;
-                }
+                pass1[row + static_cast<size_t>(x)] = acc;
             }
-        } else {
-            for (uint32_t x = 0U; x < w; ++x) {
-                float sum = 0.0F;
-                for (int k = -radius; k <= radius; ++k) {
-                    const int sy = std::clamp(k, 0, static_cast<int>(h) - 1);
-                    sum += src[static_cast<size_t>(sy) * w + x];
+        }
+        for (int y = 0; y < hi; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < wi; ++x) {
+                float acc = 0.0F;
+                for (int k = -rad; k <= rad; ++k) {
+                    const int sy = std::clamp(y + k, 0, hi - 1);
+                    acc += pass1[static_cast<size_t>(sy) * w + static_cast<size_t>(x)] *
+                           kern[static_cast<size_t>(k + rad)];
                 }
-                dst[x] = sum * inv;
-                for (uint32_t y = 1U; y < h; ++y) {
-                    const int add_y = std::min(static_cast<int>(y) + radius, static_cast<int>(h) - 1);
-                    const int sub_y = std::max(static_cast<int>(y) - radius - 1, 0);
-                    sum += src[static_cast<size_t>(add_y) * w + x] -
-                           src[static_cast<size_t>(sub_y) * w + x];
-                    dst[static_cast<size_t>(y) * w + x] = sum * inv;
-                }
+                mask[row + static_cast<size_t>(x)] = acc;
             }
         }
     }
@@ -5567,14 +5590,15 @@ struct RenderContext {
         const float adv = em * kDefaultSansAdvanceRatio;
         const float sw = std::max(kEps, em * kDefaultSansStrokeRatio);
         const float top = -em * kDefaultSansAscentRatio;
+        const float cap_top = -em * kDefaultSansCapHeightRatio;
         const float bot = 0.0F;
         if (cp == 'A' || cp == 'a') {
             Subpath sp;
             sp.closed = true;
-            sp.pts = {{sw * kHalf, bot}, {adv * kHalf, top}, {adv - sw * kHalf, bot},
-                      {adv - sw * 1.5F, bot}, {adv * kHalf, top + sw * 2.0F}, {sw * 1.5F, bot}};
+            sp.pts = {{sw * kHalf, bot}, {adv * kHalf, cap_top}, {adv - sw * kHalf, bot},
+                      {adv - sw * 1.5F, bot}, {adv * kHalf, cap_top + sw * 2.0F}, {sw * 1.5F, bot}};
             out.push_back(std::move(sp));
-            append_rect_subpath(out, adv * 0.22F, top * 0.42F, adv * 0.78F, top * 0.42F + sw);
+            append_rect_subpath(out, adv * 0.22F, cap_top * 0.48F, adv * 0.78F, cap_top * 0.48F + sw);
         } else {
             append_rect_subpath(out, sw * kHalf, top, adv - sw * kHalf, bot + em * kDefaultSansDescentRatio * kQuarter);
         }
@@ -6410,12 +6434,13 @@ struct RenderContext {
             }
         }
 
-        /* Paint optional CSS text-shadow pass underneath text glyphs. */
+        /* Paint optional CSS text-shadow pass underneath text glyphs (respecting fill & stroke). */
         float sh_dx = 0.0F, sh_dy = 0.0F, sh_blur = 0.0F;
         GravityCssColor sh_col{};
         if (!text_st.text_shadow.empty() &&
             parse_text_shadow_spec(text_st.text_shadow, text_st, rw, rh, sh_dx, sh_dy, sh_blur, sh_col)) {
             std::vector<float> mask(static_cast<size_t>(w) * h, 0.0F);
+            std::vector<uint8_t> stroke_mask_rgba;
             const Mat2D sh_ctm = mul(ctm, Mat2D::translate(sh_dx, sh_dy));
             std::vector<Edge> sh_edges;
             for (const GlyphItem& g : glyphs) {
@@ -6431,23 +6456,42 @@ struct RenderContext {
                     gxf = mul(gxf, g.st.vertical_writing ? Mat2D::scale(1.0F, glyph_scale)
                                                          : Mat2D::scale(glyph_scale, 1.0F));
                 }
-                build_edges_transformed(gsubs, gxf, sh_edges);
-                scanline_fill_edges(w, h, sh_edges, FillRule::NonZero, [&](int px, int py, float cov) {
-                    const size_t pix = static_cast<size_t>(py) * w + static_cast<size_t>(px);
-                    mask[pix] = std::min(1.0F, mask[pix] + cov);
-                });
-            }
-            const float sigma = sh_blur * kTextShadowSigmaFactor * std::max(kEps, ctm.avg_scale());
-            /* Kovesi exact 3-pass box-blur radius matching Gaussian variance σ² = 3·((2r+1)²−1)/12. */
-            const float ideal_w = std::sqrt(4.0F * sigma * sigma + 1.0F);
-            const int box_r = std::min(kMaxTextShadowBlurRadius,
-                                       std::max(0, static_cast<int>(std::lround((ideal_w - 1.0F) * kHalf))));
-            if (box_r > 0) {
-                std::vector<float> tmp;
-                for (int pass = 0; pass < kTextShadowBlurPasses; ++pass) {
-                    box_blur_alpha_1d(mask, tmp, w, h, box_r, true);
-                    box_blur_alpha_1d(tmp, mask, w, h, box_r, false);
+                /* Follow paint-order: cast text-shadow from the first painted layer (fill or stroke). */
+                for (const uint8_t po : g.st.paint_order) {
+                    if (po == 0U && g.st.fill.kind != PaintKind::None && g.st.fill_opacity > 0.0F) {
+                        build_edges_transformed(gsubs, gxf, sh_edges);
+                        scanline_fill_edges(w, h, sh_edges, g.st.fill_rule, [&](int px, int py, float cov) {
+                            const size_t pix = static_cast<size_t>(py) * w + static_cast<size_t>(px);
+                            mask[pix] = std::min(1.0F, mask[pix] + cov * g.st.fill_opacity);
+                        });
+                        break;
+                    }
+                    if (po == 1U && g.st.stroke.kind != PaintKind::None && g.st.stroke_width > 0.0F &&
+                        g.st.stroke_opacity > 0.0F) {
+                        if (stroke_mask_rgba.empty()) {
+                            stroke_mask_rgba.assign(static_cast<size_t>(w) * h * kRgbaStride, 0U);
+                        }
+                        const GravityCssColor mask_white{
+                            kChannelMaxU8, kChannelMaxU8, kChannelMaxU8,
+                            static_cast<uint8_t>(std::clamp(
+                                std::lround(g.st.stroke_opacity * kChannelMaxF), 0L,
+                                static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)))};
+                        stroke_subpaths(stroke_mask_rgba, w, h, nullptr, gsubs, gxf, g.st, mask_white);
+                        break;
+                    }
                 }
+            }
+            if (!stroke_mask_rgba.empty()) {
+                for (size_t pix = 0U; pix < static_cast<size_t>(w) * h; ++pix) {
+                    const float sa = static_cast<float>(stroke_mask_rgba[pix * kRgbaStride + 3U]) / kChannelMaxF;
+                    if (sa > 0.0F) {
+                        mask[pix] = std::min(1.0F, mask[pix] + sa * (1.0F - mask[pix]));
+                    }
+                }
+            }
+            if (sh_blur > 0.0F) {
+                const float sigma = sh_blur * kTextShadowSigmaFactor * std::max(kEps, ctm.avg_scale());
+                gaussian_blur_alpha_2d(mask, w, h, sigma);
             }
             for (uint32_t py = 0U; py < h; ++py) {
                 for (uint32_t px = 0U; px < w; ++px) {
@@ -6552,6 +6596,47 @@ struct RenderContext {
                                                      : Mat2D::scale(glyph_scale, 1.0F));
             }
             const RectF gbb = text_obb.valid ? text_obb : compute_bbox(gsubs);
+#ifdef GRAVITY_HAVE_CODEC_FONT
+            /* SVG 2 §5.10.2: render lang/xml:lang-matched glyph outline from injected font face when present. */
+            if (svg_font != nullptr && !g.is_ahem && !g.st.lang.empty() &&
+                !g.on_path && !g.sideways_rot && std::fabs(g.rot_deg) <= kEps &&
+                std::fabs(gxf.b) <= kEps && std::fabs(gxf.c) <= kEps &&
+                g.st.fill.kind != PaintKind::None && g.st.stroke.kind == PaintKind::None) {
+                std::vector<uint8_t> galpha;
+                uint32_t gw = 0U, gh = 0U;
+                int32_t gbx = 0, gby = 0;
+                const float scaled_fs = g.em * std::max(kEps, gxf.avg_scale());
+                if (font_engine_rasterize_for_lang(svg_font, g.cp, scaled_fs,
+                                                   g.st.lang.data(), g.st.lang.size(),
+                                                   galpha, gw, gh, gbx, gby)) {
+                    GravityCssColor fc{};
+                    GradSampler fg{};
+                    if (resolve_paint(g.st.fill, g.st.fill_opacity, gbb, ctm, g.st, fc, fg, rw, rh)) {
+                        const int ox = static_cast<int>(std::lround(gxf.e)) + gbx;
+                        const int oy = static_cast<int>(std::lround(gxf.f)) - gby;
+                        for (uint32_t gy = 0U; gy < gh; ++gy) {
+                            const int py = oy + static_cast<int>(gy);
+                            if (py < 0 || py >= static_cast<int>(h)) continue;
+                            for (uint32_t gx = 0U; gx < gw; ++gx) {
+                                const int px = ox + static_cast<int>(gx);
+                                if (px < 0 || px >= static_cast<int>(w)) continue;
+                                float cov = static_cast<float>(galpha[static_cast<size_t>(gy) * gw + gx]) / kChannelMaxF;
+                                if (cov <= 0.0F) continue;
+                                const size_t pix = static_cast<size_t>(py) * w + static_cast<size_t>(px);
+                                if (eff_clip != nullptr) cov *= static_cast<float>((*eff_clip)[pix]) / kChannelMaxF;
+                                if (cov <= 0.0F) continue;
+                                const GravityCssColor c = fg.active
+                                                              ? fg.at(static_cast<float>(px) + kHalf,
+                                                                      static_cast<float>(py) + kHalf)
+                                                              : fc;
+                                blend_rgba_over(&rgba[pix * kRgbaStride], c, cov, g.st.blend_mode);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+#endif
             for (const uint8_t po : g.st.paint_order) {
                 if (po == 0U) {
                     GravityCssColor fc{};

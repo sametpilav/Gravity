@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
     cfg.enable_scripting = opts.enable_js;
     cfg.enable_scrollbar_chrome = opts.enable_scrollbars;
     cfg.prefers_dark_color_scheme = opts.prefers_dark;
+    cfg.subresource_budget_ms = opts.subresource_budget_ms;
 
 #ifdef GRAVITY_HAVE_BUILTIN_CODECS
     gravity::BuiltinCodecs codecs;
@@ -199,13 +200,18 @@ int main(int argc, char** argv) {
 
     const SteadyClock::time_point t_tick0 = SteadyClock::now();
     uint32_t elapsed_budget_ms = 0U;
+    const double tick_wall_cap_ms =
+        static_cast<double>(opts.wait_ms) + static_cast<double>(opts.js_timeout_ms) * 2.0;
     while (report.ticks_executed < opts.max_ticks &&
            (gravity_page_pending_task_count(page.handle()) > 0U || elapsed_budget_ms < opts.wait_ms)) {
+        const size_t prev_pending = gravity_page_pending_task_count(page.handle());
         const uint32_t step = (elapsed_budget_ms < opts.wait_ms) ? kDefaultTickStepMs : 0U;
         if (gravity_page_tick(page.handle(), step) != GRAVITY_OK) break;
         elapsed_budget_ms += step;
         ++report.ticks_executed;
-        if (step == 0U && gravity_page_pending_task_count(page.handle()) == 0U) break;
+        const size_t next_pending = gravity_page_pending_task_count(page.handle());
+        if (step == 0U && (next_pending == 0U || next_pending >= prev_pending)) break;
+        if (elapsed_ms(t_tick0, SteadyClock::now()) >= tick_wall_cap_ms) break;
     }
     const SteadyClock::time_point t_tick1 = SteadyClock::now();
     report.ticks_ms = elapsed_ms(t_tick0, t_tick1);

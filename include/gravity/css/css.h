@@ -188,6 +188,15 @@ typedef enum GravityCssTextOrientation {
     GRAVITY_TEXT_ORIENT_SIDEWAYS
 } GravityCssTextOrientation;
 
+typedef enum GravityCssTextTransform {
+    GRAVITY_TEXT_TRANSFORM_NONE = 0,
+    GRAVITY_TEXT_TRANSFORM_CAPITALIZE = 1,
+    GRAVITY_TEXT_TRANSFORM_UPPERCASE = 2,
+    GRAVITY_TEXT_TRANSFORM_LOWERCASE = 3,
+    GRAVITY_TEXT_TRANSFORM_FULL_WIDTH = 4,
+    GRAVITY_TEXT_TRANSFORM_FULL_SIZE_KANA = 5
+} GravityCssTextTransform;
+
 typedef enum GravityCssInterpolateSize {
     GRAVITY_INTERPOLATE_SIZE_NUMERIC_ONLY = 0,
     GRAVITY_INTERPOLATE_SIZE_ALLOW_KEYWORDS = 1
@@ -658,8 +667,46 @@ typedef enum GravityCssAlignSpecFlags {
     GRAVITY_ALIGN_FLAG_LAST_BASELINE = 1 << 2,
     GRAVITY_ALIGN_FLAG_NORMAL = 1 << 3,
     GRAVITY_ALIGN_FLAG_LOGICAL_START_END = 1 << 4,
-    GRAVITY_ALIGN_FLAG_SAFE = 1 << 5
+    GRAVITY_ALIGN_FLAG_SAFE = 1 << 5,
+    GRAVITY_ALIGN_FLAG_ANCHOR_CENTER = 1 << 6
 } GravityCssAlignSpecFlags;
+
+typedef enum GravityCssPositionTryOrder {
+    GRAVITY_POS_TRY_ORDER_NORMAL = 0,
+    GRAVITY_POS_TRY_ORDER_MOST_WIDTH = 1,
+    GRAVITY_POS_TRY_ORDER_MOST_HEIGHT = 2,
+    GRAVITY_POS_TRY_ORDER_MOST_BLOCK_SIZE = 3,
+    GRAVITY_POS_TRY_ORDER_MOST_INLINE_SIZE = 4
+} GravityCssPositionTryOrder;
+
+typedef struct GravityCssPositionAreaTracks {
+    bool active;
+    uint8_t x0;
+    uint8_t x1;
+    uint8_t y0;
+    uint8_t y1;
+} GravityCssPositionAreaTracks;
+
+typedef struct GravityCssPositionTryCandidate {
+    GravityCssEdges inset;
+    GravityCssEdges margin;
+    GravityCssLength width;
+    GravityCssLength height;
+    GravityCssLength min_width;
+    GravityCssLength max_width;
+    GravityCssLength min_height;
+    GravityCssLength max_height;
+    bool has_align_self;
+    GravityCssAlign align_self;
+    uint8_t align_self_flags;
+    bool has_justify_self;
+    GravityCssAlign justify_self;
+    uint8_t justify_self_flags;
+    char position_anchor[GRAVITY_CSS_ANCHOR_NAME_MAX];
+    GravityCssAnchorSpec anchor_insets[4];
+    GravityCssAnchorSpec anchor_sizes[2];
+    GravityCssPositionAreaTracks area;
+} GravityCssPositionTryCandidate;
 
 typedef struct GravityComputedStyleExt {
     GravityCssAlign justify_items;
@@ -815,6 +862,7 @@ typedef struct GravityComputedStyleExt {
     GravityCssLength contain_intrinsic_width;  /* CSS Sizing L4 contain-intrinsic-width (NONE = none) */
     GravityCssLength contain_intrinsic_height; /* CSS Sizing L4 contain-intrinsic-height (NONE = none) */
     uint32_t line_clamp; /* CSS Overflow 4 line-clamp / -webkit-line-clamp (0 = none) */
+    GravityCssTextTransform text_transform; /* CSS Text 3 §2.1 text-transform */
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -1222,6 +1270,18 @@ bool gravity_css_resolve_border_radius_px(const GravityStyleTree* tree,
                                           GravityNodeId node,
                                           float border_box_width_px,
                                           GravityCssCornerRadii* out_radii);
+bool gravity_css_resolve_position_area(const GravityStyleTree* tree,
+                                       GravityNodeId node,
+                                       GravityCssWritingMode cb_wm,
+                                       GravityCssDirection cb_dir,
+                                       GravityCssPositionAreaTracks* out_tracks);
+size_t gravity_css_build_position_try_candidates(const GravityStyleTree* tree,
+                                                 GravityNodeId node,
+                                                 GravityCssWritingMode cb_wm,
+                                                 GravityCssDirection cb_dir,
+                                                 GravityCssPositionTryCandidate* out_candidates,
+                                                 size_t max_candidates,
+                                                 GravityCssPositionTryOrder* out_order);
 
 #ifdef __cplusplus
 }

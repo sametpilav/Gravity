@@ -2967,6 +2967,88 @@ int test_svg2_streaming_png_isolation_fo_and_use_hover() {
     return 0;
 }
 
+int test_faz_b_lang_font_svg_text_shadow_paint_order_and_xml_utf8() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+    const std::vector<uint8_t> ttf = build_minimal_ttf_for_A();
+    constexpr std::string_view kLangJa = "ja";
+    /* Language-scoped font registration must not hijack default fallback query until a default face is added. */
+    GRAVITY_TEST_CHECK(gravity_codecs_add_font_for_lang(
+                           codecs.handle(), ttf.data(), ttf.size(), kLangJa.data(), kLangJa.size()) ==
+                       GRAVITY_OK);
+    GRAVITY_TEST_CHECK(!gravity_codecs_has_font(codecs.handle()));
+    GRAVITY_TEST_CHECK(gravity_codecs_add_font(codecs.handle(), ttf.data(), ttf.size()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_codecs_has_font(codecs.handle()));
+
+    constexpr uint32_t kVpSize = 100U;
+    constexpr size_t kRgbaStride = 4U;
+    constexpr uint8_t kGreenTarget = 128U;
+    constexpr uint8_t kBlueMin = 120U;
+    constexpr uint8_t kWhiteChannel = 255U;
+    constexpr uint8_t kNonWhiteMargin = 20U;
+
+    /* 1. SVG XML CDATA <style> unwrap + paint-order: stroke fill (fill stays intact inside stroke). */
+    {
+        static constexpr std::string_view kSvgCdata =
+            "<?xml version='1.0'?>"
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<style><![CDATA[ rect { fill: rgb(0, 128, 0); stroke: rgb(0, 0, 255); stroke-width: 12; paint-order: stroke fill; } ]]></style>"
+            "<rect x='20' y='20' width='60' height='60'/>"
+            "</svg>";
+        GravityImageDecoderPort img = codecs.image_port();
+        uint32_t iw = 0U;
+        uint32_t ih = 0U;
+        uint8_t* irgba = nullptr;
+        size_t ilen = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+                               reinterpret_cast<const uint8_t*>(kSvgCdata.data()), kSvgCdata.size(),
+                               &iw, &ih, &irgba, &ilen, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(irgba != nullptr && iw == kVpSize && ih == kVpSize &&
+                           ilen == static_cast<size_t>(kVpSize) * kVpSize * kRgbaStride);
+        /* Interior near edge (x=22, y=50): paint-order: stroke fill paints green fill over inner half of 12px stroke. */
+        const size_t inner_px = (static_cast<size_t>(50U) * kVpSize + 22U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(irgba[inner_px] == 0U && irgba[inner_px + 1U] == kGreenTarget && irgba[inner_px + 2U] == 0U);
+        /* Outer half of stroke (x=16, y=50): blue stroke visible outside rect edge x=20. */
+        const size_t outer_px = (static_cast<size_t>(50U) * kVpSize + 16U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(irgba[outer_px + 2U] >= kBlueMin);
+        img.free_image(irgba, ilen, img.user_ctx);
+    }
+
+    /* 2. SVG separable Gaussian text-shadow emits offset shadow pixels + XML 1.0 §4.3.3 default UTF-8. */
+    {
+        static constexpr std::string_view kSvgTextShadow =
+            "<?xml version='1.0'?>"
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>"
+            "<text x='10' y='50' font-size='40' fill='rgb(0,0,0)' style='text-shadow: 25px 25px 2px rgb(255,0,0);'>A</text>"
+            "</svg>";
+        GravityImageDecoderPort img = codecs.image_port();
+        uint32_t iw = 0U;
+        uint32_t ih = 0U;
+        uint8_t* irgba = nullptr;
+        size_t ilen = 0U;
+        GRAVITY_TEST_CHECK(img.decode_image(
+                               reinterpret_cast<const uint8_t*>(kSvgTextShadow.data()), kSvgTextShadow.size(),
+                               &iw, &ih, &irgba, &ilen, img.user_ctx) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(irgba != nullptr && iw == kVpSize && ih == kVpSize);
+        /* Verify reddish shadow pixels appear in lower-right offset region (y >= 40, x >= 30). */
+        size_t red_shadow_pixels = 0U;
+        for (uint32_t y = 40U; y < kVpSize; ++y) {
+            for (uint32_t x = 30U; x < kVpSize; ++x) {
+                const size_t p = (static_cast<size_t>(y) * kVpSize + x) * kRgbaStride;
+                if (irgba[p + 3U] > 0U && irgba[p] > irgba[p + 1U] + kNonWhiteMargin &&
+                    irgba[p] > irgba[p + 2U] + kNonWhiteMargin &&
+                    irgba[p + 1U] < kWhiteChannel - kNonWhiteMargin) {
+                    ++red_shadow_pixels;
+                }
+            }
+        }
+        GRAVITY_TEST_CHECK(red_shadow_pixels > 0U);
+        img.free_image(irgba, ilen, img.user_ctx);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2989,5 +3071,6 @@ int main() {
     GRAVITY_RUN_TEST(test_svg2_wave24_area_box_filter_baked_viewbox_and_rounded_rect_tol);
     GRAVITY_RUN_TEST(test_svg2_wave26_addr_idx_preline_inline_size_and_vertical_rl);
     GRAVITY_RUN_TEST(test_svg2_streaming_png_isolation_fo_and_use_hover);
+    GRAVITY_RUN_TEST(test_faz_b_lang_font_svg_text_shadow_paint_order_and_xml_utf8);
     GRAVITY_TEST_SUMMARY();
 }

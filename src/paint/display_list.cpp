@@ -762,10 +762,15 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 ? compute_padding_box(v)
                 : bg_rect;
         emit_box_background_commands(bg_rect, bg_radii, v, ext, out_cmds, nullptr, &grad_origin);
-        if (v.pseudo_kind == 0U && v.dom_node != GRAVITY_NODE_INVALID && bg_rect.width > 0.0F &&
-            bg_rect.height > 0.0F) {
-            if (const StoredNodeImage* bg_img = find_node_image(
-                    list, v.dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND))) {
+        const GravityNodeId bg_node = (v.pseudo_kind != 0U) ? v.pseudo_host_node : v.dom_node;
+        const uint8_t bg_role =
+            (v.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE))
+                ? static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE_BACKGROUND)
+                : (v.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER))
+                      ? static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER_BACKGROUND)
+                      : static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND);
+        if (bg_node != GRAVITY_NODE_INVALID && bg_rect.width > 0.0F && bg_rect.height > 0.0F) {
+            if (const StoredNodeImage* bg_img = find_node_image(list, bg_node, bg_role)) {
                 const GravityCssBackgroundLayer* bl =
                     (ext != nullptr && ext->extra_bg_layer_count > 0U) ? &ext->bg_layers[0] : nullptr;
                 const float nat_w = static_cast<float>(bg_img->width);
@@ -1376,8 +1381,15 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
                 fx.has_mask = ctx_ext->has_mask_gradient;
                 fx.mask_gradient = ctx_ext->mask_gradient;
             }
-            if (const StoredNodeImage* mimg = find_node_image(
-                    list, v.dom_node, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_MASK))) {
+            const GravityNodeId mask_node =
+                (v.pseudo_kind != 0U) ? v.pseudo_host_node : v.dom_node;
+            const uint8_t mask_role =
+                (v.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE))
+                    ? static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE_MASK)
+                    : (v.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER))
+                          ? static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER_MASK)
+                          : static_cast<uint8_t>(GRAVITY_NODE_IMAGE_MASK);
+            if (const StoredNodeImage* mimg = find_node_image(list, mask_node, mask_role)) {
                 fx.has_mask = true;
                 fx.mask_rgba = mimg->rgba.data();
                 fx.mask_width = mimg->width;

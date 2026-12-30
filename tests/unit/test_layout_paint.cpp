@@ -2837,6 +2837,83 @@ int test_table_width_redistribution_and_empty_baseline_rules() {
     return 0;
 }
 
+int test_faz_a_d_position_area_try_fallbacks_stretch_and_overflow() {
+    static constexpr float kVpW = 400.0F;
+    static constexpr float kVpH = 400.0F;
+    static constexpr float kTolPx = 0.5F;
+    /* Container 200x200 at (0,0); in-flow anchor at (50,60) size 40x30 -> anchor bottom=90, right=90. */
+    static constexpr float kPaLeftTopExpectedX = 30.0F;   /* anchor.x(50) - w(20) = 30 (default anchor-end align) */
+    static constexpr float kPaLeftTopExpectedY = 40.0F;   /* anchor.y(60) - h(20) = 40 */
+    static constexpr float kTryFlipExpectedX = 90.0F;     /* top left overflows left (w=80 > 50) -> flip-inline -> right track [90,200] */
+    static constexpr float kTryFlipExpectedY = 40.0F;
+    /* Vertical-rl stretch block-axis margins:
+       - inside BFC (abspos) parent width=200 -> margins do not collapse -> 200 - 20 - 10 = 170;
+       - inside non-BFC normal block parent width=200 (no padding/border) -> margins collapse -> 200. */
+    static constexpr float kStretchVrlBfcExpectedW = 170.0F;
+    static constexpr float kStretchVrlCollapseExpectedW = 200.0F;
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; }"
+        "#oof_cb { position: absolute; left: 0; top: 0; width: 200px; height: 200px; }"
+        "#anc { margin-left: 50px; margin-top: 60px; width: 40px; height: 30px; anchor-name: --a; }"
+        "#pa_tl { position: absolute; position-anchor: --a; position-area: top left; width: 20px; height: 20px; }"
+        "#pa_fb { position: absolute; position-anchor: --a; position-area: top left; width: 80px; height: 20px; position-try-fallbacks: flip-inline; }"
+        "#vrl_cb { position: absolute; left: 0; top: 210px; width: 200px; height: 100px; writing-mode: vertical-rl; }"
+        "#vrl_st { width: stretch; height: 40px; margin-right: 20px; margin-left: 10px; }"
+        "#vrl_norm { width: 200px; height: 100px; writing-mode: vertical-rl; }"
+        "#vrl_st_col { width: stretch; height: 40px; margin-right: 20px; margin-left: 10px; }"
+        "#mc { position: absolute; left: 210px; top: 0; width: 120px; column-count: 2; column-gap: 10px; font-size: 16px; line-height: 20px; }"
+        "#fl { position: absolute; left: 210px; top: 210px; width: 60px; font-size: 16px; line-height: 20px; }"
+        "#fl::first-line { color: rgb(0, 128, 0); }"
+        "</style></head><body>"
+        "<div id='oof_cb'><div id='anc'></div><div id='pa_tl'></div><div id='pa_fb'></div></div>"
+        "<div id='vrl_cb'><div id='vrl_st'></div></div>"
+        "<div id='vrl_norm'><div id='vrl_st_col'></div></div>"
+        "<div id='mc'>alpha beta gamma delta epsilon zeta eta theta</div>"
+        "<div id='fl'>one two three four five six</div>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions opts = gravity_layout_default_options();
+    opts.viewport_width_px = kVpW;
+    opts.viewport_height_px = kVpH;
+    auto lt = gravity::LayoutTree::compute(doc, st.handle(), &opts);
+    GRAVITY_TEST_CHECK(lt.valid());
+
+    auto bv_of = [&](const char* sel) -> GravityLayoutBoxView {
+        GravityLayoutBoxView bv{};
+        const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+        if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(lt.handle(), lt.box_for(n), &bv);
+        return bv;
+    };
+
+    const GravityLayoutBoxView tl = bv_of("#pa_tl");
+    GRAVITY_TEST_CHECK(std::fabs(tl.border_box.x - kPaLeftTopExpectedX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(tl.border_box.y - kPaLeftTopExpectedY) <= kTolPx);
+
+    const GravityLayoutBoxView fb = bv_of("#pa_fb");
+    GRAVITY_TEST_CHECK(std::fabs(fb.border_box.x - kTryFlipExpectedX) <= kTolPx);
+    GRAVITY_TEST_CHECK(std::fabs(fb.border_box.y - kTryFlipExpectedY) <= kTolPx);
+
+    const GravityLayoutBoxView vst = bv_of("#vrl_st");
+    GRAVITY_TEST_CHECK(std::fabs(vst.border_box.width - kStretchVrlBfcExpectedW) <= kTolPx);
+    const GravityLayoutBoxView vst_col = bv_of("#vrl_st_col");
+    GRAVITY_TEST_CHECK(std::fabs(vst_col.border_box.width - kStretchVrlCollapseExpectedW) <= kTolPx);
+
+    /* Multicol line-splitting & ::first-line synthetic box growth must keep boxes valid without UAF. */
+    const GravityLayoutBoxView mc = bv_of("#mc");
+    const GravityLayoutBoxView fl = bv_of("#fl");
+    GRAVITY_TEST_CHECK(mc.border_box.height > 0.0F);
+    GRAVITY_TEST_CHECK(fl.border_box.height > 0.0F);
+
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2872,5 +2949,6 @@ int main() {
     GRAVITY_RUN_TEST(test_flex_intrinsic_height_bounds_and_grid_max_size_padding);
     GRAVITY_RUN_TEST(test_line_clamp_baselines_horz_and_vertical);
     GRAVITY_RUN_TEST(test_table_width_redistribution_and_empty_baseline_rules);
+    GRAVITY_RUN_TEST(test_faz_a_d_position_area_try_fallbacks_stretch_and_overflow);
     GRAVITY_TEST_SUMMARY();
 }

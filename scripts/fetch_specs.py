@@ -82,6 +82,18 @@ WPT_SPARSE_PATHS: tuple[str, ...] = (
     "css/css-pseudo",
     # SVG 2 (path, shapes, painting, pservers, coordinate systems, clip/mask, text, struct)
     "svg",
+    "images",
+    "fonts",
+    # Official WPT shared support libraries referenced by CSS/HTML/DOM suites
+    "common",
+    "css/css-conditional/container-queries/support",
+    "css/css-transitions/support",
+    "css/css-animations/support",
+    "css/mediaqueries/resources",
+    "css/css-typed-om/resources",
+    "css/css-scroll-snap/support",
+    "wai-aria/scripts",
+    "web-animations",
 )
 
 

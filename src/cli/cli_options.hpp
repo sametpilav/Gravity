@@ -19,6 +19,8 @@ inline constexpr uint32_t kDefaultTickStepMs =
 inline constexpr uint32_t kDefaultJsTimeoutMs = 2000U;
 inline constexpr uint32_t kDefaultConnectTimeoutMs = 10000U;
 inline constexpr uint32_t kDefaultTransferTimeoutMs = 30000U;
+inline constexpr uint32_t kDefaultSubresourceBudgetMs =
+    static_cast<uint32_t>(GRAVITY_PAGE_DEFAULT_SUBRESOURCE_BUDGET_MS);
 inline constexpr size_t kBytesPerMiB = 1024U * 1024U;
 inline constexpr size_t kDefaultMaxResponseMiB = 16U;
 inline constexpr size_t kDefaultMaxFontMiB = 32U;
@@ -43,6 +45,7 @@ struct CliOptions {
     uint32_t js_timeout_ms = kDefaultJsTimeoutMs;
     uint32_t connect_timeout_ms = kDefaultConnectTimeoutMs;
     uint32_t transfer_timeout_ms = kDefaultTransferTimeoutMs;
+    uint32_t subresource_budget_ms = kDefaultSubresourceBudgetMs;
     size_t max_response_mib = kDefaultMaxResponseMiB;
     size_t max_font_mib = kDefaultMaxFontMiB;
     size_t max_html_mib = kDefaultMaxHtmlMiB;
@@ -173,6 +176,12 @@ inline bool parse_cli_options(int argc, char** argv, CliOptions& opts, std::stri
                 if (out_error.empty()) out_error = "Invalid --transfer-timeout-ms value";
                 return false;
             }
+        } else if (arg == "--subresource-budget-ms") {
+            const char* v = need_val(arg);
+            if (v == nullptr || !parse_u32_arg(v, 0U, 300000U, opts.subresource_budget_ms)) {
+                if (out_error.empty()) out_error = "Invalid --subresource-budget-ms value";
+                return false;
+            }
         } else if (arg == "--max-response-mb") {
             const char* v = need_val(arg);
             if (v == nullptr || !parse_size_arg(v, 1U, 256U, opts.max_response_mib)) {
@@ -250,6 +259,7 @@ inline std::string_view usage_text() noexcept {
            "  --json-report <out.json>   Write structured JSON render report\n"
            "  --connect-timeout-ms <N>   Network connect timeout (default: 10000)\n"
            "  --transfer-timeout-ms <N>  Network transfer timeout (default: 30000)\n"
+           "  --subresource-budget-ms <N> Total subresource budget in ms (0=unlimited, default: 12000)\n"
            "  --max-response-mb <N>      Max HTTP response size in MiB (default: 16)\n"
            "  --max-font-mb <N>          Max font file size in MiB (default: 16)\n"
            "  --user-agent <str>         Custom HTTP User-Agent header\n"

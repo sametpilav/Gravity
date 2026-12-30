@@ -54,6 +54,10 @@ typedef struct GravityPageConfig {
     GravityImePort ime_port;
     GravityPreloadSink preload_sink;
     GravityDiagnosticSink diagnostic_sink;
+    /* Total wall-clock budget (ms) for page subresource fetches (0 = unlimited). */
+    uint32_t subresource_budget_ms;
+    /* Maximum parallel subresource fetch workers (0 = default). */
+    uint32_t max_subresource_workers;
 } GravityPageConfig;
 
 typedef enum GravityPointerEventKind {

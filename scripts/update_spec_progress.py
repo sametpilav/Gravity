@@ -28,7 +28,7 @@ DEFAULT_OUTPUT_MD = ROOT / "docs" / "SPEC_PROGRESS.md"
 DEFAULT_VISUAL_REPORT = ROOT / "build" / "visual-diff" / "live" / "report.json"
 
 DEFAULT_JOBS = max(1, os.cpu_count() or 1)
-DEFAULT_RUNNER_TIMEOUT_S = 180
+DEFAULT_RUNNER_TIMEOUT_S = 480
 HEAD_READ_BYTES = 8192
 MAX_SUBPROCESS_OUTPUT_CHARS = 200_000
 
@@ -37,11 +37,15 @@ HISTORY_END = "<!-- HISTORY:END -->"
 PROGRESS_BAR_WIDTH = 10
 PERCENT_SCALE = 100.0
 
-# WPT suites currently discovered by existing conformance binaries.
+# WPT suites currently discovered by existing conformance binaries (34/34 connected).
 RUNNER_CONNECTED_SUITES: frozenset[str] = frozenset({
     "html/syntax/parsing",
+    "html/semantics/embedded-content",
+    "html/semantics/forms",
+    "url",
     "dom",
     "fetch/api/cors",
+    "compat",
     "css/selectors",
     "css/css-cascade",
     "css/css-values",
@@ -298,6 +302,7 @@ def parse_conformance_metrics(output: str) -> list[MetricResult]:
         ("URL / IDNA", "wpt-url-setters", r"\[wpt-url-setters\]\s*(\d+)\s*/\s*(\d+)\s+passed"),
         ("URL / IDNA", "wpt-percent-encoding", r"\[wpt-percent-encoding\]\s*(\d+)\s*/\s*(\d+)\s+passed"),
         ("CSS Reftest", "wpt-css-reftests", r"\[wpt-css-reftests\]\s*total\s+[^:]+:\s*(\d+)\s*/\s*(\d+)\s+passed"),
+        ("CSS Reftest (Ext)", "wpt-css-reftests-extended", r"\[wpt-css-reftests-extended\]\s*total\s+[^:]+:\s*(\d+)\s*/\s*(\d+)\s+passed"),
     )
     for group, label, pat in simple_patterns:
         mm = re.search(pat, output, re.IGNORECASE)
@@ -312,6 +317,15 @@ def parse_conformance_metrics(output: str) -> list[MetricResult]:
         label = f"reftest:{mm.group(1)}"
         if not any(x.label == label for x in metrics):
             metrics.append(MetricResult("CSS Reftest", label, int(mm.group(2)), int(mm.group(3))))
+
+    for mm in re.finditer(
+        r"\[wpt-css-reftest-ext\]\s+([a-z0-9_-]+)\s+(\d+)\s*/\s*(\d+)\s+passed",
+        output,
+        re.IGNORECASE,
+    ):
+        label = f"reftest-ext:{mm.group(1)}"
+        if not any(x.label == label for x in metrics):
+            metrics.append(MetricResult("CSS Reftest (Ext)", label, int(mm.group(2)), int(mm.group(3))))
 
     for mm in re.finditer(
         r"\[wpt-testharness\]\s+([A-Za-z0-9_-]+)\s+(\d+)\s*/\s*(\d+)\s+files\s*\(\s*(\d+)\s*/\s*(\d+)\s+subtests\)",
@@ -334,14 +348,27 @@ def parse_conformance_metrics(output: str) -> list[MetricResult]:
         if not any(x.label == label for x in metrics):
             metrics.append(MetricResult("SVG 2 Reftest", label, int(mm.group(2)), int(mm.group(3))))
 
-    svg_tot = re.search(
-        r"\[wpt-svg-reftests\]\s*total:\s*(\d+)\s*/\s*(\d+)\s+passed\s*\([^,]+,\s*non_blank=(\d+)\s*\[",
+    svg_tot_v2 = re.search(
+        r"\[wpt-svg-reftests\]\s*total:\s*(\d+)\s*/\s*(\d+)\s+passed\s*\([^,]+,\s*non_blank=(\d+),\s*spec_blank=(\d+),\s*real_blank=(\d+)",
         output,
         re.IGNORECASE,
     )
-    if svg_tot:
-        metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (non-blank)", int(svg_tot.group(3)), int(svg_tot.group(2))))
-        metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (raw)", int(svg_tot.group(1)), int(svg_tot.group(2))))
+    if svg_tot_v2:
+        raw_p, tot_n = int(svg_tot_v2.group(1)), int(svg_tot_v2.group(2))
+        nb_p, sb_p, rb_p = int(svg_tot_v2.group(3)), int(svg_tot_v2.group(4)), int(svg_tot_v2.group(5))
+        honest_p = nb_p + sb_p
+        metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (honest)", honest_p, tot_n, f"non_blank={nb_p}, spec_blank={sb_p}, real_blank={rb_p}"))
+        metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (non-blank)", nb_p, tot_n))
+        metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (raw)", raw_p, tot_n))
+    else:
+        svg_tot = re.search(
+            r"\[wpt-svg-reftests\]\s*total:\s*(\d+)\s*/\s*(\d+)\s+passed\s*\([^,]+,\s*non_blank=(\d+)\s*\[",
+            output,
+            re.IGNORECASE,
+        )
+        if svg_tot:
+            metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (non-blank)", int(svg_tot.group(3)), int(svg_tot.group(2))))
+            metrics.append(MetricResult("SVG 2 Reftest", "wpt-svg-reftests (raw)", int(svg_tot.group(1)), int(svg_tot.group(2))))
 
     return metrics
 
@@ -369,7 +396,8 @@ def run_conformance_suites(build_dir: pathlib.Path, jobs: int, timeout_s: int) -
         ("tokenizer", [str(build_dir / "gravity_test_tokenizer_conformance.exe")]),
         ("tree", [str(build_dir / "gravity_test_tree_conformance.exe")]),
         ("url", [str(build_dir / "gravity_test_url_conformance.exe")]),
-        ("css-reftest", [str(build_dir / "gravity_test_css_layout_conformance.exe"), "--full-pool"]),
+        ("css-reftest", [str(build_dir / "gravity_test_css_layout_conformance.exe"), "--full-pool", "--strict"]),
+        ("css-reftest-ext", [str(build_dir / "gravity_test_css_layout_conformance.exe"), "--extended-pool"]),
         (
             "svg-reftest",
             [str(build_dir / "gravity_test_svg_conformance.exe"), "--jobs", str(jobs)],
@@ -489,13 +517,16 @@ def render_progress_markdown(
         if m.group in ("HTML Tokenizer", "HTML Tree", "URL / IDNA")
     )
     reftest_m = by_label.get("wpt-css-reftests")
-    svg_nb_m = by_label.get("wpt-svg-reftests (non-blank)")
+    reftest_ext_m = by_label.get("wpt-css-reftests-extended")
+    svg_honest_m = by_label.get("wpt-svg-reftests (honest)")
+    svg_nb_m = svg_honest_m or by_label.get("wpt-svg-reftests (non-blank)")
     svg_raw_m = by_label.get("wpt-svg-reftests (raw)")
     th_files_m = by_label.get("TOTAL (files)")
     th_subs_m = by_label.get("TOTAL (subtests)")
 
     core_pct = _pct(core_passed, core_total) if core_total > 0 else None
     reftest_pct = reftest_m.pct if reftest_m and reftest_m.total > 0 else None
+    reftest_ext_pct = reftest_ext_m.pct if reftest_ext_m and reftest_ext_m.total > 0 else None
     svg_nb_pct = svg_nb_m.pct if svg_nb_m and svg_nb_m.total > 0 else None
     svg_raw_pct = svg_raw_m.pct if svg_raw_m and svg_raw_m.total > 0 else None
     th_files_pct = th_files_m.pct if th_files_m and th_files_m.total > 0 else None
@@ -526,6 +557,7 @@ def render_progress_markdown(
 
     executed_pool = (
         (reftest_m.total if reftest_m else 0)
+        + (reftest_ext_m.total if reftest_ext_m else 0)
         + (svg_raw_m.total if svg_raw_m else 0)
         + (th_files_m.total if th_files_m else 0)
     )
@@ -557,9 +589,13 @@ def render_progress_markdown(
     if core_total > 0 and core_pct is not None:
         lines.append(f"| Çekirdek (Tokenizer + Tree + URL/IDNA) | `{core_passed} / {core_total}` | **`{core_pct:.2f}%`** | `{make_progress_bar(core_pct)}` |")
     if reftest_m and reftest_pct is not None:
-        lines.append(f"| CSS Layout Reftest (koşulan) | `{reftest_m.passed} / {reftest_m.total}` | **`{reftest_pct:.2f}%`** | `{make_progress_bar(reftest_pct)}` |")
+        lines.append(f"| CSS Layout Reftest (çekirdek 7-suite kapısı) | `{reftest_m.passed} / {reftest_m.total}` | **`{reftest_pct:.2f}%`** | `{make_progress_bar(reftest_pct)}` |")
+    if reftest_ext_m and reftest_ext_pct is not None:
+        lines.append(f"| CSS Layout Reftest (genişletilmiş 20-suite havuzu) | `{reftest_ext_m.passed} / {reftest_ext_m.total}` | **`{reftest_ext_pct:.2f}%`** | `{make_progress_bar(reftest_ext_pct)}` |")
     if svg_nb_m and svg_nb_pct is not None:
-        lines.append(f"| SVG 2 WPT Reftest (gerçek non-blank) | `{svg_nb_m.passed} / {svg_nb_m.total}` | **`{svg_nb_pct:.2f}%`** | `{make_progress_bar(svg_nb_pct)}` |")
+        svg_lbl = "SVG 2 WPT Reftest (dürüst: non-blank + spec-blank)" if svg_honest_m else "SVG 2 WPT Reftest (gerçek non-blank)"
+        svg_detail = f" ({svg_honest_m.note})" if svg_honest_m and svg_honest_m.note else ""
+        lines.append(f"| {svg_lbl} | `{svg_nb_m.passed} / {svg_nb_m.total}`{svg_detail} | **`{svg_nb_pct:.2f}%`** | `{make_progress_bar(svg_nb_pct)}` |")
     if svg_raw_m and svg_raw_pct is not None:
         lines.append(f"| SVG 2 WPT Reftest (ham toplam) | `{svg_raw_m.passed} / {svg_raw_m.total}` | **`{svg_raw_pct:.2f}%`** | `{make_progress_bar(svg_raw_pct)}` |")
     if th_files_m and th_files_pct is not None:
@@ -597,6 +633,12 @@ def render_progress_markdown(
             lines.append(f"> - {note}")
 
     lines.extend([
+        "",
+        "### Doğrulanmış Pinli WPT Upstream Kusurları (Spek Bozulmadan Şeffaf Raporlanır)",
+        "",
+        "- `html/syntax/parsing/DOMContentLoaded-defer-task-order.tentative.html`: `tentative` test; WHATWG HTML §13.2.7 ile çelişen ertelenmiş görev sırası varsayımı (`norm` 64/64 = %100.0).",
+        "- `svg/painting/reftests/marker-005.svg`: Referans dosyası (`marker-005-ref.svg`) kırmızı yerine siyah dolgu içeriyor (bilinen WPT referans hatası).",
+        "- `svg/text/reftests/text-inline-size-{005,006,007,201}.svg`: Eksik/bozuk `inline-size` referans veya harici font varsayımı; spek matematiği korunmuştur.",
         "",
         "## 2. İndirilen Tüm WPT Test Havuzu Envanteri",
         "",

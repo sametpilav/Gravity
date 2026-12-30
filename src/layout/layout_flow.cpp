@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -615,7 +616,8 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
                             FloatTracker* inherited_floats,
                             std::vector<LinePiece>& out_pieces,
                             uint8_t inherited_valign = 0U,
-                            float avail_height = 0.0F) {
+                            float avail_height = 0.0F,
+                            std::vector<GravityBoxId>* out_inline_floats = nullptr) {
     const BoxRecord& b = tree->boxes[box];
     if (is_out_of_flow(b)) {
         if (!tree->boxes[box].oof_queued) {
@@ -629,6 +631,12 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
             static_cast<uint8_t>(parent_rtl ? GRAVITY_BIDI_LEVEL_RTL : GRAVITY_BIDI_LEVEL_LTR);
         out_pieces.push_back(LinePiece{box, "", 0.0F, 0.0F, parent_rtl, false, true, false, false,
                                        marker_lvl});
+        return;
+    }
+    /* CSS 2.2 §9.5: floated elements inside inline boxes are taken out of normal inline flow
+       and placed against the enclosing BFC float context without adding line-box height. */
+    if (b.style.float_mode != GRAVITY_FLOAT_NONE && out_inline_floats != nullptr) {
+        out_inline_floats->push_back(box);
         return;
     }
     if (b.dom_node != GRAVITY_NODE_INVALID && tree->document != nullptr &&
@@ -943,7 +951,7 @@ void tokenize_inline_pieces(GravityLayoutTree* tree,
     const size_t start_idx = out_pieces.size();
     for (GravityBoxId ch = b.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
         tokenize_inline_pieces(tree, styles, ch, avail_width, opts, depth, inherited_floats,
-                               out_pieces, next_valign, avail_height);
+                               out_pieces, next_valign, avail_height, out_inline_floats);
     }
     if (b.kind == GRAVITY_BOX_INLINE && (edge_start != 0.0F || edge_end != 0.0F)) {
         size_t first_in_flow = SIZE_MAX;
@@ -1078,8 +1086,11 @@ void resolve_horizontal_block_constraints(GravityLayoutTree* tree,
         content_w = clamp_dimension_box(tree, box_id, true, fit_b, b.style.min_width, b.style.max_width,
                                         container_content_width, &intr);
     } else if (b.style.width.unit == GRAVITY_LEN_STRETCH) {
+        float eff_ml = b.margin.left;
+        float eff_mr = b.margin.right;
+        compute_stretch_effective_margins(tree, box_id, true, eff_ml, eff_mr, eff_ml, eff_mr);
         const float stretch_avail =
-            std::max(0.0F, container_content_width - h_chrome - b.margin.left - b.margin.right);
+            std::max(0.0F, container_content_width - h_chrome - eff_ml - eff_mr);
         content_w = clamp_dimension_box(tree, box_id, true, stretch_avail, b.style.min_width, b.style.max_width,
                                         container_content_width, &intr);
     } else if (!width_auto) {
@@ -1577,7 +1588,7 @@ void find_containing_block(const GravityLayoutTree* tree,
 void layout_inline_run_boxes(GravityLayoutTree* tree,
                              const GravityStyleTree* styles,
                              const std::vector<GravityBoxId>& inline_boxes,
-                             const FloatTracker& floats,
+                             FloatTracker& floats,
                              float content_x,
                              float& cur_y,
                              float content_width,
@@ -1616,10 +1627,59 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
           tree->boxes[container_box].style.overflow_x != GRAVITY_OVERFLOW_VISIBLE));
 
     std::vector<LinePiece> pieces;
+    std::vector<GravityBoxId> inline_floats;
     for (const GravityBoxId b : inline_boxes) {
         tokenize_inline_pieces(tree, styles, b, is_vert_wm ? vert_inline_budget : content_width,
                                opts, depth, nullptr, pieces, 0U,
-                               has_definite_height ? std::max(0.0F, content_height) : 0.0F);
+                               has_definite_height ? std::max(0.0F, content_height) : 0.0F,
+                               is_vert_wm ? nullptr : &inline_floats);
+    }
+    /* Place floats encountered inside inline containers into the enclosing BFC float context. */
+    for (const GravityBoxId fch : inline_floats) {
+        const BoxRecord& fcb = tree->boxes[fch];
+        FloatTracker float_inner;
+        layout_box_node(tree, styles, fch, content_width, content_height,
+                        fcb.style.width.unit != GRAVITY_LEN_AUTO, opts, depth + 1U,
+                        &float_inner, 0.0F, nullptr);
+        BoxRecord& fb = tree->boxes[fch];
+        const float fw = fb.border_box.width + fb.margin.left + fb.margin.right;
+        const float fh = fb.border_box.height + fb.margin.top + fb.margin.bottom;
+        const float pre_clear_fy = cur_y;
+        float fy = std::max(
+            pre_clear_fy,
+            floats.lowest_y_for_clear(fb.style.clear_mode, pre_clear_fy));
+        for (const FloatRect& af : floats.floats) {
+            fy = std::max(fy, af.y);
+        }
+        float avail_x = content_x;
+        float avail_w = content_width;
+        floats.available_band(fy, fh, content_x, content_width, avail_x, avail_w);
+        auto has_band_float = [&](float y_pos) noexcept -> bool {
+            for (const FloatRect& af : floats.floats) {
+                if (af.y < y_pos + fh - kFlowEps && (af.y + af.height) > y_pos + kFlowEps) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        while (fw > avail_w && (avail_w < content_width || has_band_float(fy))) {
+            float next_y = std::numeric_limits<float>::infinity();
+            for (const FloatRect& af : floats.floats) {
+                const float abot = af.y + af.height;
+                if (abot > fy + kFlowEps && af.y < fy + fh - kFlowEps) {
+                    next_y = std::min(next_y, abot);
+                }
+            }
+            fy = std::isfinite(next_y) ? std::max(fy + kFlowEps, next_y) : (fy + fh);
+            floats.available_band(fy, fh, content_x, content_width, avail_x, avail_w);
+        }
+        const float fx = (fb.style.float_mode == GRAVITY_FLOAT_LEFT)
+                             ? avail_x
+                             : (avail_x + avail_w - fw);
+        shift_box_subtree(tree, fch, (fx + fb.margin.left) - fb.border_box.x,
+                          (fy + fb.margin.top) - fb.border_box.y);
+        floats.floats.push_back(
+            FloatRect{fx, fy, fw, fh, fb.style.float_mode, fch, pre_clear_fy});
     }
     if (pieces.empty()) return;
 
@@ -2621,12 +2681,12 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
         }
     }
 
-    auto resolve_anchor_target = [&](const GravityComputedStyleExt* bex,
+    auto resolve_anchor_target = [&](const char* pos_anchor_name,
                                      const GravityCssAnchorSpec& spec,
                                      GravityRect& out_r) -> bool {
         const char* nm = (spec.target_name[0] != '\0')
                              ? spec.target_name
-                             : (bex != nullptr ? bex->position_anchor : "");
+                             : (pos_anchor_name != nullptr ? pos_anchor_name : "");
         if (nm == nullptr || nm[0] == '\0') return false;
         auto ait = anchor_boxes.find(nm);
         if (ait == anchor_boxes.end()) return false;
@@ -2634,25 +2694,168 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
         return true;
     };
 
+    auto resolve_cb_writing_dir = [&](GravityBoxId child_id,
+                                      GravityCssWritingMode& out_wm,
+                                      GravityCssDirection& out_dir) noexcept {
+        out_wm = GRAVITY_WM_HORIZONTAL_TB;
+        out_dir = GRAVITY_DIRECTION_LTR;
+        const BoxRecord& cb_child = tree->boxes[child_id];
+        const bool is_fixed = (cb_child.style.position == GRAVITY_POSITION_FIXED);
+        for (GravityBoxId p = cb_child.parent; p != GRAVITY_BOX_INVALID; p = tree->boxes[p].parent) {
+            const BoxRecord& pb = tree->boxes[p];
+            const GravityComputedStyleExt* pex = box_ext(tree, p);
+            const bool is_transform_cb =
+                pb.style.transform.has_transform ||
+                (pex != nullptr &&
+                 (pex->transform_3d.has_3d || pex->transform_3d.has_pct_translate ||
+                  pex->has_scale || pex->has_rotate || pex->will_change_cb || pex->has_filter_effect ||
+                  (pex->contain_flags & (GRAVITY_CONTAIN_LAYOUT | GRAVITY_CONTAIN_PAINT)) != 0U));
+            const bool is_pos_cb = !is_fixed && (pb.style.position != GRAVITY_POSITION_STATIC);
+            if (is_transform_cb || is_pos_cb) {
+                out_wm = (pex != nullptr) ? pex->writing_mode : GRAVITY_WM_HORIZONTAL_TB;
+                out_dir = pb.style.direction;
+                return;
+            }
+        }
+        if (tree->root_box != GRAVITY_BOX_INVALID && tree->root_box < tree->boxes.size()) {
+            const GravityComputedStyleExt* rex = box_ext(tree, tree->root_box);
+            out_wm = (rex != nullptr) ? rex->writing_mode : GRAVITY_WM_HORIZONTAL_TB;
+            out_dir = tree->boxes[tree->root_box].style.direction;
+        }
+    };
+
+    struct OofEvalResult {
+        float nx = 0.0F;
+        float ny = 0.0F;
+        float cw = 0.0F;
+        float ch = 0.0F;
+        float ml = 0.0F;
+        float mr = 0.0F;
+        float mt = 0.0F;
+        float mb = 0.0F;
+        float imcb_w = 0.0F;
+        float imcb_h = 0.0F;
+        bool fits_cb = true;
+    };
+
     /* Index loop allows arbitrarily nested abspos children discovered during OOF layout! */
     for (size_t i = 0U; i < tree->deferred_oof_boxes.size(); ++i) {
         const GravityBoxId child = tree->deferred_oof_boxes[i];
         GravityRect cb{};
         find_containing_block(tree, child, opts, cb);
+        GravityCssWritingMode oof_cb_wm = GRAVITY_WM_HORIZONTAL_TB;
+        GravityCssDirection oof_cb_dir = GRAVITY_DIRECTION_LTR;
+        resolve_cb_writing_dir(child, oof_cb_wm, oof_cb_dir);
 
-        BoxRecord& b = tree->boxes[child];
+        BoxRecord& b_init = tree->boxes[child];
         const GravityComputedStyleExt* child_ext = box_ext(tree, child);
-        const GravityCssEdges saved_inset = b.style.inset;
-        const GravityCssLength saved_w = b.style.width;
-        const GravityCssLength saved_h = b.style.height;
+        const GravityCssEdges saved_inset = b_init.style.inset;
+        const GravityCssEdges saved_margin = b_init.style.margin;
+        const GravityCssLength saved_w = b_init.style.width;
+        const GravityCssLength saved_h = b_init.style.height;
+        const GravityCssLength saved_min_w = b_init.style.min_width;
+        const GravityCssLength saved_max_w = b_init.style.max_width;
+        const GravityCssLength saved_min_h = b_init.style.min_height;
+        const GravityCssLength saved_max_h = b_init.style.max_height;
+        const bool saved_has_align_self = b_init.style.has_align_self;
+        const GravityCssAlign saved_align_self = b_init.style.align_self;
 
-        if (child_ext != nullptr) {
+        auto make_base_candidate = [&]() -> GravityCssPositionTryCandidate {
+            GravityCssPositionTryCandidate c{};
+            c.inset = saved_inset;
+            c.margin = saved_margin;
+            c.width = saved_w;
+            c.height = saved_h;
+            c.min_width = saved_min_w;
+            c.max_width = saved_max_w;
+            c.min_height = saved_min_h;
+            c.max_height = saved_max_h;
+            c.has_align_self = saved_has_align_self;
+            c.align_self = saved_align_self;
+            c.align_self_flags = (child_ext != nullptr) ? child_ext->align_self_flags
+                                                        : static_cast<uint8_t>(GRAVITY_ALIGN_FLAG_NORMAL);
+            c.has_justify_self = (child_ext != nullptr) ? child_ext->has_justify_self : false;
+            c.justify_self = (child_ext != nullptr) ? child_ext->justify_self : GRAVITY_ALIGN_STRETCH;
+            c.justify_self_flags = (child_ext != nullptr) ? child_ext->justify_self_flags
+                                                          : static_cast<uint8_t>(GRAVITY_ALIGN_FLAG_NORMAL);
+            if (child_ext != nullptr) {
+                std::memcpy(c.position_anchor, child_ext->position_anchor, sizeof(c.position_anchor));
+                for (size_t k = 0U; k < 4U; ++k) c.anchor_insets[k] = child_ext->anchor_insets[k];
+                for (size_t k = 0U; k < 2U; ++k) c.anchor_sizes[k] = child_ext->anchor_sizes[k];
+            }
+            if (styles != nullptr && b_init.dom_node != GRAVITY_NODE_INVALID) {
+                (void)gravity_css_resolve_position_area(styles, b_init.dom_node, oof_cb_wm, oof_cb_dir, &c.area);
+            }
+            return c;
+        };
+
+        auto evaluate_candidate = [&](const GravityCssPositionTryCandidate& cand,
+                                      bool commit_layout) -> OofEvalResult {
+            OofEvalResult res{};
+            BoxRecord& b = tree->boxes[child];
+            b.style.inset = cand.inset;
+            b.style.margin = cand.margin;
+            b.style.width = cand.width;
+            b.style.height = cand.height;
+            b.style.min_width = cand.min_width;
+            b.style.max_width = cand.max_width;
+            b.style.min_height = cand.min_height;
+            b.style.max_height = cand.max_height;
+            b.style.has_align_self = cand.has_align_self;
+            b.style.align_self = cand.align_self;
+
+            GravityRect eff_cb = cb;
+            GravityRect default_anchor{};
+            bool has_default_anchor = false;
+            if (cand.position_anchor[0] != '\0') {
+                auto ait = anchor_boxes.find(cand.position_anchor);
+                if (ait != anchor_boxes.end()) {
+                    default_anchor = ait->second;
+                    has_default_anchor = true;
+                }
+            }
+
+            const bool use_pos_area = (cand.area.active && has_default_anchor);
+            if (use_pos_area) {
+                /* CSS Anchor Positioning §3.1: 3x3 grid lines extend past CB when anchor is outside CB. */
+                const float xs[4] = {
+                    std::min(cb.x, default_anchor.x),
+                    default_anchor.x,
+                    default_anchor.x + default_anchor.width,
+                    std::max(cb.x + cb.width, default_anchor.x + default_anchor.width)
+                };
+                const float ys[4] = {
+                    std::min(cb.y, default_anchor.y),
+                    default_anchor.y,
+                    default_anchor.y + default_anchor.height,
+                    std::max(cb.y + cb.height, default_anchor.y + default_anchor.height)
+                };
+                const uint8_t x0 = std::min<uint8_t>(cand.area.x0, 3U);
+                const uint8_t x1 = std::clamp<uint8_t>(cand.area.x1, x0, 3U);
+                const uint8_t y0 = std::min<uint8_t>(cand.area.y0, 3U);
+                const uint8_t y1 = std::clamp<uint8_t>(cand.area.y1, y0, 3U);
+                eff_cb = GravityRect{xs[x0], ys[y0], std::max(0.0F, xs[x1] - xs[x0]),
+                                     std::max(0.0F, ys[y1] - ys[y0])};
+                /* CSS Anchor Positioning §3.2: auto insets resolve to 0px inside position-area IMCB. */
+                auto zero_if_auto = [](GravityCssLength& l, const GravityCssAnchorSpec& sp) noexcept {
+                    if (!sp.has_anchor && (l.unit == GRAVITY_LEN_AUTO || l.unit == GRAVITY_LEN_NONE)) {
+                        l = GravityCssLength{GRAVITY_LEN_PX, 0.0F, 0.0F};
+                    }
+                };
+                zero_if_auto(b.style.inset.top, cand.anchor_insets[0]);
+                zero_if_auto(b.style.inset.right, cand.anchor_insets[1]);
+                zero_if_auto(b.style.inset.bottom, cand.anchor_insets[2]);
+                zero_if_auto(b.style.inset.left, cand.anchor_insets[3]);
+            }
+            res.imcb_w = eff_cb.width;
+            res.imcb_h = eff_cb.height;
+
             auto apply_anchor_inset = [&](size_t edge_idx, GravityCssLength& dst_len, bool is_vert,
                                           bool is_end) {
-                const GravityCssAnchorSpec& sp = child_ext->anchor_insets[edge_idx];
+                const GravityCssAnchorSpec& sp = cand.anchor_insets[edge_idx];
                 if (!sp.has_anchor) return;
                 GravityRect ar{};
-                if (!resolve_anchor_target(child_ext, sp, ar)) return;
+                if (!resolve_anchor_target(cand.position_anchor, sp, ar)) return;
                 float coord = 0.0F;
                 switch (sp.edge) {
                     case GRAVITY_ANCHOR_TOP: coord = ar.y; break;
@@ -2682,8 +2885,8 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
                         return;
                 }
                 const float inset_px =
-                    is_vert ? (is_end ? ((cb.y + cb.height) - coord) : (coord - cb.y))
-                            : (is_end ? ((cb.x + cb.width) - coord) : (coord - cb.x));
+                    is_vert ? (is_end ? ((eff_cb.y + eff_cb.height) - coord) : (coord - eff_cb.y))
+                            : (is_end ? ((eff_cb.x + eff_cb.width) - coord) : (coord - eff_cb.x));
                 dst_len = GravityCssLength{GRAVITY_LEN_PX, inset_px, 0.0F};
             };
             apply_anchor_inset(0U, b.style.inset.top, true, false);
@@ -2692,19 +2895,19 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
             apply_anchor_inset(3U, b.style.inset.left, false, false);
 
             auto apply_anchor_size = [&](size_t dim_idx, GravityCssLength& dst_len, bool is_width_dim) {
-                const GravityCssAnchorSpec& sp = child_ext->anchor_sizes[dim_idx];
+                const GravityCssAnchorSpec& sp = cand.anchor_sizes[dim_idx];
                 if (!sp.has_anchor) return;
                 GravityRect ar{};
-                if (!resolve_anchor_target(child_ext, sp, ar)) return;
+                if (!resolve_anchor_target(cand.position_anchor, sp, ar)) return;
                 float val_px = 0.0F;
                 if (sp.edge == GRAVITY_ANCHOR_SIZE_WIDTH || sp.edge == GRAVITY_ANCHOR_SIZE_INLINE) {
-                    val_px = (sp.edge == GRAVITY_ANCHOR_SIZE_INLINE &&
+                    val_px = (sp.edge == GRAVITY_ANCHOR_SIZE_INLINE && child_ext != nullptr &&
                               is_vertical_writing_mode(child_ext->writing_mode))
                                  ? ar.height
                                  : ar.width;
                 } else if (sp.edge == GRAVITY_ANCHOR_SIZE_HEIGHT ||
                            sp.edge == GRAVITY_ANCHOR_SIZE_BLOCK) {
-                    val_px = (sp.edge == GRAVITY_ANCHOR_SIZE_BLOCK &&
+                    val_px = (sp.edge == GRAVITY_ANCHOR_SIZE_BLOCK && child_ext != nullptr &&
                               is_vertical_writing_mode(child_ext->writing_mode))
                                  ? ar.width
                                  : ar.height;
@@ -2715,105 +2918,213 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
             };
             apply_anchor_size(0U, b.style.width, true);
             apply_anchor_size(1U, b.style.height, false);
-        }
 
-        b.padding = resolve_edges_px(b.style.padding, cb.width);
-        b.border = resolve_edges_px(b.style.border_width, cb.width);
+            b.padding = resolve_edges_px(b.style.padding, eff_cb.width);
+            b.border = resolve_edges_px(b.style.border_width, eff_cb.width);
 
-        const float h_chrome = b.padding.left + b.padding.right + b.border.left + b.border.right;
-        const float v_chrome = b.padding.top + b.padding.bottom + b.border.top + b.border.bottom;
-        const bool is_bb = (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX);
-        const GravityCssLength saved_w_oof = b.style.width;
-        const GravityCssLength saved_h_oof = b.style.height;
-        const bool h_shrink_oof =
-            (b.style.width.unit == GRAVITY_LEN_AUTO || b.style.width.unit == GRAVITY_LEN_NONE) &&
-            (b.style.inset.left.unit == GRAVITY_LEN_AUTO || b.style.inset.left.unit == GRAVITY_LEN_NONE) &&
-            (b.style.inset.right.unit == GRAVITY_LEN_AUTO || b.style.inset.right.unit == GRAVITY_LEN_NONE);
-        const bool v_def_oof =
-            ((b.style.height.unit != GRAVITY_LEN_AUTO && b.style.height.unit != GRAVITY_LEN_NONE) ||
-             ((b.style.inset.top.unit != GRAVITY_LEN_AUTO && b.style.inset.top.unit != GRAVITY_LEN_NONE) &&
-              (b.style.inset.bottom.unit != GRAVITY_LEN_AUTO &&
-               b.style.inset.bottom.unit != GRAVITY_LEN_NONE)));
-        bool saved_oof_pre_h = b.oof_height_pre_resolved;
-        if (h_shrink_oof && v_def_oof) {
-            float p_mt = 0.0F, p_mb = 0.0F, p_ch = 0.0F;
-            (void)solve_oof_axis(
+            const float h_chrome = b.padding.left + b.padding.right + b.border.left + b.border.right;
+            const float v_chrome = b.padding.top + b.padding.bottom + b.border.top + b.border.bottom;
+            const bool is_bb = (b.style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX);
+            const GravityCssLength saved_w_oof = b.style.width;
+            const GravityCssLength saved_h_oof = b.style.height;
+            const bool h_shrink_oof =
+                (b.style.width.unit == GRAVITY_LEN_AUTO || b.style.width.unit == GRAVITY_LEN_NONE) &&
+                (b.style.inset.left.unit == GRAVITY_LEN_AUTO || b.style.inset.left.unit == GRAVITY_LEN_NONE) &&
+                (b.style.inset.right.unit == GRAVITY_LEN_AUTO || b.style.inset.right.unit == GRAVITY_LEN_NONE);
+            const bool v_def_oof =
+                ((b.style.height.unit != GRAVITY_LEN_AUTO && b.style.height.unit != GRAVITY_LEN_NONE) ||
+                 ((b.style.inset.top.unit != GRAVITY_LEN_AUTO && b.style.inset.top.unit != GRAVITY_LEN_NONE) &&
+                  (b.style.inset.bottom.unit != GRAVITY_LEN_AUTO &&
+                   b.style.inset.bottom.unit != GRAVITY_LEN_NONE)));
+            const bool saved_oof_pre_h = b.oof_height_pre_resolved;
+            if (h_shrink_oof && v_def_oof) {
+                float p_mt = 0.0F, p_mb = 0.0F, p_ch = 0.0F;
+                (void)solve_oof_axis(
+                    tree, child, false, "top", "bottom", "height", "margin-top", "margin-bottom",
+                    eff_cb.y, eff_cb.height, b.style.inset.top, b.style.inset.bottom,
+                    b.style.height, b.style.min_height, b.style.max_height,
+                    b.style.margin.top, b.style.margin.bottom, is_bb,
+                    b.padding.top + b.padding.bottom, b.border.top + b.border.bottom,
+                    0.0F, 0.0F, b.has_static_pos ? b.static_pos_y : eff_cb.y, nullptr, p_mt, p_mb, p_ch);
+                b.style.height = GravityCssLength{GRAVITY_LEN_PX, is_bb ? (p_ch + v_chrome) : p_ch, 0.0F};
+                b.oof_height_pre_resolved = true;
+            }
+            const IntrinsicSizes intr = compute_intrinsic_sizes(tree, child, opts, true, false);
+            if (h_shrink_oof && v_def_oof) {
+                b.style.height = saved_h_oof;
+                b.oof_height_pre_resolved = saved_oof_pre_h;
+            }
+
+            /* For position-area with non-stretch normal alignment and auto size, size fits content
+               rather than stretching to fill IMCB (CSS Anchor Positioning §3.2). */
+            const bool cb_vert_loc = is_vertical_writing_mode(oof_cb_wm);
+            const bool h_explicit_stretch =
+                cb_vert_loc ? (cand.has_align_self && cand.align_self == GRAVITY_ALIGN_STRETCH &&
+                               (cand.align_self_flags & GRAVITY_ALIGN_FLAG_NORMAL) == 0U)
+                            : (cand.has_justify_self && cand.justify_self == GRAVITY_ALIGN_STRETCH &&
+                               (cand.justify_self_flags & GRAVITY_ALIGN_FLAG_NORMAL) == 0U);
+            const bool v_explicit_stretch =
+                cb_vert_loc ? (cand.has_justify_self && cand.justify_self == GRAVITY_ALIGN_STRETCH &&
+                               (cand.justify_self_flags & GRAVITY_ALIGN_FLAG_NORMAL) == 0U)
+                            : (cand.has_align_self && cand.align_self == GRAVITY_ALIGN_STRETCH &&
+                               (cand.align_self_flags & GRAVITY_ALIGN_FLAG_NORMAL) == 0U);
+            GravityCssLength solve_w_len = saved_w_oof;
+            if (use_pos_area && !h_explicit_stretch &&
+                (solve_w_len.unit == GRAVITY_LEN_AUTO || solve_w_len.unit == GRAVITY_LEN_NONE)) {
+                solve_w_len = GravityCssLength{GRAVITY_LEN_FIT_CONTENT, 0.0F, 0.0F};
+            }
+
+            float ml = 0.0F, mr = 0.0F, cw = 0.0F;
+            float nx = solve_oof_axis(
+                tree, child, true, "left", "right", "width", "margin-left", "margin-right",
+                eff_cb.x, eff_cb.width, b.style.inset.left, b.style.inset.right, solve_w_len,
+                b.style.min_width, b.style.max_width, b.style.margin.left, b.style.margin.right, is_bb,
+                b.padding.left + b.padding.right, b.border.left + b.border.right,
+                intr.min_content_width, intr.max_content_width, b.has_static_pos ? b.static_pos_x : eff_cb.x,
+                &intr, ml, mr, cw);
+            b.margin.left = ml;
+            b.margin.right = mr;
+
+            b.style.width = GravityCssLength{GRAVITY_LEN_PX, is_bb ? (cw + h_chrome) : cw, 0.0F};
+            b.oof_width_pre_resolved = true;
+            b.content_box = GravityRect{nx + b.padding.left + b.border.left, eff_cb.y, cw, 0.0F};
+
+            FloatTracker oof_floats;
+            const GravityCssLength oof_saved_h = tree->boxes[child].style.height;
+            const bool oof_has_cs_h =
+                (child_ext != nullptr &&
+                 (child_ext->calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_HEIGHT)) != 0U);
+            const bool oof_intr_h =
+                (oof_saved_h.unit == GRAVITY_LEN_MIN_CONTENT ||
+                 oof_saved_h.unit == GRAVITY_LEN_MAX_CONTENT ||
+                 oof_saved_h.unit == GRAVITY_LEN_FIT_CONTENT ||
+                 oof_saved_h.unit == GRAVITY_LEN_STRETCH || oof_has_cs_h);
+            if (oof_intr_h) tree->boxes[child].style.height = GravityCssLength{GRAVITY_LEN_NONE, 0.0F, 0.0F};
+            layout_box_node(tree, styles, child, cw, eff_cb.height, true, opts, depth + 1U, &oof_floats, 0.0F, nullptr);
+            if (oof_intr_h) tree->boxes[child].style.height = oof_saved_h;
+            BoxRecord& after_measure = tree->boxes[child];
+            const float intr_h = after_measure.content_box.height + v_chrome;
+            const IntrinsicSizes oof_intr_h_sz{intr_h, intr_h};
+
+            const bool oof_h_auto = (after_measure.style.height.unit == GRAVITY_LEN_AUTO ||
+                                     after_measure.style.height.unit == GRAVITY_LEN_NONE);
+            GravityCssLength oof_eff_h =
+                (after_measure.has_intrinsic_ratio_only && oof_h_auto && cw > 0.0F &&
+                 after_measure.intrinsic_hint_w > 0.0F && after_measure.intrinsic_hint_h > 0.0F)
+                    ? GravityCssLength{GRAVITY_LEN_PX,
+                                       is_bb ? ((cw * (after_measure.intrinsic_hint_h / after_measure.intrinsic_hint_w)) + v_chrome)
+                                             : (cw * (after_measure.intrinsic_hint_h / after_measure.intrinsic_hint_w)),
+                                       0.0F}
+                    : after_measure.style.height;
+            if (use_pos_area && !v_explicit_stretch &&
+                (oof_eff_h.unit == GRAVITY_LEN_AUTO || oof_eff_h.unit == GRAVITY_LEN_NONE)) {
+                oof_eff_h = GravityCssLength{GRAVITY_LEN_FIT_CONTENT, 0.0F, 0.0F};
+            }
+            float mt = 0.0F, mb = 0.0F, ch = 0.0F;
+            float ny = solve_oof_axis(
                 tree, child, false, "top", "bottom", "height", "margin-top", "margin-bottom",
-                cb.y, cb.height, b.style.inset.top, b.style.inset.bottom,
-                b.style.height, b.style.min_height, b.style.max_height,
-                b.style.margin.top, b.style.margin.bottom, is_bb,
-                b.padding.top + b.padding.bottom, b.border.top + b.border.bottom,
-                0.0F, 0.0F, b.has_static_pos ? b.static_pos_y : cb.y, nullptr, p_mt, p_mb, p_ch);
-            b.style.height = GravityCssLength{GRAVITY_LEN_PX, is_bb ? (p_ch + v_chrome) : p_ch, 0.0F};
-            b.oof_height_pre_resolved = true;
-        }
-        const IntrinsicSizes intr = compute_intrinsic_sizes(tree, child, opts, true, false);
-        if (h_shrink_oof && v_def_oof) {
-            b.style.height = saved_h_oof;
-            b.oof_height_pre_resolved = saved_oof_pre_h;
-        }
+                eff_cb.y, eff_cb.height, after_measure.style.inset.top, after_measure.style.inset.bottom,
+                oof_eff_h, after_measure.style.min_height, after_measure.style.max_height,
+                after_measure.style.margin.top, after_measure.style.margin.bottom, is_bb,
+                after_measure.padding.top + after_measure.padding.bottom,
+                after_measure.border.top + after_measure.border.bottom, intr_h, intr_h,
+                after_measure.has_static_pos ? after_measure.static_pos_y : eff_cb.y, &oof_intr_h_sz, mt, mb, ch);
+            after_measure.margin.top = mt;
+            after_measure.margin.bottom = mb;
 
-        float ml = 0.0F, mr = 0.0F, cw = 0.0F;
-        float nx = solve_oof_axis(
-            tree, child, true, "left", "right", "width", "margin-left", "margin-right",
-            cb.x, cb.width, b.style.inset.left, b.style.inset.right, saved_w_oof,
-            b.style.min_width, b.style.max_width, b.style.margin.left, b.style.margin.right, is_bb,
-            b.padding.left + b.padding.right, b.border.left + b.border.right,
-            intr.min_content_width, intr.max_content_width, b.has_static_pos ? b.static_pos_x : cb.x,
-            &intr, ml, mr, cw);
-        b.margin.left = ml;
-        b.margin.right = mr;
+            /* CSS Anchor Positioning §3.2: default & explicit self-alignment inside position-area IMCB
+               and standalone anchor-center alignment. */
+            if (use_pos_area ||
+                (has_default_anchor &&
+                 (((cand.align_self_flags & GRAVITY_ALIGN_FLAG_ANCHOR_CENTER) != 0U) ||
+                  ((cand.justify_self_flags & GRAVITY_ALIGN_FLAG_ANCHOR_CENTER) != 0U)))) {
+                const float ins_l = resolve_length_px(after_measure.style.inset.left, eff_cb.width, 0.0F);
+                const float ins_r = resolve_length_px(after_measure.style.inset.right, eff_cb.width, 0.0F);
+                const float ins_t = resolve_length_px(after_measure.style.inset.top, eff_cb.height, 0.0F);
+                const float ins_b = resolve_length_px(after_measure.style.inset.bottom, eff_cb.height, 0.0F);
+                const float imx0 = eff_cb.x + ins_l;
+                const float imx1 = eff_cb.x + eff_cb.width - ins_r;
+                const float imy0 = eff_cb.y + ins_t;
+                const float imy1 = eff_cb.y + eff_cb.height - ins_b;
+                const float box_w_margin = cw + h_chrome + ml + mr;
+                const float box_h_margin = ch + v_chrome + mt + mb;
+                const bool m_l_auto = (cand.margin.left.unit == GRAVITY_LEN_AUTO);
+                const bool m_r_auto = (cand.margin.right.unit == GRAVITY_LEN_AUTO);
+                const bool m_t_auto = (cand.margin.top.unit == GRAVITY_LEN_AUTO);
+                const bool m_b_auto = (cand.margin.bottom.unit == GRAVITY_LEN_AUTO);
 
-        /* Pre-measure height cleanly by laying out subtree at resolved cw */
-        b.style.width = GravityCssLength{GRAVITY_LEN_PX, is_bb ? (cw + h_chrome) : cw, 0.0F};
-        b.oof_width_pre_resolved = true;
-        b.content_box = GravityRect{nx + b.padding.left + b.border.left, cb.y, cw, 0.0F};
+                auto align_in_imcb = [&](float s0, float s1, float span, float m_start,
+                                         float anc_mid, uint8_t t0, uint8_t t1,
+                                         bool has_explicit_align, GravityCssAlign al, uint8_t fl,
+                                         bool ax_rev, bool self_rev) noexcept -> float {
+                    if ((fl & GRAVITY_ALIGN_FLAG_ANCHOR_CENTER) != 0U) {
+                        return anc_mid - span * kHalf + m_start;
+                    }
+                    if (!has_explicit_align || (fl & GRAVITY_ALIGN_FLAG_NORMAL) != 0U) {
+                        /* CSS Anchor Positioning §3.2 default track alignment toward anchor center. */
+                        if (t0 == 0U && t1 == 3U) {
+                            return anc_mid - span * kHalf + m_start;
+                        }
+                        if (t0 == 0U && t1 < 3U) {
+                            return s1 - span + m_start;
+                        }
+                        if (t0 > 0U && t1 == 3U) {
+                            return s0 + m_start;
+                        }
+                        return s0 + ((s1 - s0) - span) * kHalf + m_start;
+                    }
+                    if (al == GRAVITY_ALIGN_CENTER) {
+                        return s0 + ((s1 - s0) - span) * kHalf + m_start;
+                    }
+                    const bool rev = ((fl & GRAVITY_ALIGN_FLAG_PHYSICAL_LR) != 0U)
+                                         ? false
+                                         : (((fl & GRAVITY_ALIGN_FLAG_SELF_DIR) != 0U) ? self_rev : ax_rev);
+                    GravityCssAlign phys = al;
+                    if (phys == GRAVITY_ALIGN_STRETCH) phys = GRAVITY_ALIGN_FLEX_START;
+                    if (rev) {
+                        if (phys == GRAVITY_ALIGN_FLEX_START) phys = GRAVITY_ALIGN_FLEX_END;
+                        else if (phys == GRAVITY_ALIGN_FLEX_END) phys = GRAVITY_ALIGN_FLEX_START;
+                    }
+                    return (phys == GRAVITY_ALIGN_FLEX_END) ? (s1 - span + m_start) : (s0 + m_start);
+                };
 
-        FloatTracker oof_floats;
-        const GravityCssLength oof_saved_h = tree->boxes[child].style.height;
-        const bool oof_has_cs_h =
-            (child_ext != nullptr &&
-             (child_ext->calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_HEIGHT)) != 0U);
-        const bool oof_intr_h =
-            (oof_saved_h.unit == GRAVITY_LEN_MIN_CONTENT ||
-             oof_saved_h.unit == GRAVITY_LEN_MAX_CONTENT ||
-             oof_saved_h.unit == GRAVITY_LEN_FIT_CONTENT ||
-             oof_saved_h.unit == GRAVITY_LEN_STRETCH || oof_has_cs_h);
-        if (oof_intr_h) tree->boxes[child].style.height = GravityCssLength{GRAVITY_LEN_NONE, 0.0F, 0.0F};
-        layout_box_node(tree, styles, child, cw, cb.height, true, opts, depth + 1U, &oof_floats, 0.0F, nullptr);
-        if (oof_intr_h) tree->boxes[child].style.height = oof_saved_h;
-        BoxRecord& after_measure = tree->boxes[child];
-        const float intr_h = after_measure.content_box.height + v_chrome;
-        const IntrinsicSizes oof_intr_h_sz{intr_h, intr_h};
+                const GravityCssWritingMode c_wm =
+                    (child_ext != nullptr) ? child_ext->writing_mode : GRAVITY_WM_HORIZONTAL_TB;
+                const GravityCssDirection c_dir = after_measure.style.direction;
+                auto ax_rev_fn = [](GravityCssWritingMode wm, GravityCssDirection dir,
+                                    bool horiz) noexcept -> bool {
+                    const bool vert = is_vertical_writing_mode(wm);
+                    const bool rtl = (dir == GRAVITY_DIRECTION_RTL);
+                    if (horiz) return vert ? is_vertical_rl_order(wm) : rtl;
+                    return vert ? ((wm == GRAVITY_WM_SIDEWAYS_LR) ? !rtl : rtl) : false;
+                };
+                const bool hx_has = cb_vert_loc ? cand.has_align_self : cand.has_justify_self;
+                const GravityCssAlign hx_al = cb_vert_loc ? cand.align_self : cand.justify_self;
+                const uint8_t hx_fl = cb_vert_loc ? cand.align_self_flags : cand.justify_self_flags;
+                const bool vy_has = cb_vert_loc ? cand.has_justify_self : cand.has_align_self;
+                const GravityCssAlign vy_al = cb_vert_loc ? cand.justify_self : cand.align_self;
+                const uint8_t vy_fl = cb_vert_loc ? cand.justify_self_flags : cand.align_self_flags;
 
-        /* CSS 2.1 §10.6.5 / CSS Sizing 3 §5.1: abspos replaced element with intrinsic aspect-ratio-only
-         * and auto height resolves height from its resolved width and aspect ratio. */
-        const bool oof_h_auto = (after_measure.style.height.unit == GRAVITY_LEN_AUTO ||
-                                 after_measure.style.height.unit == GRAVITY_LEN_NONE);
-        const GravityCssLength oof_eff_h =
-            (after_measure.has_intrinsic_ratio_only && oof_h_auto && cw > 0.0F &&
-             after_measure.intrinsic_hint_w > 0.0F && after_measure.intrinsic_hint_h > 0.0F)
-                ? GravityCssLength{GRAVITY_LEN_PX,
-                                   is_bb ? ((cw * (after_measure.intrinsic_hint_h / after_measure.intrinsic_hint_w)) + v_chrome)
-                                         : (cw * (after_measure.intrinsic_hint_h / after_measure.intrinsic_hint_w)),
-                                   0.0F}
-                : after_measure.style.height;
-        float mt = 0.0F, mb = 0.0F, ch = 0.0F;
-        float ny = solve_oof_axis(
-            tree, child, false, "top", "bottom", "height", "margin-top", "margin-bottom",
-            cb.y, cb.height, after_measure.style.inset.top, after_measure.style.inset.bottom,
-            oof_eff_h, after_measure.style.min_height, after_measure.style.max_height,
-            after_measure.style.margin.top, after_measure.style.margin.bottom, is_bb,
-            after_measure.padding.top + after_measure.padding.bottom,
-            after_measure.border.top + after_measure.border.bottom, intr_h, intr_h,
-            after_measure.has_static_pos ? after_measure.static_pos_y : cb.y, &oof_intr_h_sz, mt, mb, ch);
-        after_measure.margin.top = mt;
-        after_measure.margin.bottom = mb;
+                if (!m_l_auto && !m_r_auto &&
+                    (use_pos_area || (hx_fl & GRAVITY_ALIGN_FLAG_ANCHOR_CENTER) != 0U)) {
+                    nx = align_in_imcb(imx0, imx1, box_w_margin, ml,
+                                       default_anchor.x + default_anchor.width * kHalf,
+                                       cand.area.x0, cand.area.x1, hx_has, hx_al, hx_fl,
+                                       ax_rev_fn(oof_cb_wm, oof_cb_dir, true), ax_rev_fn(c_wm, c_dir, true));
+                }
+                if (!m_t_auto && !m_b_auto &&
+                    (use_pos_area || (vy_fl & GRAVITY_ALIGN_FLAG_ANCHOR_CENTER) != 0U)) {
+                    ny = align_in_imcb(imy0, imy1, box_h_margin, mt,
+                                       default_anchor.y + default_anchor.height * kHalf,
+                                       cand.area.y0, cand.area.y1, vy_has, vy_al, vy_fl,
+                                       ax_rev_fn(oof_cb_wm, oof_cb_dir, false), ax_rev_fn(c_wm, c_dir, false));
+                }
+            }
 
-        /* CSS Grid §10.1 / CSS Flexbox §4.1: static-pos box alignment when both axis insets are auto */
-        if (after_measure.has_oof_align_rect &&
-            after_measure.style.position == GRAVITY_POSITION_ABSOLUTE &&
-            after_measure.parent != GRAVITY_BOX_INVALID) {
+            /* CSS Grid §10.1 / CSS Flexbox §4.1: static-pos box alignment when both axis insets are auto */
+            if (!use_pos_area && after_measure.has_oof_align_rect &&
+                after_measure.style.position == GRAVITY_POSITION_ABSOLUTE &&
+                after_measure.parent != GRAVITY_BOX_INVALID) {
             const BoxRecord& pbox = tree->boxes[after_measure.parent];
             const GravityComputedStyleExt* pex = box_ext(tree, after_measure.parent);
             const GravityComputedStyleExt* bex = box_ext(tree, child);
@@ -3028,23 +3339,133 @@ void position_all_out_of_flow(GravityLayoutTree* tree,
             }
         }
 
-        if (std::fabs(ch - after_measure.content_box.height) > 0.1F) {
-            after_measure.style.height = GravityCssLength{GRAVITY_LEN_PX, is_bb ? (ch + v_chrome) : ch, 0.0F};
-            after_measure.content_box.x = nx + after_measure.padding.left + after_measure.border.left;
-            after_measure.content_box.y = ny + after_measure.padding.top + after_measure.border.top;
-            FloatTracker oof_floats_relayout;
-            layout_box_node(tree, styles, child, cw, ch, true, opts, depth + 1U, &oof_floats_relayout, 0.0F, nullptr);
-            tree->boxes[child].content_box.height = ch;
-            update_border_box_from_content(tree->boxes[child]);
-        }
-        BoxRecord& final_b = tree->boxes[child];
-        final_b.style.inset = saved_inset;
-        final_b.style.width = saved_w;
-        final_b.style.height = saved_h;
+            if (commit_layout && std::fabs(ch - after_measure.content_box.height) > 0.1F) {
+                after_measure.style.height = GravityCssLength{GRAVITY_LEN_PX, is_bb ? (ch + v_chrome) : ch, 0.0F};
+                after_measure.content_box.x = nx + after_measure.padding.left + after_measure.border.left;
+                after_measure.content_box.y = ny + after_measure.padding.top + after_measure.border.top;
+                FloatTracker oof_floats_relayout;
+                layout_box_node(tree, styles, child, cw, ch, true, opts, depth + 1U, &oof_floats_relayout, 0.0F, nullptr);
+                tree->boxes[child].content_box.height = ch;
+                update_border_box_from_content(tree->boxes[child]);
+            }
+            const float border_w = cw + h_chrome;
+            const float border_h = ch + v_chrome;
+            const float m_left = nx - ml;
+            const float m_right = nx + border_w + mr;
+            const float m_top = ny - mt;
+            const float m_bottom = ny + border_h + mb;
+            constexpr float kFitEps = 0.05F;
+            res.nx = nx;
+            res.ny = ny;
+            res.cw = cw;
+            res.ch = ch;
+            res.ml = ml;
+            res.mr = mr;
+            res.mt = mt;
+            res.mb = mb;
+            res.fits_cb = (m_left >= cb.x - kFitEps) &&
+                          (m_right <= cb.x + cb.width + kFitEps) &&
+                          (m_top >= cb.y - kFitEps) &&
+                          (m_bottom <= cb.y + cb.height + kFitEps);
+            if (commit_layout) {
+                BoxRecord& final_b = tree->boxes[child];
+                final_b.style.inset = saved_inset;
+                final_b.style.margin = saved_margin;
+                final_b.style.width = saved_w;
+                final_b.style.height = saved_h;
+                final_b.style.min_width = saved_min_w;
+                final_b.style.max_width = saved_max_w;
+                final_b.style.min_height = saved_min_h;
+                final_b.style.max_height = saved_max_h;
+                final_b.style.has_align_self = saved_has_align_self;
+                final_b.style.align_self = saved_align_self;
+                shift_box_subtree(tree, child, nx - final_b.border_box.x, ny - final_b.border_box.y);
+            }
+            return res;
+        };
 
-        shift_box_subtree(tree, child, nx - final_b.border_box.x, ny - final_b.border_box.y);
+        const GravityCssPositionTryCandidate base_cand = make_base_candidate();
+        constexpr size_t kMaxPosTryCandidates = 32U;
+        GravityCssPositionTryCandidate fallbacks[kMaxPosTryCandidates]{};
+        GravityCssPositionTryOrder try_order = GRAVITY_POS_TRY_ORDER_NORMAL;
+        const size_t fb_count =
+            (styles != nullptr && b_init.dom_node != GRAVITY_NODE_INVALID)
+                ? gravity_css_build_position_try_candidates(styles, b_init.dom_node, oof_cb_wm, oof_cb_dir,
+                                                            fallbacks, kMaxPosTryCandidates, &try_order)
+                : 0U;
+
+        const OofEvalResult base_res = evaluate_candidate(base_cand, fb_count == 0U);
+        if (fb_count > 0U) {
+            if (try_order == GRAVITY_POS_TRY_ORDER_NORMAL) {
+                size_t chosen_idx = fb_count; /* fb_count => base */
+                if (!base_res.fits_cb) {
+                    for (size_t fi = 0U; fi < fb_count; ++fi) {
+                        const OofEvalResult r = evaluate_candidate(fallbacks[fi], false);
+                        if (r.fits_cb) {
+                            chosen_idx = fi;
+                            break;
+                        }
+                    }
+                }
+                if (chosen_idx < fb_count) {
+                    (void)evaluate_candidate(fallbacks[chosen_idx], true);
+                } else {
+                    (void)evaluate_candidate(base_cand, true);
+                }
+            } else {
+                const bool cb_vert_ord = is_vertical_writing_mode(oof_cb_wm);
+                auto order_metric = [&](const OofEvalResult& r) noexcept -> float {
+                    if (try_order == GRAVITY_POS_TRY_ORDER_MOST_WIDTH) return r.imcb_w;
+                    if (try_order == GRAVITY_POS_TRY_ORDER_MOST_HEIGHT) return r.imcb_h;
+                    if (try_order == GRAVITY_POS_TRY_ORDER_MOST_BLOCK_SIZE) {
+                        return cb_vert_ord ? r.imcb_w : r.imcb_h;
+                    }
+                    return cb_vert_ord ? r.imcb_h : r.imcb_w;
+                };
+                size_t best_idx = fb_count;
+                float best_metric = base_res.fits_cb ? order_metric(base_res) : -1.0F;
+                bool any_fit = base_res.fits_cb;
+                for (size_t fi = 0U; fi < fb_count; ++fi) {
+                    const OofEvalResult r = evaluate_candidate(fallbacks[fi], false);
+                    if (r.fits_cb) {
+                        const float m = order_metric(r);
+                        if (!any_fit || m > best_metric) {
+                            any_fit = true;
+                            best_metric = m;
+                            best_idx = fi;
+                        }
+                    }
+                }
+                if (best_idx < fb_count) {
+                    (void)evaluate_candidate(fallbacks[best_idx], true);
+                } else {
+                    (void)evaluate_candidate(base_cand, true);
+                }
+            }
+        }
         if (child_ext != nullptr && child_ext->anchor_name[0] != '\0') {
             anchor_boxes[child_ext->anchor_name] = tree->boxes[child].border_box;
+        }
+        /* Refresh in-flow anchors inside this newly positioned OOF container so subsequent
+           OOF descendants see their real final border_box rather than pre-layout zeroes. */
+        std::vector<GravityBoxId> anc_stk;
+        for (GravityBoxId ch = tree->boxes[child].first_child; ch != GRAVITY_BOX_INVALID;
+             ch = tree->boxes[ch].next_sibling) {
+            anc_stk.push_back(ch);
+        }
+        while (!anc_stk.empty()) {
+            const GravityBoxId cur_id = anc_stk.back();
+            anc_stk.pop_back();
+            const BoxRecord& cur_b = tree->boxes[cur_id];
+            if (is_out_of_flow(cur_b) || cur_b.style.display == GRAVITY_DISPLAY_NONE) continue;
+            const GravityComputedStyleExt* cur_ex = box_ext(tree, cur_id);
+            if (cur_ex != nullptr && cur_ex->anchor_name[0] != '\0') {
+                anchor_boxes[cur_ex->anchor_name] = cur_b.border_box;
+            }
+            for (GravityBoxId gch = cur_b.first_child; gch != GRAVITY_BOX_INVALID;
+                 gch = tree->boxes[gch].next_sibling) {
+                anc_stk.push_back(gch);
+            }
         }
     }
 }
@@ -3074,7 +3495,13 @@ void layout_block_children(GravityLayoutTree* tree,
                            float* out_used_width) {
     FloatTracker local_floats;
     FloatTracker* active_floats = bfc_floats != nullptr ? bfc_floats : &local_floats;
-    const BoxRecord& cont_box = tree->boxes[container];
+    const GravityCssDirection cont_dir = tree->boxes[container].style.direction;
+    const GravityNodeId cont_dom_node = tree->boxes[container].dom_node;
+    const bool cont_bfc = establishes_bfc(tree, tree->boxes[container]);
+    const float cont_pad_top = tree->boxes[container].padding.top;
+    const float cont_brd_top = tree->boxes[container].border.top;
+    const float cont_pad_bottom = tree->boxes[container].padding.bottom;
+    const float cont_brd_bottom = tree->boxes[container].border.bottom;
     const GravityComputedStyleExt* cont_ext = box_ext(tree, container);
     const GravityCssWritingMode cont_wm =
         (cont_ext != nullptr) ? cont_ext->writing_mode : GRAVITY_WM_HORIZONTAL_TB;
@@ -3129,7 +3556,7 @@ void layout_block_children(GravityLayoutTree* tree,
                     continue;
                 }
                 flush_vert_inline();
-                const bool cont_rtl = (cont_box.style.direction == GRAVITY_DIRECTION_RTL);
+                const bool cont_rtl = (cont_dir == GRAVITY_DIRECTION_RTL);
                 tree->boxes[ch].static_pos_x = cur_bx;
                 tree->boxes[ch].static_pos_y = cont_rtl ? (content_y + eff_il_h) : content_y;
                 tree->boxes[ch].static_pos_from_right = vert_rl;
@@ -3147,8 +3574,9 @@ void layout_block_children(GravityLayoutTree* tree,
                 continue;
             }
             flush_vert_inline();
+            const BoxRecord& cb_post = tree->boxes[ch];
             const bool child_def_w =
-                (cb.style.width.unit != GRAVITY_LEN_AUTO && cb.style.width.unit != GRAVITY_LEN_NONE);
+                (cb_post.style.width.unit != GRAVITY_LEN_AUTO && cb_post.style.width.unit != GRAVITY_LEN_NONE);
             const float vert_child_pct_h = has_definite_height ? content_height : -1.0F;
             layout_box_node(tree, styles, ch, content_width, vert_child_pct_h, child_def_w, opts,
                             depth + 1U, active_floats, 0.0F, nullptr);
@@ -3214,7 +3642,7 @@ void layout_block_children(GravityLayoutTree* tree,
                     active_floats->floats.push_back(
                         FloatRect{fx, fy, fw, fh, updated.style.float_mode, ch, cur_bx});
                 }
-                if (establishes_bfc(tree, cont_box)) {
+                if (cont_bfc) {
                     const float float_il_h =
                         float_bottom ? fh : std::max(0.0F, (fy + fh) - content_y);
                     max_il_h = std::max(max_il_h, float_il_h);
@@ -3228,7 +3656,7 @@ void layout_block_children(GravityLayoutTree* tree,
             const float step_x = has_prev ? collapse_margin_pair(pending_mb, m_start) : m_start;
             const float bw = updated.border_box.width;
             const float target_bx = vert_rl ? (cur_bx - step_x - bw) : (cur_bx + step_x);
-            const bool cont_rtl_blk = (cont_box.style.direction == GRAVITY_DIRECTION_RTL);
+            const bool cont_rtl_blk = (cont_dir == GRAVITY_DIRECTION_RTL);
             const bool inline_rev = (cont_wm == GRAVITY_WM_SIDEWAYS_LR) ? !cont_rtl_blk : cont_rtl_blk;
             float target_by = content_y + updated.margin.top;
             const bool mt_auto = (updated.style.margin.top.unit == GRAVITY_LEN_AUTO);
@@ -3256,14 +3684,15 @@ void layout_block_children(GravityLayoutTree* tree,
         if (out_used_width != nullptr) *out_used_width = used_block_w;
         tree->boxes[container].scroll_width = std::max(content_width, used_block_w);
         tree->boxes[container].scroll_height = max_il_h;
+        apply_transformed_scrollable_overflow(tree, container, content_width,
+                                              has_definite_height ? content_height : max_il_h, false);
         return;
     }
 
-    const bool cont_bfc = establishes_bfc(tree, cont_box);
     const bool allow_top_parent_collapse =
-        !cont_bfc && cont_box.padding.top == 0.0F && cont_box.border.top == 0.0F;
+        !cont_bfc && cont_pad_top == 0.0F && cont_brd_top == 0.0F;
     const bool allow_bottom_parent_collapse =
-        !cont_bfc && cont_box.padding.bottom == 0.0F && cont_box.border.bottom == 0.0F &&
+        !cont_bfc && cont_pad_bottom == 0.0F && cont_brd_bottom == 0.0F &&
         !has_definite_height;
 
     float cur_y = content_y;
@@ -3309,7 +3738,7 @@ void layout_block_children(GravityLayoutTree* tree,
                 continue;
             }
             flush_inline();
-            const bool cont_rtl = (cont_box.style.direction == GRAVITY_DIRECTION_RTL);
+            const bool cont_rtl = (cont_dir == GRAVITY_DIRECTION_RTL);
             tree->boxes[ch].static_pos_x = cont_rtl ? (content_x + content_width) : content_x;
             tree->boxes[ch].static_pos_y = cur_y + pending_margin_bottom;
             tree->boxes[ch].static_pos_from_right = cont_rtl;
@@ -3323,8 +3752,9 @@ void layout_block_children(GravityLayoutTree* tree,
         if (cb.style.float_mode != GRAVITY_FLOAT_NONE) {
             flush_inline();
             FloatTracker float_inner;
+            const bool float_def_w = (tree->boxes[ch].style.width.unit != GRAVITY_LEN_AUTO);
             layout_box_node(tree, styles, ch, content_width, content_height,
-                            cb.style.width.unit != GRAVITY_LEN_AUTO, opts, depth + 1U,
+                            float_def_w, opts, depth + 1U,
                             &float_inner, 0.0F, nullptr);
             BoxRecord& fb = tree->boxes[ch];
             const float fw = fb.border_box.width + fb.margin.left + fb.margin.right;
@@ -3379,8 +3809,9 @@ void layout_block_children(GravityLayoutTree* tree,
 
         flush_inline();
 
-        if (cb.style.clear_mode != GRAVITY_CLEAR_NONE) {
-            const float clr_y = active_floats->lowest_y_for_clear(cb.style.clear_mode, cur_y);
+        const GravityCssClear ch_clear_mode = tree->boxes[ch].style.clear_mode;
+        if (ch_clear_mode != GRAVITY_CLEAR_NONE) {
+            const float clr_y = active_floats->lowest_y_for_clear(ch_clear_mode, cur_y);
             if (clr_y > cur_y) {
                 cur_y = clr_y;
                 pending_margin_bottom = 0.0F;
@@ -3438,7 +3869,7 @@ void layout_block_children(GravityLayoutTree* tree,
             if (updated.style.position == GRAVITY_POSITION_RELATIVE) {
                 compute_relative_inset_offset(
                     tree, ch, content_width, has_definite_height ? content_height : 0.0F,
-                    cont_box.style.direction == GRAVITY_DIRECTION_RTL, rel_dx, rel_dy);
+                    cont_dir == GRAVITY_DIRECTION_RTL, rel_dx, rel_dy);
             }
             const float s_dx = (final_border_x + rel_dx) - updated.border_box.x;
             const float s_dy = (hyp_y + rel_dy) - updated.border_box.y;
@@ -3493,8 +3924,8 @@ void layout_block_children(GravityLayoutTree* tree,
             }
         }
         float final_border_x = block_avail_x + updated.margin.left;
-        if (cont_box.dom_node != GRAVITY_NODE_INVALID && tree->document != nullptr &&
-            gravity_dom_node_local_name(tree->document, cont_box.dom_node) == GRAVITY_ATOM_CENTER &&
+        if (cont_dom_node != GRAVITY_NODE_INVALID && tree->document != nullptr &&
+            gravity_dom_node_local_name(tree->document, cont_dom_node) == GRAVITY_ATOM_CENTER &&
             updated.style.margin.left.unit != GRAVITY_LEN_AUTO &&
             updated.style.margin.right.unit != GRAVITY_LEN_AUTO &&
             updated.style.margin.left.value == 0.0F && updated.style.margin.right.value == 0.0F) {
@@ -3508,7 +3939,7 @@ void layout_block_children(GravityLayoutTree* tree,
         if (updated.style.position == GRAVITY_POSITION_RELATIVE) {
             compute_relative_inset_offset(
                 tree, ch, content_width, has_definite_height ? content_height : 0.0F,
-                cont_box.style.direction == GRAVITY_DIRECTION_RTL, rel_dx, rel_dy);
+                cont_dir == GRAVITY_DIRECTION_RTL, rel_dx, rel_dy);
         }
         const float s_dx = (final_border_x + rel_dx) - updated.border_box.x;
         const float s_dy = (final_border_y + rel_dy) - updated.border_box.y;
@@ -3536,6 +3967,8 @@ void layout_block_children(GravityLayoutTree* tree,
     out_used_height = raw_used;
     tree->boxes[container].scroll_width = std::max(content_width, max_child_right - content_x);
     tree->boxes[container].scroll_height = raw_used;
+    apply_transformed_scrollable_overflow(tree, container, content_width,
+                                          has_definite_height ? content_height : raw_used, false);
 
     if (out_outcome != nullptr) {
         out_outcome->used_height = raw_used;
@@ -3946,8 +4379,13 @@ void layout_box_node(GravityLayoutTree* tree,
                                       nullptr);
     } else if (stretch_vert_auto_h || stretch_explicit_h) {
         const GravityEdgeSizes v_mar = resolve_box_edges_px(tree, box, true, pct_edge_basis_v);
+        float eff_mt = v_mar.top;
+        float eff_mb = v_mar.bottom;
+        if (stretch_explicit_h) {
+            compute_stretch_effective_margins(tree, box, false, eff_mt, eff_mb, eff_mt, eff_mb);
+        }
         const float raw_stretch =
-            std::max(0.0F, eff_pct_h_basis - v_chrome - v_mar.top - v_mar.bottom);
+            std::max(0.0F, eff_pct_h_basis - v_chrome - eff_mt - eff_mb);
         spec_ch = clamp_dimension_box(tree, box, false, raw_stretch, eff_min_h,
                                       eff_max_h, eff_pct_h_basis, nullptr);
         has_def_h = true;
@@ -4059,18 +4497,22 @@ void layout_box_node(GravityLayoutTree* tree,
     }
 
     FloatTracker own_bfc_floats;
+    /* Re-index tree->boxes[box] because legend layout or descendant inline splits may reallocate tree->boxes. */
     FloatTracker* float_ctx =
-        establishes_bfc(tree, b) ? &own_bfc_floats
-                                 : (inherited_bfc_floats != nullptr ? inherited_bfc_floats : &own_bfc_floats);
+        establishes_bfc(tree, tree->boxes[box])
+            ? &own_bfc_floats
+            : (inherited_bfc_floats != nullptr ? inherited_bfc_floats : &own_bfc_floats);
 
     float used_h = 0.0F;
-    if (b.kind == GRAVITY_BOX_FLEX) {
+    const GravityBoxKind self_kind = tree->boxes[box].kind;
+    if (self_kind == GRAVITY_BOX_FLEX) {
+        const BoxRecord& bf = tree->boxes[box];
         const bool is_col_wrap =
-            ((b.style.flex_direction == GRAVITY_FLEX_COLUMN ||
-              b.style.flex_direction == GRAVITY_FLEX_COLUMN_REVERSE) &&
-             b.style.flex_wrap != GRAVITY_FLEX_NOWRAP);
+            ((bf.style.flex_direction == GRAVITY_FLEX_COLUMN ||
+              bf.style.flex_direction == GRAVITY_FLEX_COLUMN_REVERSE) &&
+             bf.style.flex_wrap != GRAVITY_FLEX_NOWRAP);
         const bool flex_intr_h_bound =
-            b.style.height.unit == GRAVITY_LEN_PX && !b.oof_height_pre_resolved &&
+            bf.style.height.unit == GRAVITY_LEN_PX && !bf.oof_height_pre_resolved &&
             !stretch_vert_auto_h && !stretch_explicit_h && !is_col_wrap &&
             (eff_min_h.unit == GRAVITY_LEN_MIN_CONTENT || eff_min_h.unit == GRAVITY_LEN_MAX_CONTENT ||
              eff_min_h.unit == GRAVITY_LEN_FIT_CONTENT ||
@@ -4078,36 +4520,38 @@ void layout_box_node(GravityLayoutTree* tree,
              eff_max_h.unit == GRAVITY_LEN_FIT_CONTENT);
         layout_flex_container(tree, styles, box, cw, spec_ch, eff_def_h && !flex_intr_h_bound,
                               opts, depth, used_h, eff_pct_h_basis);
-    } else if (b.kind == GRAVITY_BOX_GRID) {
+    } else if (self_kind == GRAVITY_BOX_GRID) {
+        const BoxRecord& bg = tree->boxes[box];
         float grid_min_h = 0.0F;
-        if (!eff_def_h && b.style.min_height.unit != GRAVITY_LEN_NONE &&
-            b.style.min_height.unit != GRAVITY_LEN_AUTO) {
+        if (!eff_def_h && bg.style.min_height.unit != GRAVITY_LEN_NONE &&
+            bg.style.min_height.unit != GRAVITY_LEN_AUTO) {
             constexpr float kPctEps = 1e-4F;
             const bool pct_ok = (container_content_height >= 0.0F) ||
-                                (b.style.min_height.unit != GRAVITY_LEN_PERCENT &&
-                                 !(b.style.min_height.unit == GRAVITY_LEN_CALC &&
-                                   std::fabs(b.style.min_height.percent) > kPctEps));
+                                (bg.style.min_height.unit != GRAVITY_LEN_PERCENT &&
+                                 !(bg.style.min_height.unit == GRAVITY_LEN_CALC &&
+                                   std::fabs(bg.style.min_height.percent) > kPctEps));
             if (pct_ok) {
-                grid_min_h = clamp_dimension_box(tree, box, false, 0.0F, b.style.min_height,
+                grid_min_h = clamp_dimension_box(tree, box, false, 0.0F, bg.style.min_height,
                                                  eff_max_h, std::max(0.0F, container_content_height),
                                                  nullptr);
             }
         }
         layout_grid_container(tree, styles, box, cw, spec_ch, eff_def_h, opts, depth, used_h,
                               grid_min_h);
-    } else if (b.kind == GRAVITY_BOX_TABLE) {
+    } else if (self_kind == GRAVITY_BOX_TABLE) {
+        const BoxRecord& bt = tree->boxes[box];
         const bool tbl_has_cs_w =
             (ex != nullptr &&
              (ex->calc_size_mask & static_cast<uint8_t>(1U << GRAVITY_CALCSIZE_SLOT_WIDTH)) != 0U);
         const bool table_def_w =
-            (b.style.width.unit != GRAVITY_LEN_AUTO && b.style.width.unit != GRAVITY_LEN_NONE) ||
-            b.is_stretched_grid_item || tbl_has_cs_w || (eff_ratio > 0.0F && has_def_h);
+            (bt.style.width.unit != GRAVITY_LEN_AUTO && bt.style.width.unit != GRAVITY_LEN_NONE) ||
+            bt.is_stretched_grid_item || tbl_has_cs_w || (eff_ratio > 0.0F && has_def_h);
         const float max_tbl_outer_w =
             (has_definite_width || container_content_width > 0.0F)
                 ? clamp_dimension_box(
                       tree, box, true,
-                      std::max(0.0F, container_content_width - b.margin.left - b.margin.right),
-                      b.style.min_width, b.style.max_width, container_content_width, nullptr)
+                      std::max(0.0F, container_content_width - bt.margin.left - bt.margin.right),
+                      bt.style.min_width, bt.style.max_width, container_content_width, nullptr)
                 : -1.0F;
         layout_table_container(tree, styles, box, cw, spec_ch, container_content_height,
                                table_def_w, has_def_h, opts, depth, used_h, max_tbl_outer_w);
@@ -4147,13 +4591,14 @@ void layout_box_node(GravityLayoutTree* tree,
             (ex != nullptr && ex->column_count > 1U &&
              (ex->column_width.unit != GRAVITY_LEN_PX || ex->column_width.value <= 0.0F));
         if (ex != nullptr &&
-            b.kind != GRAVITY_BOX_GRID && b.kind != GRAVITY_BOX_FLEX &&
+            self_kind != GRAVITY_BOX_GRID && self_kind != GRAVITY_BOX_FLEX &&
             (ex->column_count > 0U ||
              (ex->column_width.unit == GRAVITY_LEN_PX && ex->column_width.value > 0.0F)) &&
             (mc_avail_il > 0.0F || (is_vert_mc && mc_count_only))) {
-            const GravityCssLength& eff_cgap = b.style.column_gap;
+            const GravityCssLength eff_cgap = tree->boxes[box].style.column_gap;
+            const float mc_font_px = tree->boxes[box].style.font_size_px;
             mc_gap = (eff_cgap.unit == GRAVITY_LEN_AUTO || eff_cgap.unit == GRAVITY_LEN_NONE)
-                         ? (b.style.font_size_px * static_cast<float>(GRAVITY_CSS_MULTICOL_GAP_DEFAULT_EM))
+                         ? (mc_font_px * static_cast<float>(GRAVITY_CSS_MULTICOL_GAP_DEFAULT_EM))
                          : resolve_box_prop_px(tree, box, "column-gap", eff_cgap, mc_avail_il, 0.0F);
             mc_gap = std::max(0.0F, mc_gap);
             const float req_cw =
@@ -4303,9 +4748,10 @@ void layout_box_node(GravityLayoutTree* tree,
             };
 
             const bool has_def_b = is_vert_mc ? has_definite_width : has_def_h;
+            const BoxRecord& mc_b = tree->boxes[box];
             const bool has_spec_mc_b = is_vert_mc
-                ? (b.style.width.unit != GRAVITY_LEN_AUTO && b.style.width.unit != GRAVITY_LEN_NONE)
-                : (b.style.height.unit != GRAVITY_LEN_AUTO && b.style.height.unit != GRAVITY_LEN_NONE);
+                ? (mc_b.style.width.unit != GRAVITY_LEN_AUTO && mc_b.style.width.unit != GRAVITY_LEN_NONE)
+                : (mc_b.style.height.unit != GRAVITY_LEN_AUTO && mc_b.style.height.unit != GRAVITY_LEN_NONE);
             const float cap_b = is_vert_mc ? cw : spec_ch;
             const std::vector<Span> frag_spans =
                 collect_fragment_spans((has_def_b && cap_b > 0.0F) ? cap_b : 0.0F);
@@ -4447,7 +4893,7 @@ void layout_box_node(GravityLayoutTree* tree,
             mp.active = true;
             mp.is_vert = is_vert_mc;
             mp.vert_rl = vert_rl_mc;
-            mp.rtl = (b.style.direction == GRAVITY_DIRECTION_RTL);
+            mp.rtl = (tree->boxes[box].style.direction == GRAVITY_DIRECTION_RTL);
             mp.col_count = mc_n;
             mp.page_count = calc_pages;
             mp.col_inline_size = mc_col_il;
@@ -4496,24 +4942,25 @@ void layout_box_node(GravityLayoutTree* tree,
             }
             layout_block_children(tree, styles, box, cx, cy, cw, vert_budget_h, has_vert_budget, opts,
                                   depth, float_ctx, used_h, out_outcome, &used_vert_w);
+            const GravityBoxId cur_par = tree->boxes[box].parent;
             const GravityComputedStyleExt* b_pex =
-                (b.parent != GRAVITY_BOX_INVALID && b.parent < tree->boxes.size())
-                    ? box_ext(tree, b.parent)
+                (cur_par != GRAVITY_BOX_INVALID && cur_par < tree->boxes.size())
+                    ? box_ext(tree, cur_par)
                     : nullptr;
             const bool orth_vert_blk =
                 (ex != nullptr && is_vertical_writing_mode(ex->writing_mode) &&
                  (b_pex == nullptr || !is_vertical_writing_mode(b_pex->writing_mode)) &&
-                 b.parent != GRAVITY_BOX_INVALID && b.parent < tree->boxes.size() &&
-                 tree->boxes[b.parent].kind != GRAVITY_BOX_FLEX &&
-                 tree->boxes[b.parent].kind != GRAVITY_BOX_GRID);
+                 cur_par != GRAVITY_BOX_INVALID && cur_par < tree->boxes.size() &&
+                 tree->boxes[cur_par].kind != GRAVITY_BOX_FLEX &&
+                 tree->boxes[cur_par].kind != GRAVITY_BOX_GRID);
             if (ex != nullptr && is_vertical_writing_mode(ex->writing_mode) &&
                 !tree->boxes[box].has_intrinsic_hint && eff_ratio <= 0.0F &&
                 (!has_definite_width || orth_vert_blk) && !tree->boxes[box].is_stretched_grid_item &&
                 (tree->boxes[box].style.width.unit == GRAVITY_LEN_AUTO ||
                  tree->boxes[box].style.width.unit == GRAVITY_LEN_NONE)) {
                 const float clamped_w = clamp_dimension_box(
-                    tree, box, true, used_vert_w, b.style.min_width, b.style.max_width,
-                    container_content_width, nullptr);
+                    tree, box, true, used_vert_w, tree->boxes[box].style.min_width,
+                    tree->boxes[box].style.max_width, container_content_width, nullptr);
                 if (is_vertical_rl_order(ex->writing_mode) && std::fabs(clamped_w - cw) > kFlowEps) {
                     const float shift_left = clamped_w - cw;
                     for (GravityBoxId ch = tree->boxes[box].first_child;

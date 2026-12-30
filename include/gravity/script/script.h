@@ -257,6 +257,9 @@ typedef struct GravityScriptHostCallbacks {
                                        uint32_t* out_bits,
                                        size_t max_count,
                                        void* host_ctx);
+    bool (*node_may_have_transition)(GravityDocument* doc,
+                                     GravityNodeId node,
+                                     void* host_ctx);
     void* host_ctx;
 } GravityScriptHostCallbacks;
 

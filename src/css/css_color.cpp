@@ -45,11 +45,16 @@ constexpr double kProPhotoLinearThreshold = 16.0 / 512.0;
 constexpr double kProPhotoGammaThreshold = 1.0 / 512.0;
 constexpr double kProPhotoSlope = 16.0;
 constexpr double kProPhotoGamma = 1.8;
-constexpr double kRec2020Alpha = 1.09929682680944;
-constexpr double kRec2020Beta = 0.018053968510807;
-constexpr double kRec2020Slope = 4.5;
-constexpr double kRec2020LinearThreshold = kRec2020Beta * kRec2020Slope;
-constexpr double kRec2020Gamma = 0.45;
+/* W3C CSS Color 4 (csswg-drafts#12574): Rec.2020 uses BT.1886 display-referred gamma 2.4. */
+constexpr double kRec2020Gamma = 2.4;
+
+/* WCAG 2.1 relative luminance coefficients & contrast-color() midpoint (CSS Color 5 §7). */
+constexpr double kWcagLumR = 0.2126;
+constexpr double kWcagLumG = 0.7152;
+constexpr double kWcagLumB = 0.0722;
+constexpr double kWcagContrastMidLum = 0.17912878474779204; /* sqrt(1.05 * 0.05) - 0.05 */
+constexpr int kColorSigDigits = 6;
+constexpr int kColorMaxFixedDecimals = 8;
 
 /* CSS Color 4 §4.4: Powerless component thresholds (aligned with WPT color-computed-powerless). */
 constexpr double kHslPowerlessSatEps = 0.001;          /* 0.001% */
@@ -190,17 +195,11 @@ inline double lin_to_prophoto(double v) noexcept {
 }
 
 inline double rec2020_to_lin(double v) noexcept {
-    const double av = std::fabs(v);
-    if (av < kRec2020LinearThreshold) return v / kRec2020Slope;
-    return (v < 0.0 ? -1.0 : 1.0) *
-           std::pow((av + kRec2020Alpha - 1.0) / kRec2020Alpha, 1.0 / kRec2020Gamma);
+    return (v < 0.0 ? -1.0 : 1.0) * std::pow(std::fabs(v), kRec2020Gamma);
 }
 
 inline double lin_to_rec2020(double v) noexcept {
-    const double av = std::fabs(v);
-    if (av <= kRec2020Beta) return v * kRec2020Slope;
-    return (v < 0.0 ? -1.0 : 1.0) *
-           (kRec2020Alpha * std::pow(av, kRec2020Gamma) - (kRec2020Alpha - 1.0));
+    return (v < 0.0 ? -1.0 : 1.0) * std::pow(std::fabs(v), 1.0 / kRec2020Gamma);
 }
 
 inline double normalize_hue_deg(double h) noexcept {
@@ -237,12 +236,17 @@ inline std::string fmt_color_num(double v) {
     if (std::fabs(v - r) < kRoundSnapEps) {
         return std::to_string(static_cast<long long>(r));
     }
-    /* CSS Color 4 / CSSOM serialization uses fixed-point decimal without scientific notation. */
+    /* CSS Color 4 / CSSOM serialization: fixed-point decimal with 6 significant digits, no scientific notation. */
+    const double av = std::fabs(v);
+    const int exp10 = static_cast<int>(std::floor(std::log10(av)));
+    const int dec = std::clamp(kColorSigDigits - 1 - exp10, 0, kColorMaxFixedDecimals);
     char buf[kNumFmtBufSize];
-    std::snprintf(buf, sizeof(buf), "%.8f", v);
+    std::snprintf(buf, sizeof(buf), "%.*f", dec, v);
     std::string out(buf);
-    while (!out.empty() && out.back() == '0') out.pop_back();
-    if (!out.empty() && out.back() == '.') out.pop_back();
+    if (out.find('.') != std::string::npos) {
+        while (!out.empty() && out.back() == '0') out.pop_back();
+        if (!out.empty() && out.back() == '.') out.pop_back();
+    }
     if (out.empty() || out == "-0") return "0";
     return out;
 }
@@ -297,12 +301,23 @@ std::array<double, 3> hsl_to_srgb(const std::array<double, 3>& hsl) noexcept {
     return {f(0.0), f(8.0), f(4.0)};
 }
 
-/* CSS Color 4 §17: sRGB <-> HWB (supports unclamped extended-gamut values). */
+/* CSS Color 4 §17: sRGB <-> HWB (supports unclamped extended-gamut values;
+   unlike HSL, HWB hue is never rotated 180deg for negative lightness). */
 std::array<double, 3> srgb_to_hwb(const std::array<double, 3>& rgb) noexcept {
-    const auto hsl = srgb_to_hsl(rgb);
-    const double w = std::min({rgb[0], rgb[1], rgb[2]}) * kPercentScale;
-    const double b = (1.0 - std::max({rgb[0], rgb[1], rgb[2]})) * kPercentScale;
-    return {hsl[0], w, b};
+    const double r = rgb[0], g = rgb[1], b = rgb[2];
+    const double mx = std::max({r, g, b});
+    const double mn = std::min({r, g, b});
+    const double d = mx - mn;
+    double h = 0.0;
+    if (d > kAchromaticEps) {
+        if (mx == r) h = (g - b) / d + (g < b ? 6.0 : 0.0);
+        else if (mx == g) h = (b - r) / d + 2.0;
+        else h = (r - g) / d + 4.0;
+        h = normalize_hue_deg(h * 60.0);
+    }
+    const double w = mn * kPercentScale;
+    const double bl = (1.0 - mx) * kPercentScale;
+    return {h, w, bl};
 }
 
 std::array<double, 3> hwb_to_srgb(const std::array<double, 3>& hwb) noexcept {
@@ -724,27 +739,12 @@ double interp_hue(double h1, double h2, double w2, CssHueMethod method) noexcept
     return normalize_hue_deg(h1 + (h2 - h1) * w2);
 }
 
-CssColorValue interpolate_mix(CssColorSpace space,
-                              CssHueMethod hue_method,
-                              const CssColorValue& raw1,
-                              double p1,
-                              bool has_p1,
-                              const CssColorValue& raw2,
-                              double p2,
-                              bool has_p2) {
-    /* CSS Color 5 §2.2 percentage normalization */
-    if (!has_p1 && !has_p2) { p1 = 50.0; p2 = 50.0; }
-    else if (has_p1 && !has_p2) { p2 = kPercentScale - p1; }
-    else if (!has_p1 && has_p2) { p1 = kPercentScale - p2; }
-    const double sum = p1 + p2;
-    const double alpha_mult = (sum < kPercentScale) ? (sum / kPercentScale) : 1.0;
-    const double w1 = p1 / sum;
-    const double w2 = p2 / sum;
-
-    /* CSS Color 4 §12.2: convert to interpolation space with powerless -> missing. */
-    CssColorValue c1 = convert_css_color(raw1, space, true);
-    CssColorValue c2 = convert_css_color(raw2, space, true);
-
+CssColorValue interpolate_mix_pair(CssColorSpace space,
+                                   CssHueMethod hue_method,
+                                   const CssColorValue& c1,
+                                   const CssColorValue& c2,
+                                   double w2) {
+    const double w1 = 1.0 - w2;
     CssColorValue out{};
     out.space = space;
     out.is_legacy_srgb = false;
@@ -763,7 +763,7 @@ CssColorValue interpolate_mix(CssColorSpace space,
         a2 = a1;
     }
     const double interp_alpha = ma ? 1.0 : (a1 * w1 + a2 * w2);
-    if (!ma) out.alpha = clamp01(interp_alpha * alpha_mult);
+    if (!ma) out.alpha = clamp01(interp_alpha);
 
     /* Channel interpolation */
     const int hi = hue_index(space);
@@ -773,8 +773,8 @@ CssColorValue interpolate_mix(CssColorSpace space,
             out.c[k] = 0.0;
             continue;
         }
-        double v1 = c1.missing[k] ? c2.c[k] : c1.c[k];
-        double v2 = c2.missing[k] ? c1.c[k] : c2.c[k];
+        const double v1 = c1.missing[k] ? c2.c[k] : c1.c[k];
+        const double v2 = c2.missing[k] ? c1.c[k] : c2.c[k];
         if (static_cast<int>(k) == hi) {
             out.c[k] = interp_hue(v1, v2, w2, hue_method);
         } else if (!ma && interp_alpha > 0.0 && (a1 != a2 || a1 < 1.0)) {
@@ -788,6 +788,51 @@ CssColorValue interpolate_mix(CssColorSpace space,
     return out;
 }
 
+CssColorValue interpolate_mix_list(CssColorSpace space,
+                                   CssHueMethod hue_method,
+                                   const std::vector<CssColorValue>& raw_colors,
+                                   const std::vector<double>& raw_pcts,
+                                   const std::vector<bool>& has_pcts) {
+    const size_t n = raw_colors.size();
+    std::vector<double> pcts(n, 0.0);
+    double sum_spec = 0.0;
+    size_t num_omitted = 0U;
+    for (size_t i = 0U; i < n; ++i) {
+        if (has_pcts[i]) {
+            pcts[i] = raw_pcts[i];
+            sum_spec += pcts[i];
+        } else {
+            ++num_omitted;
+        }
+    }
+    if (num_omitted > 0U) {
+        const double rem = std::max(0.0, kPercentScale - sum_spec);
+        const double each = rem / static_cast<double>(num_omitted);
+        for (size_t i = 0U; i < n; ++i) {
+            if (!has_pcts[i]) pcts[i] = each;
+        }
+    }
+    double total_sum = 0.0;
+    for (double p : pcts) total_sum += p;
+    const double alpha_mult = (total_sum < kPercentScale) ? (total_sum / kPercentScale) : 1.0;
+
+    /* CSS Color 4 §12.2: convert each input to interpolation space (same-space keeps powerless). */
+    CssColorValue acc = convert_css_color(raw_colors[0], space, true);
+    acc.is_legacy_srgb = false;
+    double w_acc = pcts[0];
+    for (size_t i = 1U; i < n; ++i) {
+        const CssColorValue ci = convert_css_color(raw_colors[i], space, true);
+        const double denom = w_acc + pcts[i];
+        const double t = (denom <= 0.0) ? 0.5 : (pcts[i] / denom);
+        acc = interpolate_mix_pair(space, hue_method, acc, ci, t);
+        w_acc = denom;
+    }
+    if (!acc.missing_alpha) {
+        acc.alpha = clamp01(acc.alpha * alpha_mult);
+    }
+    return acc;
+}
+
 bool parse_component_num_or_pct(const std::vector<Token>& g,
                                 const GravityCssCalcContext* calc_ctx,
                                 bool is_angle,
@@ -795,7 +840,8 @@ bool parse_component_num_or_pct(const std::vector<Token>& g,
                                 bool allow_number,
                                 double pct_scale,
                                 bool& out_is_missing,
-                                double& out_val) {
+                                double& out_val,
+                                bool preserve_inf = false) {
     out_is_missing = false;
     out_val = 0.0;
     if (g.empty()) return false;
@@ -830,9 +876,18 @@ bool parse_component_num_or_pct(const std::vector<Token>& g,
         ctx.percentage_basis_px = -1.0F;
         if (is_angle) {
             double deg = 0.0;
-            if (!evaluate_angle_calc_deg(g, 0U, g.size(), ctx, deg)) return false;
-            out_val = std::isfinite(deg) ? deg : 0.0;
-            return true;
+            if (evaluate_angle_calc_deg(g, 0U, g.size(), ctx, deg)) {
+                out_val = std::isfinite(deg) ? deg : 0.0;
+                return true;
+            }
+            /* CSS Color 4: hue accepts <number> | <angle>; allow scalar math (calc(infinity), sign(...)). */
+            bool is_pct = false;
+            double mv = 0.0;
+            if (evaluate_scalar_or_pct_calc_ex(g, 0U, g.size(), ctx, true, false, is_pct, mv) && !is_pct) {
+                out_val = std::isfinite(mv) ? mv : 0.0;
+                return true;
+            }
+            return false;
         }
         bool is_pct = false;
         double mv = 0.0;
@@ -846,8 +901,10 @@ bool parse_component_num_or_pct(const std::vector<Token>& g,
         } else {
             return false;
         }
-        if (!std::isfinite(out_val)) {
-            out_val = (std::isnan(out_val) || out_val < 0.0) ? 0.0 : pct_scale;
+        if (std::isnan(out_val)) {
+            out_val = 0.0;
+        } else if (!preserve_inf && !std::isfinite(out_val)) {
+            out_val = (out_val < 0.0) ? 0.0 : pct_scale;
         }
         return true;
     }
@@ -1072,15 +1129,80 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
         return true;
     }
 
+    if (fn == "contrast-color") {
+        /* CSS Color 5 §7: contrast-color( <color> ) -> WCAG 2.1 luminance black or white */
+        bool closed = false;
+        const auto args = split_comma_args(tokens, s, closed);
+        if (!closed || args.size() != 1U) return false;
+        CssColorValue inner{};
+        if (!parse_color_value_impl(args[0], current_color, prefers_dark, inner, calc_ctx, depth + 1U, nullptr)) {
+            return false;
+        }
+        const CssColorValue srgb = convert_css_color(inner, CssColorSpace::Srgb, false);
+        const double r = clamp01(srgb.missing[0] ? 0.0 : srgb.c[0]);
+        const double g = clamp01(srgb.missing[1] ? 0.0 : srgb.c[1]);
+        const double b = clamp01(srgb.missing[2] ? 0.0 : srgb.c[2]);
+        const double lum = kWcagLumR * srgb_to_lin(r) +
+                           kWcagLumG * srgb_to_lin(g) +
+                           kWcagLumB * srgb_to_lin(b);
+        const double ch = (lum < kWcagContrastMidLum) ? 1.0 : 0.0;
+        out = CssColorValue{};
+        out.space = CssColorSpace::Srgb;
+        out.is_legacy_srgb = true;
+        out.c = {ch, ch, ch};
+        out.alpha = 1.0;
+        return true;
+    }
+
+    if (fn == "alpha") {
+        /* CSS Color 5 §3.6: alpha( from <color> / <alpha> ) */
+        const auto agroups = split_space_groups(tokens, s + 1U, e - 1U);
+        if (agroups.size() != 4U) return false;
+        if (agroups[0].size() != 1U || agroups[0][0].kind != TokenKind::Ident ||
+            lower_ascii(agroups[0][0].text) != "from") {
+            return false;
+        }
+        if (agroups[2].size() != 1U || agroups[2][0].kind != TokenKind::Delim ||
+            agroups[2][0].delim != '/') {
+            return false;
+        }
+        CssColorValue origin{};
+        if (!parse_color_value_impl(agroups[1], current_color, prefers_dark, origin, calc_ctx, depth + 1U, nullptr)) {
+            return false;
+        }
+        std::array<std::pair<std::string_view, std::pair<double, bool>>, 4> chs{};
+        chs[0] = {"", {0.0, false}};
+        chs[1] = {"", {0.0, false}};
+        chs[2] = {"", {0.0, false}};
+        chs[3] = {"alpha", {origin.alpha, origin.missing_alpha}};
+        bool ma = false;
+        double av = 1.0;
+        if (!parse_component_with_channels(agroups[3], chs, calc_ctx, false, true, 1.0, ma, av)) {
+            return false;
+        }
+        out = origin;
+        out.is_legacy_srgb = false;
+        out.missing_alpha = ma;
+        out.alpha = ma ? 0.0 : clamp01(av);
+        return true;
+    }
+
     if (fn == "color-mix") {
         bool closed = false;
         const auto args = split_comma_args(tokens, s, closed);
-        if (!closed || (args.size() != 2U && args.size() != 3U)) return false;
-        const auto cim_words = split_space_groups(args[0], 0U, args[0].size());
-        CssColorSpace mix_space = CssColorSpace::Srgb;
+        if (!closed || args.empty()) return false;
+        CssColorSpace mix_space = CssColorSpace::Oklab;
         CssHueMethod hue_method = CssHueMethod::Shorter;
         std::string cim_canon;
-        if (!parse_color_cim(cim_words, mix_space, hue_method, cim_canon)) return false;
+        size_t first_color_arg = 0U;
+        const auto first_words = split_space_groups(args[0], 0U, args[0].size());
+        if (first_words.empty()) return false;
+        if (first_words[0].size() == 1U && first_words[0][0].kind == TokenKind::Ident &&
+            lower_ascii(first_words[0][0].text) == "in") {
+            if (!parse_color_cim(first_words, mix_space, hue_method, cim_canon)) return false;
+            first_color_arg = 1U;
+        }
+        if (first_color_arg >= args.size()) return false;
 
         auto parse_item = [&](const std::vector<Token>& item,
                               CssColorValue& c_out,
@@ -1111,8 +1233,8 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
                     if (!evaluate_scalar_or_pct_calc_ex(pt, 0U, pt.size(), ctx, false, true, is_pct, mv) || !is_pct) {
                         return false;
                     }
-                    if (mv < 0.0 || mv > kPercentScale) return false;
-                    p_out = mv;
+                    /* CSS Values 4 §10.10.3: out-of-range calc() percentages clamp to [0%, 100%]. */
+                    p_out = std::clamp(mv, 0.0, kPercentScale);
                     has_p = true;
                 } else {
                     if (!ctoks.empty()) return false;
@@ -1123,24 +1245,22 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
                    parse_color_value_impl(ctoks, current_color, prefers_dark, c_out, calc_ctx, depth + 1U, nullptr);
         };
 
-        CssColorValue c1{}, c2{};
-        double p1 = 0.0, p2 = 0.0;
-        bool hp1 = false, hp2 = false;
-        if (!parse_item(args[1], c1, p1, hp1)) return false;
-        if (args.size() == 2U) {
-            /* CSS Color 5 §2.1: single-color color-mix(in <space>, <color> [<pct>]?) */
-            if (hp1 && p1 <= 0.0) return false;
-            out = convert_css_color(c1, mix_space, true);
-            if (hp1 && p1 < kPercentScale && !out.missing_alpha) {
-                out.alpha = clamp01(out.alpha * (p1 / kPercentScale));
-            }
-            return true;
+        std::vector<CssColorValue> colors;
+        std::vector<double> pcts;
+        std::vector<bool> hpcts;
+        colors.reserve(args.size() - first_color_arg);
+        pcts.reserve(args.size() - first_color_arg);
+        hpcts.reserve(args.size() - first_color_arg);
+        for (size_t ai = first_color_arg; ai < args.size(); ++ai) {
+            CssColorValue ci{};
+            double pi = 0.0;
+            bool hpi = false;
+            if (!parse_item(args[ai], ci, pi, hpi)) return false;
+            colors.push_back(ci);
+            pcts.push_back(pi);
+            hpcts.push_back(hpi);
         }
-        if (!parse_item(args[2], c2, p2, hp2)) return false;
-        const double eff_p1 = hp1 ? p1 : (hp2 ? (kPercentScale - p2) : 50.0);
-        const double eff_p2 = hp2 ? p2 : (hp1 ? (kPercentScale - p1) : 50.0);
-        if (eff_p1 + eff_p2 <= 0.0) return false;
-        out = interpolate_mix(mix_space, hue_method, c1, p1, hp1, c2, p2, hp2);
+        out = interpolate_mix_list(mix_space, hue_method, colors, pcts, hpcts);
         return true;
     }
 
@@ -1180,7 +1300,10 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
         else if (is_oklch) target_space = CssColorSpace::Oklch;
         else if (is_color) {
             if (groups[gi].size() != 1U || groups[gi][0].kind != TokenKind::Ident ||
-                !parse_space_name(lower_ascii(groups[gi][0].text), target_space)) {
+                !parse_space_name(lower_ascii(groups[gi][0].text), target_space) ||
+                target_space == CssColorSpace::Lab || target_space == CssColorSpace::Lch ||
+                target_space == CssColorSpace::Oklab || target_space == CssColorSpace::Oklch ||
+                target_space == CssColorSpace::Hsl || target_space == CssColorSpace::Hwb) {
                 return false;
             }
             ++gi;
@@ -1192,7 +1315,7 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
                 return false;
             }
         }
-        const CssColorValue src = convert_css_color(origin, target_space, false);
+        const CssColorValue src = convert_css_color(origin, target_space, origin.space != target_space);
         /* Build channel keyword map for this space */
         std::array<std::pair<std::string_view, std::pair<double, bool>>, 4> chs{};
         chs[3] = {"alpha", {src.alpha, src.missing_alpha}};
@@ -1316,7 +1439,10 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
         }
         CssColorSpace sp = CssColorSpace::Srgb;
         if (groups[0].size() != 1U || groups[0][0].kind != TokenKind::Ident ||
-            !parse_space_name(lower_ascii(groups[0][0].text), sp)) {
+            !parse_space_name(lower_ascii(groups[0][0].text), sp) ||
+            sp == CssColorSpace::Lab || sp == CssColorSpace::Lch ||
+            sp == CssColorSpace::Oklab || sp == CssColorSpace::Oklch ||
+            sp == CssColorSpace::Hsl || sp == CssColorSpace::Hwb) {
             return false;
         }
         out = CssColorValue{};
@@ -1324,7 +1450,7 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
         out.is_legacy_srgb = false;
         for (size_t k = 0U; k < 3U; ++k) {
             if (!parse_component_num_or_pct(
-                    groups[1U + k], calc_ctx, false, true, true, 1.0, out.missing[k], out.c[k])) {
+                    groups[1U + k], calc_ctx, false, true, true, 1.0, out.missing[k], out.c[k], true)) {
                 return false;
             }
         }
@@ -1371,7 +1497,13 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
     if (is_rgb) {
         out.space = CssColorSpace::Srgb;
         bool any_missing = false;
+        bool saw_comma_pct = false;
+        bool saw_comma_num = false;
         for (size_t k = 0U; k < 3U; ++k) {
+            if (has_comma && ch_toks[k].size() == 1U) {
+                if (ch_toks[k][0].kind == TokenKind::Percentage) saw_comma_pct = true;
+                else if (ch_toks[k][0].kind == TokenKind::Number) saw_comma_num = true;
+            }
             if (!parse_component_num_or_pct(
                     ch_toks[k], calc_ctx, false, true, true, kRgbChannelMax, out.missing[k], out.c[k])) {
                 return false;
@@ -1379,6 +1511,8 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
             if (out.missing[k]) any_missing = true;
             else out.c[k] = clamp01(out.c[k] / kRgbChannelMax);
         }
+        /* CSS Color 4 §5.1: legacy comma rgb()/rgba() cannot mix percentages and numbers. */
+        if (has_comma && saw_comma_pct && saw_comma_num) return false;
         if (has_alpha) {
             if (!parse_component_num_or_pct(
                     alpha_toks, calc_ctx, false, true, true, 1.0, out.missing_alpha, out.alpha)) {
@@ -1457,13 +1591,13 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
         if (is_lab) {
             for (size_t k = 1U; k < 3U; ++k) {
                 if (!parse_component_num_or_pct(
-                        ch_toks[k], calc_ctx, false, true, true, kLabAbPctScale, out.missing[k], out.c[k])) {
+                        ch_toks[k], calc_ctx, false, true, true, kLabAbPctScale, out.missing[k], out.c[k], true)) {
                     return false;
                 }
             }
         } else {
             if (!parse_component_num_or_pct(
-                    ch_toks[1], calc_ctx, false, true, true, kLchChromaPctScale, out.missing[1], out.c[1])) {
+                    ch_toks[1], calc_ctx, false, true, true, kLchChromaPctScale, out.missing[1], out.c[1], true)) {
                 return false;
             }
             if (!out.missing[1]) out.c[1] = std::max(0.0, out.c[1]);
@@ -1493,13 +1627,13 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
         if (is_oklab) {
             for (size_t k = 1U; k < 3U; ++k) {
                 if (!parse_component_num_or_pct(
-                        ch_toks[k], calc_ctx, false, true, true, kOklabAbPctScale, out.missing[k], out.c[k])) {
+                        ch_toks[k], calc_ctx, false, true, true, kOklabAbPctScale, out.missing[k], out.c[k], true)) {
                     return false;
                 }
             }
         } else {
             if (!parse_component_num_or_pct(
-                    ch_toks[1], calc_ctx, false, true, true, kOklabAbPctScale, out.missing[1], out.c[1])) {
+                    ch_toks[1], calc_ctx, false, true, true, kOklabAbPctScale, out.missing[1], out.c[1], true)) {
                 return false;
             }
             if (!out.missing[1]) out.c[1] = std::max(0.0, out.c[1]);
@@ -1526,6 +1660,7 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
                                  uint32_t depth,
                                  std::string& out_canon,
                                  bool preserve_lossless = false) {
+    (void)preserve_lossless;
     if (depth > kMaxColorRecursionDepth) return false;
     size_t s = 0U, e = tokens.size();
     while (s < e && tokens[s].kind == TokenKind::Whitespace) ++s;
@@ -1568,6 +1703,19 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
         return false;
     }
     const std::string fn = lower_ascii(tokens[s].text);
+
+    if (fn == "light-dark") {
+        bool closed = false;
+        const auto args = split_comma_args(tokens, s, closed);
+        if (!closed || args.size() != 2U) return false;
+        std::string c1s, c2s;
+        if (!format_specified_color_impl(args[0], depth + 1U, c1s, false) ||
+            !format_specified_color_impl(args[1], depth + 1U, c2s, false)) {
+            return false;
+        }
+        out_canon = "light-dark(" + c1s + ", " + c2s + ")";
+        return true;
+    }
 
     if (fn == "color-layers") {
         /* CSS Color 6: color-layers( [<blend-mode>,]? <color># ) */
@@ -1617,15 +1765,91 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
         return true;
     }
 
+    if (fn == "contrast-color") {
+        bool closed = false;
+        const auto args = split_comma_args(tokens, s, closed);
+        if (!closed || args.size() != 1U) return false;
+        std::string inner_s;
+        if (!format_specified_color_impl(args[0], depth + 1U, inner_s, false)) return false;
+        out_canon = "contrast-color(" + inner_s + ")";
+        return true;
+    }
+
+    if (fn == "alpha") {
+        const auto agroups = split_space_groups(tokens, s + 1U, e - 1U);
+        if (agroups.size() != 4U) return false;
+        if (agroups[0].size() != 1U || agroups[0][0].kind != TokenKind::Ident ||
+            lower_ascii(agroups[0][0].text) != "from") {
+            return false;
+        }
+        if (agroups[2].size() != 1U || agroups[2][0].kind != TokenKind::Delim ||
+            agroups[2][0].delim != '/') {
+            return false;
+        }
+        std::string orig_s;
+        if (!format_specified_color_impl(agroups[1], depth + 1U, orig_s, false)) return false;
+        std::string alpha_s;
+        const auto& ag = agroups[3];
+        if (ag.size() == 1U && ag[0].kind == TokenKind::Ident) {
+            const std::string lw = lower_ascii(ag[0].text);
+            if (lw != "none" && lw != "alpha") return false;
+            alpha_s = lw;
+        } else if (ag.size() == 1U && ag[0].kind == TokenKind::Number) {
+            alpha_s = fmt_color_num(ag[0].number_value);
+        } else if (ag.size() == 1U && ag[0].kind == TokenKind::Percentage) {
+            alpha_s = fmt_color_num(ag[0].number_value) + "%";
+        } else if (!ag.empty() && ag[0].kind == TokenKind::Function) {
+            const std::string afn = lower_ascii(ag[0].text);
+            if (afn == "var" || afn == "sibling-index" || afn == "sibling-count") {
+                alpha_s = serialize_token_slice(ag, 0U, ag.size());
+            } else if (is_css_math_function_name(afn)) {
+                /* Verify valid math expression with alpha channel keyword substituted. */
+                std::array<std::pair<std::string_view, std::pair<double, bool>>, 4> chs{};
+                chs[3] = {"alpha", {1.0, false}};
+                bool ma = false;
+                double av = 0.0;
+                bool has_tree_or_var = false;
+                for (const Token& tk : ag) {
+                    if (tk.kind == TokenKind::Function) {
+                        const std::string fnl = lower_ascii(tk.text);
+                        if (fnl == "var" || fnl == "sibling-index" || fnl == "sibling-count") {
+                            has_tree_or_var = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_tree_or_var && !parse_component_with_channels(ag, chs, nullptr, false, true, 1.0, ma, av)) {
+                    return false;
+                }
+                alpha_s = serialize_token_slice(ag, 0U, ag.size());
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        out_canon = "alpha(from " + orig_s + " / " + alpha_s + ")";
+        return true;
+    }
+
     if (fn == "color-mix") {
         bool closed = false;
         const auto args = split_comma_args(tokens, s, closed);
-        if (!closed || (args.size() != 2U && args.size() != 3U)) return false;
-        const auto cim_words = split_space_groups(args[0], 0U, args[0].size());
-        CssColorSpace mix_sp{};
-        CssHueMethod mix_hm{};
+        if (!closed || args.empty()) return false;
+        CssColorSpace mix_sp = CssColorSpace::Oklab;
+        CssHueMethod mix_hm = CssHueMethod::Shorter;
         std::string cim_canon;
-        if (!parse_color_cim(cim_words, mix_sp, mix_hm, cim_canon)) return false;
+        size_t first_color_arg = 0U;
+        const auto first_words = split_space_groups(args[0], 0U, args[0].size());
+        if (first_words.empty()) return false;
+        if (first_words[0].size() == 1U && first_words[0][0].kind == TokenKind::Ident &&
+            lower_ascii(first_words[0][0].text) == "in") {
+            if (!parse_color_cim(first_words, mix_sp, mix_hm, cim_canon)) return false;
+            first_color_arg = 1U;
+        }
+        if (first_color_arg >= args.size()) return false;
+        /* CSS Color 5 §2.1: default `in oklab` is omitted when serializing specified value. */
+        if (cim_canon == "in oklab") cim_canon.clear();
 
         auto fmt_mix_item = [&](const std::vector<Token>& item,
                                 std::string& color_s,
@@ -1650,7 +1874,12 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
                            is_css_math_function_name(lower_ascii(pt[0].text))) {
                     if (has_pct) return false;
                     has_pct = true;
-                    pct_s = serialize_token_slice(pt, 0U, pt.size());
+                    std::string mc;
+                    if (canonicalize_css_math_value(pt, CalcValueDomain::Percentage, true, true, mc)) {
+                        pct_s = std::move(mc);
+                    } else {
+                        pct_s = serialize_token_slice(pt, 0U, pt.size());
+                    }
                 } else {
                     if (!ctoks.empty()) return false;
                     ctoks = pt;
@@ -1659,36 +1888,75 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
             return !ctoks.empty() && format_specified_color_impl(ctoks, depth + 1U, color_s, false);
         };
 
-        std::string c1s, p1s, c2s, p2s;
-        bool hp1 = false, lp1 = false, hp2 = false, lp2 = false;
-        double v1 = 0.0, v2 = 0.0;
-        if (!fmt_mix_item(args[1], c1s, p1s, hp1, lp1, v1)) return false;
-        if (args.size() == 2U) {
-            if (lp1 && v1 <= 0.0) return false;
-            out_canon = "color-mix(" + cim_canon + ", " + c1s +
-                        (p1s.empty() ? "" : (" " + p1s)) + ")";
-            return true;
-        }
-        if (!fmt_mix_item(args[2], c2s, p2s, hp2, lp2, v2)) {
-            return false;
-        }
-        if (lp1 && lp2 && (v1 + v2 <= 0.0)) return false;
-        if (lp1 && !hp2) {
-            if (std::fabs(v1 - 50.0) < kRoundSnapEps) {
-                p1s.clear(); p2s.clear();
-            } else {
-                p2s = fmt_color_num(kPercentScale - v1) + "%";
+        struct MixFmtItem {
+            std::string color_s;
+            std::string pct_s;
+            bool has_pct = false;
+            bool is_lit_pct = false;
+            double lit_pct = 0.0;
+        };
+        std::vector<MixFmtItem> items;
+        items.reserve(args.size() - first_color_arg);
+        bool any_calc_pct = false;
+        size_t num_omitted = 0U;
+        double sum_lit = 0.0;
+        for (size_t ai = first_color_arg; ai < args.size(); ++ai) {
+            MixFmtItem it{};
+            if (!fmt_mix_item(args[ai], it.color_s, it.pct_s, it.has_pct, it.is_lit_pct, it.lit_pct)) {
+                return false;
             }
-        } else if (!hp1 && lp2) {
-            if (std::fabs(v2 - 50.0) < kRoundSnapEps) {
-                p1s.clear(); p2s.clear();
-            } else {
-                p1s = fmt_color_num(kPercentScale - v2) + "%";
+            if (!it.has_pct) ++num_omitted;
+            else if (it.is_lit_pct) sum_lit += it.lit_pct;
+            else any_calc_pct = true;
+            items.push_back(std::move(it));
+        }
+
+        const size_t n = items.size();
+        if (!any_calc_pct && num_omitted > 0U && num_omitted < n) {
+            const double rem = std::max(0.0, kPercentScale - sum_lit);
+            const double each = rem / static_cast<double>(num_omitted);
+            for (auto& it : items) {
+                if (!it.has_pct) {
+                    it.has_pct = true;
+                    it.is_lit_pct = true;
+                    it.lit_pct = each;
+                    it.pct_s = fmt_color_num(each) + "%";
+                }
             }
         }
-        out_canon = "color-mix(" + cim_canon + ", " + c1s +
-                    (p1s.empty() ? "" : (" " + p1s)) + ", " + c2s +
-                    (p2s.empty() ? "" : (" " + p2s)) + ")";
+        /* CSS Color 5 §2.1: equal literal percentages >= 100% / N are omitted. */
+        if (!any_calc_pct && n >= 1U) {
+            bool all_lit = true;
+            for (const auto& it : items) {
+                if (!it.is_lit_pct) { all_lit = false; break; }
+            }
+            if (all_lit) {
+                const double p0 = items[0].lit_pct;
+                const double min_eq = kPercentScale / static_cast<double>(n);
+                bool all_eq_ge = (p0 + kRoundSnapEps >= min_eq);
+                for (size_t i = 1U; i < n && all_eq_ge; ++i) {
+                    if (std::fabs(items[i].lit_pct - p0) > kRoundSnapEps) all_eq_ge = false;
+                }
+                if (all_eq_ge) {
+                    for (auto& it : items) it.pct_s.clear();
+                }
+            }
+        }
+
+        out_canon = "color-mix(";
+        if (!cim_canon.empty()) {
+            out_canon.append(cim_canon);
+            out_canon.append(", ");
+        }
+        for (size_t i = 0U; i < n; ++i) {
+            if (i > 0U) out_canon.append(", ");
+            out_canon.append(items[i].color_s);
+            if (!items[i].pct_s.empty()) {
+                out_canon.push_back(' ');
+                out_canon.append(items[i].pct_s);
+            }
+        }
+        out_canon.push_back(')');
         return true;
     }
 
@@ -1707,8 +1975,7 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
     if (is_rcs) {
         const std::string out_fn = (fn == "rgba") ? "rgb" : ((fn == "hsla") ? "hsl" : fn);
         std::string orig_canon;
-        /* Preserve origin whenever 8-bit rgb()/rgba() quantization would lose precision (e.g. hsl(180 0.0011% 50%)). */
-        if (!format_specified_color_impl(groups[1], depth + 1U, orig_canon, true)) {
+        if (!format_specified_color_impl(groups[1], depth + 1U, orig_canon, false)) {
             orig_canon = serialize_token_slice(groups[1], 0U, groups[1].size());
         }
         out_canon = out_fn + "(from " + orig_canon;
@@ -1724,41 +1991,30 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
         return true;
     }
 
-    if (preserve_lossless) {
-        /* Preserve exact input only when quantizing to 8-bit rgb()/rgba() would lose precision or 'none'. */
-        bool has_none_tok = false;
-        for (size_t k = s; k < e; ++k) {
-            if (tokens[k].kind == TokenKind::Ident && lower_ascii(tokens[k].text) == "none") {
-                has_none_tok = true;
-                break;
+    if (parsed.is_legacy_srgb && (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla" || fn == "hwb")) {
+        /* CSS Values 4 §10.10.2: do not fold calc() containing font/container-relative units at parse time. */
+        bool has_rel_unit_math = false;
+        for (size_t k = s + 1U; k < e; ++k) {
+            if (tokens[k].kind == TokenKind::Dimension) {
+                const std::string ul = lower_ascii(tokens[k].unit);
+                if (ul == "em" || ul == "rem" || ul == "ex" || ul == "rex" ||
+                    ul == "ch" || ul == "rch" || ul == "ic" || ul == "ric" ||
+                    ul == "cap" || ul == "rcap" || ul == "lh" || ul == "rlh" ||
+                    ul == "px" || ul == "vw" || ul == "vh" || ul == "cqw" || ul == "cqh") {
+                    has_rel_unit_math = true;
+                    break;
+                }
             }
         }
-        bool loses_precision = has_none_tok || (fn == "hwb");
-        if (!loses_precision && (fn == "hsl" || fn == "hsla" || fn == "rgb" || fn == "rgba") &&
-            parsed.is_legacy_srgb) {
-            const GravityCssColor c8 = css_color_to_u8(parsed);
-            const CssColorValue q = css_color_from_u8(c8);
-            const CssColorValue orig_srgb = convert_css_color(parsed, CssColorSpace::Srgb, false);
-            constexpr double kQuantDiffEps = 1.0e-5;
-            if (std::fabs(orig_srgb.c[0] - q.c[0]) > kQuantDiffEps ||
-                std::fabs(orig_srgb.c[1] - q.c[1]) > kQuantDiffEps ||
-                std::fabs(orig_srgb.c[2] - q.c[2]) > kQuantDiffEps ||
-                std::fabs(orig_srgb.alpha - q.alpha) > kQuantDiffEps) {
-                loses_precision = true;
-            }
-        }
-        if (loses_precision) {
+        if (has_rel_unit_math) {
             out_canon = serialize_token_slice(tokens, s, e);
             return true;
         }
-    }
-
-    if (parsed.is_legacy_srgb && (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla")) {
         const GravityCssColor c8 = css_color_to_u8(parsed);
         out_canon = (c8.a == 255U)
                         ? ("rgb(" + std::to_string(c8.r) + ", " + std::to_string(c8.g) + ", " + std::to_string(c8.b) + ")")
                         : ("rgba(" + std::to_string(c8.r) + ", " + std::to_string(c8.g) + ", " + std::to_string(c8.b) + ", " +
-                           fmt_color_num(static_cast<double>(c8.a) / kRgbChannelMax) + ")");
+                           fmt_color_num(parsed.alpha) + ")");
         return true;
     }
 
@@ -1813,6 +2069,13 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
                                 if (std::isnan(deg)) return "calc(NaN)";
                                 if (std::isinf(deg)) return deg < 0.0 ? "calc(-infinity)" : "calc(infinity)";
                                 return "calc(" + fmt_color_num(deg) + "deg)";
+                            }
+                            bool is_pct_a = false;
+                            double mva = 0.0;
+                            if (evaluate_scalar_or_pct_calc_ex(g, 0U, g.size(), ctx, true, false, is_pct_a, mva) && !is_pct_a) {
+                                if (std::isnan(mva)) return "calc(NaN)";
+                                if (std::isinf(mva)) return mva < 0.0 ? "calc(-infinity)" : "calc(infinity)";
+                                return "calc(" + fmt_color_num(mva) + ")";
                             }
                         } else {
                             bool is_pct = false;
@@ -1964,9 +2227,8 @@ CssColorValue convert_css_color(const CssColorValue& src,
                                 CssColorSpace dst,
                                 bool for_interpolation) {
     if (src.space == dst) {
-        CssColorValue res = src;
-        if (for_interpolation) mark_powerless_missing(res);
-        return res;
+        /* CSS Color 4 §4.4 & §12.2: no conversion occurs when spaces match; keep powerless components. */
+        return src;
     }
     CssColorValue norm = src;
     if (for_interpolation) mark_powerless_missing(norm);
@@ -2131,6 +2393,7 @@ CssColorValue css_color_from_u8(GravityCssColor c) noexcept {
 std::string serialize_computed_css_color(const CssColorValue& c) {
     auto fmt_ch = [](double v, bool is_miss, const char* suffix = "") -> std::string {
         if (is_miss) return "none";
+        if (std::isinf(v)) return (v < 0.0) ? "calc(-infinity)" : "calc(infinity)";
         return fmt_color_num(v) + suffix;
     };
     auto append_alpha = [&](std::string& dst) {
@@ -2225,7 +2488,8 @@ bool is_modern_css_color_tokens(const std::vector<Token>& tokens) {
         const std::string fn = lower_ascii(tokens[i].text);
         if (fn == "color" || fn == "lab" || fn == "lch" ||
             fn == "oklab" || fn == "oklch" || fn == "hwb" ||
-            fn == "color-mix" || fn == "color-layers") {
+            fn == "color-mix" || fn == "color-layers" ||
+            fn == "contrast-color" || fn == "alpha") {
             return true;
         }
         if (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla") {

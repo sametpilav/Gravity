@@ -203,6 +203,7 @@ enum class PseudoElementKind {
     Part,
     FileSelectorButton,
     DetailsContent,
+    ScrollButton,
     WebkitUnknown
 };
 
@@ -693,6 +694,13 @@ bool parse_scalar_number_from_tokens(const std::vector<Token>& tokens,
 std::string_view resolve_css_property_alias(std::string_view prop_lower) noexcept;
 bool token_slice_is_calc(const std::vector<Token>& toks) noexcept;
 
+struct PositionTryRule {
+    std::string name;
+    std::vector<Declaration> declarations;
+    std::string layer;
+    uint32_t order = 0U;
+};
+
 struct ImportEntry {
     std::string url;
     std::string media_query;
@@ -731,6 +739,7 @@ struct GravityCssStylesheet {
     std::vector<gravity::css_internal::LayerOp> layer_ops;
     std::vector<gravity::css_internal::PropertyRule> property_rules;
     std::vector<gravity::css_internal::CustomFunctionRule> custom_functions;
+    std::vector<gravity::css_internal::PositionTryRule> position_try_rules;
     std::vector<gravity::css_internal::FontFaceEntry> font_faces;
     std::vector<gravity::css_internal::PageRule> page_rules;
     std::string base_url;
@@ -763,6 +772,7 @@ struct GravityStyleTree {
     std::vector<std::string> after_content_urls;
     std::unordered_map<GravityNodeId, std::unordered_map<std::string, std::string>> custom_vars;
     std::unordered_map<std::string, gravity::css_internal::CustomFunctionRule> custom_functions;
+    std::unordered_map<std::string, gravity::css_internal::PositionTryRule> position_try_rules;
     std::vector<GravityCssFontFaceRule> font_faces;
     std::unordered_map<GravityNodeId, GravityComputedStyle> marker_styles;
     std::unordered_map<GravityNodeId, std::string> marker_texts;
@@ -913,6 +923,7 @@ struct GravityStyleTree {
     std::string cached_base_url;
     std::string cached_doc_base_url;
     size_t cached_total_kf_count = 0U;
+    uint64_t cached_loaded_fonts_hash = 0ULL;
     std::shared_ptr<const void> cached_layer_reg;
     std::shared_ptr<const void> cached_combined_idx;
     bool has_custom_scrollbar = false;

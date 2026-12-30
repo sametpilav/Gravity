@@ -2767,6 +2767,154 @@ int test_wave18_shadow_clip_bg_pos_and_discrete_props() {
     return 0;
 }
 
+int test_faz_a_d_color_anchor_columns_and_scroll_button() {
+    auto supports = [](std::string_view prop, std::string_view val) -> bool {
+        return gravity_css_supports_property_value(prop.data(), prop.size(), val.data(), val.size());
+    };
+
+    /* 1. CSS Color 4/5: Rec.2020 BT.1886 gamma (2.4), light-dark(), N-color color-mix(), contrast-color(), alpha(). */
+    {
+        constexpr uint8_t kLightDarkExpectedR = 200U;
+        constexpr uint8_t kLightDarkExpectedG = 150U;
+        constexpr uint8_t kLightDarkExpectedB = 100U;
+        /* Neutral gray 0.5 in Rec.2020 BT.1886 (gamma 2.4) maps to sRGB 1.055*0.5 - 0.055 = 0.4725 -> 120. */
+        constexpr uint8_t kRec2020GrayExpected = 120U;
+        constexpr uint8_t kRec2020ChannelTol = 2U;
+        constexpr uint8_t kBlackChannel = 0U;
+        constexpr uint8_t kWhiteChannel = 255U;
+
+        const std::string html =
+            "<!doctype html><html><head><style>"
+            "#dk { color-scheme: dark; color: light-dark(rgb(10, 20, 30), rgb(200, 150, 100)); }"
+            "#r20 { color: color(rec2020 0.5 0.5 0.5); }"
+            "#cw { color: contrast-color(white); }"
+            "#cb { color: contrast-color(black); }"
+            "#mx { color: color-mix(red, blue); }"
+            "li::marker { content: \"X\"; display: grid; grid-template-columns: auto 10px; grid-template-rows: 20px; }"
+            "</style></head><body>"
+            "<div id='dk'></div><div id='r20'></div><div id='cw'></div><div id='cb'></div>"
+            "<div id='mx'></div><ol><li>item</li></ol></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        auto st = gravity::StyleTree::resolve_document(doc);
+        GRAVITY_TEST_CHECK(st.valid());
+
+        const auto* dk = gravity_css_style_for_node(st.handle(), gravity::CssSelector::parse("#dk").query_first(doc));
+        GRAVITY_TEST_CHECK(dk != nullptr && dk->color.r == kLightDarkExpectedR &&
+                           dk->color.g == kLightDarkExpectedG && dk->color.b == kLightDarkExpectedB);
+
+        const auto* r20 = gravity_css_style_for_node(st.handle(), gravity::CssSelector::parse("#r20").query_first(doc));
+        GRAVITY_TEST_CHECK(r20 != nullptr &&
+                           std::abs(static_cast<int>(r20->color.r) - static_cast<int>(kRec2020GrayExpected)) <= kRec2020ChannelTol &&
+                           std::abs(static_cast<int>(r20->color.g) - static_cast<int>(kRec2020GrayExpected)) <= kRec2020ChannelTol &&
+                           std::abs(static_cast<int>(r20->color.b) - static_cast<int>(kRec2020GrayExpected)) <= kRec2020ChannelTol);
+
+        const auto* cw = gravity_css_style_for_node(st.handle(), gravity::CssSelector::parse("#cw").query_first(doc));
+        const auto* cb = gravity_css_style_for_node(st.handle(), gravity::CssSelector::parse("#cb").query_first(doc));
+        GRAVITY_TEST_CHECK(cw != nullptr && cw->color.r == kBlackChannel && cw->color.g == kBlackChannel && cw->color.b == kBlackChannel);
+        GRAVITY_TEST_CHECK(cb != nullptr && cb->color.r == kWhiteChannel && cb->color.g == kWhiteChannel && cb->color.b == kWhiteChannel);
+
+        const auto* mx = gravity_css_style_for_node(st.handle(), gravity::CssSelector::parse("#mx").query_first(doc));
+        GRAVITY_TEST_CHECK(mx != nullptr && mx->color.r > kBlackChannel && mx->color.b > kBlackChannel);
+
+        GRAVITY_TEST_CHECK(supports("color", "color-mix(in oklab, red 0%, blue 0%)"));
+        GravityCssColor zero_mix{};
+        const std::string_view zm = "color-mix(in oklab, red 0%, blue 0%)";
+        GRAVITY_TEST_CHECK(gravity_css_parse_color(zm.data(), zm.size(), &zero_mix) && zero_mix.a == kBlackChannel);
+        GRAVITY_TEST_CHECK(!supports("color", "color-mix(in oklab, red -10%, blue 50%)"));
+        GRAVITY_TEST_CHECK(supports("color", "color-mix(red, blue)"));
+        GRAVITY_TEST_CHECK(supports("color", "alpha(from rgb(255 0 0 / 0.5) / calc(alpha * 0.5))"));
+        gravity_document_destroy(doc);
+    }
+
+    /* 2. Clip comma canonicalization, basic shapes xywh/rect -> inset, columns/overflow/pseudo-button validators. */
+    {
+        constexpr size_t kCanonBufCap = 256U;
+        char cbuf[kCanonBufCap]{};
+        size_t clen = 0U;
+        const std::string_view clip_sp = "rect(1px 2px 3px 4px)";
+        GRAVITY_TEST_CHECK(gravity_css_validate_inline_property("clip", 4U, clip_sp.data(), clip_sp.size(),
+                                                                cbuf, sizeof(cbuf), &clen));
+        GRAVITY_TEST_CHECK(std::string_view(cbuf, clen) == "rect(1px, 2px, 3px, 4px)");
+
+        GRAVITY_TEST_CHECK(supports("column-width", "0px"));
+        GRAVITY_TEST_CHECK(supports("columns", "200px / 100px"));
+        GRAVITY_TEST_CHECK(supports("column-height", "100px"));
+        GRAVITY_TEST_CHECK(supports("object-view-box", "inset(10px)"));
+        GRAVITY_TEST_CHECK(supports("clip-rule", "evenodd"));
+        GRAVITY_TEST_CHECK(supports("overflow-clip-margin", "10px"));
+        GRAVITY_TEST_CHECK(supports("scroll-axis-lock", "x"));
+        GRAVITY_TEST_CHECK(!supports("scroll-axis-lock", "both"));
+        GRAVITY_TEST_CHECK(supports("backface-visibility", "hidden"));
+        GRAVITY_TEST_CHECK(supports("clip-path", "inset(-10% 20%)"));
+
+        GRAVITY_TEST_CHECK(gravity::CssSelector::parse("div::scroll-button(up)").valid());
+        GRAVITY_TEST_CHECK(gravity::CssSelector::parse("div::scroll-button(*)").valid());
+        GRAVITY_TEST_CHECK(!gravity::CssSelector::parse("div::scroll-button(invalid-dir)").valid());
+
+        const std::string html =
+            "<!doctype html><html><head><style>"
+            "#sh { clip-path: xywh(10px 20px 30px 40px); object-view-box: rect(10px 50px 60px 20px); }"
+            "</style></head><body><div id='sh'></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        auto st = gravity::StyleTree::resolve_document(doc);
+        constexpr size_t kSerBufCap = 8192U;
+        char sbuf[kSerBufCap]{};
+        size_t slen = 0U;
+        const GravityNodeId sh_n = gravity::CssSelector::parse("#sh").query_first(doc);
+        GRAVITY_TEST_CHECK(gravity_css_serialize_node_computed_style(st.handle(), sh_n, sbuf, sizeof(sbuf), &slen) == GRAVITY_OK);
+        const std::string ser(sbuf, slen);
+        GRAVITY_TEST_CHECK(ser.find("clip-path: inset(") != std::string::npos);
+        GRAVITY_TEST_CHECK(ser.find("object-view-box: inset(") != std::string::npos);
+        gravity_document_destroy(doc);
+    }
+
+    /* 3. CSS Anchor Positioning: @position-try, position-area tracks, try-tactics, position-try-order. */
+    {
+        constexpr size_t kMaxTryCands = 8U;
+        constexpr size_t kExpectedTryCount = 2U;
+        constexpr uint8_t kTrackAnchorStart = 1U;
+        constexpr uint8_t kTrackAnchorEnd = 2U;
+        constexpr uint8_t kTrackGridEnd = 3U;
+
+        const std::string html =
+            "<!doctype html><html><head><style>"
+            "@position-try --pt { top: 10px; position-area: bottom right; }"
+            "#tgt { position: absolute; position-area: top left; position-try: most-width --pt, flip-block; }"
+            "</style></head><body><div id='tgt'></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        auto st = gravity::StyleTree::resolve_document(doc);
+        const GravityNodeId tgt = gravity::CssSelector::parse("#tgt").query_first(doc);
+        GRAVITY_TEST_CHECK(tgt != GRAVITY_NODE_INVALID);
+
+        GravityCssPositionAreaTracks area{};
+        GRAVITY_TEST_CHECK(gravity_css_resolve_position_area(
+            st.handle(), tgt, GRAVITY_WM_HORIZONTAL_TB, GRAVITY_DIRECTION_LTR, &area));
+        GRAVITY_TEST_CHECK(area.active && area.x0 == 0U && area.x1 == kTrackAnchorStart &&
+                           area.y0 == 0U && area.y1 == kTrackAnchorStart);
+
+        GravityCssPositionTryCandidate cands[kMaxTryCands]{};
+        GravityCssPositionTryOrder order = GRAVITY_POS_TRY_ORDER_NORMAL;
+        const size_t ncand = gravity_css_build_position_try_candidates(
+            st.handle(), tgt, GRAVITY_WM_HORIZONTAL_TB, GRAVITY_DIRECTION_LTR, cands, kMaxTryCands, &order);
+        GRAVITY_TEST_CHECK(ncand == kExpectedTryCount);
+        GRAVITY_TEST_CHECK(order == GRAVITY_POS_TRY_ORDER_MOST_WIDTH);
+        /* Candidate 0 (--pt): position-area: bottom right -> x:[2,3], y:[2,3] */
+        GRAVITY_TEST_CHECK(cands[0].area.active && cands[0].area.x0 == kTrackAnchorEnd &&
+                           cands[0].area.x1 == kTrackGridEnd && cands[0].area.y0 == kTrackAnchorEnd &&
+                           cands[0].area.y1 == kTrackGridEnd);
+        /* Candidate 1 (flip-block of top left): bottom left -> x:[0,1], y:[2,3] */
+        GRAVITY_TEST_CHECK(cands[1].area.active && cands[1].area.x0 == 0U &&
+                           cands[1].area.x1 == kTrackAnchorStart && cands[1].area.y0 == kTrackAnchorEnd &&
+                           cands[1].area.y1 == kTrackGridEnd);
+        gravity_document_destroy(doc);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2804,5 +2952,6 @@ int main() {
     GRAVITY_RUN_TEST(test_anchor_gradient_cim_and_css_color45);
     GRAVITY_RUN_TEST(test_wave5_color_powerless_fonts_masking_and_shorthands);
     GRAVITY_RUN_TEST(test_wave18_shadow_clip_bg_pos_and_discrete_props);
+    GRAVITY_RUN_TEST(test_faz_a_d_color_anchor_columns_and_scroll_button);
     GRAVITY_TEST_SUMMARY();
 }

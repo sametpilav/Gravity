@@ -166,7 +166,13 @@ GravityLoadedFont* font_engine_create();
 void font_engine_destroy(GravityLoadedFont* f);
 GravityStatus font_engine_load(GravityLoadedFont* f, const uint8_t* bytes, size_t len);
 GravityStatus font_engine_add(GravityLoadedFont* f, const uint8_t* bytes, size_t len);
+GravityStatus font_engine_add_for_lang(GravityLoadedFont* f,
+                                       const uint8_t* bytes,
+                                       size_t len,
+                                       const char* lang_tag_utf8,
+                                       size_t lang_tag_len);
 bool font_engine_has_font(const GravityLoadedFont* f) noexcept;
+bool font_engine_has_any_font(const GravityLoadedFont* f) noexcept;
 bool font_engine_glyph_advance_em(const GravityLoadedFont* f,
                                   uint32_t cp,
                                   float& out_adv_em) noexcept;
@@ -174,6 +180,16 @@ bool font_engine_glyph_kern_em(const GravityLoadedFont* f,
                                uint32_t left_cp,
                                uint32_t right_cp,
                                float& out_kern_em) noexcept;
+bool font_engine_rasterize_for_lang(const GravityLoadedFont* f,
+                                    uint32_t cp,
+                                    float fs,
+                                    const char* lang_tag_utf8,
+                                    size_t lang_tag_len,
+                                    std::vector<uint8_t>& out_alpha,
+                                    uint32_t& out_w,
+                                    uint32_t& out_h,
+                                    int32_t& out_bearing_x,
+                                    int32_t& out_bearing_y);
 bool font_engine_rasterize(GravityLoadedFont* f,
                            uint32_t cp,
                            float fs,

@@ -246,6 +246,7 @@ class ChromiumHeadlessCapture(BrowserCapturePort):
                 "--disable-background-networking",
                 "--disable-sync",
                 "--disable-default-apps",
+                "--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,HttpsFirstModeV2ForEngagedSites",
                 f"--virtual-time-budget={C.DEFAULT_VIRTUAL_TIME_BUDGET_MS}",
                 f"--blink-settings=preferredColorScheme={'0' if dark else '1'}",
                 f"--screenshot={out_png}",

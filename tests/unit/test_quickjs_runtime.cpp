@@ -840,6 +840,93 @@ int test_wave17_18_shadow_mask_position_fsa_and_aspect_ratio() {
     return 0;
 }
 
+int test_faz_c_animations_url_clip_transform_om_and_commit_styles() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    constexpr uint32_t kVpW = 400U;
+    constexpr uint32_t kVpH = 300U;
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kVpW;
+    cfg.viewport_height = kVpH;
+    cfg.script_port = qjs.port();
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head><style>"
+        "body { margin: 0; }"
+        "#sc_pos { width: 100px; height: 100px; overflow: auto; }"
+        "#sc_pos > div { width: 50px; height: 50px; transform: translateX(150px); }"
+        "#sc_neg { width: 100px; height: 100px; overflow: auto; }"
+        "#sc_neg > div { width: 50px; height: 50px; transform: translateX(-200px); }"
+        "#sc_clip { width: 100px; height: 100px; overflow: auto; }"
+        "#sc_inner { width: 80px; height: 80px; overflow: hidden; }"
+        "#sc_inner > div { width: 50px; height: 50px; transform: translateX(300px); }"
+        "</style></head><body>"
+        "<div id='sc_pos'><div></div></div>"
+        "<div id='sc_neg'><div></div></div>"
+        "<div id='sc_clip'><div id='sc_inner'><div></div></div></div>"
+        "<script>"
+        /* 1. clip: rect(...) comma canonicalization & interpolation */
+        "const cl = document.createElement('div'); document.body.appendChild(cl);"
+        "const clA = cl.animate([{ clip: 'rect(10px 20px 30px 40px)' }, { clip: 'rect(30px 40px 50px 60px)' }], { duration: 1000, fill: 'both' });"
+        "clA.pause(); clA.currentTime = 500;"
+        "const clipOk = getComputedStyle(cl).clip === 'rect(20px, 30px, 40px, 50px)';"
+        /* 2. Relative url(...) resolution in background-image discrete animation */
+        "const bg = document.createElement('div'); document.body.appendChild(bg);"
+        "const bgA = bg.animate([{ backgroundImage: 'url(\"a.png\")' }, { backgroundImage: 'url(\"b.png\")' }], { duration: 1000, fill: 'both' });"
+        "bgA.pause(); bgA.currentTime = 250; const bg0 = getComputedStyle(bg).backgroundImage;"
+        "bgA.currentTime = 750; const bg1 = getComputedStyle(bg).backgroundImage;"
+        "const urlOk = bg0 === 'url(\"https://js.local/a.png\")' && bg1 === 'url(\"https://js.local/b.png\")';"
+        /* 3. font-variation-settings interpolation + quote canonicalization */
+        "const fv = document.createElement('div'); document.body.appendChild(fv);"
+        "const fvA = fv.animate([{ fontVariationSettings: \"'wght' 300\" }, { fontVariationSettings: \"'wght' 700\" }], { duration: 1000, fill: 'both' });"
+        "fvA.pause(); fvA.currentTime = 500;"
+        "const fvOk = getComputedStyle(fv).fontVariationSettings === '\"wght\" 500';"
+        /* 4. box-shadow omitted color defaults to currentColor */
+        "const sh = document.createElement('div'); sh.style.color = 'rgb(0, 128, 0)'; document.body.appendChild(sh);"
+        "const shA = sh.animate([{ boxShadow: '0px 0px 0px 0px' }, { boxShadow: '10px 20px 0px 0px rgb(0, 128, 0)' }], { duration: 1000, fill: 'both' });"
+        "shA.pause(); shA.currentTime = 500;"
+        "const shOk = getComputedStyle(sh).boxShadow === 'rgb(0, 128, 0) 5px 10px 0px 0px';"
+        /* 5. computedStyleMap().get('transform') + anim.commitStyles() */
+        "const tr = document.createElement('div'); tr.style.width = '100px'; tr.style.height = '100px'; document.body.appendChild(tr);"
+        "const trA = tr.animate([{ transform: 'translateX(0px)' }, { transform: 'translateX(50px)' }], { duration: 1000, fill: 'both' });"
+        "trA.pause(); trA.currentTime = 500;"
+        "const omStr = tr.computedStyleMap().get('transform').toString();"
+        "trA.commitStyles(); const committed = tr.style.getPropertyValue('transform');"
+        "const trOk = omStr === 'translate(25px, 0px)' && committed.toLowerCase() === 'translatex(25px)';"
+        /* 6. margin/padding/inset shorthand expansion + overflow-clip-margin discrete + columns interpolation */
+        "const mp = document.createElement('div'); mp.style.margin = '1px 2px 3px 4px'; mp.style.inset = '5px 6px';"
+        "const mpOk = mp.style.marginTop === '1px' && mp.style.marginLeft === '4px' && mp.style.top === '5px' && mp.style.right === '6px';"
+        "const ocm = document.createElement('div'); document.body.appendChild(ocm);"
+        "const ocmA = ocm.animate([{ overflowClipMargin: '10px' }, { overflowClipMargin: '30px' }], { duration: 1000, fill: 'both' });"
+        "ocmA.pause(); ocmA.currentTime = 400; const ocm0 = getComputedStyle(ocm).overflowClipMargin;"
+        "ocmA.currentTime = 600; const ocm1 = getComputedStyle(ocm).overflowClipMargin;"
+        "const ocmOk = ocm0 === '10px' && ocm1 === '30px';"
+        "const col = document.createElement('div'); document.body.appendChild(col);"
+        "const colA = col.animate([{ columns: '100px 2' }, { columns: '200px 6' }], { duration: 1000, fill: 'both' });"
+        "colA.pause(); colA.currentTime = 500;"
+        "const colOk = getComputedStyle(col).columns === '150px 4';"
+        /* 7. CSS Overflow 3 §2.2 transformed scrollable overflow + unreachable exclusion + nested clip */
+        "const swPos = document.getElementById('sc_pos').scrollWidth;"
+        "const swNeg = document.getElementById('sc_neg').scrollWidth;"
+        "const swClip = document.getElementById('sc_clip').scrollWidth;"
+        "const ovOk = swPos === 200 && swNeg === 100 && swClip === 100;"
+        "console.log([clipOk, urlOk, fvOk, shOk, trOk, mpOk, ocmOk, colOk, ovOk].join('|'));"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/fazc.html") == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    const std::string_view log = qjs.console_log();
+    constexpr std::string_view kExpected = "true|true|true|true|true|true|true|true|true";
+    if (log.find(kExpected) == std::string_view::npos) {
+        std::fprintf(stderr, "faz_c console: %.*s\n", static_cast<int>(log.size()), log.data());
+    }
+    GRAVITY_TEST_CHECK(log.find(kExpected) != std::string_view::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -857,5 +944,6 @@ int main() {
     GRAVITY_RUN_TEST(test_svg_wave_remove_rule_iframe_location_and_anim_current_time);
     GRAVITY_RUN_TEST(test_wave11_12_clone_template_uaf_and_transform_math);
     GRAVITY_RUN_TEST(test_wave17_18_shadow_mask_position_fsa_and_aspect_ratio);
+    GRAVITY_RUN_TEST(test_faz_c_animations_url_clip_transform_om_and_commit_styles);
     GRAVITY_TEST_SUMMARY();
 }

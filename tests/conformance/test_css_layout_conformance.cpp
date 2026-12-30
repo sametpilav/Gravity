@@ -535,6 +535,7 @@ constexpr double kMsPerSec = 1000.0;
 struct RunnerConfig {
     std::string pattern;
     bool full_pool = false;
+    bool extended_pool = false;
     bool strict = false;
     std::string report_json_path;
 };
@@ -933,7 +934,8 @@ int test_wpt_css_reftests_baseline() {
 
     using Clock = std::chrono::steady_clock;
     const RunnerConfig& rcfg = mutable_runner_config();
-    const bool use_full_pool = rcfg.full_pool || read_env_flag("GRAVITY_WPT_FULL_POOL");
+    const bool use_extended_pool = rcfg.extended_pool;
+    const bool use_full_pool = rcfg.full_pool || use_extended_pool || read_env_flag("GRAVITY_WPT_FULL_POOL");
     const std::string& trace_pat = rcfg.pattern;
     const bool do_trace = !trace_pat.empty();
     const float kDefaultAdvRatio =
@@ -951,15 +953,43 @@ int test_wpt_css_reftests_baseline() {
     std::vector<TestOutcomeRecord> all_failures;
     const auto suite_t0 = Clock::now();
 
-    const char* dirs[] = {
-        "selectors",
-        "css-cascade",
-        "css-values",
-        "css-flexbox",
-        "css-grid",
-        "css-tables",
-        "css-position",
+    static constexpr const char* kCoreDirs[] = {
+        "css/selectors",
+        "css/css-cascade",
+        "css/css-values",
+        "css/css-flexbox",
+        "css/css-grid",
+        "css/css-tables",
+        "css/css-position",
     };
+    static constexpr const char* kExtendedDirs[] = {
+        "css/css-sizing",
+        "css/css-align",
+        "css/css-contain",
+        "css/css-anchor-position",
+        "css/css-multicol",
+        "css/css-writing-modes",
+        "css/css-display",
+        "css/css-box",
+        "css/css-logical",
+        "css/css-overflow",
+        "css/css-color",
+        "css/css-color-adjust",
+        "css/css-backgrounds",
+        "css/css-text",
+        "css/css-fonts",
+        "css/css-masking",
+        "css/css-images",
+        "css/css-transforms",
+        "css/css-pseudo",
+        "compat",
+    };
+    std::vector<const char*> dirs;
+    if (use_extended_pool) {
+        dirs.assign(std::begin(kExtendedDirs), std::end(kExtendedDirs));
+    } else {
+        dirs.assign(std::begin(kCoreDirs), std::end(kCoreDirs));
+    }
 
     struct CandidateTest {
         fs::path test_path;
@@ -968,9 +998,11 @@ int test_wpt_css_reftests_baseline() {
         bool is_mismatch = false;
     };
 
-    for (const char* dir_name : dirs) {
-        const fs::path d = css_root / dir_name;
+    for (const char* rel_dir : dirs) {
+        const fs::path d = wpt_root / rel_dir;
         if (!fs::exists(d)) continue;
+        const char* dir_name = std::strrchr(rel_dir, '/');
+        dir_name = (dir_name != nullptr) ? (dir_name + 1) : rel_dir;
         const auto cat_t0 = Clock::now();
         std::vector<fs::path> all_files;
         for (const auto& e : fs::recursive_directory_iterator(d)) {
@@ -1173,7 +1205,8 @@ int test_wpt_css_reftests_baseline() {
 
         size_t dir_pass = 0U;
         size_t failure_logs = 0U;
-        const size_t log_cap = use_full_pool ? kFullPoolFailureLogCap : kSampledFailureLogCap;
+        const size_t log_cap =
+            use_extended_pool ? 0U : (use_full_pool ? kFullPoolFailureLogCap : kSampledFailureLogCap);
         CategoryReport crep{};
         crep.name = dir_name;
         crep.pool = eligible.size();
@@ -1211,24 +1244,26 @@ int test_wpt_css_reftests_baseline() {
         total_pool += crep.pool;
         cat_reports.push_back(crep);
 
-        std::printf("[wpt-css-reftest] %-14s %zu / %zu passed (pool=%zu, %.1f ms)\n", dir_name,
-                    dir_pass, crep.run, eligible.size(), crep.elapsed_ms);
-        if (!do_trace && (!use_full_pool || rcfg.strict)) {
+        std::printf("%s %-18s %zu / %zu passed (pool=%zu, %.1f ms)\n",
+                    use_extended_pool ? "[wpt-css-reftest-ext]" : "[wpt-css-reftest]",
+                    dir_name, dir_pass, crep.run, eligible.size(), crep.elapsed_ms);
+        if (!do_trace && !use_extended_pool && (!use_full_pool || rcfg.strict)) {
             GRAVITY_TEST_CHECK(sample_count > 0U && dir_pass == sample_count);
         }
     }
     const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - suite_t0).count();
     const double pass_pct =
         discovered > 0U ? (kPercentScale * static_cast<double>(passed)) / static_cast<double>(discovered) : 0.0;
-    std::printf("[wpt-css-reftests] total %s: %zu / %zu passed (%.1f%%, pool=%zu, %.1f ms)\n",
-                use_full_pool ? "full-pool" : "static sampled", passed, discovered, pass_pct,
-                total_pool, total_ms);
+    std::printf("%s total %s: %zu / %zu passed (%.1f%%, pool=%zu, %.1f ms)\n",
+                use_extended_pool ? "[wpt-css-reftests-extended]" : "[wpt-css-reftests]",
+                use_extended_pool ? "extended-pool" : (use_full_pool ? "full-pool" : "static sampled"),
+                passed, discovered, pass_pct, total_pool, total_ms);
     if (!rcfg.report_json_path.empty()) {
         RunnerConfig eff_cfg = rcfg;
         eff_cfg.full_pool = use_full_pool;
         write_reftest_reports(eff_cfg, cat_reports, all_failures, total_pool, discovered, passed, total_ms);
     }
-    if (!do_trace && (!use_full_pool || rcfg.strict)) {
+    if (!do_trace && !use_extended_pool && (!use_full_pool || rcfg.strict)) {
         GRAVITY_TEST_CHECK(discovered > 0U && passed == discovered);
     }
 #endif
@@ -1245,6 +1280,8 @@ int main(int argc, char** argv) {
             cfg.pattern = argv[++i];
         } else if (arg == "--full-pool") {
             cfg.full_pool = true;
+        } else if (arg == "--extended-pool") {
+            cfg.extended_pool = true;
         } else if (arg == "--strict") {
             cfg.strict = true;
         } else if (arg == "--report-json" && i + 1 < argc) {
@@ -1256,7 +1293,7 @@ int main(int argc, char** argv) {
     if (!cfg.pattern.empty()) {
         return test_wpt_css_reftests_baseline();
     }
-    if (cfg.full_pool || !cfg.report_json_path.empty()) {
+    if (cfg.full_pool || cfg.extended_pool || !cfg.report_json_path.empty()) {
         GRAVITY_RUN_TEST(test_wpt_css_reftests_baseline);
         GRAVITY_TEST_SUMMARY();
     }

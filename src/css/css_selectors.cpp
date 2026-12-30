@@ -45,6 +45,57 @@ bool is_html_ci_attr_name(std::string_view name_lower) noexcept {
            name_lower == "valuetype" || name_lower == "vlink";
 }
 
+inline bool is_css_selector_ws(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+/* Zero-allocation whitespace-separated token membership check for class/attr selectors. */
+bool has_ws_token(std::string_view hay, std::string_view needle, bool ascii_ci) noexcept {
+    const size_t nlen = needle.size();
+    if (nlen == 0U || hay.size() < nlen) return false;
+    size_t i = 0U;
+    while (i < hay.size()) {
+        while (i < hay.size() && is_css_selector_ws(hay[i])) ++i;
+        const size_t start = i;
+        while (i < hay.size() && !is_css_selector_ws(hay[i])) ++i;
+        const size_t tlen = i - start;
+        if (tlen == nlen) {
+            if (!ascii_ci) {
+                if (hay.substr(start, tlen) == needle) return true;
+            } else {
+                if (gravity_str_eq_ascii_ci(GravityStrSpan{hay.data() + start, tlen},
+                                            GravityStrSpan{needle.data(), nlen})) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool has_ws_token_class_prefix(std::string_view hay, std::string_view pfx, bool ascii_ci) noexcept {
+    const size_t plen = pfx.size();
+    if (plen == 0U || hay.size() <= plen) return false;
+    size_t i = 0U;
+    while (i < hay.size()) {
+        while (i < hay.size() && is_css_selector_ws(hay[i])) ++i;
+        const size_t start = i;
+        while (i < hay.size() && !is_css_selector_ws(hay[i])) ++i;
+        const size_t tlen = i - start;
+        if (tlen > plen && hay[start + plen] != '-') {
+            if (!ascii_ci) {
+                if (hay.substr(start, plen) == pfx) return true;
+            } else {
+                if (gravity_str_eq_ascii_ci(GravityStrSpan{hay.data() + start, plen},
+                                            GravityStrSpan{pfx.data(), plen})) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 std::vector<std::string_view> split_ws_tokens(std::string_view s) {
     std::vector<std::string_view> out;
     size_t i = 0U;
@@ -699,6 +750,45 @@ bool parse_compound(const std::vector<Token>& tokens,
                     out.pseudo_element = PseudoElementKind::Part;
                     out.part_names = std::move(pnames);
                     out.part_pseudo_split = out.pseudos.size();
+                    matched_any = true;
+                    continue;
+                }
+                if (pos < end && tokens[pos].kind == TokenKind::Function &&
+                    ascii_lower(tokens[pos].text) == "scroll-button") {
+                    if (out.pseudo_element != PseudoElementKind::None) return false;
+                    ++pos;
+                    const size_t sb_start = pos;
+                    size_t pd = 1U;
+                    while (pos < end && pd > 0U) {
+                        if (tokens[pos].kind == TokenKind::Function ||
+                            tokens[pos].kind == TokenKind::LeftParen) ++pd;
+                        else if (tokens[pos].kind == TokenKind::RightParen) {
+                            --pd;
+                            if (pd == 0U) break;
+                        }
+                        ++pos;
+                    }
+                    if (pd != 0U) return false;
+                    const size_t sb_end = pos;
+                    ++pos;
+                    /* CSS Overflow 5 §4.2: ::scroll-button( * | <scroll-button-direction> ). */
+                    std::vector<Token> arg_toks;
+                    for (size_t k = sb_start; k < sb_end; ++k) {
+                        if (tokens[k].kind != TokenKind::Whitespace) arg_toks.push_back(tokens[k]);
+                    }
+                    if (arg_toks.size() != 1U) return false;
+                    bool ok_sb = false;
+                    if (arg_toks[0].kind == TokenKind::Delim && arg_toks[0].delim == '*') {
+                        ok_sb = true;
+                    } else if (arg_toks[0].kind == TokenKind::Ident) {
+                        const std::string dir_kw = ascii_lower(arg_toks[0].text);
+                        ok_sb = (dir_kw == "up" || dir_kw == "down" ||
+                                 dir_kw == "left" || dir_kw == "right" ||
+                                 dir_kw == "block-start" || dir_kw == "block-end" ||
+                                 dir_kw == "inline-start" || dir_kw == "inline-end");
+                    }
+                    if (!ok_sb) return false;
+                    out.pseudo_element = PseudoElementKind::ScrollButton;
                     matched_any = true;
                     continue;
                 }
@@ -1879,33 +1969,12 @@ bool match_compound_ctx(const CompoundSelector& comp,
         if (!gravity_dom_element_get_attr(doc, element, GRAVITY_ATOM_ATTR_CLASS, &cls_span)) {
             return false;
         }
-        const auto tokens = split_ws_tokens(from_span(cls_span));
+        const std::string_view cls_sv = from_span(cls_span);
         for (const auto& req_cls : comp.classes) {
-            bool found = false;
-            for (const std::string_view tok : tokens) {
-                const bool eq = is_quirks ? gravity_str_eq_ascii_ci(to_span(tok), to_span(req_cls))
-                                          : (tok == req_cls);
-                if (eq) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
+            if (!has_ws_token(cls_sv, req_cls, is_quirks)) return false;
         }
         for (const auto& req_pfx : comp.class_prefixes) {
-            bool found = false;
-            for (const std::string_view tok : tokens) {
-                const bool has_tail_without_extra_hyphen =
-                    tok.size() > req_pfx.size() && tok[req_pfx.size()] != '-';
-                if (!has_tail_without_extra_hyphen) continue;
-                const bool starts_ok = is_quirks ? ascii_lower(tok).starts_with(req_pfx)
-                                                 : tok.starts_with(req_pfx);
-                if (starts_ok) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
+            if (!has_ws_token_class_prefix(cls_sv, req_pfx, is_quirks)) return false;
         }
     }
     for (const AttrMatcher& am : comp.attrs) {

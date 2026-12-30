@@ -365,13 +365,6 @@ void lab_d50_to_color(double L, double a, double b, double alpha, GravityCssColo
         clamp_u8(clamp_01(alpha) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
 }
 
-void xyz_d65_to_linear_srgb(double X, double Y, double Z,
-                            double& rl, double& gl, double& bl) noexcept {
-    rl = 3.2409699419 * X - 1.5373831776 * Y - 0.4986107603 * Z;
-    gl = -0.9692436363 * X + 1.8759675015 * Y + 0.0415550574 * Z;
-    bl = 0.0556300797 * X - 0.2039769589 * Y + 1.0569715142 * Z;
-}
-
 bool dimension_unit_to_px(std::string_view u,
                           double val,
                           const GravityCssCalcContext& ctx,
@@ -846,100 +839,12 @@ bool parse_color_function(const std::vector<Token>& tokens,
     };
 
     if (is_color_fn) {
-        if ((args.size() != 4U && args.size() != 5U) || args[0].kind != TokenKind::Ident) {
+        /* Delegate wide-gamut color() parsing and CSS Color 4 §10 conversion to css_color.cpp (DRY/SRP). */
+        CssColorValue parsed_val{};
+        if (!parse_css_color_value(tokens, css_color_from_u8(current_color), false, parsed_val, calc_ctx)) {
             return false;
         }
-        const std::string space = ascii_lower(args[0].text);
-        double alpha = 1.0;
-        if (args.size() == 5U && !read_alpha(args[4], alpha)) return false;
-        std::array<double, 3> ch{};
-        for (size_t k = 0U; k < 3U; ++k) {
-            const Token& ct = args[1U + k];
-            if (is_none_tok(ct)) ch[k] = 0.0;
-            else if (ct.kind == TokenKind::Number) ch[k] = ct.number_value;
-            else if (ct.kind == TokenKind::Percentage) ch[k] = ct.number_value / kPercentDivisor;
-            else return false;
-        }
-        auto lin_a98 = [](double v) noexcept {
-            const double sgn = (v < 0.0) ? -1.0 : 1.0;
-            return sgn * std::pow(std::fabs(v), 563.0 / 256.0);
-        };
-        auto lin_rec2020 = [](double v) noexcept {
-            constexpr double alpha_r = 1.09929682680944;
-            constexpr double beta_r = 0.018053968510807;
-            const double sgn = (v < 0.0) ? -1.0 : 1.0;
-            const double av = std::fabs(v);
-            if (av < beta_r * 4.5) return v / 4.5;
-            return sgn * std::pow((av + alpha_r - 1.0) / alpha_r, 1.0 / 0.45);
-        };
-        auto lin_prophoto = [](double v) noexcept {
-            const double sgn = (v < 0.0) ? -1.0 : 1.0;
-            const double av = std::fabs(v);
-            if (av <= 16.0 / 512.0) return v / 16.0;
-            return sgn * std::pow(av, 1.8);
-        };
-        double rl = 0.0, gl = 0.0, bl = 0.0;
-        if (space == "srgb") {
-            out = GravityCssColor{
-                clamp_u8(clamp_01(ch[0]) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)),
-                clamp_u8(clamp_01(ch[1]) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)),
-                clamp_u8(clamp_01(ch[2]) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)),
-                clamp_u8(alpha * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
-            return true;
-        } else if (space == "srgb-linear") {
-            rl = ch[0]; gl = ch[1]; bl = ch[2];
-        } else if (space == "display-p3") {
-            auto p3_lin = [](double v) noexcept {
-                const double av = std::fabs(v);
-                if (av <= 0.04045) return v / 12.92;
-                return (v < 0.0 ? -1.0 : 1.0) * std::pow((av + 0.055) / 1.055, 2.4);
-            };
-            const double lr = p3_lin(ch[0]);
-            const double lg = p3_lin(ch[1]);
-            const double lb = p3_lin(ch[2]);
-            /* Display-P3 linear -> XYZ D65 -> linear sRGB */
-            const double X = 0.4865709486 * lr + 0.2656676932 * lg + 0.1982172852 * lb;
-            const double Y = 0.2289745641 * lr + 0.6917385218 * lg + 0.0792869141 * lb;
-            const double Z = 0.0000000000 * lr + 0.0451133819 * lg + 1.0439443689 * lb;
-            xyz_d65_to_linear_srgb(X, Y, Z, rl, gl, bl);
-        } else if (space == "a98-rgb") {
-            const double lr = lin_a98(ch[0]);
-            const double lg = lin_a98(ch[1]);
-            const double lb = lin_a98(ch[2]);
-            const double X = 0.5766690429 * lr + 0.1855582379 * lg + 0.1882286462 * lb;
-            const double Y = 0.2973449753 * lr + 0.6273635663 * lg + 0.0752914585 * lb;
-            const double Z = 0.0270313614 * lr + 0.0706888525 * lg + 0.9913375368 * lb;
-            xyz_d65_to_linear_srgb(X, Y, Z, rl, gl, bl);
-        } else if (space == "rec2020") {
-            const double lr = lin_rec2020(ch[0]);
-            const double lg = lin_rec2020(ch[1]);
-            const double lb = lin_rec2020(ch[2]);
-            const double X = 0.6369580483 * lr + 0.1446169036 * lg + 0.1688809752 * lb;
-            const double Y = 0.2627002120 * lr + 0.6779980715 * lg + 0.0593017165 * lb;
-            const double Z = 0.0000000000 * lr + 0.0280726930 * lg + 1.0609850577 * lb;
-            xyz_d65_to_linear_srgb(X, Y, Z, rl, gl, bl);
-        } else if (space == "prophoto-rgb") {
-            const double lr = lin_prophoto(ch[0]);
-            const double lg = lin_prophoto(ch[1]);
-            const double lb = lin_prophoto(ch[2]);
-            const double X = 0.7977604897 * lr + 0.1351858372 * lg + 0.0313493496 * lb;
-            const double Y = 0.2880711282 * lr + 0.7118432178 * lg + 0.0000856540 * lb;
-            const double Z = 0.0000000000 * lr + 0.0000000000 * lg + 0.8251046025 * lb;
-            rl = 3.1338561 * X - 1.6168667 * Y - 0.4906146 * Z;
-            gl = -0.9787684 * X + 1.9161415 * Y + 0.0334540 * Z;
-            bl = 0.0719453 * X - 0.2289914 * Y + 1.4052427 * Z;
-        } else if (space == "xyz" || space == "xyz-d65") {
-            xyz_d65_to_linear_srgb(ch[0], ch[1], ch[2], rl, gl, bl);
-        } else if (space == "xyz-d50") {
-            rl = 3.1338561 * ch[0] - 1.6168667 * ch[1] - 0.4906146 * ch[2];
-            gl = -0.9787684 * ch[0] + 1.9161415 * ch[1] + 0.0334540 * ch[2];
-            bl = 0.0719453 * ch[0] - 0.2289914 * ch[1] + 1.4052427 * ch[2];
-        } else {
-            return false;
-        }
-        out = GravityCssColor{
-            linear_to_srgb_u8(rl), linear_to_srgb_u8(gl), linear_to_srgb_u8(bl),
-            clamp_u8(clamp_01(alpha) * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX))};
+        out = css_color_to_u8(parsed_val);
         return true;
     }
 
@@ -1708,7 +1613,7 @@ private:
                     return true;
                 }
                 const bool pure_pct_unresolved = all_pure_pct() && ctx_.percentage_basis_px < 0.0F;
-                if (pure_pct_unresolved && args.size() > 1U) {
+                if (pure_pct_unresolved && pct_resolves_to_len_ && args.size() > 1U) {
                     out = args[0];
                     out.dim = udim;
                     out.has_deferred = true;
@@ -1772,7 +1677,7 @@ private:
                     return true;
                 }
                 const bool pure_pct_unresolved = all_pure_pct() && ctx_.percentage_basis_px < 0.0F;
-                if (pure_pct_unresolved && !args[0].is_none && !args[2].is_none) {
+                if (pure_pct_unresolved && pct_resolves_to_len_ && !args[0].is_none && !args[2].is_none) {
                     out = args[1];
                     out.dim = udim;
                     out.has_deferred = true;
@@ -3249,7 +3154,7 @@ AstPtr make_typed_nonfinite_ast(double nonfinite_v, const CalcDim& d, std::strin
     return p;
 }
 
-AstPtr simplify_calc_ast(const AstPtr& node) {
+AstPtr simplify_calc_ast(const AstPtr& node, bool fold_pure_pct = false) {
     if (!node) return node;
     switch (node->kind) {
         case AstKind::Number:
@@ -3657,7 +3562,8 @@ AstPtr simplify_calc_ast(const AstPtr& node) {
                 if (a->kind == AstKind::NoneKw) continue;
                 if (a->kind == AstKind::Number) continue;
                 if (a->kind == AstKind::Dimension &&
-                    (is_canonical_spec_unit(a->unit) || (node->name == "progress" && a->unit == "%"))) {
+                    (is_canonical_spec_unit(a->unit) ||
+                     ((node->name == "progress" || fold_pure_pct) && a->unit == "%"))) {
                     continue;
                 }
                 if (a->kind == AstKind::Product && a->args.size() == 2U &&
@@ -4042,7 +3948,9 @@ bool canonicalize_css_math_value(const std::vector<Token>& tokens,
     if (!ast_matches_domain(root->dim, domain, allow_pct, parser.saw_pct_operand())) {
         return false;
     }
-    AstPtr simp = simplify_calc_ast(root);
+    const bool fold_pure_pct =
+        (domain == CalcValueDomain::Percentage || domain == CalcValueDomain::Number);
+    AstPtr simp = simplify_calc_ast(root, fold_pure_pct);
     if (!simp) return false;
 
     if (out_is_constant != nullptr) {
