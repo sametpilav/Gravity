@@ -58,6 +58,14 @@ typedef struct GravityPageConfig {
     uint32_t subresource_budget_ms;
     /* Maximum parallel subresource fetch workers (0 = default). */
     uint32_t max_subresource_workers;
+    /* Wave 0 ABI slots (Track 1F): reproducible live benchmarks, connection pool & raster/layout options. */
+    bool has_deterministic_random_seed;
+    uint64_t deterministic_random_seed;
+    const char* snapshot_dir_utf8;
+    uint32_t max_connections_per_host;
+    bool disable_incremental_layout;
+    GravityImageResampleFilter image_resample_filter;
+    bool enable_subpixel_glyphs;
 } GravityPageConfig;
 
 typedef enum GravityPointerEventKind {

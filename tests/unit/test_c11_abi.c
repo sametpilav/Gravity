@@ -1,4 +1,5 @@
 #include "gravity/gravity.h"
+#include "gravity/adapters/net_curl.h"
 #include "gravity/adapters/reference_ports.h"
 #ifdef GRAVITY_HAVE_BUILTIN_CODECS
 #include "gravity/codecs/codecs.h"
@@ -230,11 +231,93 @@ static int test_c11_full_page_pipeline(void) {
     return 0;
 }
 
+static int test_c11_wave0_abi_slots(void) {
+    /* Verify strict-C11 compatibility and zero-initialized defaults of Wave 0 ABI extensions */
+    GravityCssGradient grad = {0};
+    GRAVITY_TEST_CHECK(grad.color_space == GRAVITY_COLOR_SPACE_SRGB);
+    GRAVITY_TEST_CHECK(grad.hue_interpolation == GRAVITY_HUE_INTERP_SHORTER);
+
+    GravityCssClipPath cp = {0};
+    GRAVITY_TEST_CHECK(cp.kind == GRAVITY_CLIP_PATH_NONE);
+    GRAVITY_TEST_CHECK(cp.reference_box == GRAVITY_BOX_AREA_BORDER_BOX);
+    GRAVITY_TEST_CHECK(!cp.evenodd && cp.path_point_count == 0u && cp.path_subpath_count == 0u);
+
+    GravityCssTransform3D xf3 = {0};
+    GRAVITY_TEST_CHECK(!xf3.preserve_3d && !xf3.backface_hidden && !xf3.has_perspective_origin);
+    GRAVITY_TEST_CHECK(xf3.transform_origin_z_px == 0.0F && xf3.child_perspective_px == 0.0F);
+
+    GravityCssBackgroundLayer bg_layer = {0};
+    GRAVITY_TEST_CHECK(!bg_layer.has_clip && !bg_layer.has_origin);
+    GRAVITY_TEST_CHECK(bg_layer.repeat_x == GRAVITY_BG_REPEAT_AXIS_INHERIT);
+    GRAVITY_TEST_CHECK(bg_layer.repeat_y == GRAVITY_BG_REPEAT_AXIS_INHERIT);
+
+    GravityComputedStyleExt ext = {0};
+    GRAVITY_TEST_CHECK(!ext.border_image.active && !ext.border_image.slice_fill);
+    GRAVITY_TEST_CHECK(ext.border_image.repeat_x == GRAVITY_BORDER_IMAGE_REPEAT_STRETCH);
+    GRAVITY_TEST_CHECK(ext.border_image_url[0] == '\0');
+    GRAVITY_TEST_CHECK(!ext.has_background_origin && !ext.has_mask_clip && !ext.has_mask_origin);
+    GRAVITY_TEST_CHECK(ext.mask_mode == GRAVITY_MASK_MODE_MATCH_SOURCE);
+    GRAVITY_TEST_CHECK(ext.mask_composite == GRAVITY_MASK_COMPOSITE_ADD);
+    GRAVITY_TEST_CHECK(ext.white_space_collapse == GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND);
+    GRAVITY_TEST_CHECK(ext.word_break == GRAVITY_WORD_BREAK_NORMAL);
+    GRAVITY_TEST_CHECK(ext.overflow_wrap == GRAVITY_OVERFLOW_WRAP_NORMAL);
+    GRAVITY_TEST_CHECK(ext.hyphens == GRAVITY_HYPHENS_MANUAL);
+    GRAVITY_TEST_CHECK(ext.text_align_last == GRAVITY_TEXT_ALIGN_LAST_AUTO);
+    GRAVITY_TEST_CHECK(!ext.has_tab_size && !ext.text_indent_hanging && !ext.text_indent_each_line);
+    GRAVITY_TEST_CHECK(ext.hanging_punctuation_flags == GRAVITY_HANGING_PUNCT_NONE);
+    GRAVITY_TEST_CHECK(!ext.has_overflow_clip_margin);
+    GRAVITY_TEST_CHECK(ext.content_visibility == GRAVITY_CONTENT_VISIBILITY_VISIBLE);
+    GRAVITY_TEST_CHECK(!ext.aspect_ratio_auto && !ext.anchor_scope_all && ext.anchor_scope[0] == '\0');
+    GRAVITY_TEST_CHECK(!ext.has_text_fill_color && !ext.has_text_stroke_color && ext.text_stroke_width_px == 0.0F);
+    GRAVITY_TEST_CHECK(ext.appearance == GRAVITY_APPEARANCE_AUTO && !ext.display_run_in);
+
+    GravityPaintCommand pcmd = {0};
+    GRAVITY_TEST_CHECK(pcmd.bg_repeat_x == GRAVITY_BG_REPEAT_AXIS_INHERIT);
+    GRAVITY_TEST_CHECK(pcmd.bg_clip == GRAVITY_BOX_AREA_BORDER_BOX);
+    GRAVITY_TEST_CHECK(pcmd.mask_mode == GRAVITY_MASK_MODE_MATCH_SOURCE);
+    GRAVITY_TEST_CHECK(pcmd.mask_composite == GRAVITY_MASK_COMPOSITE_ADD);
+    GRAVITY_TEST_CHECK(!pcmd.border_image.active && !pcmd.backface_hidden && !pcmd.preserve_3d);
+
+    GravityShapedGlyph sg = {0};
+    GRAVITY_TEST_CHECK(sg.x_offset_px == 0.0F && sg.y_offset_px == 0.0F && sg.subpixel_phase == 0u);
+
+    GravityGlyphPort gp = {0};
+    GRAVITY_TEST_CHECK(gp.rasterize_shaped_run_subpixel == NULL);
+
+    GravityRasterizeOptions ropts = {0};
+    GRAVITY_TEST_CHECK(ropts.image_resample_filter == GRAVITY_IMAGE_RESAMPLE_AUTO);
+    GRAVITY_TEST_CHECK(!ropts.enable_subpixel_glyphs);
+
+    GravityNetCurlConfig ncfg = {0};
+    GRAVITY_TEST_CHECK(ncfg.max_connections_per_host == 0u && ncfg.max_total_connections == 0u);
+    GRAVITY_TEST_CHECK(ncfg.keepalive_idle_timeout_ms == 0u && !ncfg.disable_connection_pool);
+    GRAVITY_TEST_CHECK(!ncfg.enable_http_cache && ncfg.max_http_cache_entries == 0u);
+
+    GravityPageConfig pcfg = gravity_page_default_config();
+    GRAVITY_TEST_CHECK(!pcfg.has_deterministic_random_seed && pcfg.deterministic_random_seed == 0ULL);
+    GRAVITY_TEST_CHECK(pcfg.snapshot_dir_utf8 == NULL && pcfg.max_connections_per_host == 0u);
+    GRAVITY_TEST_CHECK(!pcfg.disable_incremental_layout);
+    GRAVITY_TEST_CHECK(pcfg.image_resample_filter == GRAVITY_IMAGE_RESAMPLE_AUTO);
+    GRAVITY_TEST_CHECK(!pcfg.enable_subpixel_glyphs);
+
+    /* Named Wave 1 spec constants sanity */
+    GRAVITY_TEST_CHECK(GRAVITY_CSS_COLOR_GAMUT_MAX_ITER > 0);
+    GRAVITY_TEST_CHECK(GRAVITY_CSS_ANCHOR_MAX_FALLBACKS > 0);
+    GRAVITY_TEST_CHECK((int)GRAVITY_CANVAS2D_DEFAULT_WIDTH == (int)GRAVITY_LAYOUT_CANVAS_DEFAULT_WIDTH);
+    GRAVITY_TEST_CHECK((int)GRAVITY_CANVAS2D_DEFAULT_HEIGHT == (int)GRAVITY_LAYOUT_CANVAS_DEFAULT_HEIGHT);
+    GRAVITY_TEST_CHECK(GRAVITY_CANVAS2D_MAX_SAVE_DEPTH > 0);
+    GRAVITY_TEST_CHECK(GRAVITY_NET_DEFAULT_MAX_CONNS_PER_HOST > 0);
+    GRAVITY_TEST_CHECK(GRAVITY_FONT_SUBPIXEL_PHASE_COUNT == 4);
+    GRAVITY_TEST_CHECK((GRAVITY_FONT_SUBPIXEL_PHASE_COUNT & GRAVITY_FONT_SUBPIXEL_PHASE_MASK) == 0);
+    return 0;
+}
+
 int main(void) {
     GRAVITY_RUN_TEST(test_c11_version_and_status);
     GRAVITY_RUN_TEST(test_c11_arena_and_atom);
     GRAVITY_RUN_TEST(test_c11_url_encoding_dom_and_css);
     GRAVITY_RUN_TEST(test_c11_reference_adapters_and_codecs);
     GRAVITY_RUN_TEST(test_c11_full_page_pipeline);
+    GRAVITY_RUN_TEST(test_c11_wave0_abi_slots);
     GRAVITY_TEST_SUMMARY();
 }

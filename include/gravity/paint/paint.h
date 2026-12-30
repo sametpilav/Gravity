@@ -38,7 +38,10 @@ typedef enum GravityPaintOpKind {
     GRAVITY_PAINT_POP_LAYER_FX,
     GRAVITY_PAINT_PUSH_CLIP_PATH,
     GRAVITY_PAINT_POP_CLIP_PATH,
-    GRAVITY_PAINT_PUSH_BACKDROP_FILTER
+    GRAVITY_PAINT_PUSH_BACKDROP_FILTER,
+    GRAVITY_PAINT_BORDER_IMAGE,
+    GRAVITY_PAINT_PUSH_PRESERVE_3D,
+    GRAVITY_PAINT_POP_PRESERVE_3D
 } GravityPaintOpKind;
 
 typedef struct GravityPaintCommand {
@@ -106,6 +109,23 @@ typedef struct GravityPaintCommand {
     /* CSS Fonts 4 §5.2 font-family list & italic state for DRAW_TEXT / TEXT_SHADOW */
     GravityStrSpan font_family;
     bool font_italic;
+    /* Wave 0 ABI slots (Tracks 1A/1C): 2-axis bg repeat, clip/origin areas, masking, border-image, 3D & stroke. */
+    GravityCssBgRepeatAxis bg_repeat_x;
+    GravityCssBgRepeatAxis bg_repeat_y;
+    GravityCssBoxArea bg_clip;
+    bool has_bg_origin;
+    GravityCssBoxArea bg_origin;
+    GravityCssMaskMode mask_mode;
+    GravityCssMaskComposite mask_composite;
+    bool has_mask_clip;
+    GravityCssBoxArea mask_clip;
+    bool has_mask_origin;
+    GravityCssBoxArea mask_origin;
+    GravityCssBorderImage border_image;
+    float text_stroke_width_px;
+    GravityCssColor text_stroke_color;
+    bool backface_hidden;
+    bool preserve_3d;
 } GravityPaintCommand;
 
 typedef struct GravityImageFrame {
@@ -195,6 +215,10 @@ typedef struct GravityShapedGlyph {
     const uint8_t* alpha_coverage;
     uint32_t codepoint;
     bool is_mark;
+    /* Wave 0 ABI slots (Track 1F): OpenType GPOS placement offsets & horizontal subpixel phase [0..3]. */
+    float x_offset_px;
+    float y_offset_px;
+    uint8_t subpixel_phase;
 } GravityShapedGlyph;
 
 typedef struct GravityGlyphPort {
@@ -240,6 +264,20 @@ typedef struct GravityGlyphPort {
                                         void* user_ctx);
     /* Optional CSS Fonts 4 §5.2 cmap coverage query: returns false if codepoint maps to .notdef (gid 0). */
     bool (*has_glyph)(uint32_t codepoint, void* user_ctx);
+    /* Optional Wave 0 ABI slot (Track 1F): 4-phase subpixel shaped run callback; NULL falls back cleanly. */
+    bool (*rasterize_shaped_run_subpixel)(const char* utf8,
+                                          size_t utf8_len,
+                                          float font_size_px,
+                                          uint16_t font_weight,
+                                          uint8_t direction,
+                                          const char* font_family_utf8,
+                                          size_t font_family_len,
+                                          bool italic,
+                                          float origin_x_subpixel,
+                                          const GravityShapedGlyph** out_glyphs,
+                                          size_t* out_count,
+                                          void** out_run_token,
+                                          void* user_ctx);
 } GravityGlyphPort;
 
 typedef struct GravityFontFaceData {
@@ -258,10 +296,21 @@ typedef struct GravityFontLoaderPort {
     void* user_ctx;
 } GravityFontLoaderPort;
 
+/* Image resampling kernel selection for software rasterization & codecs (0 = default auto/bilinear). */
+typedef enum GravityImageResampleFilter {
+    GRAVITY_IMAGE_RESAMPLE_AUTO = 0,
+    GRAVITY_IMAGE_RESAMPLE_BILINEAR = 1,
+    GRAVITY_IMAGE_RESAMPLE_MITCHELL = 2,
+    GRAVITY_IMAGE_RESAMPLE_LANCZOS3 = 3
+} GravityImageResampleFilter;
+
 typedef struct GravityRasterizeOptions {
     GravityGlyphPort glyph_port;
     GravityJobSystemPort job_system;
     bool disable_simd;
+    /* Wave 0 ABI slots (Track 1F): high-quality resampling & 4-phase subpixel glyph rasterization. */
+    GravityImageResampleFilter image_resample_filter;
+    bool enable_subpixel_glyphs;
 } GravityRasterizeOptions;
 
 typedef struct GravityRenderPort {

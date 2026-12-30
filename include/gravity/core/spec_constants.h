@@ -385,6 +385,110 @@ enum GravityPhase36Constants {
     GRAVITY_CSS_VERTICAL_ALIGN_SUPER_DEN = 5
 };
 
+enum GravityWave1ColorPaintConstants {
+    /* CSS Color Level 4 §13.2: OKLCH binary-search gamut mapping JND (0.02) & epsilon (0.0001). */
+    GRAVITY_CSS_COLOR_GAMUT_JND_NUM = 2,
+    GRAVITY_CSS_COLOR_GAMUT_JND_DEN = 100,
+    GRAVITY_CSS_COLOR_GAMUT_EPSILON_NUM = 1,
+    GRAVITY_CSS_COLOR_GAMUT_EPSILON_DEN = 10000,
+    GRAVITY_CSS_COLOR_GAMUT_MAX_ITER = 32,
+    /* CSS Color Level 4 §9.1 / §9.2: Lab/LCH and OKLab/OKLCH percentage reference bounds. */
+    GRAVITY_CSS_COLOR_OKLAB_L_MIN_PCT = 0,
+    GRAVITY_CSS_COLOR_OKLAB_L_MAX_PCT = 100,
+    GRAVITY_CSS_COLOR_OKLAB_AB_REF_NUM = 4,
+    GRAVITY_CSS_COLOR_OKLAB_AB_REF_DEN = 10,
+    GRAVITY_CSS_COLOR_LAB_L_MAX = 100,
+    GRAVITY_CSS_COLOR_LAB_AB_REF = 125,
+    GRAVITY_CSS_COLOR_LCH_C_REF = 150,
+    /* IEC 61966-2-1 / CSS Color Level 4 §10.2: sRGB electro-optical transfer function constants. */
+    GRAVITY_CSS_COLOR_SRGB_GAMMA_THRESH_NUM = 4045,
+    GRAVITY_CSS_COLOR_SRGB_GAMMA_THRESH_DEN = 100000,
+    GRAVITY_CSS_COLOR_SRGB_LINEAR_SLOPE_NUM = 1292,
+    GRAVITY_CSS_COLOR_SRGB_LINEAR_SLOPE_DEN = 100,
+    GRAVITY_CSS_COLOR_SRGB_OFFSET_NUM = 55,
+    GRAVITY_CSS_COLOR_SRGB_OFFSET_DEN = 1000,
+    GRAVITY_CSS_COLOR_SRGB_GAMMA_EXP_NUM = 24,
+    GRAVITY_CSS_COLOR_SRGB_GAMMA_EXP_DEN = 10,
+    /* CSS Backgrounds Level 3 §6.2 / §6.3: 9-slice border-image defaults & bounded URL slot. */
+    GRAVITY_CSS_BORDER_IMAGE_SLICE_DEFAULT_PCT = 100,
+    GRAVITY_CSS_BORDER_IMAGE_WIDTH_DEFAULT_NUM = 1,
+    GRAVITY_CSS_BORDER_IMAGE_SLICE_GRID_CELLS = 9,
+    GRAVITY_CSS_BORDER_IMAGE_URL_MAX = 512,
+    /* CSS Masking Level 1 §5.1: bounded flattened path() segment & subpath budgets. */
+    GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS = 64,
+    GRAVITY_CSS_CLIP_PATH_MAX_SUBPATHS = 8,
+    /* CSS Transforms Level 2 §2 / §6.1: 4x4 homogeneous matrix & preserve-3d depth cap. */
+    GRAVITY_CSS_TRANSFORM_3D_MATRIX_ELEMS = 16,
+    GRAVITY_CSS_TRANSFORM_3D_MAX_PRESERVE_DEPTH = 32
+};
+#define GRAVITY_CSS_COLOR_GAMUT_JND 0.02
+#define GRAVITY_CSS_COLOR_GAMUT_EPSILON 0.0001
+#define GRAVITY_CSS_COLOR_OKLAB_L_MIN 0.0
+#define GRAVITY_CSS_COLOR_OKLAB_L_MAX 1.0
+#define GRAVITY_CSS_COLOR_OKLAB_AB_REF 0.4
+
+enum GravityWave1LayoutTextAnchorConstants {
+    /* Unicode / CSS Text Level 3 §4.1.1 / §5.4: soft hyphen & ideographic space code points. */
+    GRAVITY_UNICODE_SOFT_HYPHEN = 0x00AD,
+    GRAVITY_UNICODE_IDEOGRAPHIC_SPACE = 0x3000,
+    /* CSS Text Level 3 §4.2: default tab-size = 8 spaces. */
+    GRAVITY_CSS_TAB_SIZE_DEFAULT = 8,
+    /* CSS Multicol Level 1 §3 / §7.1: bounded column balancing iterations & minimum column width. */
+    GRAVITY_CSS_MULTICOL_BALANCE_MAX_ITER = 24,
+    GRAVITY_CSS_MULTICOL_MIN_COLUMN_WIDTH_PX = 1,
+    /* CSS Anchor Positioning Level 1 §3.1 / §6.2: 3x3 position-area tracks & fallback list cap. */
+    GRAVITY_CSS_ANCHOR_MAX_FALLBACKS = 16,
+    GRAVITY_CSS_POSITION_AREA_GRID_TRACKS = 3
+};
+
+enum GravityWave1CanvasMediaFormsConstants {
+    /* WHATWG HTML §4.12.5: default <canvas> intrinsic size (300x150) & bounded 2D state limits. */
+    GRAVITY_CANVAS2D_DEFAULT_WIDTH = 300,
+    GRAVITY_CANVAS2D_DEFAULT_HEIGHT = 150,
+    GRAVITY_CANVAS2D_MAX_SAVE_DEPTH = 64,
+    GRAVITY_CANVAS2D_MAX_DIM = 8192,
+    GRAVITY_CANVAS2D_DEFAULT_FONT_PX = 10,
+    GRAVITY_CANVAS2D_DEFAULT_MITER_LIMIT = 10,
+    GRAVITY_CANVAS2D_MAX_GRADIENT_STOPS = 64,
+    /* WHATWG HTML §4.8.11.7: HTMLMediaElement.readyState enum values. */
+    GRAVITY_HTML_MEDIA_HAVE_NOTHING = 0,
+    GRAVITY_HTML_MEDIA_HAVE_METADATA = 1,
+    GRAVITY_HTML_MEDIA_HAVE_CURRENT_DATA = 2,
+    GRAVITY_HTML_MEDIA_HAVE_FUTURE_DATA = 3,
+    GRAVITY_HTML_MEDIA_HAVE_ENOUGH_DATA = 4,
+    /* WHATWG HTML §4.8.11.6: HTMLMediaElement.networkState enum values. */
+    GRAVITY_HTML_MEDIA_NETWORK_EMPTY = 0,
+    GRAVITY_HTML_MEDIA_NETWORK_IDLE = 1,
+    GRAVITY_HTML_MEDIA_NETWORK_LOADING = 2,
+    GRAVITY_HTML_MEDIA_NETWORK_NO_SOURCE = 3,
+    /* WHATWG HTML §4.10.5.3.4 / §4.10.11: default form control sizing attributes. */
+    GRAVITY_HTML_FORM_DEFAULT_INPUT_SIZE = 20,
+    GRAVITY_HTML_FORM_DEFAULT_TEXTAREA_COLS = 20,
+    GRAVITY_HTML_FORM_DEFAULT_TEXTAREA_ROWS = 2
+};
+
+enum GravityWave1NetFontResampleConstants {
+    /* RFC 9110 / RFC 9113 §6.5.2: persistent HTTP keep-alive connection pool & H2 stream defaults. */
+    GRAVITY_NET_DEFAULT_MAX_CONNS_PER_HOST = 6,
+    GRAVITY_NET_DEFAULT_MAX_TOTAL_CONNS = 32,
+    GRAVITY_NET_DEFAULT_KEEPALIVE_IDLE_MS = 30000,
+    GRAVITY_NET_DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS = 100,
+    /* Subpixel horizontal glyph rasterization phases (0.00, 0.25, 0.50, 0.75 px). */
+    GRAVITY_FONT_SUBPIXEL_PHASE_COUNT = 4,
+    GRAVITY_FONT_SUBPIXEL_PHASE_MASK = 3,
+    /* OpenType 1.9 GPOS table LookupType identifiers (Cursive, MarkToBase, MarkToLigature, MarkToMark). */
+    GRAVITY_OT_GPOS_LOOKUP_CURSIVE = 3,
+    GRAVITY_OT_GPOS_LOOKUP_MARK_TO_BASE = 4,
+    GRAVITY_OT_GPOS_LOOKUP_MARK_TO_LIGATURE = 5,
+    GRAVITY_OT_GPOS_LOOKUP_MARK_TO_MARK = 6,
+    /* Image resampling kernels: Lanczos-3 support radius (a = 3) & Mitchell-Netravali (B=1/3, C=1/3). */
+    GRAVITY_IMAGE_RESAMPLE_LANCZOS_A = 3,
+    GRAVITY_IMAGE_RESAMPLE_MITCHELL_B_NUM = 1,
+    GRAVITY_IMAGE_RESAMPLE_MITCHELL_B_DEN = 3,
+    GRAVITY_IMAGE_RESAMPLE_MITCHELL_C_NUM = 1,
+    GRAVITY_IMAGE_RESAMPLE_MITCHELL_C_DEN = 3
+};
+
 #ifdef __cplusplus
 }
 #endif

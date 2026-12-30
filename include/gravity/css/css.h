@@ -377,12 +377,40 @@ typedef struct GravityCssGradientStop {
     float offset_px; /* additional px offset resolved with tile gradient length (CSS Images 4 calc) */
 } GravityCssGradientStop;
 
+/* CSS Color 4 §12 / CSS Images 4 §3: gradient color interpolation space & polar hue method */
+typedef enum GravityCssColorInterpolationSpace {
+    GRAVITY_COLOR_SPACE_SRGB = 0,
+    GRAVITY_COLOR_SPACE_SRGB_LINEAR = 1,
+    GRAVITY_COLOR_SPACE_OKLAB = 2,
+    GRAVITY_COLOR_SPACE_OKLCH = 3,
+    GRAVITY_COLOR_SPACE_LAB = 4,
+    GRAVITY_COLOR_SPACE_LCH = 5,
+    GRAVITY_COLOR_SPACE_HSL = 6,
+    GRAVITY_COLOR_SPACE_HWB = 7,
+    GRAVITY_COLOR_SPACE_DISPLAY_P3 = 8,
+    GRAVITY_COLOR_SPACE_A98_RGB = 9,
+    GRAVITY_COLOR_SPACE_PROPHOTO_RGB = 10,
+    GRAVITY_COLOR_SPACE_REC2020 = 11,
+    GRAVITY_COLOR_SPACE_XYZ_D50 = 12,
+    GRAVITY_COLOR_SPACE_XYZ_D65 = 13
+} GravityCssColorInterpolationSpace;
+
+typedef enum GravityCssHueInterpolation {
+    GRAVITY_HUE_INTERP_SHORTER = 0,
+    GRAVITY_HUE_INTERP_LONGER = 1,
+    GRAVITY_HUE_INTERP_INCREASING = 2,
+    GRAVITY_HUE_INTERP_DECREASING = 3
+} GravityCssHueInterpolation;
+
 typedef struct GravityCssGradient {
     bool has_gradient;
     bool srgb_linear; /* CSS Images 4: "in srgb-linear" color interpolation method */
     float angle_deg;
     uint8_t stop_count;
     GravityCssGradientStop stops[GRAVITY_CSS_MAX_GRADIENT_STOPS];
+    /* Wave 0 ABI slots (Track 1A): CSS Color 4/5 & Images 4 interpolation method (0 = sRGB / shorter). */
+    GravityCssColorInterpolationSpace color_space;
+    GravityCssHueInterpolation hue_interpolation;
 } GravityCssGradient;
 
 typedef enum GravityCssGradientKind {
@@ -411,15 +439,40 @@ typedef enum GravityCssClipPathKind {
     GRAVITY_CLIP_PATH_CIRCLE,
     GRAVITY_CLIP_PATH_ELLIPSE,
     GRAVITY_CLIP_PATH_INSET,
-    GRAVITY_CLIP_PATH_POLYGON
+    GRAVITY_CLIP_PATH_POLYGON,
+    GRAVITY_CLIP_PATH_PATH,
+    GRAVITY_CLIP_PATH_BOX_ONLY
 } GravityCssClipPathKind;
 
 typedef enum GravityCssBgRepeat {
     GRAVITY_BG_REPEAT = 0,
     GRAVITY_BG_NO_REPEAT,
     GRAVITY_BG_REPEAT_X,
-    GRAVITY_BG_REPEAT_Y
+    GRAVITY_BG_REPEAT_Y,
+    GRAVITY_BG_REPEAT_ROUND,
+    GRAVITY_BG_REPEAT_SPACE
 } GravityCssBgRepeat;
+
+/* CSS Backgrounds 3 §3.4: independent per-axis repeat keyword (0 = derive from legacy GravityCssBgRepeat). */
+typedef enum GravityCssBgRepeatAxis {
+    GRAVITY_BG_REPEAT_AXIS_INHERIT = 0,
+    GRAVITY_BG_REPEAT_AXIS_REPEAT = 1,
+    GRAVITY_BG_REPEAT_AXIS_NO_REPEAT = 2,
+    GRAVITY_BG_REPEAT_AXIS_ROUND = 3,
+    GRAVITY_BG_REPEAT_AXIS_SPACE = 4
+} GravityCssBgRepeatAxis;
+
+/* CSS Backgrounds 3 §3.7/§3.8, Backgrounds 4 & CSS Masking 1 §5.1/§7.6 geometry/clip box areas. */
+typedef enum GravityCssBoxArea {
+    GRAVITY_BOX_AREA_BORDER_BOX = 0,
+    GRAVITY_BOX_AREA_PADDING_BOX = 1,
+    GRAVITY_BOX_AREA_CONTENT_BOX = 2,
+    GRAVITY_BOX_AREA_TEXT = 3,
+    GRAVITY_BOX_AREA_FILL_BOX = 4,
+    GRAVITY_BOX_AREA_STROKE_BOX = 5,
+    GRAVITY_BOX_AREA_VIEW_BOX = 6,
+    GRAVITY_BOX_AREA_NO_CLIP = 7
+} GravityCssBoxArea;
 
 typedef enum GravityCssBgSizeKind {
     GRAVITY_BG_SIZE_AUTO = 0,
@@ -434,6 +487,14 @@ typedef struct GravityCssClipPath {
     float inset_radius;
     uint8_t point_count;
     float poly_xy[GRAVITY_CSS_MAX_CLIP_POINTS * 2];
+    /* Wave 0 ABI slots (Track 1A): CSS Masking 1 reference box, fill-rule, per-corner inset radii & path(). */
+    GravityCssBoxArea reference_box;
+    bool evenodd;
+    float inset_radii[4]; /* top-left, top-right, bottom-right, bottom-left (0 -> inset_radius) */
+    uint16_t path_point_count;
+    float path_xy[GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS * 2];
+    uint8_t path_subpath_count;
+    uint16_t path_subpath_ends[GRAVITY_CSS_CLIP_PATH_MAX_SUBPATHS];
 } GravityCssClipPath;
 
 typedef struct GravityCssFilter {
@@ -454,6 +515,18 @@ typedef struct GravityCssTransform3D {
     float pct_w_col[4];
     float pct_h_col[4];
     bool has_pct_translate;
+    /* Wave 0 ABI slots (Track 1A): CSS Transforms 2 preserve-3d, backface-visibility, perspective-origin & Z origin. */
+    bool preserve_3d;
+    bool backface_hidden;
+    bool has_perspective_origin;
+    bool perspective_origin_x_is_px;
+    bool perspective_origin_y_is_px;
+    float perspective_origin_x_pct;
+    float perspective_origin_y_pct;
+    float perspective_origin_x_px;
+    float perspective_origin_y_px;
+    float transform_origin_z_px;
+    float child_perspective_px;
 } GravityCssTransform3D;
 
 typedef struct GravityCssBackgroundLayer {
@@ -477,6 +550,13 @@ typedef struct GravityCssBackgroundLayer {
     GravityCssLength size_h;
     GravityCssBgSizeKind size_kind;
     GravityCssBgRepeat repeat;
+    /* Wave 0 ABI slots (Track 1A): per-layer clip/origin & 2-axis repeat (CSS Backgrounds 3). */
+    bool has_clip;
+    GravityCssBoxArea clip;
+    bool has_origin;
+    GravityCssBoxArea origin;
+    GravityCssBgRepeatAxis repeat_x;
+    GravityCssBgRepeatAxis repeat_y;
 } GravityCssBackgroundLayer;
 
 typedef struct GravityCssTextShadow {
@@ -674,7 +754,8 @@ typedef enum GravityCssAlignSpecFlags {
     GRAVITY_ALIGN_FLAG_NORMAL = 1 << 3,
     GRAVITY_ALIGN_FLAG_LOGICAL_START_END = 1 << 4,
     GRAVITY_ALIGN_FLAG_SAFE = 1 << 5,
-    GRAVITY_ALIGN_FLAG_ANCHOR_CENTER = 1 << 6
+    GRAVITY_ALIGN_FLAG_ANCHOR_CENTER = 1 << 6,
+    GRAVITY_ALIGN_FLAG_UNSAFE = 1 << 7
 } GravityCssAlignSpecFlags;
 
 typedef enum GravityCssPositionTryOrder {
@@ -720,6 +801,105 @@ typedef enum GravityCssScrollbarGutter {
     GRAVITY_SCROLLBAR_GUTTER_STABLE = 1,
     GRAVITY_SCROLLBAR_GUTTER_STABLE_BOTH = 2
 } GravityCssScrollbarGutter;
+
+/* CSS Backgrounds 3 §6.5: border-image-repeat keywords (0 = initial stretch). */
+typedef enum GravityCssBorderImageRepeat {
+    GRAVITY_BORDER_IMAGE_REPEAT_STRETCH = 0,
+    GRAVITY_BORDER_IMAGE_REPEAT_REPEAT = 1,
+    GRAVITY_BORDER_IMAGE_REPEAT_ROUND = 2,
+    GRAVITY_BORDER_IMAGE_REPEAT_SPACE = 3
+} GravityCssBorderImageRepeat;
+
+/* CSS Backgrounds 3 §6: 9-slice border-image specification (zero-init = inactive). */
+typedef struct GravityCssBorderImage {
+    bool active;
+    bool slice_fill;
+    float slice[4];                  /* top, right, bottom, left */
+    bool slice_is_pct[4];
+    GravityCssLength width[4];       /* GRAVITY_LEN_NONE => unitless multiplier width_mult[i] */
+    float width_mult[4];
+    GravityCssLength outset[4];      /* GRAVITY_LEN_NONE => unitless multiplier outset_mult[i] */
+    float outset_mult[4];
+    GravityCssBorderImageRepeat repeat_x;
+    GravityCssBorderImageRepeat repeat_y;
+    GravityCssGradient gradient;     /* gradient source when border-image-source is a CSS gradient */
+    bool has_source_url;
+} GravityCssBorderImage;
+
+/* CSS Masking 1 §7.4 / §7.9: mask-mode & mask-composite (0 = spec initial values). */
+typedef enum GravityCssMaskMode {
+    GRAVITY_MASK_MODE_MATCH_SOURCE = 0,
+    GRAVITY_MASK_MODE_ALPHA = 1,
+    GRAVITY_MASK_MODE_LUMINANCE = 2
+} GravityCssMaskMode;
+
+typedef enum GravityCssMaskComposite {
+    GRAVITY_MASK_COMPOSITE_ADD = 0,
+    GRAVITY_MASK_COMPOSITE_SUBTRACT = 1,
+    GRAVITY_MASK_COMPOSITE_INTERSECT = 2,
+    GRAVITY_MASK_COMPOSITE_EXCLUDE = 3
+} GravityCssMaskComposite;
+
+/* CSS Text 4 §4.1: white-space-collapse (0 = derive from legacy white-space shorthand). */
+typedef enum GravityCssWhiteSpaceCollapse {
+    GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND = 0,
+    GRAVITY_WS_COLLAPSE_COLLAPSE = 1,
+    GRAVITY_WS_COLLAPSE_PRESERVE = 2,
+    GRAVITY_WS_COLLAPSE_PRESERVE_BREAKS = 3,
+    GRAVITY_WS_COLLAPSE_PRESERVE_SPACES = 4,
+    GRAVITY_WS_COLLAPSE_BREAK_SPACES = 5
+} GravityCssWhiteSpaceCollapse;
+
+/* CSS Text 3 §5.2 / §5.4 / §5.5 / §7.2 / §9.2 text breaking & alignment properties. */
+typedef enum GravityCssWordBreak {
+    GRAVITY_WORD_BREAK_NORMAL = 0,
+    GRAVITY_WORD_BREAK_BREAK_ALL = 1,
+    GRAVITY_WORD_BREAK_KEEP_ALL = 2,
+    GRAVITY_WORD_BREAK_BREAK_WORD = 3
+} GravityCssWordBreak;
+
+typedef enum GravityCssOverflowWrap {
+    GRAVITY_OVERFLOW_WRAP_NORMAL = 0,
+    GRAVITY_OVERFLOW_WRAP_BREAK_WORD = 1,
+    GRAVITY_OVERFLOW_WRAP_ANYWHERE = 2
+} GravityCssOverflowWrap;
+
+typedef enum GravityCssHyphens {
+    GRAVITY_HYPHENS_MANUAL = 0,
+    GRAVITY_HYPHENS_NONE = 1,
+    GRAVITY_HYPHENS_AUTO = 2
+} GravityCssHyphens;
+
+typedef enum GravityCssTextAlignLast {
+    GRAVITY_TEXT_ALIGN_LAST_AUTO = 0,
+    GRAVITY_TEXT_ALIGN_LAST_START = 1,
+    GRAVITY_TEXT_ALIGN_LAST_END = 2,
+    GRAVITY_TEXT_ALIGN_LAST_LEFT = 3,
+    GRAVITY_TEXT_ALIGN_LAST_RIGHT = 4,
+    GRAVITY_TEXT_ALIGN_LAST_CENTER = 5,
+    GRAVITY_TEXT_ALIGN_LAST_JUSTIFY = 6
+} GravityCssTextAlignLast;
+
+typedef enum GravityCssHangingPunctuationFlags {
+    GRAVITY_HANGING_PUNCT_NONE = 0,
+    GRAVITY_HANGING_PUNCT_FIRST = 1 << 0,
+    GRAVITY_HANGING_PUNCT_LAST = 1 << 1,
+    GRAVITY_HANGING_PUNCT_ALLOW_END = 1 << 2,
+    GRAVITY_HANGING_PUNCT_FORCE_END = 1 << 3
+} GravityCssHangingPunctuationFlags;
+
+/* CSS Contain 2 §4: content-visibility (0 = initial visible). */
+typedef enum GravityCssContentVisibility {
+    GRAVITY_CONTENT_VISIBILITY_VISIBLE = 0,
+    GRAVITY_CONTENT_VISIBILITY_AUTO = 1,
+    GRAVITY_CONTENT_VISIBILITY_HIDDEN = 2
+} GravityCssContentVisibility;
+
+/* CSS Basic UI 4 §7.1 / WHATWG Compat: appearance / -webkit-appearance (0 = auto). */
+typedef enum GravityCssAppearance {
+    GRAVITY_APPEARANCE_AUTO = 0,
+    GRAVITY_APPEARANCE_NONE = 1
+} GravityCssAppearance;
 
 typedef struct GravityComputedStyleExt {
     GravityCssAlign justify_items;
@@ -889,6 +1069,47 @@ typedef struct GravityComputedStyleExt {
     GravityCssLength mask_size_h;
     /* CSS Overflow 4 §2.3: scrollbar-gutter (0=auto, 1=stable, 2=stable both-edges) */
     uint8_t scrollbar_gutter;
+
+    /* Wave 0 ABI slots (Track 1A): border-image, background-origin, mask-mode/composite/clip/origin. */
+    GravityCssBorderImage border_image;
+    char border_image_url[GRAVITY_CSS_BORDER_IMAGE_URL_MAX];
+    bool has_background_origin;
+    GravityCssBoxArea background_origin;
+    GravityCssMaskMode mask_mode;
+    GravityCssMaskComposite mask_composite;
+    bool has_mask_clip;
+    GravityCssBoxArea mask_clip;
+    bool has_mask_origin;
+    GravityCssBoxArea mask_origin;
+
+    /* Wave 0 ABI slots (Track 1B): CSS Text 3/4, Overflow 3 clip-margin & hanging punctuation. */
+    GravityCssWhiteSpaceCollapse white_space_collapse;
+    GravityCssWordBreak word_break;
+    GravityCssOverflowWrap overflow_wrap;
+    GravityCssHyphens hyphens;
+    GravityCssTextAlignLast text_align_last;
+    bool has_tab_size;
+    bool tab_size_is_px;
+    float tab_size_value;
+    bool text_indent_hanging;
+    bool text_indent_each_line;
+    uint8_t hanging_punctuation_flags;
+    bool has_overflow_clip_margin;
+    float overflow_clip_margin_px;
+    GravityCssBoxArea overflow_clip_margin_box;
+
+    /* Wave 0 ABI slots (Track 1C): CSS Contain 2, Sizing 4, Anchor Positioning 1 & WHATWG Compat. */
+    GravityCssContentVisibility content_visibility;
+    bool aspect_ratio_auto;
+    bool anchor_scope_all;
+    char anchor_scope[GRAVITY_CSS_ANCHOR_NAME_MAX];
+    bool has_text_fill_color;
+    GravityCssColor text_fill_color;
+    float text_stroke_width_px;
+    bool has_text_stroke_color;
+    GravityCssColor text_stroke_color;
+    GravityCssAppearance appearance;
+    bool display_run_in;
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
