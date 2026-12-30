@@ -213,7 +213,8 @@ GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
                                 float letter_spacing_px = 0.0F,
                                 float word_spacing_px = 0.0F,
                                 bool force_default_metrics = false,
-                                float override_advance_em = 0.0F) noexcept;
+                                float override_advance_em = 0.0F,
+                                const GravityComputedStyleExt* style_ext = nullptr) noexcept;
 
 IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                        GravityBoxId box,

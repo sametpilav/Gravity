@@ -234,7 +234,7 @@ bool is_supported_css_property(std::string_view prop) noexcept {
     static constexpr auto kProps3 = std::to_array<std::string_view>({
         "row-gap", "rotate", "rx", "ry", "scale",
         "scroll-padding-bottom", "scroll-padding-left", "scroll-padding-right", "scroll-padding-top",
-        "scroll-snap-align", "scroll-snap-type", "shape-margin",
+        "scroll-snap-align", "scroll-snap-type", "scrollbar-gutter", "shape-margin",
         "stroke-dasharray", "stroke-dashoffset", "stroke-width",
         "tab-size", "table-layout", "text-align", "text-box-edge", "text-decoration",
         "text-decoration-color", "text-decoration-line", "text-indent", "text-orientation", "text-overflow",
@@ -2352,6 +2352,26 @@ bool validate_property_value_tokens(std::string_view raw_prop,
     }
     if (prop == "overflow-x" || prop == "overflow-y") {
         return check_single_kw({"visible", "hidden", "clip", "scroll", "auto"});
+    }
+    if (prop == "scrollbar-gutter") {
+        const auto parts = split_tokens_by_space(toks);
+        if (parts.size() == 1U && parts[0].size() == 1U && parts[0][0].kind == TokenKind::Ident) {
+            const std::string kw = ascii_lower(parts[0][0].text);
+            if (kw == "auto" || kw == "stable") {
+                if (out_canonical != nullptr) *out_canonical = kw;
+                return true;
+            }
+        }
+        if (parts.size() == 2U && parts[0].size() == 1U && parts[0][0].kind == TokenKind::Ident &&
+            parts[1].size() == 1U && parts[1][0].kind == TokenKind::Ident) {
+            const std::string a = ascii_lower(parts[0][0].text);
+            const std::string b = ascii_lower(parts[1][0].text);
+            if ((a == "stable" && b == "both-edges") || (a == "both-edges" && b == "stable")) {
+                if (out_canonical != nullptr) *out_canonical = "stable both-edges";
+                return true;
+            }
+        }
+        return false;
     }
     if (prop == "overflow") {
         const auto parts = split_tokens_by_space(toks);
@@ -5823,52 +5843,127 @@ void parse_font_face_block(const std::vector<Token>& tokens,
         if (d.name_lower == "font-family") {
             parse_font_family_tokens(d.value_tokens, entry.font_family);
         } else if (d.name_lower == "src") {
+            /* CSS Fonts 4 §4.3: evaluate src list in order, skip local() & unsupported formats, prefer woff2/ttf/otf/woff. */
             const auto src_items = split_tokens_by_comma(d.value_tokens);
+            int best_priority = -1;
+            std::string best_url;
+            uint8_t best_cred = 1U;
+            std::string best_integrity;
             for (const auto& si_toks : src_items) {
                 const auto parts = split_tokens_by_space(si_toks);
+                std::string cand_url;
+                uint8_t cand_cred = 1U;
+                std::string cand_integrity;
+                std::string fmt_hint;
+                bool is_local = false;
                 for (const auto& pt : parts) {
-                    if (pt.size() == 1U && (pt[0].kind == TokenKind::Url || pt[0].kind == TokenKind::String) &&
-                        !pt[0].text.empty()) {
-                        entry.src_url = pt[0].text;
-                        entry.has_src = true;
+                    if (pt.empty()) continue;
+                    if (pt[0].kind == TokenKind::Function && ascii_lower(pt[0].text) == "local") {
+                        is_local = true;
                         break;
                     }
-                    if (!pt.empty() && pt[0].kind == TokenKind::Function &&
-                        ascii_lower(pt[0].text) == "url") {
+                    if (pt[0].kind == TokenKind::Function && ascii_lower(pt[0].text) == "format") {
+                        for (size_t fi = 1U; fi < pt.size(); ++fi) {
+                            if (pt[fi].kind == TokenKind::String || pt[fi].kind == TokenKind::Ident) {
+                                fmt_hint = ascii_lower(pt[fi].text);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if (pt.size() == 1U && (pt[0].kind == TokenKind::Url || pt[0].kind == TokenKind::String) &&
+                        !pt[0].text.empty()) {
+                        cand_url = pt[0].text;
+                    } else if (pt[0].kind == TokenKind::Function && ascii_lower(pt[0].text) == "url") {
                         std::string uc, ru;
                         if (!parse_and_serialize_url_call(pt, uc, &ru) || ru.empty()) {
-                            entry.src_url.clear();
-                            entry.has_src = false;
+                            cand_url.clear();
                             break;
                         }
-                        entry.src_url = ru;
-                        entry.has_src = true;
+                        cand_url = ru;
                         if (uc.find("cross-origin(use-credentials)") != std::string::npos) {
-                            entry.credentials_mode = 2U;
+                            cand_cred = 2U;
                         } else {
-                            entry.credentials_mode = 1U;
+                            cand_cred = 1U;
                         }
                         if (const size_t ip = uc.find("integrity(\""); ip != std::string::npos) {
                             const size_t is = ip + 11U;
                             const size_t ie = uc.find('"', is);
                             if (ie != std::string::npos && ie > is) {
-                                entry.integrity = uc.substr(is, ie - is);
+                                cand_integrity = uc.substr(is, ie - is);
                             }
                         }
-                        break;
                     }
                 }
-                if (entry.has_src) break;
+                if (is_local || cand_url.empty()) continue;
+                const std::string url_l = ascii_lower(cand_url);
+                if (fmt_hint == "embedded-opentype" || fmt_hint == "eot" || fmt_hint == "svg" ||
+                    url_l.find(".eot") != std::string::npos) {
+                    continue;
+                }
+                int prio = 1;
+                if (fmt_hint == "woff2" || url_l.find(".woff2") != std::string::npos) prio = 4;
+                else if (fmt_hint == "truetype" || fmt_hint == "opentype" ||
+                         url_l.find(".ttf") != std::string::npos || url_l.find(".otf") != std::string::npos) prio = 3;
+                else if (fmt_hint == "woff" || url_l.find(".woff") != std::string::npos) prio = 2;
+                if (prio > best_priority) {
+                    best_priority = prio;
+                    best_url = std::move(cand_url);
+                    best_cred = cand_cred;
+                    best_integrity = std::move(cand_integrity);
+                }
             }
+            if (!best_url.empty()) {
+                entry.src_url = std::move(best_url);
+                entry.credentials_mode = best_cred;
+                entry.integrity = std::move(best_integrity);
+                entry.has_src = true;
+            }
+        } else if (d.name_lower == "unicode-range") {
+            /* CSS Fonts 4 §4.5 / CSS Syntax 3: preserve exact raw number+unit tokens (e.g. U+0000-00FF). */
+            std::string ur;
+            for (const Token& ut : d.value_tokens) {
+                if (ut.kind == TokenKind::Whitespace) continue;
+                if (ut.kind == TokenKind::Comma) {
+                    if (!ur.empty()) ur.push_back(',');
+                } else if (ut.kind == TokenKind::Delim) {
+                    ur.push_back(ut.delim);
+                } else if (ut.kind == TokenKind::Dimension) {
+                    if (!ut.text.empty()) ur.append(ut.text);
+                    else ur.append(std::to_string(static_cast<long>(std::lround(ut.number_value))));
+                    ur.append(ut.unit);
+                } else if (!ut.text.empty()) {
+                    ur.append(ut.text);
+                } else if (ut.kind == TokenKind::Number) {
+                    ur.append(std::to_string(static_cast<long>(std::lround(ut.number_value))));
+                }
+            }
+            entry.unicode_range = std::move(ur);
         } else if (d.name_lower == "font-weight" && !d.value_tokens.empty()) {
-            const Token& wt = d.value_tokens[0];
-            if (wt.kind == TokenKind::Ident) {
-                const std::string kw = ascii_lower(wt.text);
-                if (kw == "bold") entry.font_weight = GRAVITY_CSS_FONT_WEIGHT_BOLD;
-                else if (kw == "normal") entry.font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL;
-            } else if (wt.kind == TokenKind::Number) {
-                entry.font_weight = static_cast<uint16_t>(std::clamp<long>(
-                    static_cast<long>(std::lround(wt.number_value)), 1L, 1000L));
+            /* CSS Fonts 4 §4.4: font-weight descriptor accepts single keyword/number or two-value range (e.g. "100 900"). */
+            std::vector<uint16_t> wvals;
+            for (const Token& wt : d.value_tokens) {
+                if (wt.kind == TokenKind::Whitespace) continue;
+                if (wt.kind == TokenKind::Ident) {
+                    const std::string kw = ascii_lower(wt.text);
+                    if (kw == "bold") wvals.push_back(static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_BOLD));
+                    else if (kw == "normal") wvals.push_back(static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL));
+                } else if (wt.kind == TokenKind::Number) {
+                    wvals.push_back(static_cast<uint16_t>(std::clamp<long>(
+                        static_cast<long>(std::lround(wt.number_value)), 1L, 1000L)));
+                }
+            }
+            if (wvals.size() == 1U) {
+                entry.font_weight = wvals[0];
+                entry.font_weight_min = wvals[0];
+                entry.font_weight_max = wvals[0];
+            } else if (wvals.size() >= 2U) {
+                const uint16_t lo = std::min(wvals[0], wvals[1]);
+                const uint16_t hi = std::max(wvals[0], wvals[1]);
+                entry.font_weight_min = lo;
+                entry.font_weight_max = hi;
+                entry.font_weight = std::clamp<uint16_t>(
+                    static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL), lo, hi);
             }
         } else if (d.name_lower == "font-style" && !d.value_tokens.empty() &&
                    d.value_tokens[0].kind == TokenKind::Ident) {

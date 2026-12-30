@@ -132,6 +132,7 @@ struct JsUrlWrap {
 
 struct JsParamsWrap {
     GravityUrlSearchParams* params = nullptr;
+    bool owned = true;
 };
 
 struct JsWasmInstWrap {
@@ -6387,6 +6388,83 @@ JSValue js_native_css_supports_cond(JSContext* ctx, JSValueConst, int argc, JSVa
     return JS_NewBool(ctx, gravity_css_supports_condition(c.data(), c.size()));
 }
 
+/* CSSOM View §4.2: evaluate full CSS Media Queries 4 query list via native CSS engine. */
+JSValue js_native_css_eval_media(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_FALSE;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    const std::string q = js_to_std_string(ctx, argv[0]);
+    GravityCssResolveOptions mopts = gravity_css_default_resolve_options();
+    uint32_t vw = GRAVITY_DEFAULT_VIEWPORT_WIDTH;
+    uint32_t vh = GRAVITY_DEFAULT_VIEWPORT_HEIGHT;
+    if (vm != nullptr && vm->host.get_viewport_size != nullptr) {
+        vm->host.get_viewport_size(&vw, &vh, vm->host.host_ctx);
+    }
+    mopts.viewport_width_px = static_cast<float>(vw);
+    mopts.viewport_height_px = static_cast<float>(vh);
+    mopts.root_font_px = static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    return JS_NewBool(ctx, gravity_css_eval_media_query(q.data(), q.size(), &mopts));
+}
+
+/* HTML §4.12.1.1: evaluate a dynamically inserted external <script src=...> with currentScript bound. */
+JSValue js_native_eval_dynamic_script(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr || vm->destroying) return JS_UNDEFINED;
+    const std::string code = js_to_std_string(ctx, argv[0]);
+    if (code.empty()) return JS_UNDEFINED;
+    const std::string url = (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1]))
+                                ? js_to_std_string(ctx, argv[1])
+                                : std::string("<dynamic-script>");
+    GravityDocument* doc = nullptr;
+    const GravityNodeId sn =
+        (argc >= 3 && JS_IsObject(argv[2])) ? resolve_doc_node(vm, argv[2], &doc) : GRAVITY_NODE_INVALID;
+    if (doc != nullptr && sn != GRAVITY_NODE_INVALID) {
+        const DetachedNodeKey sk = doc_node_key(doc, sn);
+        if (gravity_dom_is_script_started(doc, sn) || vm->started_scripts.contains(sk)) {
+            return JS_UNDEFINED;
+        }
+        vm->started_scripts.insert(sk);
+        gravity_dom_mark_script_started(doc, sn);
+    }
+    if (sn != GRAVITY_NODE_INVALID) {
+        vm->script_exec_stack.push_back(sn);
+    }
+    (void)eval_with_flags(vm, code.data(), code.size(), url.c_str(), JS_EVAL_TYPE_GLOBAL);
+    if (sn != GRAVITY_NODE_INVALID && !vm->script_exec_stack.empty()) {
+        vm->script_exec_stack.pop_back();
+    }
+    return JS_UNDEFINED;
+}
+
+/* CSS Font Loading 3 §4: expose resolved external stylesheet @font-face entries to document.fonts. */
+JSValue js_native_list_page_font_faces(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr || vm->host.list_font_faces == nullptr) {
+        return JS_NewString(ctx, "[]");
+    }
+    GravityOwnedBuffer buf{};
+    const GravityAllocator* alloc = vm->adapter != nullptr ? vm->adapter->allocator : nullptr;
+    if (vm->host.list_font_faces(alloc, &buf, vm->host.host_ctx) != GRAVITY_OK ||
+        buf.data == nullptr || buf.length == 0U) {
+        gravity_owned_buffer_free(&buf);
+        return JS_NewString(ctx, "[]");
+    }
+    JSValue out = JS_NewStringLen(ctx, reinterpret_cast<const char*>(buf.data), buf.length);
+    gravity_owned_buffer_free(&buf);
+    return out;
+}
+
+JSValue js_doc_ready_state(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm != nullptr && vm->host.get_ready_state != nullptr) {
+        const GravityStrSpan sp = vm->host.get_ready_state(vm->host.host_ctx);
+        if (sp.data != nullptr && sp.length > 0U) {
+            return JS_NewStringLen(ctx, sp.data, sp.length);
+        }
+    }
+    return JS_NewString(ctx, "complete");
+}
+
 JSValue js_native_canonicalize_selector(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 1) return JS_NULL;
     const std::string s = js_to_std_string(ctx, argv[0]);
@@ -7874,11 +7952,36 @@ JSValue js_global_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     const std::string url_str = js_to_std_string(ctx, argv[0]);
     std::string method = "GET";
     std::string req_body;
+    std::string req_headers;
     uint8_t cred_mode = 1U; /* GRAVITY_CREDENTIALS_SAME_ORIGIN */
     if (argc >= 2 && JS_IsObject(argv[1])) {
         JSValue mv = JS_GetPropertyStr(ctx, argv[1], "method");
         if (!JS_IsUndefined(mv) && !JS_IsNull(mv)) method = js_to_std_string(ctx, mv);
         JS_FreeValue(ctx, mv);
+        JSValue hv = JS_GetPropertyStr(ctx, argv[1], "headers");
+        if (!JS_IsUndefined(hv) && !JS_IsNull(hv)) {
+            if (JS_IsString(hv)) {
+                req_headers = js_to_std_string(ctx, hv);
+            } else if (JS_IsObject(hv)) {
+                JSPropertyEnum* ptab = nullptr;
+                uint32_t plen = 0U;
+                if (JS_GetOwnPropertyNames(
+                        ctx, &ptab, &plen, hv, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+                    for (uint32_t hi = 0U; hi < plen; ++hi) {
+                        const char* kn = JS_AtomToCString(ctx, ptab[hi].atom);
+                        JSValue vv = JS_GetProperty(ctx, hv, ptab[hi].atom);
+                        if (kn != nullptr) {
+                            req_headers.append(kn).append(": ").append(js_to_std_string(ctx, vv)).append("\r\n");
+                            JS_FreeCString(ctx, kn);
+                        }
+                        JS_FreeValue(ctx, vv);
+                        JS_FreeAtom(ctx, ptab[hi].atom);
+                    }
+                    js_free(ctx, ptab);
+                }
+            }
+        }
+        JS_FreeValue(ctx, hv);
         JSValue bv = JS_GetPropertyStr(ctx, argv[1], "body");
         if (!JS_IsUndefined(bv) && !JS_IsNull(bv)) req_body = js_to_std_string(ctx, bv);
         JS_FreeValue(ctx, bv);
@@ -7897,7 +8000,8 @@ JSValue js_global_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
         vm->pending_fetches.emplace(f_id, JsPendingFetch{resolving[0], resolving[1]});
         const GravityStatus st = vm->host.begin_async_fetch_opts(
             url_str.data(), url_str.size(), method.data(), method.size(),
-            nullptr, 0U, reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
+            req_headers.empty() ? nullptr : req_headers.data(), req_headers.size(),
+            reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
             cred_mode, f_id, vm->host.host_ctx);
         if (st == GRAVITY_OK) return promise;
         vm->pending_fetches.erase(f_id);
@@ -8023,6 +8127,187 @@ void url_finalizer(JSRuntime*, JSValue val) {
     if (w != nullptr) { gravity_url_destroy(w->url); delete w; }
 }
 
+void params_finalizer(JSRuntime*, JSValue val) {
+    JSClassID cid = 0U;
+    auto* w = static_cast<JsParamsWrap*>(JS_GetAnyOpaque(val, &cid));
+    if (w != nullptr) {
+        if (w->owned && w->params != nullptr) gravity_url_search_params_destroy(w->params);
+        delete w;
+    }
+}
+
+JSValue make_url_search_params_js(JSContext* ctx,
+                                  QuickJsVmState* vm,
+                                  GravityUrlSearchParams* p,
+                                  bool owned,
+                                  JSValueConst owner_url) {
+    if (p == nullptr) return JS_ThrowTypeError(ctx, "OOM");
+    JSValue obj = JS_NewObjectClass(ctx, vm->params_class_id);
+    JS_SetOpaque(obj, new JsParamsWrap{p, owned});
+    if (!JS_IsUndefined(owner_url)) {
+        /* Pin parent URL object so live_params cannot dangle across GC cycles. */
+        (void)JS_DefinePropertyValueStr(
+            ctx, obj, "_gravityOwnerUrl", JS_DupValue(ctx, owner_url), 0);
+    }
+    auto p_get = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_NULL;
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return JS_NULL;
+        const std::string nm = js_to_std_string(c, av[0]);
+        GravityStrSpan sp{};
+        if (!gravity_url_search_params_get(pw->params, nm.data(), nm.size(), &sp)) return JS_NULL;
+        return JS_NewStringLen(c, sp.data ? sp.data : "", sp.length);
+    };
+    auto p_get_all = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
+        JSValue arr = JS_NewArray(c);
+        if (ac < 1) return arr;
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return arr;
+        const std::string nm = js_to_std_string(c, av[0]);
+        GravityStrSpan* vals = nullptr;
+        size_t cnt = 0U;
+        if (gravity_url_search_params_get_all(
+                pw->params, nm.data(), nm.size(), nullptr, &vals, &cnt) == GRAVITY_OK) {
+            for (size_t i = 0U; i < cnt; ++i) {
+                JS_SetPropertyUint32(
+                    c, arr, static_cast<uint32_t>(i),
+                    JS_NewStringLen(c, vals[i].data ? vals[i].data : "", vals[i].length));
+            }
+            gravity_url_search_params_free_values(nullptr, vals, cnt);
+        }
+        return arr;
+    };
+    auto p_has = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_FALSE;
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return JS_FALSE;
+        const std::string nm = js_to_std_string(c, av[0]);
+        if (ac >= 2 && !JS_IsUndefined(av[1])) {
+            const std::string val = js_to_std_string(c, av[1]);
+            return JS_NewBool(
+                c, gravity_url_search_params_has_value(
+                       pw->params, nm.data(), nm.size(), val.data(), val.size()));
+        }
+        return JS_NewBool(c, gravity_url_search_params_has(pw->params, nm.data(), nm.size()));
+    };
+    auto p_set = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return JS_UNDEFINED;
+        const std::string nm = js_to_std_string(c, av[0]);
+        const std::string val = js_to_std_string(c, av[1]);
+        gravity_url_search_params_set(pw->params, nm.data(), nm.size(), val.data(), val.size());
+        return JS_UNDEFINED;
+    };
+    auto p_append = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 2) return JS_UNDEFINED;
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return JS_UNDEFINED;
+        const std::string nm = js_to_std_string(c, av[0]);
+        const std::string val = js_to_std_string(c, av[1]);
+        gravity_url_search_params_append(pw->params, nm.data(), nm.size(), val.data(), val.size());
+        return JS_UNDEFINED;
+    };
+    auto p_delete = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1) return JS_UNDEFINED;
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return JS_UNDEFINED;
+        const std::string nm = js_to_std_string(c, av[0]);
+        if (ac >= 2 && !JS_IsUndefined(av[1])) {
+            const std::string val = js_to_std_string(c, av[1]);
+            gravity_url_search_params_delete_value(
+                pw->params, nm.data(), nm.size(), val.data(), val.size());
+        } else {
+            gravity_url_search_params_delete(pw->params, nm.data(), nm.size());
+        }
+        return JS_UNDEFINED;
+    };
+    auto p_sort = [](JSContext* c, JSValueConst tv, int, JSValueConst*) -> JSValue {
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw != nullptr && pw->params != nullptr) gravity_url_search_params_sort(pw->params);
+        return JS_UNDEFINED;
+    };
+    auto p_str = [](JSContext* c, JSValueConst tv, int, JSValueConst*) -> JSValue {
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return JS_NewString(c, "");
+        GravityOwnedBuffer ob{};
+        gravity_url_search_params_to_string(pw->params, nullptr, &ob);
+        JSValue r = JS_NewStringLen(
+            c, ob.data ? reinterpret_cast<const char*>(ob.data) : "", ob.length);
+        gravity_owned_buffer_free(&ob);
+        return r;
+    };
+    auto p_entries_arr = [](JSContext* c, JSValueConst tv, int, JSValueConst*) -> JSValue {
+        JSValue arr = JS_NewArray(c);
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return arr;
+        const size_t n = gravity_url_search_params_count(pw->params);
+        for (size_t i = 0U; i < n; ++i) {
+            const GravityStrSpan ks = gravity_url_search_params_name_at(pw->params, i);
+            const GravityStrSpan vs = gravity_url_search_params_value_at(pw->params, i);
+            JSValue pair = JS_NewArray(c);
+            JS_SetPropertyUint32(c, pair, 0U, JS_NewStringLen(c, ks.data ? ks.data : "", ks.length));
+            JS_SetPropertyUint32(c, pair, 1U, JS_NewStringLen(c, vs.data ? vs.data : "", vs.length));
+            JS_SetPropertyUint32(c, arr, static_cast<uint32_t>(i), pair);
+        }
+        return arr;
+    };
+    auto p_size = [](JSContext* c, JSValueConst tv, int, JSValueConst*) -> JSValue {
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        return JS_NewUint32(
+            c, (pw != nullptr && pw->params != nullptr)
+                   ? static_cast<uint32_t>(gravity_url_search_params_count(pw->params))
+                   : 0U);
+    };
+    auto p_foreach = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1 || !JS_IsFunction(c, av[0])) return JS_UNDEFINED;
+        auto* vm2 = vm_from_ctx(c);
+        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
+        if (pw == nullptr || pw->params == nullptr) return JS_UNDEFINED;
+        JSValueConst this_arg = (ac >= 2) ? av[1] : JS_UNDEFINED;
+        const size_t n = gravity_url_search_params_count(pw->params);
+        for (size_t i = 0U; i < n; ++i) {
+            const GravityStrSpan ks = gravity_url_search_params_name_at(pw->params, i);
+            const GravityStrSpan vs = gravity_url_search_params_value_at(pw->params, i);
+            JSValue args[3] = {
+                JS_NewStringLen(c, vs.data ? vs.data : "", vs.length),
+                JS_NewStringLen(c, ks.data ? ks.data : "", ks.length),
+                JS_DupValue(c, tv)};
+            JSValue r = JS_Call(c, av[0], this_arg, 3, args);
+            for (int k = 0; k < 3; ++k) JS_FreeValue(c, args[k]);
+            if (JS_IsException(r)) return r;
+            JS_FreeValue(c, r);
+        }
+        return JS_UNDEFINED;
+    };
+    JS_SetPropertyStr(ctx, obj, "get", JS_NewCFunction(ctx, p_get, "get", 1));
+    JS_SetPropertyStr(ctx, obj, "getAll", JS_NewCFunction(ctx, p_get_all, "getAll", 1));
+    JS_SetPropertyStr(ctx, obj, "has", JS_NewCFunction(ctx, p_has, "has", 2));
+    JS_SetPropertyStr(ctx, obj, "set", JS_NewCFunction(ctx, p_set, "set", 2));
+    JS_SetPropertyStr(ctx, obj, "append", JS_NewCFunction(ctx, p_append, "append", 2));
+    JS_SetPropertyStr(ctx, obj, "delete", JS_NewCFunction(ctx, p_delete, "delete", 2));
+    JS_SetPropertyStr(ctx, obj, "sort", JS_NewCFunction(ctx, p_sort, "sort", 0));
+    JS_SetPropertyStr(ctx, obj, "toString", JS_NewCFunction(ctx, p_str, "toString", 0));
+    JS_SetPropertyStr(ctx, obj, "_entries", JS_NewCFunction(ctx, p_entries_arr, "_entries", 0));
+    JS_SetPropertyStr(ctx, obj, "forEach", JS_NewCFunction(ctx, p_foreach, "forEach", 2));
+    JSAtom sz_atom = JS_NewAtom(ctx, "size");
+    (void)JS_DefinePropertyGetSet(
+        ctx, obj, sz_atom, JS_NewCFunction(ctx, p_size, "get size", 0), JS_UNDEFINED,
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, sz_atom);
+    return obj;
+}
+
 JSValue js_url_to_string(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     JSValue h = JS_GetPropertyStr(ctx, this_val, "href");
     if (JS_IsUndefined(h) || JS_IsNull(h)) {
@@ -8030,6 +8315,228 @@ JSValue js_url_to_string(JSContext* ctx, JSValueConst this_val, int, JSValueCons
         return JS_NewString(ctx, "");
     }
     return h;
+}
+
+JSValue js_url_get_href(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_href(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_href(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, av[0]);
+    (void)gravity_url_set_href(uw->url, s.data(), s.size());
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_protocol(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_scheme(uw->url);
+    if (sp.data == nullptr || sp.length == 0U) return JS_NewString(ctx, "");
+    std::string proto(sp.data, sp.length);
+    if (proto.back() != ':') proto.push_back(':');
+    return JS_NewStringLen(ctx, proto.data(), proto.size());
+}
+JSValue js_url_set_protocol(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_protocol(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_username(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_username(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_username(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_username(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_password(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_password(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_password(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_password(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_host(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_host(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_host(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_host(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_hostname(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_hostname(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_hostname(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_hostname(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_port(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr || !gravity_url_has_port(uw->url)) {
+        return JS_NewString(ctx, "");
+    }
+    const std::string ps = std::to_string(gravity_url_port(uw->url));
+    return JS_NewStringLen(ctx, ps.data(), ps.size());
+}
+JSValue js_url_set_port(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_port(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_pathname(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_pathname(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_pathname(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_pathname(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_search(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_search(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_search(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_search(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_hash(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "");
+    const GravityStrSpan sp = gravity_url_hash(uw->url);
+    return JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length);
+}
+JSValue js_url_set_hash(JSContext* ctx, JSValueConst tv, int ac, JSValueConst* av) {
+    if (ac < 1) return JS_UNDEFINED;
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw != nullptr && uw->url != nullptr) {
+        const std::string s = js_to_std_string(ctx, av[0]);
+        (void)gravity_url_set_hash(uw->url, s.data(), s.size());
+    }
+    return JS_UNDEFINED;
+}
+JSValue js_url_get_origin(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_NewString(ctx, "null");
+    /* WHATWG URL §6.1: serialize URL origin tuple as "scheme://host[:port]" or "null" for opaque origins. */
+    const GravityOrigin orig = gravity_url_origin(uw->url);
+    std::string orig_s = "null";
+    if (!orig.is_opaque && orig.scheme.data != nullptr && orig.scheme.length > 0U &&
+        orig.host.data != nullptr && orig.host.length > 0U) {
+        orig_s.assign(orig.scheme.data, orig.scheme.length);
+        orig_s.append("://");
+        orig_s.append(orig.host.data, orig.host.length);
+        if (gravity_url_has_port(uw->url) && orig.port > 0U) {
+            orig_s.push_back(':');
+            orig_s.append(std::to_string(orig.port));
+        }
+    }
+    return JS_NewStringLen(ctx, orig_s.data(), orig_s.size());
+}
+JSValue js_url_get_search_params(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* vm = vm_from_ctx(ctx);
+    auto* uw = static_cast<JsUrlWrap*>(JS_GetOpaque(tv, vm->url_class_id));
+    if (uw == nullptr || uw->url == nullptr) return JS_UNDEFINED;
+    JSValue cached = JS_GetPropertyStr(ctx, tv, "_gravitySp");
+    if (JS_IsObject(cached)) return cached;
+    JS_FreeValue(ctx, cached);
+    GravityUrlSearchParams* live_p = gravity_url_search_params(uw->url);
+    JSValue sp_obj = make_url_search_params_js(ctx, vm, live_p, false, tv);
+    if (JS_IsObject(sp_obj)) {
+        (void)JS_DefinePropertyValueStr(ctx, const_cast<JSValue&>(tv), "_gravitySp", JS_DupValue(ctx, sp_obj), 0);
+    }
+    return sp_obj;
+}
+JSValue js_url_can_parse(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_FALSE;
+    const std::string inp = js_to_std_string(ctx, argv[0]);
+    GravityUrl* base_u = nullptr;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        const std::string bs = js_to_std_string(ctx, argv[1]);
+        if (gravity_url_parse(bs.data(), bs.size(), nullptr, nullptr, &base_u) != GRAVITY_OK) {
+            return JS_FALSE;
+        }
+    }
+    const bool ok = gravity_url_can_parse(inp.data(), inp.size(), base_u);
+    gravity_url_destroy(base_u);
+    return JS_NewBool(ctx, ok);
 }
 
 JSValue js_url_ctor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -8047,71 +8554,62 @@ JSValue js_url_ctor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) 
     if (st != GRAVITY_OK || parsed == nullptr) return JS_ThrowTypeError(ctx, "Invalid URL");
     JSValue obj = JS_NewObjectClass(ctx, vm->url_class_id);
     JS_SetOpaque(obj, new JsUrlWrap{parsed});
-    auto set_sp = [&](const char* k, GravityStrSpan sp) {
-        JS_SetPropertyStr(ctx, obj, k, JS_NewStringLen(ctx, sp.data ? sp.data : "", sp.length));
-    };
-    set_sp("href", gravity_url_href(parsed));
-    set_sp("protocol", gravity_url_scheme(parsed));
-    set_sp("host", gravity_url_host(parsed));
-    set_sp("hostname", gravity_url_hostname(parsed));
-    set_sp("pathname", gravity_url_pathname(parsed));
-    set_sp("search", gravity_url_search(parsed));
-    set_sp("hash", gravity_url_hash(parsed));
-    const uint16_t prt = gravity_url_port(parsed);
-    const std::string prt_s = gravity_url_has_port(parsed) ? std::to_string(prt) : std::string{};
-    JS_SetPropertyStr(ctx, obj, "port", JS_NewStringLen(ctx, prt_s.data(), prt_s.size()));
     return obj;
-}
-
-void params_finalizer(JSRuntime*, JSValue val) {
-    JSClassID cid = 0U;
-    auto* w = static_cast<JsParamsWrap*>(JS_GetAnyOpaque(val, &cid));
-    if (w != nullptr) { gravity_url_search_params_destroy(w->params); delete w; }
 }
 
 JSValue js_params_ctor(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
-    const std::string q = argc >= 1 ? js_to_std_string(ctx, argv[0]) : std::string{};
-    const char* qp = (!q.empty() && q[0] == '?') ? (q.data() + 1U) : q.data();
-    const size_t ql = (!q.empty() && q[0] == '?') ? (q.size() - 1U) : q.size();
-    GravityUrlSearchParams* p = gravity_url_search_params_create(qp, ql, nullptr);
-    if (p == nullptr) return JS_ThrowTypeError(ctx, "OOM");
-    JSValue obj = JS_NewObjectClass(ctx, vm->params_class_id);
-    JS_SetOpaque(obj, new JsParamsWrap{p});
-    auto p_get = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
-        if (ac < 1) return JS_NULL;
-        auto* vm2 = vm_from_ctx(c);
-        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
-        if (pw == nullptr) return JS_NULL;
-        const std::string nm = js_to_std_string(c, av[0]);
-        GravityStrSpan sp{};
-        if (!gravity_url_search_params_get(pw->params, nm.data(), nm.size(), &sp)) return JS_NULL;
-        return JS_NewStringLen(c, sp.data ? sp.data : "", sp.length);
-    };
-    auto p_set = [](JSContext* c, JSValueConst tv, int ac, JSValueConst* av) -> JSValue {
-        if (ac < 2) return JS_UNDEFINED;
-        auto* vm2 = vm_from_ctx(c);
-        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
-        if (pw == nullptr) return JS_UNDEFINED;
-        const std::string nm = js_to_std_string(c, av[0]);
-        const std::string val = js_to_std_string(c, av[1]);
-        gravity_url_search_params_set(pw->params, nm.data(), nm.size(), val.data(), val.size());
-        return JS_UNDEFINED;
-    };
-    auto p_str = [](JSContext* c, JSValueConst tv, int, JSValueConst*) -> JSValue {
-        auto* vm2 = vm_from_ctx(c);
-        auto* pw = static_cast<JsParamsWrap*>(JS_GetOpaque(tv, vm2->params_class_id));
-        if (pw == nullptr) return JS_NewString(c, "");
-        GravityOwnedBuffer ob{};
-        gravity_url_search_params_to_string(pw->params, nullptr, &ob);
-        JSValue r = JS_NewStringLen(c, ob.data ? reinterpret_cast<const char*>(ob.data) : "", ob.length);
-        gravity_owned_buffer_free(&ob);
-        return r;
-    };
-    JS_SetPropertyStr(ctx, obj, "get", JS_NewCFunction(ctx, p_get, "get", 1));
-    JS_SetPropertyStr(ctx, obj, "set", JS_NewCFunction(ctx, p_set, "set", 2));
-    JS_SetPropertyStr(ctx, obj, "toString", JS_NewCFunction(ctx, p_str, "toString", 0));
-    return obj;
+    GravityUrlSearchParams* p = nullptr;
+    if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
+        p = gravity_url_search_params_create("", 0U, nullptr);
+        if (p != nullptr) {
+            if (JS_IsArray(argv[0])) {
+                JSValue lv = JS_GetPropertyStr(ctx, argv[0], "length");
+                uint32_t len = 0U;
+                (void)JS_ToUint32(ctx, &len, lv);
+                JS_FreeValue(ctx, lv);
+                for (uint32_t i = 0U; i < len; ++i) {
+                    JSValue item = JS_GetPropertyUint32(ctx, argv[0], i);
+                    if (JS_IsObject(item)) {
+                        JSValue k = JS_GetPropertyUint32(ctx, item, 0U);
+                        JSValue v = JS_GetPropertyUint32(ctx, item, 1U);
+                        const std::string ks = js_to_std_string(ctx, k);
+                        const std::string vs = js_to_std_string(ctx, v);
+                        gravity_url_search_params_append(p, ks.data(), ks.size(), vs.data(), vs.size());
+                        JS_FreeValue(ctx, k);
+                        JS_FreeValue(ctx, v);
+                    }
+                    JS_FreeValue(ctx, item);
+                }
+            } else {
+                JSPropertyEnum* ptab = nullptr;
+                uint32_t plen = 0U;
+                if (JS_GetOwnPropertyNames(
+                        ctx, &ptab, &plen, argv[0], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+                    for (uint32_t i = 0U; i < plen; ++i) {
+                        const char* kn = JS_AtomToCString(ctx, ptab[i].atom);
+                        JSValue v = JS_GetProperty(ctx, argv[0], ptab[i].atom);
+                        if (kn != nullptr) {
+                            const std::string vs = js_to_std_string(ctx, v);
+                            gravity_url_search_params_append(p, kn, std::strlen(kn), vs.data(), vs.size());
+                            JS_FreeCString(ctx, kn);
+                        }
+                        JS_FreeValue(ctx, v);
+                        JS_FreeAtom(ctx, ptab[i].atom);
+                    }
+                    js_free(ctx, ptab);
+                }
+            }
+        }
+    } else {
+        const std::string q = (argc >= 1 && !JS_IsUndefined(argv[0]))
+                                  ? js_to_std_string(ctx, argv[0])
+                                  : std::string{};
+        const char* qp = (!q.empty() && q[0] == '?') ? (q.data() + 1U) : q.data();
+        const size_t ql = (!q.empty() && q[0] == '?') ? (q.size() - 1U) : q.size();
+        p = gravity_url_search_params_create(qp, ql, nullptr);
+    }
+    return make_url_search_params_js(ctx, vm, p, true, JS_UNDEFINED);
 }
 
 void mo_finalizer(JSRuntime* rt, JSValue val) {
@@ -9026,7 +9524,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     def_prop(doc_obj, "currentScript", &js_doc_current_script, nullptr);
     def_prop(doc_obj, "activeElement", &js_doc_active_element, nullptr);
     def_prop(doc_obj, "cookie", &js_doc_get_cookie, &js_doc_set_cookie);
-    JS_SetPropertyStr(ctx, doc_obj, "readyState", JS_NewString(ctx, "complete"));
+    def_prop(doc_obj, "readyState", &js_doc_ready_state, nullptr);
     JS_SetPropertyStr(ctx, doc_obj, "nodeType", JS_NewInt32(ctx, kDomNodeTypeDocument));
     JS_SetPropertyStr(ctx, doc_obj, "nodeName", JS_NewString(ctx, "#document"));
 
@@ -9047,6 +9545,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "_gravityCssCanonProp", JS_NewCFunction(ctx, &js_native_css_canon_prop, "_gravityCssCanonProp", 2));
     JS_SetPropertyStr(ctx, global, "_gravityParseBaseCS", JS_NewCFunction(ctx, &js_native_parse_base_cs, "_gravityParseBaseCS", 1));
     JS_SetPropertyStr(ctx, global, "_gravityCssSupportsCond", JS_NewCFunction(ctx, &js_native_css_supports_cond, "_gravityCssSupportsCond", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityEvalMediaQuery", JS_NewCFunction(ctx, &js_native_css_eval_media, "_gravityEvalMediaQuery", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityEvalDynamicScript", JS_NewCFunction(ctx, &js_native_eval_dynamic_script, "_gravityEvalDynamicScript", 3));
+    JS_SetPropertyStr(ctx, global, "_gravityListPageFontFaces", JS_NewCFunction(ctx, &js_native_list_page_font_faces, "_gravityListPageFontFaces", 0));
     JS_SetPropertyStr(ctx, global, "_gravityCanonicalizeSelector", JS_NewCFunction(ctx, &js_native_canonicalize_selector, "_gravityCanonicalizeSelector", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNativeReplaceChildren", JS_NewCFunction(ctx, &js_native_replace_children, "_gravityNativeReplaceChildren", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNativeMoveBefore", JS_NewCFunction(ctx, &js_native_move_before, "_gravityNativeMoveBefore", 3));
@@ -9086,15 +9587,33 @@ void setup_dom_globals(QuickJsVmState* vm) {
     JS_SetPropertyStr(ctx, global, "removeEventListener", JS_NewCFunction(ctx, &js_doc_remove_event_listener, "removeEventListener", 3));
     JS_SetPropertyStr(ctx, global, "dispatchEvent", JS_NewCFunction(ctx, &js_doc_dispatch_event, "dispatchEvent", 1));
     JSValue url_proto = JS_NewObject(ctx);
+    def_prop(url_proto, "href", &js_url_get_href, &js_url_set_href);
+    def_prop(url_proto, "protocol", &js_url_get_protocol, &js_url_set_protocol);
+    def_prop(url_proto, "username", &js_url_get_username, &js_url_set_username);
+    def_prop(url_proto, "password", &js_url_get_password, &js_url_set_password);
+    def_prop(url_proto, "host", &js_url_get_host, &js_url_set_host);
+    def_prop(url_proto, "hostname", &js_url_get_hostname, &js_url_set_hostname);
+    def_prop(url_proto, "port", &js_url_get_port, &js_url_set_port);
+    def_prop(url_proto, "pathname", &js_url_get_pathname, &js_url_set_pathname);
+    def_prop(url_proto, "search", &js_url_get_search, &js_url_set_search);
+    def_prop(url_proto, "hash", &js_url_get_hash, &js_url_set_hash);
+    def_prop(url_proto, "origin", &js_url_get_origin, nullptr);
+    def_prop(url_proto, "searchParams", &js_url_get_search_params, nullptr);
     JS_SetPropertyStr(ctx, url_proto, "toString", JS_NewCFunction(ctx, &js_url_to_string, "toString", 0));
     JS_SetPropertyStr(ctx, url_proto, "toJSON", JS_NewCFunction(ctx, &js_url_to_string, "toJSON", 0));
     JS_SetPropertyStr(ctx, url_proto, "valueOf", JS_NewCFunction(ctx, &js_url_to_string, "valueOf", 0));
     JS_SetClassProto(ctx, vm->url_class_id, JS_DupValue(ctx, url_proto));
     JSValue url_ctor = JS_NewCFunction2(ctx, &js_url_ctor, "URL", 2, JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, url_ctor, "canParse", JS_NewCFunction(ctx, &js_url_can_parse, "canParse", 2));
     JS_SetConstructor(ctx, url_ctor, url_proto);
     JS_SetPropertyStr(ctx, global, "URL", url_ctor);
     JS_FreeValue(ctx, url_proto);
-    JS_SetPropertyStr(ctx, global, "URLSearchParams", JS_NewCFunction2(ctx, &js_params_ctor, "URLSearchParams", 1, JS_CFUNC_constructor, 0));
+    JSValue params_proto = JS_NewObject(ctx);
+    JS_SetClassProto(ctx, vm->params_class_id, JS_DupValue(ctx, params_proto));
+    JSValue params_ctor = JS_NewCFunction2(ctx, &js_params_ctor, "URLSearchParams", 1, JS_CFUNC_constructor, 0);
+    JS_SetConstructor(ctx, params_ctor, params_proto);
+    JS_SetPropertyStr(ctx, global, "URLSearchParams", params_ctor);
+    JS_FreeValue(ctx, params_proto);
     JS_SetPropertyStr(ctx, global, "MutationObserver", JS_NewCFunction2(ctx, &js_mo_ctor, "MutationObserver", 1, JS_CFUNC_constructor, 0));
     JSValue ce_obj = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, ce_obj, "define", JS_NewCFunction(ctx, &js_custom_elements_define, "define", 3));
@@ -10847,17 +11366,24 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  globalThis.TextDecoder = class TextDecoder { constructor(l){ this.encoding=l||'utf-8'; } decode(u){ return td.call(this, u); } };\n"
         "  globalThis.navigator = { userAgent: 'Gravity/0.1', language: 'en-US', languages: Object.freeze(['en-US', 'en']) };\n"
         "  globalThis.history = { length: 1, pushState(){}, replaceState(){} };\n"
+        "  if (globalThis.URLSearchParams && globalThis.URLSearchParams.prototype) {\n"
+        "    const usp = globalThis.URLSearchParams.prototype;\n"
+        "    usp.entries = function*(){ const a = this._entries ? this._entries() : []; for (let i = 0; i < a.length; i++) yield a[i]; };\n"
+        "    usp.keys = function*(){ const a = this._entries ? this._entries() : []; for (let i = 0; i < a.length; i++) yield a[i][0]; };\n"
+        "    usp.values = function*(){ const a = this._entries ? this._entries() : []; for (let i = 0; i < a.length; i++) yield a[i][1]; };\n"
+        "    usp[Symbol.iterator] = usp.entries;\n"
+        "  }\n"
         "  if (typeof globalThis.matchMedia !== 'function') {\n"
+        "    class MediaQueryList extends EventTarget {\n"
+        "      constructor(media, matches){ super(); this.media = media; this.matches = !!matches; this.onchange = null; }\n"
+        "      addListener(fn){ if (typeof fn === 'function') this.addEventListener('change', fn); }\n"
+        "      removeListener(fn){ if (typeof fn === 'function') this.removeEventListener('change', fn); }\n"
+        "    }\n"
+        "    globalThis.MediaQueryList = MediaQueryList;\n"
         "    globalThis.matchMedia = function matchMedia(q) {\n"
-        "      const s = String(q || '');\n"
-        "      let m = false;\n"
-        "      const w = Number(globalThis.innerWidth) || 0;\n"
-        "      const mx = /max-width\\s*:\\s*([0-9.]+)px/i.exec(s);\n"
-        "      const mn = /min-width\\s*:\\s*([0-9.]+)px/i.exec(s);\n"
-        "      if (mx && mn) m = (w >= Number(mn[1]) && w <= Number(mx[1]));\n"
-        "      else if (mx) m = (w <= Number(mx[1]));\n"
-        "      else if (mn) m = (w >= Number(mn[1]));\n"
-        "      return { matches: m, media: s, onchange: null, addListener(){}, removeListener(){}, addEventListener(){}, removeEventListener(){}, dispatchEvent(){ return false; } };\n"
+        "      const s = String(q === undefined ? '' : q);\n"
+        "      const m = (typeof globalThis._gravityEvalMediaQuery === 'function') ? !!globalThis._gravityEvalMediaQuery(s) : false;\n"
+        "      return new MediaQueryList(s, m);\n"
         "    };\n"
         "  }\n"
         "  class HTMLCollection { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
@@ -11946,7 +12472,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    uievents: () => new globalThis.UIEvent('')\n"
         "  };\n"
         "  const _stripQ = s => String(s||'').trim().replace(/^(['\"])(.*)\\1$/, '$2');\n"
-        "  const _unwrapUrl = s => { const st=String(s||'').trim(); const um=st.match(/^url\\(([\\s\\S]*)\\)$/i); if(!um) return st; const inner=um[1].trim(); const q=inner.match(/^(['\"])((?:\\\\.|(?!\\1).)*)\\1/); return q ? q[2] : inner.split(/\\s+/)[0]; };\n"
+        "  const _unwrapUrl = s => { const st=String(s||'').trim(); const um=st.match(/url\\(\\s*(?:\"((?:\\\\.|[^\"\\\\])*)\"|'((?:\\\\.|[^'\\\\])*)'|([^\\s)]+))\\s*\\)/i); if(!um) return st; return um[1] !== undefined ? um[1] : (um[2] !== undefined ? um[2] : (um[3] || st)); };\n"
         "  class FontFace {\n"
         "    constructor(family, source, descriptors={}){\n"
         "      this.family = _stripQ(family); this._src = (typeof source === 'string') ? _unwrapUrl(source) : source; this.style = (descriptors && descriptors.style) || 'normal'; this.weight = (descriptors && descriptors.weight) || '400';\n"
@@ -12061,11 +12587,23 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "      const parts = [];\n"
         "      if (dObj.querySelectorAll) { for (const stEl of dObj.querySelectorAll('style')) parts.push((stEl.sheet && typeof stEl.sheet._cssText === 'string') ? stEl.sheet._cssText : (stEl.textContent || '')); }\n"
         "      if (dObj._dynLinkCssList) { for (const cs of dObj._dynLinkCssList) parts.push(cs); }\n"
-        "      const combined = parts.join('\\n');\n"
+        "      const extJson = (dObj === document && typeof globalThis._gravityListPageFontFaces === 'function') ? String(globalThis._gravityListPageFontFaces() || '[]') : '[]';\n"
+        "      const combined = parts.join('\\n') + '\\n@@EXT@@' + extJson;\n"
         "      if (combined === _lastCssSig) return;\n"
         "      _lastCssSig = combined;\n"
         "      const winners = new Map(); const order = [];\n"
-        "      for (const e of _parseFontFacesFromCss(combined, b)) {\n"
+        "      try {\n"
+        "        const extArr = JSON.parse(extJson);\n"
+        "        if (Array.isArray(extArr)) {\n"
+        "          for (const e of extArr) {\n"
+        "            if (!e || !e.fam || !e.srcUrl) continue;\n"
+        "            const fk = String(e.fam).toLowerCase() + '|' + String(e.wt||'400') + '|' + String(e.st||'normal');\n"
+        "            if (!winners.has(fk)) order.push(fk);\n"
+        "            winners.set(fk, { fam: String(e.fam), srcUrl: String(e.srcUrl), cred: String(e.cred||'same-origin'), integ: String(e.integ||''), st: String(e.st||'normal'), wt: String(e.wt||'400'), rk: 0 });\n"
+        "          }\n"
+        "        }\n"
+        "      } catch (_) {}\n"
+        "      for (const e of _parseFontFacesFromCss(parts.join('\\n'), b)) {\n"
         "        const fk = e.fam.toLowerCase() + '|' + e.wt + '|' + e.st;\n"
         "        const prev = winners.get(fk);\n"
         "        if (!prev) { order.push(fk); winners.set(fk, e); }\n"
@@ -12192,6 +12730,9 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    has(k){ return this._m.has(this._n(k)); }\n"
         "    delete(k){ this._m.delete(this._n(k)); }\n"
         "    entries(){ return this._m.entries(); }\n"
+        "    keys(){ return this._m.keys(); }\n"
+        "    values(){ return this._m.values(); }\n"
+        "    forEach(cb, thisArg){ for(const [k,v] of this._m.entries()) cb.call(thisArg, v, k, this); }\n"
         "    [Symbol.iterator](){ return this._m.entries(); }\n"
         "  }\n"
         "  class FormData {\n"
@@ -12241,7 +12782,11 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    return new Promise((resolve, reject) => {\n"
         "      let aborted = false;\n"
         "      if (sig) sig.addEventListener('abort', () => { aborted = true; reject(sig.reason || Object.assign(new Error('Aborted'), {name:'AbortError'})); });\n"
-        "      nativeFetch(req.url, { method: req.method, body: req.body, credentials: req.credentials }).then(raw => {\n"
+        "      let hdrStr = '';\n"
+        "      if (req.headers && typeof req.headers.forEach === 'function') {\n"
+        "        req.headers.forEach((v, k) => { hdrStr += k + ': ' + v + '\\r\\n'; });\n"
+        "      }\n"
+        "      nativeFetch(req.url, { method: req.method, headers: hdrStr, body: req.body, credentials: req.credentials }).then(raw => {\n"
         "        if (aborted) return;\n"
         "        raw.arrayBuffer().then(ab => { if(!aborted) resolve(new Response(ab, { status: raw.status })); }, reject);\n"
         "      }, err => { if(!aborted) reject(err); });\n"
@@ -12390,6 +12935,30 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    return { baseVal: list, animVal: list };\n"
         "  };\n"
         "  globalThis.SVGElement.prototype.createSVGTransform = function(){ return _mkSvgXfObj(); };\n"
+        "  globalThis.SVGElement.prototype.createSVGRect = function(){ return { x: 0, y: 0, width: 0, height: 0 }; };\n"
+        "  globalThis.SVGElement.prototype.createSVGPoint = function(){ return { x: 0, y: 0, matrixTransform(m){ return { x: (m&&m.a||1)*this.x + (m&&m.c||0)*this.y + (m&&m.e||0), y: (m&&m.b||0)*this.x + (m&&m.d||1)*this.y + (m&&m.f||0) }; } }; };\n"
+        "  globalThis.SVGElement.prototype.createSVGMatrix = function(){ return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; };\n"
+        "  if (Date.prototype && typeof Date.prototype.toLocaleDateString === 'function') {\n"
+        "    const _origToLocaleDate = Date.prototype.toLocaleDateString;\n"
+        "    const _monthsLong = ['January','February','March','April','May','June','July','August','September','October','November','December'];\n"
+        "    const _monthsShort = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];\n"
+        "    Date.prototype.toLocaleDateString = function(locales, opts) {\n"
+        "      if (opts && typeof opts === 'object' && !Number.isNaN(this.getTime())) {\n"
+        "        const m = this.getMonth(), d = this.getDate(), y = this.getFullYear();\n"
+        "        const mStr = opts.month === 'long' ? _monthsLong[m] : (opts.month === 'short' ? _monthsShort[m] : (opts.month === '2-digit' ? String(m + 1).padStart(2, '0') : (opts.month === 'numeric' ? String(m + 1) : '')));\n"
+        "        const dStr = opts.day === '2-digit' ? String(d).padStart(2, '0') : (opts.day === 'numeric' ? String(d) : '');\n"
+        "        const yStr = opts.year === '2-digit' ? String(y).slice(-2) : (opts.year === 'numeric' ? String(y) : '');\n"
+        "        if (mStr || dStr || yStr) {\n"
+        "          if (opts.month === 'long' || opts.month === 'short') {\n"
+        "            const md = [mStr, dStr].filter(Boolean).join(' ');\n"
+        "            return yStr ? (md ? md + ', ' + yStr : yStr) : md;\n"
+        "          }\n"
+        "          return [mStr, dStr, yStr].filter(Boolean).join('/');\n"
+        "        }\n"
+        "      }\n"
+        "      return _origToLocaleDate.apply(this, arguments);\n"
+        "    };\n"
+        "  }\n"
         "  globalThis.SVGElement.prototype.getBBox = function(){\n"
         "    const t = String(this.localName||'').toLowerCase();\n"
         "    const num = (a,d=0) => { const v = parseFloat(this.getAttribute(a)); return Number.isFinite(v) ? v : d; };\n"
@@ -12752,7 +13321,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    });\n"
         "  }\n"
         "  _syncLocFrag();\n"
-        "  const syncLoc = u => { if(!u) return; try { const resolved = new URL(String(u), curUrlStr); curUrlStr = resolved.href; const rh = (resolved.hash === '#') ? '' : String(resolved.hash || ''); if(globalThis.location) { globalThis.location.href = resolved.href; globalThis.location.pathname = resolved.pathname; globalThis.location.search = resolved.search; globalThis.location.hash = rh; } _syncLocFrag(); }catch(_){} };\n"
+        "  const syncLoc = u => { if(!u) return; try { const resolved = new URL(String(u), curUrlStr); curUrlStr = resolved.href; const rh = (resolved.hash === '#') ? '' : String(resolved.hash || ''); if(globalThis.location) { globalThis.location.href = resolved.href; globalThis.location.hash = rh; } _syncLocFrag(); }catch(_){} };\n"
         "  globalThis.history = {\n"
         "    get length(){ return globalThis._gravityHistoryLen(); },\n"
         "    get state(){ return globalThis._gravityHistoryState(); },\n"
@@ -16813,15 +17382,20 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  }\n"
         "  if (globalThis.HTMLLinkElement) {\n"
         "    const lp = globalThis.HTMLLinkElement.prototype;\n"
-        "    for (const pr of ['rel','title']) Object.defineProperty(lp, pr, { get(){ return this.getAttributeNS(null, pr) || ''; }, set(v){ this.setAttributeNS(null, pr, String(v)); }, configurable: true });\n"
+        "    for (const pr of ['rel','title','media','type','as','crossOrigin','integrity','hreflang','referrerPolicy']) Object.defineProperty(lp, pr, { get(){ return this.getAttributeNS(null, pr.toLowerCase()) || ''; }, set(v){ this.setAttributeNS(null, pr.toLowerCase(), String(v)); }, configurable: true });\n"
         "    Object.defineProperty(lp, 'href', { get(){ if(!this.hasAttributeNS(null,'href')) return ''; const raw=this.getAttributeNS(null,'href')||''; try{ const b=(this.ownerDocument&&this.ownerDocument.baseURI)||document.baseURI||'about:blank'; return new URL(raw, b).href; }catch(_){ return raw; } }, set(v){ this.setAttributeNS(null, 'href', String(v)); }, configurable: true });\n"
         "    const _maybeLoadLinkSheet = (node) => {\n"
         "      if (!node || node.nodeType !== 1) return;\n"
-        "      if (node.tagName !== 'LINK' && !node.firstChild) return;\n"
+        "      if (node.tagName !== 'LINK' && node.tagName !== 'SCRIPT' && !node.firstChild) return;\n"
         "      if (!node.isConnected) return;\n"
         "      const targets = [];\n"
+        "      const scripts = [];\n"
         "      if (node.tagName === 'LINK') targets.push(node);\n"
-        "      if (node.querySelectorAll) { for (const lk of node.querySelectorAll('link')) targets.push(lk); }\n"
+        "      if (node.tagName === 'SCRIPT') scripts.push(node);\n"
+        "      if (node.querySelectorAll) {\n"
+        "        for (const lk of node.querySelectorAll('link')) targets.push(lk);\n"
+        "        for (const sc of node.querySelectorAll('script')) scripts.push(sc);\n"
+        "      }\n"
         "      for (const lk of targets) {\n"
         "        const rel = String(lk.getAttributeNS ? lk.getAttributeNS(null, 'rel') : lk.rel || '').toLowerCase();\n"
         "        const href = lk.href || '';\n"
@@ -16843,6 +17417,25 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "          lk.dispatchEvent(ev);\n"
         "          if (typeof lk.onload === 'function') lk.onload(ev);\n"
         "        }).catch(() => {});\n"
+        "      }\n"
+        "      for (const sc of scripts) {\n"
+        "        const src = sc.src || '';\n"
+        "        if (!src || sc._gravityDynScriptStarted) continue;\n"
+        "        const tp = String((sc.getAttributeNS ? sc.getAttributeNS(null, 'type') : '') || '').trim().toLowerCase();\n"
+        "        if (tp && tp !== 'text/javascript' && tp !== 'application/javascript' && tp !== 'text/ecmascript' && tp !== 'application/ecmascript') continue;\n"
+        "        sc._gravityDynScriptStarted = true;\n"
+        "        globalThis.fetch(src).then(r => (r && r.ok) ? r.text() : '').then(code => {\n"
+        "          if (code && typeof globalThis._gravityEvalDynamicScript === 'function') {\n"
+        "            globalThis._gravityEvalDynamicScript(code, src, sc);\n"
+        "          }\n"
+        "          const ev = new globalThis.Event('load');\n"
+        "          sc.dispatchEvent(ev);\n"
+        "          if (typeof sc.onload === 'function') sc.onload(ev);\n"
+        "        }).catch(() => {\n"
+        "          const ev = new globalThis.Event('error');\n"
+        "          sc.dispatchEvent(ev);\n"
+        "          if (typeof sc.onerror === 'function') sc.onerror(ev);\n"
+        "        });\n"
         "      }\n"
         "    };\n"
         "    const _epOrigApp = ep.appendChild;\n"
@@ -16873,7 +17466,10 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "    if (ep.remove) { const _origRm = ep.remove; ep.remove = function(){ if(this.localName==='dialog'&&globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(this, false); if(globalThis._gravityExitFsIfTarget) globalThis._gravityExitFsIfTarget(this); return _origRm.apply(this, arguments); }; }\n"
         "    if (ep.removeChild) { const _origRC = ep.removeChild; ep.removeChild = function(ch){ if(ch&&ch.localName==='dialog'&&globalThis._gravitySetTopLayer) globalThis._gravitySetTopLayer(ch, false); if(ch&&globalThis._gravityExitFsIfTarget) globalThis._gravityExitFsIfTarget(ch); return _origRC.apply(this, arguments); }; }\n"
         "  }\n"
-        "  if (globalThis.HTMLScriptElement) Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'text', { get(){ return this.textContent; }, set(v){ this.textContent = v==null?'':String(v); }, configurable: true });\n"
+        "  if (globalThis.HTMLScriptElement) {\n"
+        "    Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'text', { get(){ return this.textContent; }, set(v){ this.textContent = v==null?'':String(v); }, configurable: true });\n"
+        "    Object.defineProperty(globalThis.HTMLScriptElement.prototype, 'src', { get(){ const raw = this.getAttribute('src'); if (!raw) return ''; try { const base = (globalThis.document && globalThis.document.baseURI) || (globalThis.location && globalThis.location.href) || ''; return base ? new globalThis.URL(raw, base).href : raw; } catch(_) { return raw; } }, set(v){ this.setAttribute('src', v==null?'':String(v)); }, configurable: true });\n"
+        "  }\n"
         "  if (globalThis.HTMLOptionElement) {\n"
         "    const optSel = new WeakMap();\n"
         "    const findOptSelect = opt => { let p=opt.parentNode; if(p&&p.localName==='optgroup') p=p.parentNode; return (p&&p.localName==='select')?p:null; };\n"
@@ -17191,7 +17787,8 @@ void setup_dom_globals(QuickJsVmState* vm) {
         "  const _origRAF = globalThis.requestAnimationFrame;\n"
         "  let _lastRafTs = -1;\n"
         "  if (_origRAF) globalThis.requestAnimationFrame = cb => _origRAF(ts => { if (ts !== _lastRafTs) { _lastRafTs = ts; _fixupInertFocus(); _flushScrolls(); } return cb(ts); });\n"
-        "  class XPathException extends Error { constructor(code, msg){ super(msg||'XPathException'); this.code=code; this.name='XPathException'; } }\n"
+        "  class XPathException extends Error { constructor(code, msg){ super(msg||'XPathException'); this.code=code; this.name='XPathException'; } }\n";
+    static constexpr std::string_view kBootDomTraversalPart3Js =
         "  XPathException.INVALID_EXPRESSION_ERR = 51; XPathException.TYPE_ERR = 52;\n"
         "  globalThis.XPathException = XPathException;\n"
         "  class XPathResult {\n"
@@ -17389,7 +17986,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
                       kBootDomCssInterpExtrasJs.size() +
                       kBootDomTraversalPart1bJs.size() + kBootDomTraversalPart1cJs.size() +
                       kBootDomTraversalPart1dJs.size() +
-                      kBootDomTraversalPart2Js.size());
+                      kBootDomTraversalPart2Js.size() + kBootDomTraversalPart3Js.size());
     boot_trav.append(kBootDomTraversalPart1aJs);
     boot_trav.append(kBootDomCssInterpExtrasJs);
     boot_trav.append(kBootDomTransformJs);
@@ -17397,6 +17994,7 @@ void setup_dom_globals(QuickJsVmState* vm) {
     boot_trav.append(kBootDomTraversalPart1cJs);
     boot_trav.append(kBootDomTraversalPart1dJs);
     boot_trav.append(kBootDomTraversalPart2Js);
+    boot_trav.append(kBootDomTraversalPart3Js);
     JSValue br_tr = JS_Eval(ctx, boot_trav.data(), boot_trav.size(),
                             "<gravity-boot-traversal>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(br_tr)) record_js_exception(vm);

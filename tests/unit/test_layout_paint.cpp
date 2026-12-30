@@ -2914,6 +2914,203 @@ int test_faz_a_d_position_area_try_fallbacks_stretch_and_overflow() {
     return 0;
 }
 
+int test_visual_parity_layout_transforms_flex_shadow_and_markers() {
+    static constexpr float kVpW = 1000.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr float kTolPx = 1.0F;
+    static constexpr float kClassicScrollbarPx = static_cast<float>(GRAVITY_CLASSIC_SCROLLBAR_PX);
+    static constexpr float kExpectedStableIcbW = kVpW - kClassicScrollbarPx;
+    static constexpr float kExpectedBothIcbW = kVpW - 2.0F * kClassicScrollbarPx;
+    static constexpr float kFlexChildNaturalH = 40.0F;
+    static constexpr float kCenterParentW = 400.0F;
+    static constexpr float kCenterBtnW = 100.0F;
+    static constexpr float kExpectedBtnX = (kCenterParentW - kCenterBtnW) * 0.5F;
+    static constexpr float kInlinePadLR = 10.0F;
+    static constexpr float kInlineExpectedMaxPadX = 2.0F * kInlinePadLR;
+    static constexpr uint32_t kShadowVpW = 120U;
+    static constexpr uint32_t kShadowVpH = 120U;
+    static constexpr size_t kRgbaStride = 4U;
+    static constexpr uint8_t kWhiteMin = 245U;
+    static constexpr uint8_t kRedShadowMin = 180U;
+    static constexpr uint8_t kRedShadowOtherMax = 30U;
+
+    /* 1. CSS Overflow 4 §2.3 root scrollbar-gutter: stable & stable both-edges ICB width & x-offset */
+    {
+        const std::string_view html_stable =
+            "<!doctype html><html style='scrollbar-gutter:stable;'><body style='margin:0;'>"
+            "<div id='f' style='height:20px;'></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html_stable.data(), html_stable.size(), nullptr, &doc) == GRAVITY_OK);
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = kVpW;
+        copts.viewport_height_px = kVpH;
+        GravityStyleTree* st = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &copts, nullptr, &st) == GRAVITY_OK && st != nullptr);
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = kVpW;
+        lopts.viewport_height_px = kVpH;
+        auto lt = gravity::LayoutTree::compute(doc, st, &lopts);
+        GravityLayoutBoxView bv{};
+        const GravityNodeId fn = gravity::CssSelector::parse("#f").query_first(doc);
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt.handle(), lt.box_for(fn), &bv));
+        GRAVITY_TEST_CHECK(std::fabs(bv.border_box.x) <= kTolPx);
+        GRAVITY_TEST_CHECK(std::fabs(bv.border_box.width - kExpectedStableIcbW) <= kTolPx);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+    {
+        const std::string_view html_both =
+            "<!doctype html><html style='scrollbar-gutter:stable both-edges;'><body style='margin:0;'>"
+            "<div id='f' style='height:20px;'></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html_both.data(), html_both.size(), nullptr, &doc) == GRAVITY_OK);
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = kVpW;
+        copts.viewport_height_px = kVpH;
+        GravityStyleTree* st = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &copts, nullptr, &st) == GRAVITY_OK && st != nullptr);
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = kVpW;
+        lopts.viewport_height_px = kVpH;
+        auto lt = gravity::LayoutTree::compute(doc, st, &lopts);
+        GravityLayoutBoxView bv{};
+        const GravityNodeId fn = gravity::CssSelector::parse("#f").query_first(doc);
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(lt.handle(), lt.box_for(fn), &bv));
+        GRAVITY_TEST_CHECK(std::fabs(bv.border_box.x - kClassicScrollbarPx) <= kTolPx);
+        GRAVITY_TEST_CHECK(std::fabs(bv.border_box.width - kExpectedBothIcbW) <= kTolPx);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    /* 2. Indefinite column-flex height:auto; max-height non-stretch, <button> margin:0 auto,
+          single GRAVITY_BOX_INLINE padding, percentage translateY(-50%), multi-line underline & list markers */
+    {
+        const std::string_view html =
+            "<!doctype html><html><head><style>"
+            "body { margin: 0; font-size: 16px; line-height: 20px; }"
+            "#col { display: flex; flex-direction: column; max-height: 300px; width: 200px; }"
+            "#col_child { flex: 1 0 auto; height: 40px; }"
+            "#wrap { width: 400px; }"
+            "#btn { display: block; width: 100px; margin: 0 auto; padding: 0; border: 0; }"
+            "#inl { padding: 0 10px; border: 0; }"
+            "#pct_tr { position: absolute; left: 10px; top: 200px; width: 80px; height: 100px; "
+            "  background: rgb(0, 128, 0); transform: translateY(-50%); }"
+            "#wrap_u { width: 90px; }"
+            "#wrap_u a { text-decoration: underline; }"
+            "#ul { list-style-type: disc; padding-left: 30px; }"
+            "#ol { list-style-type: decimal; padding-left: 30px; }"
+            "</style></head><body>"
+            "<div id='col'><div id='col_child'></div></div>"
+            "<div id='wrap'><button id='btn'>Go</button></div>"
+            "<div><span id='inl'>AB</span></div>"
+            "<div id='pct_tr'></div>"
+            "<div id='wrap_u'><a href='#'>alpha beta gamma delta epsilon</a></div>"
+            "<ul id='ul'><li>Item</li></ul>"
+            "<ol id='ol'><li>First</li></ol>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        auto st = gravity::StyleTree::resolve_document(doc);
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = kVpW;
+        lopts.viewport_height_px = kVpH;
+        auto lt = gravity::LayoutTree::compute(doc, st.handle(), &lopts);
+
+        auto box_of = [&](const char* sel) -> GravityLayoutBoxView {
+            GravityLayoutBoxView v{};
+            const GravityNodeId n = gravity::CssSelector::parse(sel).query_first(doc);
+            if (n != GRAVITY_NODE_INVALID) (void)gravity_layout_get_box(lt.handle(), lt.box_for(n), &v);
+            return v;
+        };
+
+        /* Indefinite column-flex height:auto;max-height:300px stays at natural child height 40px */
+        const GravityLayoutBoxView col = box_of("#col");
+        const GravityLayoutBoxView child = box_of("#col_child");
+        GRAVITY_TEST_CHECK(std::fabs(col.border_box.height - kFlexChildNaturalH) <= kTolPx);
+        GRAVITY_TEST_CHECK(std::fabs(child.border_box.height - kFlexChildNaturalH) <= kTolPx);
+
+        /* <button style="display:block;width:100px;margin:0 auto"> centers at x=150 */
+        const GravityLayoutBoxView btn = box_of("#btn");
+        GRAVITY_TEST_CHECK(std::fabs(btn.border_box.x - kExpectedBtnX) <= kTolPx);
+
+        /* GRAVITY_BOX_INLINE padding applied once (border_box.width - content_box.width == 20px) */
+        const GravityLayoutBoxView inl = box_of("#inl");
+        GRAVITY_TEST_CHECK(std::fabs((inl.border_box.width - inl.content_box.width) - kInlineExpectedMaxPadX) <= kTolPx);
+
+        /* Display list: percentage translateY(-50%) on 100px box -> translate dy=-50;
+           multi-line underlined link emits >= 2 GRAVITY_PAINT_TEXT_DECORATION commands;
+           outside list markers emit decimal "1." and disc marker. */
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(gravity_paint_build_display_list(lt.handle(), nullptr, &dl) == GRAVITY_OK &&
+                           dl != nullptr);
+        bool saw_pct_translate = false;
+        size_t underline_cmd_count = 0U;
+        bool saw_decimal_marker = false;
+        const size_t ncmd = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < ncmd; ++i) {
+            GravityPaintCommand cmd{};
+            if (!gravity_display_list_get_command(dl, i, &cmd)) continue;
+            if (cmd.kind == GRAVITY_PAINT_PUSH_TRANSFORM &&
+                std::fabs(cmd.transform.ty - (-50.0F)) <= kTolPx) {
+                saw_pct_translate = true;
+            } else if (cmd.kind == GRAVITY_PAINT_TEXT_DECORATION) {
+                ++underline_cmd_count;
+            } else if (cmd.kind == GRAVITY_PAINT_DRAW_TEXT && cmd.text.data != nullptr) {
+                const std::string_view tv(cmd.text.data, cmd.text.length);
+                if (tv.find("1.") != std::string_view::npos) saw_decimal_marker = true;
+            }
+        }
+        GRAVITY_TEST_CHECK(saw_pct_translate);
+        GRAVITY_TEST_CHECK(underline_cmd_count >= 2U);
+        GRAVITY_TEST_CHECK(saw_decimal_marker);
+
+        gravity_display_list_destroy(dl);
+        gravity_document_destroy(doc);
+    }
+
+    /* 3. CSS Backgrounds 3 §7.1.1 outer box-shadow border-box interior cutout */
+    {
+        const std::string_view html =
+            "<!doctype html><html><body style='margin:0;background:#ffffff;'>"
+            "<div style='position:absolute;left:20px;top:20px;width:60px;height:40px;"
+            "background:transparent;box-shadow:0 8px 0 0 rgb(220,0,0);'></div>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = static_cast<float>(kShadowVpW);
+        copts.viewport_height_px = static_cast<float>(kShadowVpH);
+        GravityStyleTree* st = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &copts, nullptr, &st) == GRAVITY_OK && st != nullptr);
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = static_cast<float>(kShadowVpW);
+        lopts.viewport_height_px = static_cast<float>(kShadowVpH);
+        auto lt = gravity::LayoutTree::compute(doc, st, &lopts);
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(gravity_paint_build_display_list(lt.handle(), nullptr, &dl) == GRAVITY_OK);
+        GravityFramebuffer* fb = nullptr;
+        GRAVITY_TEST_CHECK(gravity_framebuffer_create(kShadowVpW, kShadowVpH, nullptr, &fb) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_paint_rasterize(dl, nullptr, fb) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* px = gravity_framebuffer_pixels(fb, &fb_len);
+        GRAVITY_TEST_CHECK(px != nullptr && fb_len == static_cast<size_t>(kShadowVpW) * kShadowVpH * kRgbaStride);
+        /* Inside the transparent border-box (x=50, y=40): must remain pure white (cut out). */
+        const size_t inside_i = (static_cast<size_t>(40U) * kShadowVpW + 50U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px[inside_i] >= kWhiteMin && px[inside_i + 1U] >= kWhiteMin &&
+                           px[inside_i + 2U] >= kWhiteMin);
+        /* Directly below border-box in the 8px shadow band (x=50, y=64): must be red shadow. */
+        const size_t below_i = (static_cast<size_t>(64U) * kShadowVpW + 50U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px[below_i] >= kRedShadowMin && px[below_i + 1U] <= kRedShadowOtherMax &&
+                           px[below_i + 2U] <= kRedShadowOtherMax);
+        gravity_framebuffer_destroy(fb);
+        gravity_display_list_destroy(dl);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2950,5 +3147,6 @@ int main() {
     GRAVITY_RUN_TEST(test_line_clamp_baselines_horz_and_vertical);
     GRAVITY_RUN_TEST(test_table_width_redistribution_and_empty_baseline_rules);
     GRAVITY_RUN_TEST(test_faz_a_d_position_area_try_fallbacks_stretch_and_overflow);
+    GRAVITY_RUN_TEST(test_visual_parity_layout_transforms_flex_shadow_and_markers);
     GRAVITY_TEST_SUMMARY();
 }

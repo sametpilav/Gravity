@@ -624,6 +624,8 @@ typedef struct GravityCssResolveOptions {
     const float* loaded_font_ch_ratios; /* '0' advance / font-size; <= 0 when unavailable */
     const float* loaded_font_lh_ratios; /* (ascent + descent) / font-size; <= 0 when unavailable */
     size_t loaded_font_count;
+    /* Optional CSS Inline 3 §2.2 normal line-height callback (shares measure_ch_user_ctx). */
+    GravityCssMeasureChFn measure_normal_lh_px;
 } GravityCssResolveOptions;
 
 typedef enum GravityCssTextDecorationLine {
@@ -658,6 +660,7 @@ typedef struct GravityCssFontFaceRule {
     uint8_t credentials_mode; /* GravityCredentialsMode: 1=same-origin(anonymous), 2=include(use-credentials) */
     bool italic;
     bool has_src;
+    char unicode_range[GRAVITY_CSS_FONT_FAMILY_MAX]; /* CSS Fonts 4 §4.5 unicode-range descriptor */
 } GravityCssFontFaceRule;
 
 typedef enum GravityCssAlignSpecFlags {
@@ -707,6 +710,13 @@ typedef struct GravityCssPositionTryCandidate {
     GravityCssAnchorSpec anchor_sizes[2];
     GravityCssPositionAreaTracks area;
 } GravityCssPositionTryCandidate;
+
+/* CSS Overflow 4 §2.3: scrollbar-gutter property */
+typedef enum GravityCssScrollbarGutter {
+    GRAVITY_SCROLLBAR_GUTTER_AUTO = 0,
+    GRAVITY_SCROLLBAR_GUTTER_STABLE = 1,
+    GRAVITY_SCROLLBAR_GUTTER_STABLE_BOTH = 2
+} GravityCssScrollbarGutter;
 
 typedef struct GravityComputedStyleExt {
     GravityCssAlign justify_items;
@@ -863,6 +873,19 @@ typedef struct GravityComputedStyleExt {
     GravityCssLength contain_intrinsic_height; /* CSS Sizing L4 contain-intrinsic-height (NONE = none) */
     uint32_t line_clamp; /* CSS Overflow 4 line-clamp / -webkit-line-clamp (0 = none) */
     GravityCssTextTransform text_transform; /* CSS Text 3 §2.1 text-transform */
+    /* CSS Masking 1 §7 mask-size / mask-position / mask-repeat */
+    GravityCssBgRepeat mask_repeat;
+    GravityCssBgSizeKind mask_size_kind;
+    float mask_pos_x_pct;
+    float mask_pos_y_pct;
+    float mask_pos_x_px;
+    float mask_pos_y_px;
+    bool mask_pos_x_is_px;
+    bool mask_pos_y_is_px;
+    GravityCssLength mask_size_w;
+    GravityCssLength mask_size_h;
+    /* CSS Overflow 4 §2.3: scrollbar-gutter (0=auto, 1=stable, 2=stable both-edges) */
+    uint8_t scrollbar_gutter;
 } GravityComputedStyleExt;
 
 typedef struct GravityCssStylesheet GravityCssStylesheet;
@@ -1099,6 +1122,13 @@ size_t gravity_css_style_tree_font_face_count(const GravityStyleTree* tree);
 bool gravity_css_style_tree_font_face_at(const GravityStyleTree* tree,
                                          size_t index,
                                          GravityCssFontFaceRule* out_rule);
+/* Non-truncating @font-face resolved src URL (supports multi-KiB data: font URIs) and CSS Fonts 4 weight range. */
+GravityStrSpan gravity_css_style_tree_font_face_src_url(const GravityStyleTree* tree,
+                                                        size_t index);
+bool gravity_css_style_tree_font_face_weight_range(const GravityStyleTree* tree,
+                                                   size_t index,
+                                                   uint16_t* out_min_weight,
+                                                   uint16_t* out_max_weight);
 bool gravity_css_style_tree_custom_scrollbar_size(const GravityStyleTree* tree,
                                                   float* out_width_px,
                                                   float* out_height_px);

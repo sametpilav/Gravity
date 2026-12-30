@@ -73,6 +73,13 @@ GravityStatus gravity_codecs_add_font_for_lang(GravityCodecs* codecs,
                                                size_t font_len,
                                                const char* lang_tag_utf8,
                                                size_t lang_tag_len);
+GravityStatus gravity_codecs_add_font_for_family(GravityCodecs* codecs,
+                                                 const uint8_t* font_bytes,
+                                                 size_t font_len,
+                                                 const char* family_utf8,
+                                                 size_t family_len,
+                                                 uint16_t weight_override,
+                                                 bool italic_override);
 bool gravity_codecs_has_font(const GravityCodecs* codecs);
 
 GravityGlyphPort gravity_codecs_glyph_port(GravityCodecs* codecs);

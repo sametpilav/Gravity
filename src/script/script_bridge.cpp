@@ -8,6 +8,7 @@ struct QueuedScript {
     std::string source;
     std::string url;
     bool is_module = false;
+    GravityNodeId script_node = GRAVITY_NODE_INVALID;
 };
 
 struct GravityScriptCoordinator {
@@ -23,21 +24,33 @@ struct GravityScriptCoordinator {
 namespace {
 GravityStatus execute_script_entry(GravityScriptCoordinator* coord, const QueuedScript& q) {
     if (coord->vm == nullptr) return GRAVITY_OK;
+    const GravityNodeId prev_script =
+        (coord->host.get_current_script != nullptr)
+            ? coord->host.get_current_script(coord->host.host_ctx)
+            : GRAVITY_NODE_INVALID;
+    const bool bind_current_script =
+        (coord->host.set_current_script != nullptr && q.script_node != GRAVITY_NODE_INVALID);
+    if (bind_current_script) {
+        /* WHATWG HTML §4.12.1.1: module scripts expose document.currentScript === null. */
+        coord->host.set_current_script(
+            q.is_module ? GRAVITY_NODE_INVALID : q.script_node, coord->host.host_ctx);
+    }
+    GravityStatus st = GRAVITY_OK;
     if (q.is_module && coord->runtime.eval_module != nullptr) {
-        const GravityStatus st = coord->runtime.eval_module(
+        st = coord->runtime.eval_module(
             coord->vm, q.source.data(), q.source.size(),
             q.url.empty() ? nullptr : q.url.c_str(), coord->runtime.port_ctx);
         if (st == GRAVITY_OK) ++coord->executed_count;
-        return st;
-    }
-    if (coord->runtime.eval_script != nullptr) {
-        const GravityStatus st = coord->runtime.eval_script(
+    } else if (coord->runtime.eval_script != nullptr) {
+        st = coord->runtime.eval_script(
             coord->vm, q.source.data(), q.source.size(),
             q.url.empty() ? nullptr : q.url.c_str(), coord->runtime.port_ctx);
         if (st == GRAVITY_OK) ++coord->executed_count;
-        return st;
     }
-    return GRAVITY_OK;
+    if (bind_current_script) {
+        coord->host.set_current_script(prev_script, coord->host.host_ctx);
+    }
+    return st;
 }
 } /* namespace */
 
@@ -87,10 +100,15 @@ GravityStatus gravity_script_execute_typed(GravityScriptCoordinator* coord,
     if (coord == nullptr || (source_utf8 == nullptr && source_len > 0U)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
+    const GravityNodeId cur_sn =
+        (coord->host.get_current_script != nullptr)
+            ? coord->host.get_current_script(coord->host.host_ctx)
+            : GRAVITY_NODE_INVALID;
     QueuedScript qs{
         std::string(source_utf8 != nullptr ? source_utf8 : "", source_len),
         source_url != nullptr ? std::string(source_url) : std::string{},
-        is_module};
+        is_module,
+        cur_sn};
     if (is_async && !is_defer) {
         coord->async_queue.push_back(std::move(qs));
         return GRAVITY_OK;

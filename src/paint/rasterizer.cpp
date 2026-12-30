@@ -633,12 +633,25 @@ void draw_box_shadow_aa(const PixelSurface& surf,
         }
     }
 
+    const bool has_radius = (cmd.radii.top_left > 0.0F || cmd.radii.top_right > 0.0F ||
+                             cmd.radii.bottom_right > 0.0F || cmd.radii.bottom_left > 0.0F);
+    /* CSS Backgrounds 3 §7.1.1: outer box-shadow is clipped strictly outside the element's border-box. */
+    int cut_x0 = ix1, cut_y0 = iy1, cut_x1 = ix1, cut_y1 = iy1;
+    compute_opaque_interior_box(cmd.rect, cmd.radii, has_radius, ix0, iy0, ix1, iy1,
+                                cut_x0, cut_y0, cut_x1, cut_y1);
+    const int box_x0 = std::clamp(static_cast<int>(std::floor(cmd.rect.x)) - 1, ix0, ix1);
+    const int box_y0 = std::clamp(static_cast<int>(std::floor(cmd.rect.y)) - 1, iy0, iy1);
+    const int box_x1 = std::clamp(static_cast<int>(std::ceil(cmd.rect.x + cmd.rect.width)) + 1, ix0, ix1);
+    const int box_y1 = std::clamp(static_cast<int>(std::ceil(cmd.rect.y + cmd.rect.height)) + 1, iy0, iy1);
+
     auto shadow_edge_px = [&](int px, int py) noexcept {
         const float fcx = static_cast<float>(px) + kHalf;
         const float fcy = static_cast<float>(py) + kHalf;
+        const float cutout_cov = 1.0F - pixel_box_coverage(fcx, fcy, cmd.rect, cmd.radii, has_radius);
+        if (cutout_cov <= kAlphaEps) return;
         const float sd = sd_rounded_box(fcx - cx, fcy - cy, hw, hh, cmd.radii);
         const float t = std::clamp((half_blur - sd) / (2.0F * half_blur), 0.0F, 1.0F);
-        const float smooth_cov = t * t * (kSmoothstepC1 - kSmoothstepC2 * t) *
+        const float smooth_cov = t * t * (kSmoothstepC1 - kSmoothstepC2 * t) * cutout_cov *
                                  eval_clip_mask(fcx, fcy, clip_mask);
         if (smooth_cov > kAlphaEps) {
             gravity::paint_internal::blend_pixel_scalar(
@@ -646,18 +659,43 @@ void draw_box_shadow_aa(const PixelSurface& surf,
         }
     };
 
+    auto paint_edge_span = [&](int x_start, int x_end, int py, bool row_in_cut) noexcept {
+        if (x_start >= x_end) return;
+        if (row_in_cut) {
+            const int pre_end = std::min(x_end, cut_x0);
+            for (int px = x_start; px < pre_end; ++px) shadow_edge_px(px, py);
+            const int post_start = std::max(x_start, cut_x1);
+            for (int px = post_start; px < x_end; ++px) shadow_edge_px(px, py);
+        } else {
+            for (int px = x_start; px < x_end; ++px) shadow_edge_px(px, py);
+        }
+    };
+
     for (int py = iy0; py < iy1; ++py) {
         const bool row_has_core = (py >= in_y0 && py < in_y1 && in_x0 < in_x1);
+        const bool row_in_cut = (py >= cut_y0 && py < cut_y1 && cut_x0 < cut_x1);
         const int left_end = row_has_core ? in_x0 : ix1;
-        for (int px = ix0; px < left_end; ++px) {
-            shadow_edge_px(px, py);
-        }
+        paint_edge_span(ix0, left_end, py, row_in_cut);
         if (row_has_core) {
-            dispatch_blend_solid_span(surface_pixel_ptr(surf, in_x0, py),
-                                      static_cast<size_t>(in_x1 - in_x0), sh.color, 1.0F, use_simd);
-            for (int px = in_x1; px < ix1; ++px) {
-                shadow_edge_px(px, py);
+            if (py < box_y0 || py >= box_y1 || box_x0 >= box_x1) {
+                dispatch_blend_solid_span(surface_pixel_ptr(surf, in_x0, py),
+                                          static_cast<size_t>(in_x1 - in_x0), sh.color, 1.0F, use_simd);
+            } else {
+                const int solid_l_end = std::min(in_x1, box_x0);
+                if (in_x0 < solid_l_end) {
+                    dispatch_blend_solid_span(surface_pixel_ptr(surf, in_x0, py),
+                                              static_cast<size_t>(solid_l_end - in_x0), sh.color, 1.0F, use_simd);
+                }
+                const int ov_x0 = std::max(in_x0, box_x0);
+                const int ov_x1 = std::min(in_x1, box_x1);
+                paint_edge_span(ov_x0, ov_x1, py, row_in_cut);
+                const int solid_r_start = std::max(in_x0, box_x1);
+                if (solid_r_start < in_x1) {
+                    dispatch_blend_solid_span(surface_pixel_ptr(surf, solid_r_start, py),
+                                              static_cast<size_t>(in_x1 - solid_r_start), sh.color, 1.0F, use_simd);
+                }
             }
+            paint_edge_span(in_x1, ix1, py, row_in_cut);
         }
     }
 }
@@ -1268,13 +1306,22 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
         has_glyph_port ? (cmd.rect.y + (cmd.rect.height - fs) * kHalf + glyph_h)
                        : (top_y + glyph_h);
 
-    if (!cmd.vertical_text && opts != nullptr && opts->glyph_port.rasterize_shaped_run != nullptr) {
+    if (!cmd.vertical_text && opts != nullptr &&
+        (opts->glyph_port.rasterize_shaped_run_family != nullptr ||
+         opts->glyph_port.rasterize_shaped_run != nullptr)) {
         const GravityShapedGlyph* shaped = nullptr;
         size_t shaped_count = 0U;
         void* run_tok = nullptr;
-        if (opts->glyph_port.rasterize_shaped_run(
-                cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
-                &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx)) {
+        const bool shaped_ok =
+            (opts->glyph_port.rasterize_shaped_run_family != nullptr)
+                ? opts->glyph_port.rasterize_shaped_run_family(
+                      cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
+                      cmd.font_family.data, cmd.font_family.length, cmd.font_italic,
+                      &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx)
+                : opts->glyph_port.rasterize_shaped_run(
+                      cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
+                      &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx);
+        if (shaped_ok) {
             float last_base_x = cursor_x;
             for (size_t gi = 0U; gi < shaped_count; ++gi) {
                 const GravityShapedGlyph& sg = shaped[gi];
@@ -1325,8 +1372,14 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
         if (has_glyph_port) {
             GravityGlyphBitmap bmp{};
             void* gtok = nullptr;
-            if (opts->glyph_port.rasterize_codepoint(
-                    cp, fs, cmd.font_weight, &bmp, &gtok, opts->glyph_port.user_ctx)) {
+            const bool glyph_ok =
+                (opts->glyph_port.rasterize_codepoint_family != nullptr)
+                    ? opts->glyph_port.rasterize_codepoint_family(
+                          cp, fs, cmd.font_weight, cmd.font_family.data, cmd.font_family.length,
+                          cmd.font_italic, &bmp, &gtok, opts->glyph_port.user_ctx)
+                    : opts->glyph_port.rasterize_codepoint(
+                          cp, fs, cmd.font_weight, &bmp, &gtok, opts->glyph_port.user_ctx);
+            if (glyph_ok) {
                 if (bmp.alpha_coverage != nullptr && bmp.width > 0U && bmp.height > 0U) {
                     PreparedGlyphQuad q{};
                     q.gx = cmd.vertical_text
@@ -1815,9 +1868,74 @@ void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand&
     if (fx_cmd.has_mask && fx_cmd.mask_rgba != nullptr &&
         fx_cmd.mask_width > 0U && fx_cmd.mask_height > 0U &&
         fx_cmd.rect.width > 0.0F && fx_cmd.rect.height > 0.0F) {
-        const float inv_w = static_cast<float>(fx_cmd.mask_width) / fx_cmd.rect.width;
-        const float inv_h = static_cast<float>(fx_cmd.mask_height) / fx_cmd.rect.height;
+        /* CSS Masking 1 §7: resolve mask-size, mask-position, and mask-repeat with bilinear sampling. */
+        const float nat_w = static_cast<float>(fx_cmd.mask_width);
+        const float nat_h = static_cast<float>(fx_cmd.mask_height);
+        const float nat_ratio = nat_w / std::max(1.0F, nat_h);
+        float draw_w = fx_cmd.rect.width;
+        float draw_h = fx_cmd.rect.height;
+        bool mask_empty = false;
+        if (fx_cmd.mask_size_kind == GRAVITY_BG_SIZE_CONTAIN ||
+            fx_cmd.mask_size_kind == GRAVITY_BG_SIZE_COVER) {
+            const float sx = fx_cmd.rect.width / nat_w;
+            const float sy = fx_cmd.rect.height / nat_h;
+            const float s = (fx_cmd.mask_size_kind == GRAVITY_BG_SIZE_CONTAIN)
+                                ? std::min(sx, sy)
+                                : std::max(sx, sy);
+            draw_w = std::max(0.0F, nat_w * s);
+            draw_h = std::max(0.0F, nat_h * s);
+        } else if (fx_cmd.mask_size_kind == GRAVITY_BG_SIZE_EXPLICIT) {
+            auto eval_mdim = [](GravityCssLength len, float basis, bool& is_auto) noexcept -> float {
+                if (len.unit == GRAVITY_LEN_PX) {
+                    is_auto = false;
+                    return std::max(0.0F, len.value);
+                }
+                if (len.unit == GRAVITY_LEN_PERCENT) {
+                    is_auto = false;
+                    return std::max(0.0F, (len.value / kPercentDivisor) * basis);
+                }
+                if (len.unit == GRAVITY_LEN_CALC) {
+                    is_auto = false;
+                    return std::max(0.0F, len.value + (len.percent / kPercentDivisor) * basis);
+                }
+                is_auto = true;
+                return 0.0F;
+            };
+            bool w_auto = true;
+            bool h_auto = true;
+            const float rw = eval_mdim(fx_cmd.mask_size_w, fx_cmd.rect.width, w_auto);
+            const float rh = eval_mdim(fx_cmd.mask_size_h, fx_cmd.rect.height, h_auto);
+            if ((!w_auto && rw <= 0.0F) || (!h_auto && rh <= 0.0F)) {
+                mask_empty = true;
+            } else if (!w_auto && !h_auto) {
+                draw_w = rw;
+                draw_h = rh;
+            } else if (!w_auto && h_auto) {
+                draw_w = rw;
+                draw_h = rw / nat_ratio;
+            } else if (w_auto && !h_auto) {
+                draw_h = rh;
+                draw_w = rh * nat_ratio;
+            }
+        }
+        const float ox = fx_cmd.mask_pos_x_is_px
+                             ? fx_cmd.mask_pos_x_px
+                             : (fx_cmd.mask_pos_x_pct / kPercentDivisor) * (fx_cmd.rect.width - draw_w);
+        const float oy = fx_cmd.mask_pos_y_is_px
+                             ? fx_cmd.mask_pos_y_px
+                             : (fx_cmd.mask_pos_y_pct / kPercentDivisor) * (fx_cmd.rect.height - draw_h);
+        const bool rep_x =
+            (fx_cmd.mask_repeat == GRAVITY_BG_REPEAT || fx_cmd.mask_repeat == GRAVITY_BG_REPEAT_X);
+        const bool rep_y =
+            (fx_cmd.mask_repeat == GRAVITY_BG_REPEAT || fx_cmd.mask_repeat == GRAVITY_BG_REPEAT_Y);
+        const float inv_w = (draw_w > kAlphaEps) ? (nat_w / draw_w) : 0.0F;
+        const float inv_h = (draw_h > kAlphaEps) ? (nat_h / draw_h) : 0.0F;
         constexpr uint32_t kChanMax = static_cast<uint32_t>(GRAVITY_CSS_CHANNEL_MAX);
+        auto sample_mask_a = [&](uint32_t mx, uint32_t my) noexcept -> float {
+            return static_cast<float>(
+                fx_cmd.mask_rgba[(static_cast<size_t>(my) * fx_cmd.mask_width + mx) *
+                                     kRgbaBytesPerPixel + 3U]);
+        };
         for (uint32_t y = 0U; y < surf.height; ++y) {
             const float fcy = static_cast<float>(surf.origin_y + static_cast<int32_t>(y)) + kHalf;
             const float ry = fcy - fx_cmd.rect.y;
@@ -1827,17 +1945,41 @@ void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand&
                 if (p[3] == 0U) continue;
                 const float fcx = static_cast<float>(surf.origin_x + static_cast<int32_t>(x)) + kHalf;
                 const float rx = fcx - fx_cmd.rect.x;
-                if (rx < 0.0F || ry < 0.0F || rx >= fx_cmd.rect.width || ry >= fx_cmd.rect.height) {
+                if (mask_empty || draw_w <= kAlphaEps || draw_h <= kAlphaEps ||
+                    rx < 0.0F || ry < 0.0F || rx >= fx_cmd.rect.width || ry >= fx_cmd.rect.height) {
                     p[3] = 0U;
                     continue;
                 }
-                const uint32_t mx = std::min<uint32_t>(
-                    fx_cmd.mask_width - 1U, static_cast<uint32_t>(rx * inv_w));
-                const uint32_t my = std::min<uint32_t>(
-                    fx_cmd.mask_height - 1U, static_cast<uint32_t>(ry * inv_h));
-                const uint8_t ma =
-                    fx_cmd.mask_rgba[(static_cast<size_t>(my) * fx_cmd.mask_width + mx) *
-                                         kRgbaBytesPerPixel + 3U];
+                float lx = rx - ox;
+                float ly = ry - oy;
+                if (rep_x) {
+                    lx = std::fmod(lx, draw_w);
+                    if (lx < 0.0F) lx += draw_w;
+                } else if (lx < 0.0F || lx >= draw_w) {
+                    p[3] = 0U;
+                    continue;
+                }
+                if (rep_y) {
+                    ly = std::fmod(ly, draw_h);
+                    if (ly < 0.0F) ly += draw_h;
+                } else if (ly < 0.0F || ly >= draw_h) {
+                    p[3] = 0U;
+                    continue;
+                }
+                const float u = std::clamp(lx * inv_w - kHalf, 0.0F, nat_w - 1.0F);
+                const float v = std::clamp(ly * inv_h - kHalf, 0.0F, nat_h - 1.0F);
+                const uint32_t mx0 = static_cast<uint32_t>(std::floor(u));
+                const uint32_t my0 = static_cast<uint32_t>(std::floor(v));
+                const uint32_t mx1 = std::min<uint32_t>(fx_cmd.mask_width - 1U, mx0 + 1U);
+                const uint32_t my1 = std::min<uint32_t>(fx_cmd.mask_height - 1U, my0 + 1U);
+                const float fx = u - static_cast<float>(mx0);
+                const float fy = v - static_cast<float>(my0);
+                const float ma_f =
+                    sample_mask_a(mx0, my0) * (1.0F - fx) * (1.0F - fy) +
+                    sample_mask_a(mx1, my0) * fx * (1.0F - fy) +
+                    sample_mask_a(mx0, my1) * (1.0F - fx) * fy +
+                    sample_mask_a(mx1, my1) * fx * fy;
+                const uint32_t ma = static_cast<uint32_t>(std::clamp(std::lround(ma_f), 0L, static_cast<long>(kChanMax)));
                 p[3] = static_cast<uint8_t>((static_cast<uint32_t>(p[3]) * ma + kChanMax / 2U) / kChanMax);
             }
         }

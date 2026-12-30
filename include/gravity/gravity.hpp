@@ -796,6 +796,14 @@ public:
         return gravity_codecs_add_font_for_lang(
             raw_, bytes.data(), bytes.size(), lang_tag.data(), lang_tag.size());
     }
+    [[nodiscard]] GravityStatus add_font_for_family(std::span<const uint8_t> bytes,
+                                                    std::string_view family,
+                                                    uint16_t weight_override = 0U,
+                                                    bool italic_override = false) noexcept {
+        return gravity_codecs_add_font_for_family(
+            raw_, bytes.data(), bytes.size(), family.data(), family.size(),
+            weight_override, italic_override);
+    }
     [[nodiscard]] bool has_font() const noexcept { return gravity_codecs_has_font(raw_); }
 
 private:

@@ -3049,6 +3049,356 @@ int test_faz_b_lang_font_svg_text_shadow_paint_order_and_xml_utf8() {
     return 0;
 }
 
+std::vector<uint8_t> build_synthetic_ot_var_and_gpos_ext_ttf(uint16_t mapped_cp,
+                                                             int16_t hhea_line_gap,
+                                                             int16_t gpos_kern_delta,
+                                                             int16_t hvar_opsz_delta) {
+    /* Synthetic OpenType 1.9 font mapping a single glyph (gid 1) for `mapped_cp`, with:
+       - hhea (ascent=800, descent=-200, lineGap=hhea_line_gap)
+       - fvar ('opsz' axis 14..32, default 14) + avar + HVAR (delta = hvar_opsz_delta at opsz=32)
+       - GPOS LookupType 9 (Extension Positioning Format 1) -> PairPos Format 2 class kerning */
+    constexpr uint16_t kUpem = 1000U;
+    constexpr uint16_t kAdvGlyph = 600U;
+    constexpr int16_t kAscent = 800;
+    constexpr int16_t kDescent = -200;
+    constexpr uint16_t kGposExtLookupType = 9U;
+    constexpr uint16_t kGposPairPosType = 2U;
+    constexpr uint16_t kGposPairPosFmt2 = 2U;
+    constexpr uint16_t kValueFormatXAdvance = 0x0004U;
+    constexpr uint32_t kFixed16Shift = 16U;
+    constexpr uint32_t kOpszMinFixed = 14U << kFixed16Shift;
+    constexpr uint32_t kOpszDefFixed = 14U << kFixed16Shift;
+    constexpr uint32_t kOpszMaxFixed = 32U << kFixed16Shift;
+    constexpr int16_t kF2Dot14One = 16384;
+
+    std::vector<uint8_t> head(54U, 0U);
+    head[18] = static_cast<uint8_t>(kUpem >> 8U);
+    head[19] = static_cast<uint8_t>(kUpem & 0xFFU);
+
+    std::vector<uint8_t> maxp(6U, 0U);
+    maxp[1] = 1U;
+    maxp[5] = 2U;
+
+    std::vector<uint8_t> hhea(36U, 0U);
+    hhea[1] = 1U;
+    hhea[4] = static_cast<uint8_t>((static_cast<uint16_t>(kAscent) >> 8U) & 0xFFU);
+    hhea[5] = static_cast<uint8_t>(static_cast<uint16_t>(kAscent) & 0xFFU);
+    hhea[6] = static_cast<uint8_t>((static_cast<uint16_t>(kDescent) >> 8U) & 0xFFU);
+    hhea[7] = static_cast<uint8_t>(static_cast<uint16_t>(kDescent) & 0xFFU);
+    hhea[8] = static_cast<uint8_t>((static_cast<uint16_t>(hhea_line_gap) >> 8U) & 0xFFU);
+    hhea[9] = static_cast<uint8_t>(static_cast<uint16_t>(hhea_line_gap) & 0xFFU);
+    hhea[35] = 2U;
+
+    std::vector<uint8_t> hmtx;
+    push_be16(hmtx, 500U); push_be16(hmtx, 0U);
+    push_be16(hmtx, kAdvGlyph); push_be16(hmtx, 100U);
+
+    std::vector<uint8_t> cmap;
+    push_be16(cmap, 0U); push_be16(cmap, 1U);
+    push_be16(cmap, 0U); push_be16(cmap, 3U);
+    push_be32(cmap, 12U);
+    push_be16(cmap, 4U); push_be16(cmap, 32U); push_be16(cmap, 0U);
+    push_be16(cmap, 4U); push_be16(cmap, 4U); push_be16(cmap, 1U); push_be16(cmap, 0U);
+    push_be16(cmap, mapped_cp); push_be16(cmap, 0xFFFFU);
+    push_be16(cmap, 0U);
+    push_be16(cmap, mapped_cp); push_be16(cmap, 0xFFFFU);
+    push_be16(cmap, static_cast<uint16_t>(static_cast<int16_t>(1 - static_cast<int32_t>(mapped_cp))));
+    push_be16(cmap, 1U);
+    push_be16(cmap, 0U); push_be16(cmap, 0U);
+
+    std::vector<uint8_t> glyf;
+    push_be16(glyf, 1U);
+    push_be16(glyf, 100U); push_be16(glyf, 0U); push_be16(glyf, 900U); push_be16(glyf, 800U);
+    push_be16(glyf, 3U); push_be16(glyf, 0U);
+    for (int p = 0; p < 4; ++p) glyf.push_back(0x01U);
+    push_be16(glyf, 100U); push_be16(glyf, 0U); push_be16(glyf, 800U); push_be16(glyf, 0U);
+    push_be16(glyf, 0U); push_be16(glyf, 800U); push_be16(glyf, 0U);
+    push_be16(glyf, static_cast<uint16_t>(static_cast<int16_t>(-800)));
+    if ((glyf.size() & 1U) != 0U) glyf.push_back(0U);
+
+    std::vector<uint8_t> loca;
+    push_be16(loca, 0U); push_be16(loca, 0U);
+    push_be16(loca, static_cast<uint16_t>(glyf.size() / 2U));
+
+    /* fvar: 1 axis ('opsz', min=14, def=14, max=32), 0 instances */
+    std::vector<uint8_t> fvar;
+    push_be16(fvar, 1U); push_be16(fvar, 0U);  /* major=1, minor=0 */
+    push_be16(fvar, 16U); push_be16(fvar, 2U); /* axesArrayOffset=16, reserved=2 */
+    push_be16(fvar, 1U); push_be16(fvar, 20U); /* axisCount=1, axisSize=20 */
+    push_be16(fvar, 0U); push_be16(fvar, 0U);  /* instanceCount=0 */
+    fvar.insert(fvar.end(), {'o', 'p', 's', 'z'});
+    push_be32(fvar, kOpszMinFixed);
+    push_be32(fvar, kOpszDefFixed);
+    push_be32(fvar, kOpszMaxFixed);
+    push_be16(fvar, 0U); push_be16(fvar, 256U);
+
+    /* HVAR: ItemVariationStore at offset 20, direct gid indexing (advanceWidthMappingOffset=0) */
+    std::vector<uint8_t> hvar;
+    push_be16(hvar, 1U); push_be16(hvar, 0U); /* version 1.0 */
+    push_be32(hvar, 20U); /* itemVariationStoreOffset */
+    push_be32(hvar, 0U);  /* advanceWidthMappingOffset */
+    push_be32(hvar, 0U);  /* lsbMappingOffset */
+    push_be32(hvar, 0U);  /* rsbMappingOffset */
+    /* IVS (starts at offset 20): format=1, regionListOff=12, itemDataCount=1, itemDataOff[0]=22 */
+    push_be16(hvar, 1U);
+    push_be32(hvar, 12U);
+    push_be16(hvar, 1U);
+    push_be32(hvar, 22U);
+    /* VariationRegionList (at IVS+12): axisCount=1, regionCount=1, region0=(start=0, peak=1, end=1) */
+    push_be16(hvar, 1U);
+    push_be16(hvar, 1U);
+    push_be16(hvar, 0U);
+    push_be16(hvar, static_cast<uint16_t>(kF2Dot14One));
+    push_be16(hvar, static_cast<uint16_t>(kF2Dot14One));
+    /* ItemVariationData (at IVS+22): itemCount=2 (gid 0, gid 1), wordDeltaCount=1 (int16), regionIndexCount=1,
+       regionIndex[0]=0, delta[gid=0]=0, delta[gid=1]=hvar_opsz_delta */
+    push_be16(hvar, 2U);
+    push_be16(hvar, 1U);
+    push_be16(hvar, 1U);
+    push_be16(hvar, 0U);
+    push_be16(hvar, 0U);
+    push_be16(hvar, static_cast<uint16_t>(hvar_opsz_delta));
+
+    /* GPOS: FeatureList ('kern' -> lookup 0), LookupList (lookup 0 = LookupType 9 Extension Positioning
+       wrapping PairPos Format 2 where class1(gid 1)=1, class2(gid 1)=1 -> delta = gpos_kern_delta) */
+    std::vector<uint8_t> gpos;
+    /* Header (10 bytes): ver 1.0, scriptList=10 (unused), featureList=10, lookupList=24 */
+    push_be16(gpos, 1U); push_be16(gpos, 0U);
+    push_be16(gpos, 10U); push_be16(gpos, 10U); push_be16(gpos, 24U);
+    /* FeatureList at 10 (14 bytes total): count=1, 'kern' -> off=8 (abs 18); FeatureTable at 18: params=0, lc=1, lidx=0 */
+    push_be16(gpos, 1U);
+    gpos.insert(gpos.end(), {'k', 'e', 'r', 'n'});
+    push_be16(gpos, 8U);
+    push_be16(gpos, 0U); push_be16(gpos, 1U); push_be16(gpos, 0U);
+    /* LookupList at 24: count=1, lookup[0] off=4 (abs 28) */
+    push_be16(gpos, 1U); push_be16(gpos, 4U);
+    /* Lookup 0 at 28 (8 bytes): type=9 (Extension), flag=0, subCount=1, subOff[0]=8 (abs 36) */
+    push_be16(gpos, kGposExtLookupType); push_be16(gpos, 0U);
+    push_be16(gpos, 1U); push_be16(gpos, 8U);
+    /* ExtensionPosFormat1 at 36 (8 bytes): fmt=1, extType=2 (PairPos), extOff=8 (abs 44) */
+    push_be16(gpos, 1U); push_be16(gpos, kGposPairPosType); push_be32(gpos, 8U);
+    /* PairPosFormat2 at 44 (header 16B + matrix 2*2*2B=8B -> cov at +24, cd1 at +30, cd2 at +38) */
+    push_be16(gpos, kGposPairPosFmt2);
+    push_be16(gpos, 24U); /* coverageOffset */
+    push_be16(gpos, kValueFormatXAdvance); /* vf1 = XAdvance */
+    push_be16(gpos, 0U);  /* vf2 = 0 */
+    push_be16(gpos, 30U); /* classDef1Offset */
+    push_be16(gpos, 38U); /* classDef2Offset */
+    push_be16(gpos, 2U);  /* class1Count */
+    push_be16(gpos, 2U);  /* class2Count */
+    /* Matrix [c1][c2]: (0,0)=0, (0,1)=0, (1,0)=0, (1,1)=gpos_kern_delta */
+    push_be16(gpos, 0U); push_be16(gpos, 0U);
+    push_be16(gpos, 0U); push_be16(gpos, static_cast<uint16_t>(gpos_kern_delta));
+    /* Coverage Format 1 at +24 (6 bytes): fmt=1, glyphCount=1, gid=1 */
+    push_be16(gpos, 1U); push_be16(gpos, 1U); push_be16(gpos, 1U);
+    /* ClassDef1 Format 1 at +30 (8 bytes): fmt=1, startGid=1, count=1, cls=1 */
+    push_be16(gpos, 1U); push_be16(gpos, 1U); push_be16(gpos, 1U); push_be16(gpos, 1U);
+    /* ClassDef2 Format 2 at +38 (10 bytes): fmt=2, rangeCount=1, start=1, end=1, cls=1 */
+    push_be16(gpos, 2U); push_be16(gpos, 1U);
+    push_be16(gpos, 1U); push_be16(gpos, 1U); push_be16(gpos, 1U);
+
+    struct Tbl {
+        const char* tag;
+        std::vector<uint8_t> data;
+    };
+    std::vector<Tbl> tbls = {
+        {"GPOS", gpos}, {"HVAR", hvar}, {"cmap", cmap}, {"fvar", fvar},
+        {"glyf", glyf}, {"head", head}, {"hhea", hhea}, {"hmtx", hmtx},
+        {"loca", loca}, {"maxp", maxp}};
+
+    const size_t dir_end = 12U + tbls.size() * 16U;
+    std::vector<uint8_t> out(dir_end, 0U);
+    out[1] = 1U;
+    out[5] = static_cast<uint8_t>(tbls.size());
+    size_t cur_off = dir_end;
+    for (size_t i = 0U; i < tbls.size(); ++i) {
+        const size_t rec = 12U + i * 16U;
+        std::memcpy(out.data() + rec, tbls[i].tag, 4U);
+        const uint32_t off = static_cast<uint32_t>(cur_off);
+        const uint32_t len = static_cast<uint32_t>(tbls[i].data.size());
+        out[rec + 8U] = static_cast<uint8_t>((off >> 24U) & 0xFFU);
+        out[rec + 9U] = static_cast<uint8_t>((off >> 16U) & 0xFFU);
+        out[rec + 10U] = static_cast<uint8_t>((off >> 8U) & 0xFFU);
+        out[rec + 11U] = static_cast<uint8_t>(off & 0xFFU);
+        out[rec + 12U] = static_cast<uint8_t>((len >> 24U) & 0xFFU);
+        out[rec + 13U] = static_cast<uint8_t>((len >> 16U) & 0xFFU);
+        out[rec + 14U] = static_cast<uint8_t>((len >> 8U) & 0xFFU);
+        out[rec + 15U] = static_cast<uint8_t>(len & 0xFFU);
+        out.insert(out.end(), tbls[i].data.begin(), tbls[i].data.end());
+        while ((out.size() & 3U) != 0U) out.push_back(0U);
+        cur_off = out.size();
+    }
+    return out;
+}
+
+std::string base64_encode_bytes(const std::vector<uint8_t>& in) {
+    static constexpr char kB64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2U) / 3U) * 4U);
+    for (size_t i = 0U; i < in.size(); i += 3U) {
+        const uint32_t v = (static_cast<uint32_t>(in[i]) << 16U) |
+                           (i + 1U < in.size() ? static_cast<uint32_t>(in[i + 1U]) << 8U : 0U) |
+                           (i + 2U < in.size() ? static_cast<uint32_t>(in[i + 2U]) : 0U);
+        out.push_back(kB64[(v >> 18U) & 0x3FU]);
+        out.push_back(kB64[(v >> 12U) & 0x3FU]);
+        out.push_back(i + 1U < in.size() ? kB64[(v >> 6U) & 0x3FU] : '=');
+        out.push_back(i + 2U < in.size() ? kB64[v & 0x3FU] : '=');
+    }
+    return out;
+}
+
+int test_visual_parity_hvar_gpos_ext_missing_glyph_svg_mask_and_poster() {
+    static constexpr int16_t kLineGapUnits = 200;
+    static constexpr int16_t kGposKernDelta = -80;
+    static constexpr int16_t kHvarOpszDelta = -100;
+    static constexpr float kSmallFontPx = 16.0F;
+    static constexpr float kLargeFontPx = 48.0F;
+    static constexpr float kUpemF = 1000.0F;
+    static constexpr float kBaseAdvUnits = 600.0F;
+    static constexpr float kTolPx = 0.05F;
+    static constexpr uint16_t kCpA = static_cast<uint16_t>('A');
+    static constexpr uint16_t kCpB = static_cast<uint16_t>('B');
+
+    /* 1. OpenType 1.9 HVAR opsz advance variation, GPOS LookupType 9 Extension PairPos Format 2 kerning,
+          hhea lineGap normal line-height, and GravityGlyphPort::has_glyph */
+    {
+        const std::vector<uint8_t> var_ttf =
+            build_synthetic_ot_var_and_gpos_ext_ttf(kCpA, kLineGapUnits, kGposKernDelta, kHvarOpszDelta);
+        gravity::BuiltinCodecs codecs;
+        GRAVITY_TEST_CHECK(codecs.valid());
+        GRAVITY_TEST_CHECK(gravity_codecs_add_font(codecs.handle(), var_ttf.data(), var_ttf.size()) == GRAVITY_OK);
+
+        const GravityTextPort tp = codecs.text_port();
+        const GravityGlyphPort gp = codecs.glyph_port();
+        GRAVITY_TEST_CHECK(gp.has_glyph != nullptr);
+        GRAVITY_TEST_CHECK(gp.has_glyph(kCpA, gp.user_ctx));
+        GRAVITY_TEST_CHECK(!gp.has_glyph(kCpB, gp.user_ctx));
+
+        /* hhea normal_line_height_family includes lineGap (+200): (800 + 200 + 200) / 1000 * 20 = 24.0px */
+        GRAVITY_TEST_CHECK(tp.normal_line_height_family != nullptr);
+        static constexpr float kLhSampleFs = 20.0F;
+        static constexpr float kExpectedNormalLh = 24.0F;
+        const float got_lh = tp.normal_line_height_family(
+            kLhSampleFs, GRAVITY_CSS_FONT_WEIGHT_NORMAL, nullptr, 0U, false, tp.user_ctx);
+        GRAVITY_TEST_CHECK(std::fabs(got_lh - kExpectedNormalLh) <= kTolPx);
+
+        /* HVAR opsz variation: at 16px (12pt <= 14pt default) delta=0 -> adv=9.6px;
+           at 48px (36pt >= 32pt max) delta=-100 -> adv=(600-100)/1000*48 = 24.0px */
+        const GravityTextMetrics m_small = tp.measure_text("A", 1U, kSmallFontPx, GRAVITY_CSS_FONT_WEIGHT_NORMAL, tp.user_ctx);
+        const GravityTextMetrics m_large = tp.measure_text("A", 1U, kLargeFontPx, GRAVITY_CSS_FONT_WEIGHT_NORMAL, tp.user_ctx);
+        const float expected_small = (kBaseAdvUnits / kUpemF) * kSmallFontPx;
+        const float expected_large = ((kBaseAdvUnits + static_cast<float>(kHvarOpszDelta)) / kUpemF) * kLargeFontPx;
+        GRAVITY_TEST_CHECK(std::fabs(m_small.width_px - expected_small) <= kTolPx);
+        GRAVITY_TEST_CHECK(std::fabs(m_large.width_px - expected_large) <= kTolPx);
+
+        /* GPOS LookupType 9 -> PairPos Format 2 kerning: "AA" at 16px = 2 * 9.6 + (-80/1000)*16 = 17.92px */
+        const GravityTextMetrics m_pair = tp.measure_text("AA", 2U, kSmallFontPx, GRAVITY_CSS_FONT_WEIGHT_NORMAL, tp.user_ctx);
+        const float expected_pair = 2.0F * expected_small + (static_cast<float>(kGposKernDelta) / kUpemF) * kSmallFontPx;
+        GRAVITY_TEST_CHECK(std::fabs(m_pair.width_px - expected_pair) <= kTolPx);
+    }
+
+    /* 2. CSS Fonts 4 §5.2 missing-glyph fallback (@font-face has only 'A'; 'B' falls back to system font) */
+    {
+        const std::vector<uint8_t> font_a = build_synthetic_ot_var_and_gpos_ext_ttf(kCpA, 0, 0, 0);
+        const std::vector<uint8_t> font_b = build_synthetic_ot_var_and_gpos_ext_ttf(kCpB, 0, 0, 0);
+        gravity::BuiltinCodecs codecs;
+        GRAVITY_TEST_CHECK(codecs.valid());
+        GRAVITY_TEST_CHECK(gravity_codecs_add_font(codecs.handle(), font_b.data(), font_b.size()) == GRAVITY_OK);
+
+        const std::string html =
+            "<!doctype html><html><head><style>"
+            "@font-face { font-family: 'OnlyA'; src: url('data:font/ttf;base64," +
+            base64_encode_bytes(font_a) + "'); }"
+            "body { margin: 0; background: #ffffff; font-family: 'OnlyA', sans-serif; font-size: 40px; color: #000000; }"
+            "</style></head><body>B</body></html>";
+        static constexpr uint32_t kVpW = 80U;
+        static constexpr uint32_t kVpH = 60U;
+        static constexpr size_t kRgbaStride = 4U;
+        static constexpr uint8_t kDarkInkMax = 100U;
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kVpW;
+        cfg.viewport_height = kVpH;
+        cfg.glyph_port = codecs.glyph_port();
+        cfg.text_port = codecs.text_port();
+        cfg.shaping_port = codecs.shaping_port();
+        cfg.font_loader_port = codecs.font_loader_port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+        size_t fb_len = 0U;
+        const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        size_t dark_px = 0U;
+        for (size_t i = 0U; i + kRgbaStride <= fb_len; i += kRgbaStride) {
+            if (px[i] < kDarkInkMax && px[i + 1U] < kDarkInkMax && px[i + 2U] < kDarkInkMax) ++dark_px;
+        }
+        /* Solid square glyph from system fallback font_b must paint hundreds of dark pixels. */
+        GRAVITY_TEST_CHECK(dark_px > 100U);
+    }
+
+    /* 3. mask-size: contain + mask-position: center + mask-repeat: no-repeat,
+          viewBox SVG <img> concrete-viewport rasterization, and <video poster="data:image/png;..."> */
+    {
+        static constexpr uint32_t kVpW = 120U;
+        static constexpr uint32_t kVpH = 120U;
+        static constexpr size_t kRgbaStride = 4U;
+        static constexpr uint8_t kGreenMin = 180U;
+        static constexpr uint8_t kWhiteMin = 240U;
+        static constexpr uint8_t kBlueMin = 180U;
+        static constexpr uint8_t kOtherMax = 30U;
+
+        const std::vector<uint8_t> blue_rgba = {
+            0, 0, 220, 255,  0, 0, 220, 255,
+            0, 0, 220, 255,  0, 0, 220, 255};
+        const std::vector<uint8_t> poster_png = build_test_rgba_png(2U, 2U, blue_rgba);
+        const std::string html =
+            "<!doctype html><html><body style='margin:0;background:#ffffff;'>"
+            /* Top-left 80x40 div with 10x10 SVG mask + contain + center + no-repeat -> 40x40 centered at x=[20,60] */
+            "<div style='position:absolute;left:0;top:0;width:80px;height:40px;background:#00cc00;"
+            "mask-image:url(\"data:image/svg+xml;utf8,"
+            "<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 10 10%22>"
+            "<rect x=%220%22 y=%220%22 width=%2210%22 height=%2210%22 fill=%22%23000%22/></svg>\");"
+            "mask-size:contain;mask-position:center;mask-repeat:no-repeat;'></div>"
+            /* Bottom-left <video poster=...> 40x40 at (0, 60) renders blue poster */
+            "<video style='position:absolute;left:0;top:60px;width:40px;height:40px;' "
+            "poster='data:image/png;base64," + base64_encode_bytes(poster_png) + "'></video>"
+            /* Bottom-right viewBox SVG <img> scaled up from 10x10 to 40x40 at (60, 60) */
+            "<img style='position:absolute;left:60px;top:60px;width:40px;height:40px;' "
+            "src='data:image/svg+xml;utf8,"
+            "<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 10 10%22>"
+            "<rect x=%220%22 y=%220%22 width=%2210%22 height=%2210%22 fill=%22rgb(0,200,0)%22/></svg>'>"
+            "</body></html>";
+
+        gravity::BuiltinCodecs codecs;
+        GRAVITY_TEST_CHECK(codecs.valid());
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kVpW;
+        cfg.viewport_height = kVpH;
+        cfg.image_port = codecs.image_port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(html) == GRAVITY_OK);
+
+        size_t fb_len = 0U;
+        const uint8_t* px = gravity_framebuffer_pixels(page.framebuffer(), &fb_len);
+        GRAVITY_TEST_CHECK(px != nullptr && fb_len == static_cast<size_t>(kVpW) * kVpH * kRgbaStride);
+        /* Masked div: left gutter (x=5,y=20) masked out -> white; center (x=40,y=20) -> green */
+        const size_t mask_out_i = (static_cast<size_t>(20U) * kVpW + 5U) * kRgbaStride;
+        const size_t mask_in_i = (static_cast<size_t>(20U) * kVpW + 40U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px[mask_out_i] >= kWhiteMin && px[mask_out_i + 1U] >= kWhiteMin &&
+                           px[mask_out_i + 2U] >= kWhiteMin);
+        GRAVITY_TEST_CHECK(px[mask_in_i + 1U] >= kGreenMin && px[mask_in_i] <= kOtherMax);
+        /* <video poster>: (x=20,y=80) -> blue */
+        const size_t poster_i = (static_cast<size_t>(80U) * kVpW + 20U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px[poster_i + 2U] >= kBlueMin && px[poster_i] <= kOtherMax);
+        /* Scaled viewBox SVG <img>: (x=80,y=80) -> green */
+        const size_t svg_i = (static_cast<size_t>(80U) * kVpW + 80U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px[svg_i + 1U] >= kGreenMin && px[svg_i] <= kOtherMax);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3072,5 +3422,6 @@ int main() {
     GRAVITY_RUN_TEST(test_svg2_wave26_addr_idx_preline_inline_size_and_vertical_rl);
     GRAVITY_RUN_TEST(test_svg2_streaming_png_isolation_fo_and_use_hover);
     GRAVITY_RUN_TEST(test_faz_b_lang_font_svg_text_shadow_paint_order_and_xml_utf8);
+    GRAVITY_RUN_TEST(test_visual_parity_hvar_gpos_ext_missing_glyph_svg_mask_and_poster);
     GRAVITY_TEST_SUMMARY();
 }

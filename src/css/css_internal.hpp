@@ -314,7 +314,10 @@ struct FontFaceEntry {
     std::string src_url;
     std::string integrity;
     std::string layer;
+    std::string unicode_range;
     uint16_t font_weight = 400U;
+    uint16_t font_weight_min = 400U;
+    uint16_t font_weight_max = 400U;
     uint8_t credentials_mode = 1U;
     bool italic = false;
     bool has_src = false;
@@ -774,6 +777,8 @@ struct GravityStyleTree {
     std::unordered_map<std::string, gravity::css_internal::CustomFunctionRule> custom_functions;
     std::unordered_map<std::string, gravity::css_internal::PositionTryRule> position_try_rules;
     std::vector<GravityCssFontFaceRule> font_faces;
+    std::vector<std::string> font_face_src_urls;
+    std::vector<std::pair<uint16_t, uint16_t>> font_face_weight_ranges;
     std::unordered_map<GravityNodeId, GravityComputedStyle> marker_styles;
     std::unordered_map<GravityNodeId, std::string> marker_texts;
     std::unordered_map<GravityNodeId, GravityComputedStyle> before_marker_styles;

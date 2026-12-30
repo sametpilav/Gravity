@@ -5599,6 +5599,25 @@ struct RenderContext {
                       {adv - sw * 1.5F, bot}, {adv * kHalf, cap_top + sw * 2.0F}, {sw * 1.5F, bot}};
             out.push_back(std::move(sp));
             append_rect_subpath(out, adv * 0.22F, cap_top * 0.48F, adv * 0.78F, cap_top * 0.48F + sw);
+        } else if (cp == '/' || cp == '\\') {
+            /* Clean geometric diagonal slash outline (SVG 2 fallback when font outlines are unavailable). */
+            constexpr float kSlashInsetRatio = 0.14F;
+            constexpr float kSlashDescRatio = 0.12F;
+            const float x_lo = adv * kSlashInsetRatio;
+            const float x_hi = adv * (1.0F - kSlashInsetRatio);
+            const float y_top = cap_top;
+            const float y_bot = bot + em * kSlashDescRatio;
+            const float half_w = sw * 0.55F;
+            Subpath sp;
+            sp.closed = true;
+            if (cp == '/') {
+                sp.pts = {{x_hi - half_w, y_top}, {x_hi + half_w, y_top},
+                          {x_lo + half_w, y_bot}, {x_lo - half_w, y_bot}};
+            } else {
+                sp.pts = {{x_lo - half_w, y_top}, {x_lo + half_w, y_top},
+                          {x_hi + half_w, y_bot}, {x_hi - half_w, y_bot}};
+            }
+            out.push_back(std::move(sp));
         } else {
             append_rect_subpath(out, sw * kHalf, top, adv - sw * kHalf, bot + em * kDefaultSansDescentRatio * kQuarter);
         }
@@ -6510,7 +6529,23 @@ struct RenderContext {
         for (const GlyphItem& g : glyphs) {
             if (g.hidden_by_path) continue;
             std::vector<Subpath> gsubs;
-            append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing && !g.sideways_rot, gsubs);
+#ifdef GRAVITY_HAVE_CODEC_FONT
+            if (svg_font != nullptr && !g.is_ahem && g.on_path) {
+                std::vector<gravity::codecs_internal::GlyphOutlineContour> fcont;
+                if (font_engine_glyph_outline_em(svg_font, g.cp, g.em, fcont)) {
+                    for (const auto& fc : fcont) {
+                        Subpath sp;
+                        sp.closed = true;
+                        sp.pts.reserve(fc.pts.size());
+                        for (const auto& fp : fc.pts) sp.pts.push_back(Pt{fp.x, fp.y});
+                        gsubs.push_back(std::move(sp));
+                    }
+                }
+            }
+#endif
+            if (gsubs.empty()) {
+                append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing && !g.sideways_rot, gsubs);
+            }
             if (gsubs.empty()) continue;
             const float bshift = (g.st.vertical_writing || g.sideways_rot) ? 0.0F : dominant_baseline_shift(g.st.dominant_baseline, g.em);
             const float sx = (g.st.vertical_writing && !g.sideways_rot) ? 1.0F : glyph_scale;
@@ -6573,7 +6608,23 @@ struct RenderContext {
         for (const GlyphItem& g : glyphs) {
             if (!g.st.visible || g.hidden_by_path) continue;
             std::vector<Subpath> gsubs;
-            append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing && !g.sideways_rot, gsubs);
+#ifdef GRAVITY_HAVE_CODEC_FONT
+            if (svg_font != nullptr && !g.is_ahem && g.on_path) {
+                std::vector<gravity::codecs_internal::GlyphOutlineContour> fcont;
+                if (font_engine_glyph_outline_em(svg_font, g.cp, g.em, fcont)) {
+                    for (const auto& fc : fcont) {
+                        Subpath sp;
+                        sp.closed = true;
+                        sp.pts.reserve(fc.pts.size());
+                        for (const auto& fp : fc.pts) sp.pts.push_back(Pt{fp.x, fp.y});
+                        gsubs.push_back(std::move(sp));
+                    }
+                }
+            }
+#endif
+            if (gsubs.empty()) {
+                append_glyph_subpaths(g.cp, g.em, g.is_ahem, g.st.vertical_writing && !g.sideways_rot, gsubs);
+            }
             if (gsubs.empty()) continue;
             const float bshift = (g.st.vertical_writing || g.sideways_rot) ? 0.0F : dominant_baseline_shift(g.st.dominant_baseline, g.em);
             Mat2D gxf{};

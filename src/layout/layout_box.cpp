@@ -1220,10 +1220,14 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
     }
 
     const GravityStrSpan skip_tsp = gravity_dom_node_tag_name(doc, dom_node);
-    const bool is_iframe_replaced =
-        skip_tsp.data != nullptr &&
-        ascii_lower_str(std::string_view{skip_tsp.data, skip_tsp.length}) == "iframe";
-    if (local_atom != GRAVITY_ATOM_SVG && !is_iframe_replaced && !is_single_select) {
+    const std::string skip_tag_l =
+        (skip_tsp.data != nullptr)
+            ? ascii_lower_str(std::string_view{skip_tsp.data, skip_tsp.length})
+            : std::string{};
+    /* WHATWG HTML §4.8.11: <iframe>, <video>, and <audio> children are fallback content, not rendered boxes. */
+    const bool is_replaced_fallback_host =
+        (skip_tag_l == "iframe" || skip_tag_l == "video" || skip_tag_l == "audio");
+    if (local_atom != GRAVITY_ATOM_SVG && !is_replaced_fallback_host && !is_single_select) {
         GravityNodeId* flat_kids = nullptr;
         size_t flat_cnt = 0U;
         if (gravity_dom_flat_children(doc, dom_node, tree->allocator, &flat_kids, &flat_cnt) ==
@@ -2711,10 +2715,14 @@ GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
                                 float letter_spacing_px,
                                 float word_spacing_px,
                                 bool force_default_metrics,
-                                float override_advance_em) noexcept {
+                                float override_advance_em,
+                                const GravityComputedStyleExt* style_ext) noexcept {
     GravityTextMetrics tm{};
+    constexpr float kAhemSquarePitchMinRatio = 0.95F;
     bool use_default_for_non_ahem = false;
-    if (override_advance_em > 0.0F) {
+    const bool has_family_port = (opts.text_port.measure_text_family != nullptr);
+    /* Only apply monospace ch-ratio override when no family-aware port is active or font is Ahem-pitch. */
+    if (override_advance_em > 0.0F && (!has_family_port || override_advance_em >= kAhemSquarePitchMinRatio)) {
         auto is_eaw = [](uint32_t cp) noexcept -> bool {
             return (cp >= 0x1100U && cp <= 0x115FU) ||
                    (cp >= 0x2E80U && cp <= 0x303EU) ||
@@ -2764,13 +2772,20 @@ GravityTextMetrics measure_text(const GravityLayoutOptions& opts,
     } else {
         if (force_default_metrics && opts.text_port.measure_text != nullptr) {
             constexpr float kProbeFontPx = 10.0F;
-            constexpr float kAhemSquarePitchMinRatio = 0.95F;
             constexpr char kProbeChar = 'a';
             const GravityTextMetrics probe = opts.text_port.measure_text(
                 &kProbeChar, 1U, kProbeFontPx, GRAVITY_CSS_FONT_WEIGHT_NORMAL, opts.text_port.user_ctx);
             use_default_for_non_ahem = (probe.width_px >= kProbeFontPx * kAhemSquarePitchMinRatio);
         }
-        if (!use_default_for_non_ahem && opts.text_port.measure_text != nullptr) {
+        if (!use_default_for_non_ahem && opts.text_port.measure_text_family != nullptr) {
+            const char* fam = (style_ext != nullptr && style_ext->font_family[0] != '\0')
+                                  ? style_ext->font_family
+                                  : nullptr;
+            const size_t fam_len = (fam != nullptr) ? std::strlen(fam) : 0U;
+            const bool ital = (style_ext != nullptr && style_ext->font_italic);
+            tm = opts.text_port.measure_text_family(text.data(), text.size(), font_size_px, font_weight,
+                                                    fam, fam_len, ital, opts.text_port.user_ctx);
+        } else if (!use_default_for_non_ahem && opts.text_port.measure_text != nullptr) {
             tm = opts.text_port.measure_text(text.data(), text.size(), font_size_px, font_weight,
                                              opts.text_port.user_ctx);
         } else {
@@ -2876,12 +2891,12 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                         const std::string_view word(b.text.data() + s, ti - s);
                         const float ww =
                             measure_text(opts, word, b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem,
-                                         ex != nullptr ? ex->loaded_font_ch_ratio : 0.0F)
+                                         ex != nullptr ? ex->loaded_font_ch_ratio : 0.0F, ex)
                                 .width_px;
                         const float sp_w =
                             (cur_len > 0.0F && had_sp)
                                 ? measure_text(opts, " ", b.style.font_size_px, b.style.font_weight, ls, 0.0F,
-                                               non_ahem, ex != nullptr ? ex->loaded_font_ch_ratio : 0.0F)
+                                               non_ahem, ex != nullptr ? ex->loaded_font_ch_ratio : 0.0F, ex)
                                       .width_px
                                 : 0.0F;
                         if (cur_len > 0.0F && cur_len + sp_w + ww > avail_vert_h + kVertWrapEps) {
@@ -2901,7 +2916,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
         const float wf_ch = (ex != nullptr) ? ex->loaded_font_ch_ratio : 0.0F;
         const bool break_all = (ex != nullptr && ex->word_break_break_all);
         const float full_w =
-            measure_text(opts, b.text, b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch).width_px;
+            measure_text(opts, b.text, b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch, ex).width_px;
         res.max_content_width = full_w;
         if (b.style.white_space == GRAVITY_WHITE_SPACE_NOWRAP) {
             res.min_content_width = full_w;
@@ -2946,7 +2961,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
             if (i > s) {
                 const float ww =
                     measure_text(opts, std::string_view(b.text).substr(s, i - s),
-                                 b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch)
+                                 b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch, ex)
                         .width_px;
                 max_word = std::max(max_word, ww);
             }
@@ -3714,7 +3729,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                     const float seg_w =
                         measure_text(opts, std::string_view(tb.text.data() + lead_nw, trail_nw - lead_nw),
                                      tb.style.font_size_px, tb.style.font_weight, tls, tws, non_ah,
-                                     tex_in != nullptr ? tex_in->loaded_font_ch_ratio : 0.0F)
+                                     tex_in != nullptr ? tex_in->loaded_font_ch_ratio : 0.0F, tex_in)
                             .width_px;
                     min_w_ref = std::max(min_w_ref, seg_w);
                     s.lead_seg = seg_w;
@@ -3790,13 +3805,13 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                 s.break_after = (trail < tb.text.size()) || last_ended_break;
                 const float twf_ch = tex_in != nullptr ? tex_in->loaded_font_ch_ratio : 0.0F;
                 s.lead_seg = measure_text(opts, std::string_view(tb.text.data() + lead, first_end - lead),
-                                          tb.style.font_size_px, tb.style.font_weight, tls, tws, non_ah, twf_ch)
+                                          tb.style.font_size_px, tb.style.font_weight, tls, tws, non_ah, twf_ch, tex_in)
                                  .width_px;
                 s.tail_seg = s.break_after
                                  ? 0.0F
                                  : measure_text(opts,
                                                 std::string_view(tb.text.data() + last_start, trail - last_start),
-                                                tb.style.font_size_px, tb.style.font_weight, tls, tws, non_ah, twf_ch)
+                                                tb.style.font_size_px, tb.style.font_weight, tls, tws, non_ah, twf_ch, tex_in)
                                        .width_px;
                 s.single_solid = (word_count == 1U && !s.break_before && !s.break_after && !first_broke);
                 return s;
@@ -3911,7 +3926,6 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                  cb.style.display == GRAVITY_DISPLAY_INLINE_TABLE) &&
                 (cb.style.float_mode == GRAVITY_FLOAT_NONE);
             if (is_inline_child) {
-                float_run_max = 0.0F;
                 if (cb.kind == GRAVITY_BOX_TEXT && !preserve_ws) {
                     size_t lead = 0U;
                     while (lead < cb.text.size() && is_ascii_space(cb.text[lead])) ++lead;
@@ -3930,7 +3944,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                 ? measure_text(opts, std::string_view(cb.text.data(), lead),
                                                cb.style.font_size_px, cb.style.font_weight, tls, tws,
                                                font_is_explicit_non_ahem(tex),
-                                               tex != nullptr ? tex->loaded_font_ch_ratio : 0.0F)
+                                               tex != nullptr ? tex->loaded_font_ch_ratio : 0.0F, tex)
                                       .width_px
                                 : 0.0F;
                         const float tw =
@@ -3939,7 +3953,7 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                                std::string_view(cb.text.data() + trail, cb.text.size() - trail),
                                                cb.style.font_size_px, cb.style.font_weight, tls, tws,
                                                font_is_explicit_non_ahem(tex),
-                                               tex != nullptr ? tex->loaded_font_ch_ratio : 0.0F)
+                                               tex != nullptr ? tex->loaded_font_ch_ratio : 0.0F, tex)
                                       .width_px
                                 : 0.0F;
                         res.min_content_width =
@@ -3947,7 +3961,8 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                         const float gap_w = (run_max > 0.0F) ? std::max(trailing_ws, lw) : 0.0F;
                         run_max += gap_w + std::max(0.0F, cs.max_content_width - lw - tw);
                         trailing_ws = tw;
-                        res.max_content_width = std::max(res.max_content_width, std::max(0.0F, run_max));
+                        res.max_content_width =
+                            std::max(res.max_content_width, std::max(0.0F, run_max + float_run_max));
                         apply_unbroken_summary(edge_analyzer.analyze_text(cb, tex));
                     }
                 } else {
@@ -3957,7 +3972,8 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                         std::max(res.min_content_width, apply_first_inline_indent(c_min_w));
                     run_max += trailing_ws + cs.max_content_width + mh;
                     trailing_ws = 0.0F;
-                    res.max_content_width = std::max(res.max_content_width, std::max(0.0F, run_max));
+                    res.max_content_width =
+                        std::max(res.max_content_width, std::max(0.0F, run_max + float_run_max));
                     const bool is_quirks_cell_img =
                         (b.kind == GRAVITY_BOX_TABLE_CELL && tree->document != nullptr &&
                          gravity_document_quirks_mode(tree->document) == GRAVITY_QUIRKS_YES &&
@@ -3974,16 +3990,20 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                     }
                 }
             } else if (cb.style.float_mode != GRAVITY_FLOAT_NONE) {
+                /* CSS 2.1 §10.3.5 / CSS Sizing 3 §5.1: non-cleared floats share the line with inline content. */
                 const float mh = eval_nonpct_margin_h(cb);
                 res.min_content_width =
                     std::max(res.min_content_width, std::max(0.0F, cs.min_content_width + mh));
-                if (cb.style.clear_mode != GRAVITY_CLEAR_NONE) float_run_max = 0.0F;
+                if (cb.style.clear_mode != GRAVITY_CLEAR_NONE) {
+                    float_run_max = 0.0F;
+                    run_max = 0.0F;
+                    trailing_ws = 0.0F;
+                    on_first_line = false;
+                }
                 float_run_max += std::max(0.0F, cs.max_content_width + mh);
-                run_max = 0.0F;
-                trailing_ws = 0.0F;
                 unbroken_run_w = 0.0F;
-                res.max_content_width = std::max(res.max_content_width, float_run_max);
-                on_first_line = false;
+                res.max_content_width =
+                    std::max(res.max_content_width, std::max(0.0F, run_max + float_run_max));
             } else {
                 const float mh = eval_nonpct_margin_h(cb);
                 res.min_content_width =
@@ -4125,8 +4145,31 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
     }
     *out_layout = nullptr;
 
-    const GravityLayoutOptions opts =
+    GravityLayoutOptions opts =
         options != nullptr ? *options : gravity_layout_default_options();
+    const GravityNodeId doc_elem = gravity_document_element(doc);
+    const GravityNodeId root_dom = (doc_elem != GRAVITY_NODE_INVALID) ? doc_elem : gravity_document_root(doc);
+    float root_gutter_left_px = 0.0F;
+    if (root_dom != GRAVITY_NODE_INVALID) {
+        const GravityComputedStyle* rst = gravity_css_style_for_node(styles, root_dom);
+        const GravityComputedStyleExt* rext = gravity_css_style_ext_for_node(styles, root_dom);
+        const GravityCssOverflow root_oy =
+            (rext != nullptr) ? rext->overflow_y
+                              : (rst != nullptr ? rst->overflow_y : GRAVITY_OVERFLOW_VISIBLE);
+        const uint8_t root_sg = (rext != nullptr) ? rext->scrollbar_gutter : 0U;
+        const bool gutter_active =
+            (root_sg != static_cast<uint8_t>(GRAVITY_SCROLLBAR_GUTTER_AUTO)) &&
+            root_oy != GRAVITY_OVERFLOW_HIDDEN && root_oy != GRAVITY_OVERFLOW_CLIP;
+        if (gutter_active) {
+            const float sb_px = static_cast<float>(GRAVITY_CLASSIC_SCROLLBAR_PX);
+            if (root_sg == static_cast<uint8_t>(GRAVITY_SCROLLBAR_GUTTER_STABLE_BOTH)) {
+                opts.viewport_width_px = std::max(0.0F, opts.viewport_width_px - sb_px * 2.0F);
+                root_gutter_left_px = sb_px;
+            } else {
+                opts.viewport_width_px = std::max(0.0F, opts.viewport_width_px - sb_px);
+            }
+        }
+    }
     const GravityAllocator* alloc =
         allocator != nullptr ? allocator : gravity_default_allocator();
     void* mem = gravity_alloc_aligned(alloc, sizeof(GravityLayoutTree), alignof(GravityLayoutTree));
@@ -4140,8 +4183,6 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
     tree->boxes.emplace_back(); /* Index 0 reserved for GRAVITY_BOX_INVALID */
     tree->node_to_box.assign(gravity_document_node_count(doc) + 1U, GRAVITY_BOX_INVALID);
 
-    const GravityNodeId doc_elem = gravity_document_element(doc);
-    const GravityNodeId root_dom = (doc_elem != GRAVITY_NODE_INVALID) ? doc_elem : gravity_document_root(doc);
     gravity::layout_internal::build_boxes_from_dom(tree, doc, styles, root_dom, GRAVITY_BOX_INVALID, 0U);
     if (tree->root_box != GRAVITY_BOX_INVALID) {
         gravity::layout_internal::wrap_mixed_inline_runs(tree, tree->root_box);
@@ -4157,7 +4198,7 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
         const auto& root_b = tree->boxes[tree->root_box];
         if (!gravity::layout_internal::is_out_of_flow(root_b)) {
             const float root_mx =
-                (root_b.kind == GRAVITY_BOX_TABLE) ? 0.0F : root_b.margin.left;
+                ((root_b.kind == GRAVITY_BOX_TABLE) ? 0.0F : root_b.margin.left) + root_gutter_left_px;
             const float root_my = root_b.margin.top;
             if (root_mx != 0.0F || root_my != 0.0F) {
                 gravity::layout_internal::shift_box_subtree(tree, tree->root_box, root_mx, root_my);

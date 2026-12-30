@@ -265,6 +265,7 @@ if(GRAVITY_ENABLE_BUILTIN_CODECS)
     endif()
     if(GRAVITY_ENABLE_CODEC_FONT)
         list(APPEND GRAVITY_CODEC_SOURCES
+            src/codecs/brotli_static_dict.cpp
             src/codecs/font_ttf_raster.cpp
             src/codecs/font_woff_shaping.cpp
         )

@@ -2915,6 +2915,178 @@ int test_faz_a_d_color_anchor_columns_and_scroll_button() {
     return 0;
 }
 
+int test_visual_parity_scrollbar_gutter_font_face_pseudo_and_ua() {
+    static constexpr float kVpW = 1000.0F;
+    static constexpr float kVpH = 600.0F;
+    static constexpr float kRootFontPx = 16.0F;
+    static constexpr float kTolPx = 0.25F;
+    static constexpr float kClassicScrollbarPx = static_cast<float>(GRAVITY_CLASSIC_SCROLLBAR_PX);
+    static constexpr float kStableVwPx = kVpW - kClassicScrollbarPx;
+    static constexpr float kBothEdgesVwPx = kVpW - 2.0F * kClassicScrollbarPx;
+    static constexpr uint16_t kWeightMinExpected = 100U;
+    static constexpr uint16_t kWeightMaxExpected = 900U;
+    static constexpr size_t kLargeDataPayloadBytes = 1400U;
+    static constexpr size_t kSerBufCap = 8192U;
+
+    auto supports = [](std::string_view p, std::string_view v) {
+        return gravity_css_supports_property_value(p.data(), p.size(), v.data(), v.size());
+    };
+
+    /* 1. CSS Overflow 4 §2.3 scrollbar-gutter syntax & supports validation */
+    GRAVITY_TEST_CHECK(supports("scrollbar-gutter", "auto"));
+    GRAVITY_TEST_CHECK(supports("scrollbar-gutter", "stable"));
+    GRAVITY_TEST_CHECK(supports("scrollbar-gutter", "stable both-edges"));
+    GRAVITY_TEST_CHECK(supports("scrollbar-gutter", "both-edges stable"));
+    GRAVITY_TEST_CHECK(!supports("scrollbar-gutter", "both-edges"));
+    GRAVITY_TEST_CHECK(!supports("scrollbar-gutter", "stable invalid"));
+
+    auto check_gutter_vw = [&](std::string_view gutter_decl,
+                               uint8_t expected_gutter,
+                               std::string_view expected_ser,
+                               float expected_vw_px) -> bool {
+        const std::string html =
+            "<!doctype html><html style=\"scrollbar-gutter: " + std::string(gutter_decl) +
+            ";\"><head><style>#b { width: 100vw; }</style></head><body><div id=\"b\"></div></body></html>";
+        GravityDocument* doc = nullptr;
+        if (gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) != GRAVITY_OK) return false;
+        GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+        opts.viewport_width_px = kVpW;
+        opts.viewport_height_px = kVpH;
+        opts.root_font_px = kRootFontPx;
+        GravityStyleTree* tree = nullptr;
+        const bool ok_res = (gravity_css_resolve_document_styles(doc, nullptr, 0U, &opts, nullptr, &tree) == GRAVITY_OK && tree != nullptr);
+        bool ok = ok_res;
+        if (ok_res) {
+            const GravityNodeId html_n = gravity::CssSelector::parse("html").query_first(doc);
+            const GravityNodeId b_n = gravity::CssSelector::parse("#b").query_first(doc);
+            const GravityComputedStyleExt* html_ext = gravity_css_style_ext_for_node(tree, html_n);
+            const GravityComputedStyle* b_st = gravity_css_style_for_node(tree, b_n);
+            char buf[kSerBufCap]{};
+            size_t slen = 0U;
+            const bool ok_ser = (gravity_css_serialize_node_computed_style(tree, html_n, buf, sizeof(buf), &slen) == GRAVITY_OK);
+            ok = html_ext != nullptr && b_st != nullptr && ok_ser &&
+                 html_ext->scrollbar_gutter == expected_gutter &&
+                 std::string_view(buf, slen).find(expected_ser) != std::string_view::npos &&
+                 std::fabs(b_st->width.value - expected_vw_px) <= kTolPx;
+            gravity_css_style_tree_destroy(tree);
+        }
+        gravity_document_destroy(doc);
+        return ok;
+    };
+    GRAVITY_TEST_CHECK(check_gutter_vw("stable", GRAVITY_SCROLLBAR_GUTTER_STABLE,
+                                       "scrollbar-gutter: stable;", kStableVwPx));
+    GRAVITY_TEST_CHECK(check_gutter_vw("both-edges stable", GRAVITY_SCROLLBAR_GUTTER_STABLE_BOTH,
+                                       "scrollbar-gutter: stable both-edges;", kBothEdgesVwPx));
+
+    /* 2. Pseudo-element non-inherited ext isolation + UA <pre> + vendor white-space rejection +
+          non-truncating @font-face data: URI, weight range, unicode-range & .eot non-overwrite */
+    {
+        const std::string big_data_uri =
+            "data:font/woff2;base64," + std::string(kLargeDataPayloadBytes, 'A');
+        const std::string html =
+            "<!doctype html><html><head><style>"
+            "@font-face { font-family: 'VarTest'; font-weight: 100 900; "
+            "  src: url('" + big_data_uri + "') format('woff2'); unicode-range: U+0000-00FF, u+00??; }"
+            "@font-face { font-family: 'EotKeep'; src: url('good.woff2') format('woff2'); }"
+            "@font-face { font-family: 'EotKeep'; src: url('legacy.eot'); }"
+            "#btn { outline: solid 3px rgb(255, 0, 0); box-shadow: 2px 3px 0 0 rgb(10, 20, 30); }"
+            "#btn::after { content: ''; display: inline-block; width: 8px; height: 8px; }"
+            "#pre_box { white-space: -moz-pre-wrap !important; }"
+            "</style></head><body>"
+            "<button id='btn'>Menu</button>"
+            "<pre id='pre_box'>line1\n  line2</pre>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        auto styles = gravity::StyleTree::resolve_document(doc);
+        GRAVITY_TEST_CHECK(styles.valid());
+
+        /* Non-inherited button ext properties must NOT leak onto ::after */
+        const GravityNodeId btn_n = gravity::CssSelector::parse("#btn").query_first(doc);
+        GRAVITY_TEST_CHECK(btn_n != GRAVITY_NODE_INVALID);
+        char pbuf[kSerBufCap]{};
+        size_t plen = 0U;
+        GRAVITY_TEST_CHECK(gravity_css_serialize_pseudo_computed_style(
+                               styles.handle(), btn_n, "::after", 7U, pbuf, sizeof(pbuf), &plen) == GRAVITY_OK);
+        const std::string_view pser(pbuf, plen);
+        GRAVITY_TEST_CHECK(pser.find("outline-style: solid") == std::string_view::npos);
+        GRAVITY_TEST_CHECK(pser.find("box-shadow: rgb(10, 20, 30)") == std::string_view::npos);
+
+        /* Invalid vendor white-space must be rejected so <pre> preserves UA white-space: pre */
+        const GravityNodeId pre_n = gravity::CssSelector::parse("#pre_box").query_first(doc);
+        const GravityComputedStyle* pre_st = gravity_css_style_for_node(styles.handle(), pre_n);
+        GRAVITY_TEST_CHECK(pre_st != nullptr && pre_st->white_space == GRAVITY_WHITE_SPACE_PRE);
+
+        /* @font-face non-truncating src URL, weight range [100, 900], unicode-range & .eot preservation */
+        const size_t ff_cnt = gravity_css_style_tree_font_face_count(styles.handle());
+        bool saw_var_test = false;
+        bool saw_eot_keep_woff2 = false;
+        for (size_t i = 0U; i < ff_cnt; ++i) {
+            GravityCssFontFaceRule rule{};
+            if (!gravity_css_style_tree_font_face_at(styles.handle(), i, &rule)) continue;
+            const std::string_view fam(rule.font_family);
+            if (fam == "VarTest") {
+                const GravityStrSpan full_src = gravity_css_style_tree_font_face_src_url(styles.handle(), i);
+                uint16_t wmin = 0U, wmax = 0U;
+                GRAVITY_TEST_CHECK(gravity_css_style_tree_font_face_weight_range(styles.handle(), i, &wmin, &wmax));
+                GRAVITY_TEST_CHECK(wmin == kWeightMinExpected && wmax == kWeightMaxExpected);
+                GRAVITY_TEST_CHECK(full_src.data != nullptr && full_src.length == big_data_uri.size());
+                GRAVITY_TEST_CHECK(std::string_view(rule.unicode_range).find("U+0000-00FF") != std::string_view::npos);
+                saw_var_test = true;
+            } else if (fam == "EotKeep") {
+                const GravityStrSpan full_src = gravity_css_style_tree_font_face_src_url(styles.handle(), i);
+                if (full_src.data != nullptr &&
+                    std::string_view(full_src.data, full_src.length).find("good.woff2") != std::string_view::npos) {
+                    saw_eot_keep_woff2 = true;
+                }
+            }
+        }
+        GRAVITY_TEST_CHECK(saw_var_test && saw_eot_keep_woff2);
+        gravity_document_destroy(doc);
+    }
+
+    /* 3. OpenType normal line-height callback + CSS Inline 3 §4.2 inheritance (normal vs 0 vs length) */
+    {
+        static constexpr float kMockNormalLhRatio = 1.15F;
+        static constexpr float kBodyFontPx = 20.0F;
+        static constexpr float kHeadingFontPx = 32.0F;
+        static constexpr float kExpectedBodyLhPx = 23.0F;    /* round(20 * 1.15) */
+        static constexpr float kExpectedHeadingLhPx = 37.0F; /* round(32 * 1.15) */
+        static constexpr float kExplicitLenLhPx = 25.0F;
+
+        const std::string_view html =
+            "<!doctype html><html><body style='font-size:20px;'>"
+            "  <h1 id='h' style='font-size:32px;'>Title</h1>"
+            "  <div style='line-height:0;'><span id='z' style='font-size:32px;'>Zero</span></div>"
+            "  <div style='line-height:25px;'><span id='l' style='font-size:32px;'>Len</span></div>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+        opts.viewport_width_px = kVpW;
+        opts.viewport_height_px = kVpH;
+        opts.measure_normal_lh_px = [](float fs, uint16_t, const char*, void*) -> float {
+            return fs * kMockNormalLhRatio;
+        };
+        GravityStyleTree* tree = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &opts, nullptr, &tree) == GRAVITY_OK && tree != nullptr);
+        const GravityComputedStyle* body_s = gravity_css_style_for_node(tree, gravity::CssSelector::parse("body").query_first(doc));
+        const GravityComputedStyle* h_s = gravity_css_style_for_node(tree, gravity::CssSelector::parse("#h").query_first(doc));
+        const GravityComputedStyle* z_s = gravity_css_style_for_node(tree, gravity::CssSelector::parse("#z").query_first(doc));
+        const GravityComputedStyle* l_s = gravity_css_style_for_node(tree, gravity::CssSelector::parse("#l").query_first(doc));
+        GRAVITY_TEST_CHECK(body_s != nullptr && std::fabs(body_s->font_size_px - kBodyFontPx) <= kTolPx &&
+                           std::fabs(body_s->line_height_px - kExpectedBodyLhPx) <= kTolPx);
+        GRAVITY_TEST_CHECK(h_s != nullptr && std::fabs(h_s->font_size_px - kHeadingFontPx) <= kTolPx &&
+                           std::fabs(h_s->line_height_px - kExpectedHeadingLhPx) <= kTolPx);
+        GRAVITY_TEST_CHECK(z_s != nullptr && std::fabs(z_s->line_height_px) <= kTolPx);
+        GRAVITY_TEST_CHECK(l_s != nullptr && std::fabs(l_s->line_height_px - kExplicitLenLhPx) <= kTolPx);
+        gravity_css_style_tree_destroy(tree);
+        gravity_document_destroy(doc);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -2953,5 +3125,6 @@ int main() {
     GRAVITY_RUN_TEST(test_wave5_color_powerless_fonts_masking_and_shorthands);
     GRAVITY_RUN_TEST(test_wave18_shadow_clip_bg_pos_and_discrete_props);
     GRAVITY_RUN_TEST(test_faz_a_d_color_anchor_columns_and_scroll_button);
+    GRAVITY_RUN_TEST(test_visual_parity_scrollbar_gutter_font_face_pseudo_and_ua);
     GRAVITY_TEST_SUMMARY();
 }

@@ -165,8 +165,13 @@ struct BrotliBitReader {
     bool align_to_byte() noexcept {
         const int discard = cnt & 7;
         uint32_t z = 0U;
-        if (!read_bits(discard, z)) return false;
-        return z == 0U;
+        if (!read_bits(discard, z) || z != 0U) return false;
+        const size_t whole_buffered = static_cast<size_t>(cnt >> 3);
+        if (whole_buffered > byte_pos) return false;
+        byte_pos -= whole_buffered;
+        cnt = 0;
+        buf = 0ULL;
+        return true;
     }
 };
 
@@ -301,18 +306,18 @@ bool read_brotli_prefix_code(BrotliBitReader& br, size_t alphabet_size, BrotliHu
         if (!br.read_bits(2, v2)) return false;
         if (v2 == 0U) val = 0U;
         else if (v2 == 1U) {
-            uint32_t b1 = 0U;
-            if (!br.read_bits(1, b1)) return false;
-            if (b1 == 0U) val = 4U;
-            else {
-                uint32_t b2 = 0U;
-                if (!br.read_bits(1, b2)) return false;
-                val = (b2 == 0U) ? 2U : 1U;
-            }
+            val = 4U;
         } else if (v2 == 2U) {
             val = 3U;
         } else {
-            val = 5U;
+            uint32_t b1 = 0U;
+            if (!br.read_bits(1, b1)) return false;
+            if (b1 == 0U) val = 2U;
+            else {
+                uint32_t b2 = 0U;
+                if (!br.read_bits(1, b2)) return false;
+                val = (b2 == 0U) ? 1U : 5U;
+            }
         }
         cl_lens[kBrotliClOrder[i]] = val;
         if (val != 0U) {
@@ -398,7 +403,10 @@ GravityStatus decompress_brotli(const uint8_t* src,
     if (src == nullptr || len == 0U) return GRAVITY_ERR_SYNTAX;
     BrotliBitReader br{src, len, 0U, 0ULL, 0};
 
-    uint32_t wbits = 16U;
+    /* RFC 7932 §9.1: WBITS window size encoding (10..24). */
+    constexpr uint32_t kBrotliDefaultWbits = 16U;
+    constexpr uint32_t kBrotliWindowBackwardReserve = 16U;
+    uint32_t wbits = kBrotliDefaultWbits;
     uint32_t wb0 = 0U;
     if (!br.read_bits(1, wb0)) return GRAVITY_ERR_SYNTAX;
     if (wb0 != 0U) {
@@ -407,18 +415,15 @@ GravityStatus decompress_brotli(const uint8_t* src,
         if (wb3 != 0U) {
             wbits = 17U + wb3;
         } else {
-            uint32_t wb1 = 0U;
-            if (!br.read_bits(1, wb1)) return GRAVITY_ERR_SYNTAX;
-            if (wb1 == 0U) wbits = 17U;
-            else {
-                uint32_t wb2 = 0U;
-                if (!br.read_bits(3, wb2)) return GRAVITY_ERR_SYNTAX;
-                if (wb2 >= 2U) wbits = 8U + wb2;
-                else wbits = 16U;
-            }
+            uint32_t wb3b = 0U;
+            if (!br.read_bits(3, wb3b)) return GRAVITY_ERR_SYNTAX;
+            if (wb3b == 0U) wbits = 17U;
+            else if (wb3b >= 2U) wbits = 8U + wb3b;
+            else return GRAVITY_ERR_SYNTAX;
         }
     }
-    (void)wbits;
+    const size_t max_backward_cap =
+        (static_cast<size_t>(1U) << wbits) - static_cast<size_t>(kBrotliWindowBackwardReserve);
 
     std::array<uint32_t, 4> dist_rb = {16U, 15U, 11U, 4U};
     size_t rb_idx = 0U;
@@ -612,9 +617,59 @@ GravityStatus decompress_brotli(const uint8_t* src,
                 --bcounts[0U];
                 const uint8_t p1 = out.empty() ? 0U : out.back();
                 const uint8_t p2 = (out.size() < 2U) ? 0U : out[out.size() - 2U];
-                (void)p2;
                 const uint8_t cmode = ctx_modes[cur_btype[0U]];
-                const size_t ctx_id = (cmode == 0U) ? (p1 & 0x3FU) : ((p1 >> 2U) & 0x3FU);
+                /* RFC 7932 §7.1: literal context lookup for LSB6 (0), MSB6 (1), UTF8 (2), SIGNED (3). */
+                static constexpr std::array<uint8_t, 256> kUtf8Lut0 = {
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12,
+                    44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12,
+                    12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48,
+                    52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+                    12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56,
+                    60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+                    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+                    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+                    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+                    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3
+                };
+                static constexpr std::array<uint8_t, 256> kUtf8Lut1 = {
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+                    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+                    1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+                    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+                };
+                auto signed_bucket = [](uint8_t b) noexcept -> uint8_t {
+                    if (b == 0U) return 0U;
+                    if (b <= 15U) return 1U;
+                    if (b <= 63U) return 2U;
+                    if (b <= 127U) return 3U;
+                    if (b <= 191U) return 4U;
+                    if (b <= 239U) return 5U;
+                    if (b <= 254U) return 6U;
+                    return 7U;
+                };
+                size_t ctx_id = 0U;
+                if (cmode == 0U) ctx_id = static_cast<size_t>(p1 & 0x3FU);
+                else if (cmode == 1U) ctx_id = static_cast<size_t>((p1 >> 2U) & 0x3FU);
+                else if (cmode == 2U) ctx_id = static_cast<size_t>(kUtf8Lut0[p1] | kUtf8Lut1[p2]);
+                else ctx_id = static_cast<size_t>((signed_bucket(p1) << 3U) | signed_bucket(p2));
                 const uint8_t tid = lit_cmap[static_cast<size_t>(cur_btype[0U]) * 64U + ctx_id];
                 uint16_t ch = 0U;
                 if (tid >= lit_trees.size() || !lit_trees[tid].decode(br, ch)) {
@@ -625,6 +680,7 @@ GravityStatus decompress_brotli(const uint8_t* src,
             }
             if (meta_done >= meta_len) break;
 
+            const size_t max_backward = std::min(out.size(), max_backward_cap);
             uint32_t distance = 0U;
             if (dist_zero) {
                 distance = dist_rb[(rb_idx + 3U) & 3U];
@@ -637,9 +693,12 @@ GravityStatus decompress_brotli(const uint8_t* src,
                 if (dtid >= dist_trees.size() || !dist_trees[dtid].decode(br, dsym)) {
                     return GRAVITY_ERR_SYNTAX;
                 }
+                bool push_rb = true;
                 if (dsym < 16U) {
                     if (dsym < 4U) {
                         distance = dist_rb[(rb_idx + 3U - dsym) & 3U];
+                        /* RFC 7932 §4: distance code 0 does not update the ring buffer; 1..3 do. */
+                        push_rb = (dsym > 0U);
                     } else {
                         const int base_off = (dsym < 10U) ? 0 : 1;
                         const int delta = kDistShortBase[dsym];
@@ -647,13 +706,9 @@ GravityStatus decompress_brotli(const uint8_t* src,
                             static_cast<int>(dist_rb[(rb_idx + 3U - base_off) & 3U]) + delta;
                         if (d_signed <= 0) return GRAVITY_ERR_SYNTAX;
                         distance = static_cast<uint32_t>(d_signed);
-                        dist_rb[rb_idx & 3U] = distance;
-                        ++rb_idx;
                     }
                 } else if (dsym < 16U + ndirect) {
                     distance = (dsym - 15U);
-                    dist_rb[rb_idx & 3U] = distance;
-                    ++rb_idx;
                 } else {
                     const uint32_t drem = dsym - 16U - ndirect;
                     const uint32_t hcode = drem >> npostfix;
@@ -663,16 +718,29 @@ GravityStatus decompress_brotli(const uint8_t* src,
                     uint32_t ex = 0U;
                     if (!br.read_bits(static_cast<int>(nbits), ex)) return GRAVITY_ERR_SYNTAX;
                     distance = ((offset + ex) << npostfix) + lcode + ndirect + 1U;
+                }
+                /* RFC 7932 §4: static dictionary references (distance > max_backward) do not update dist_rb. */
+                if (push_rb && distance <= max_backward) {
                     dist_rb[rb_idx & 3U] = distance;
                     ++rb_idx;
                 }
             }
-            if (distance == 0U || distance > out.size() || meta_done + copy_len > meta_len) {
-                return GRAVITY_ERR_SYNTAX;
-            }
-            for (uint32_t ci = 0U; ci < copy_len; ++ci) {
-                out.push_back(out[out.size() - distance]);
-                ++meta_done;
+            if (distance == 0U) return GRAVITY_ERR_SYNTAX;
+            if (distance > max_backward) {
+                /* RFC 7932 §8: static dictionary word + Appendix B transform. */
+                const uint32_t dict_idx = static_cast<uint32_t>(distance - max_backward - 1U);
+                size_t dict_written = 0U;
+                if (!brotli_apply_static_dict_word(copy_len, dict_idx, meta_len - meta_done,
+                                                   out, dict_written)) {
+                    return GRAVITY_ERR_SYNTAX;
+                }
+                meta_done += dict_written;
+            } else {
+                if (meta_done + copy_len > meta_len) return GRAVITY_ERR_SYNTAX;
+                for (uint32_t ci = 0U; ci < copy_len; ++ci) {
+                    out.push_back(out[out.size() - distance]);
+                    ++meta_done;
+                }
             }
         }
     } while (is_last == 0U);
@@ -743,7 +811,7 @@ GravityStatus reconstruct_woff2_glyf_hmtx(const std::vector<uint8_t>& glyf_in,
         off += ss_sizes[i];
     }
 
-    size_t nc_pos = 0U, np_pos = 0U, fl_pos = 0U, gl_pos = 0U, inst_pos = 0U;
+    size_t nc_pos = 0U, np_pos = 0U, fl_pos = 0U, gl_pos = 0U, comp_pos = 0U, inst_pos = 0U;
     const size_t bm_bytes = ((static_cast<size_t>(nglyphs) + 31U) >> 5U) * 4U;
     if (ss_sizes[5] < bm_bytes) return GRAVITY_ERR_SYNTAX;
     size_t bx_pos = bm_bytes;
@@ -761,6 +829,60 @@ GravityStatus reconstruct_woff2_glyf_hmtx(const std::vector<uint8_t>& glyf_in,
 
         const bool has_bbox =
             ((ss_ptrs[5][g >> 3U] >> (7U - (g & 7U))) & 1U) != 0U;
+        if (nc < 0) {
+            /* W3C WOFF2 §5.1: reconstruct composite glyph from compositeStream (ss_ptrs[4]) + bboxStream. */
+            if (!has_bbox || bx_pos + 8U > ss_sizes[5]) return GRAVITY_ERR_SYNTAX;
+            const int16_t minx = r_bes16(ss_ptrs[5] + bx_pos);
+            const int16_t miny = r_bes16(ss_ptrs[5] + bx_pos + 2U);
+            const int16_t maxx = r_bes16(ss_ptrs[5] + bx_pos + 4U);
+            const int16_t maxy = r_bes16(ss_ptrs[5] + bx_pos + 6U);
+            bx_pos += 8U;
+            out_xmin[g] = minx;
+
+            constexpr uint16_t kCompArgWords = 0x0001U;
+            constexpr uint16_t kCompScale = 0x0008U;
+            constexpr uint16_t kCompMore = 0x0020U;
+            constexpr uint16_t kCompXyScale = 0x0040U;
+            constexpr uint16_t kComp2x2 = 0x0080U;
+            constexpr uint16_t kCompWeHaveInstr = 0x0100U;
+
+            const size_t comp_start = comp_pos;
+            bool has_instr = false;
+            bool more = true;
+            while (more) {
+                if (comp_pos + 4U > ss_sizes[4]) return GRAVITY_ERR_SYNTAX;
+                const uint16_t cflags = r_be16(ss_ptrs[4] + comp_pos);
+                comp_pos += 4U; /* flags + glyphIndex */
+                const size_t arg_bytes = ((cflags & kCompArgWords) != 0U) ? 4U : 2U;
+                size_t xform_bytes = 0U;
+                if ((cflags & kCompScale) != 0U) xform_bytes = 2U;
+                else if ((cflags & kCompXyScale) != 0U) xform_bytes = 4U;
+                else if ((cflags & kComp2x2) != 0U) xform_bytes = 8U;
+                if (comp_pos + arg_bytes + xform_bytes > ss_sizes[4]) return GRAVITY_ERR_SYNTAX;
+                comp_pos += arg_bytes + xform_bytes;
+                if ((cflags & kCompWeHaveInstr) != 0U) has_instr = true;
+                more = ((cflags & kCompMore) != 0U);
+            }
+            if (has_instr) {
+                uint16_t inst_len = 0U;
+                if (!read_255u16(ss_ptrs[3], ss_sizes[3], gl_pos, inst_len)) return GRAVITY_ERR_SYNTAX;
+                if (inst_pos + inst_len <= ss_sizes[6]) inst_pos += inst_len;
+            }
+            const size_t comp_bytes = comp_pos - comp_start;
+            const size_t gstart = glyf_out.size();
+            glyf_out.resize(gstart + 10U + comp_bytes + (has_instr ? 2U : 0U), 0U);
+            w_be16(&glyf_out[gstart], static_cast<uint16_t>(nc));
+            w_be16(&glyf_out[gstart + 2U], static_cast<uint16_t>(minx));
+            w_be16(&glyf_out[gstart + 4U], static_cast<uint16_t>(miny));
+            w_be16(&glyf_out[gstart + 6U], static_cast<uint16_t>(maxx));
+            w_be16(&glyf_out[gstart + 8U], static_cast<uint16_t>(maxy));
+            std::memcpy(&glyf_out[gstart + 10U], ss_ptrs[4] + comp_start, comp_bytes);
+            if (has_instr) {
+                w_be16(&glyf_out[gstart + 10U + comp_bytes], 0U);
+            }
+            while ((glyf_out.size() & 3U) != 0U) glyf_out.push_back(0U);
+            continue;
+        }
         if (nc > 0) {
             std::vector<uint16_t> end_pts(static_cast<size_t>(nc), 0U);
             uint32_t total_pts = 0U;
@@ -795,31 +917,44 @@ GravityStatus reconstruct_woff2_glyf_hmtx(const std::vector<uint8_t>& glyf_in,
                     const int s = (sub & 1U) != 0U ? 1 : -1;
                     dx = s * (static_cast<int>((sub - 10U) >> 1U) * 256 + b);
                 } else if (sub < 84U) {
+                    /* W3C WOFF2 §5.2 Table 1 (sub 20..83): 1 byte, 4-bit dx + 4-bit dy. */
                     if (gl_pos >= ss_sizes[3]) return GRAVITY_ERR_SYNTAX;
                     const uint8_t b = ss_ptrs[3][gl_pos++];
                     const uint8_t k = sub - 20U;
-                    const int sx = ((k / 8U) & 1U) != 0U ? 1 : -1;
-                    const int sy = (k & 1U) != 0U ? 1 : -1;
+                    const int sx = (k & 1U) != 0U ? 1 : -1;
+                    const int sy = ((k >> 1U) & 1U) != 0U ? 1 : -1;
                     dx = sx * (static_cast<int>(k >> 4U) * 16 + (b >> 4U) + 1);
-                    dy = sy * (static_cast<int>((k >> 1U) & 3U) * 16 + (b & 0x0FU) + 1);
+                    dy = sy * (static_cast<int>((k >> 2U) & 3U) * 16 + (b & 0x0FU) + 1);
                 } else if (sub < 120U) {
+                    /* W3C WOFF2 §5.2 Table 1 (sub 84..119): 2 bytes, 3x3 high bands. */
                     if (gl_pos + 2U > ss_sizes[3]) return GRAVITY_ERR_SYNTAX;
                     const uint8_t k = sub - 84U;
                     const int sx = (k & 1U) != 0U ? 1 : -1;
-                    const int sy = (k & 2U) != 0U ? 1 : -1;
-                    dx = sx * (static_cast<int>((k / 4U) % 3U) * 256 + ss_ptrs[3][gl_pos++] + 1);
-                    dy = sy * (static_cast<int>(k / 12U) * 256 + ss_ptrs[3][gl_pos++] + 1);
-                } else {
+                    const int sy = ((k >> 1U) & 1U) != 0U ? 1 : -1;
+                    dx = sx * (static_cast<int>(k / 12U) * 256 + ss_ptrs[3][gl_pos++] + 1);
+                    dy = sy * (static_cast<int>((k / 4U) % 3U) * 256 + ss_ptrs[3][gl_pos++] + 1);
+                } else if (sub < 124U) {
+                    /* W3C WOFF2 §5.2 Table 1 (sub 120..123): 3 bytes, 12-bit dx + 12-bit dy. */
+                    if (gl_pos + 3U > ss_sizes[3]) return GRAVITY_ERR_SYNTAX;
                     const uint8_t k = sub - 120U;
-                    const int x_sz = ((k & 1U) != 0U) ? 2 : 1;
-                    const int y_sz = ((k & 2U) != 0U) ? 2 : 1;
-                    if (gl_pos + static_cast<size_t>(x_sz + y_sz) > ss_sizes[3]) return GRAVITY_ERR_SYNTAX;
-                    const int sx = ((k & 4U) != 0U) ? 1 : -1;
-                    const int sy = ((k & 8U) != 0U) ? 1 : -1;
-                    uint32_t rx = (x_sz == 1) ? ss_ptrs[3][gl_pos++] : r_be16(ss_ptrs[3] + gl_pos);
-                    if (x_sz == 2) gl_pos += 2U;
-                    uint32_t ry = (y_sz == 1) ? ss_ptrs[3][gl_pos++] : r_be16(ss_ptrs[3] + gl_pos);
-                    if (y_sz == 2) gl_pos += 2U;
+                    const int sx = (k & 1U) != 0U ? 1 : -1;
+                    const int sy = ((k >> 1U) & 1U) != 0U ? 1 : -1;
+                    const uint8_t b0 = ss_ptrs[3][gl_pos++];
+                    const uint8_t b1 = ss_ptrs[3][gl_pos++];
+                    const uint8_t b2 = ss_ptrs[3][gl_pos++];
+                    const uint32_t rx = (static_cast<uint32_t>(b0) << 4U) | (b1 >> 4U);
+                    const uint32_t ry = (static_cast<uint32_t>(b1 & 0x0FU) << 8U) | b2;
+                    dx = sx * static_cast<int>(rx);
+                    dy = sy * static_cast<int>(ry);
+                } else {
+                    /* W3C WOFF2 §5.2 Table 1 (sub 124..127): 4 bytes, 16-bit dx + 16-bit dy. */
+                    if (gl_pos + 4U > ss_sizes[3]) return GRAVITY_ERR_SYNTAX;
+                    const uint8_t k = sub - 124U;
+                    const int sx = (k & 1U) != 0U ? 1 : -1;
+                    const int sy = ((k >> 1U) & 1U) != 0U ? 1 : -1;
+                    const uint32_t rx = r_be16(ss_ptrs[3] + gl_pos);
+                    const uint32_t ry = r_be16(ss_ptrs[3] + gl_pos + 2U);
+                    gl_pos += 4U;
                     dx = sx * static_cast<int>(rx);
                     dy = sy * static_cast<int>(ry);
                 }
@@ -864,6 +999,10 @@ GravityStatus reconstruct_woff2_glyf_hmtx(const std::vector<uint8_t>& glyf_in,
         }
     }
     glyph_offs[nglyphs] = static_cast<uint32_t>(glyf_out.size());
+    constexpr size_t kWoff2ShortLocaMaxBytes = 131070U;
+    if (index_format == 0 && glyf_out.size() > kWoff2ShortLocaMaxBytes) {
+        index_format = 1;
+    }
     loca_out.resize((static_cast<size_t>(nglyphs) + 1U) * (index_format == 0 ? 2U : 4U));
     for (uint16_t g = 0U; g <= nglyphs; ++g) {
         if (index_format == 0) w_be16(&loca_out[g * 2U], static_cast<uint16_t>(glyph_offs[g] >> 1U));
@@ -918,7 +1057,7 @@ GravityStatus unpack_woff2(const uint8_t* data, size_t len, std::vector<uint8_t>
     std::vector<SfntTableInput> out_tables;
     std::vector<int16_t> glyph_xmins;
     size_t doff = 0U;
-    int glyf_idx = -1, loca_idx = -1, hmtx_idx = -1, hhea_idx = -1, maxp_idx = -1;
+    int glyf_idx = -1, loca_idx = -1, hmtx_idx = -1, hhea_idx = -1, maxp_idx = -1, head_idx = -1;
     std::vector<uint8_t> raw_hmtx;
 
     for (uint16_t i = 0U; i < num_tables; ++i) {
@@ -932,6 +1071,7 @@ GravityStatus unpack_woff2(const uint8_t* data, size_t len, std::vector<uint8_t>
         else if (std::memcmp(t.tag, "hmtx", 4U) == 0 && dirs[i].transformed) hmtx_idx = static_cast<int>(out_tables.size());
         else if (std::memcmp(t.tag, "hhea", 4U) == 0) hhea_idx = static_cast<int>(out_tables.size());
         else if (std::memcmp(t.tag, "maxp", 4U) == 0) maxp_idx = static_cast<int>(out_tables.size());
+        else if (std::memcmp(t.tag, "head", 4U) == 0) head_idx = static_cast<int>(out_tables.size());
         out_tables.push_back(std::move(t));
     }
 
@@ -943,6 +1083,11 @@ GravityStatus unpack_woff2(const uint8_t* data, size_t len, std::vector<uint8_t>
         if (gst != GRAVITY_OK) return gst;
         out_tables[glyf_idx].data = std::move(g_rec);
         out_tables[loca_idx].data = std::move(l_rec);
+        constexpr size_t kHeadIndexToLocFormatOffset = 50U;
+        if (head_idx >= 0 && out_tables[head_idx].data.size() >= kHeadIndexToLocFormatOffset + 2U) {
+            w_be16(&out_tables[head_idx].data[kHeadIndexToLocFormatOffset],
+                   static_cast<uint16_t>(idx_fmt));
+        }
     }
     if (hmtx_idx >= 0 && hhea_idx >= 0 && maxp_idx >= 0 &&
         out_tables[hhea_idx].data.size() >= 36U && out_tables[maxp_idx].data.size() >= 6U) {
@@ -1082,26 +1227,6 @@ void flatten_cubic(float x0, float y0, float x1, float y1,
 
 /* =============================== OPENTYPE SHAPER HELPERS =============================== */
 
-uint16_t read_class_def(const uint8_t* tbl, size_t len, uint16_t gid) noexcept {
-    if (len < 4U) return 0U;
-    const uint16_t fmt = r_be16(tbl);
-    if (fmt == 1U && len >= 6U) {
-        const uint16_t start_g = r_be16(tbl + 2U);
-        const uint16_t cnt = r_be16(tbl + 4U);
-        if (gid >= start_g && static_cast<size_t>(gid - start_g) < cnt &&
-            6U + static_cast<size_t>(gid - start_g) * 2U + 2U <= len) {
-            return r_be16(tbl + 6U + static_cast<size_t>(gid - start_g) * 2U);
-        }
-    } else if (fmt == 2U && len >= 4U) {
-        const uint16_t n = r_be16(tbl + 2U);
-        for (uint16_t i = 0U; i < n && 4U + static_cast<size_t>(i) * 6U + 6U <= len; ++i) {
-            const uint8_t* r = tbl + 4U + static_cast<size_t>(i) * 6U;
-            if (gid >= r_be16(r) && gid <= r_be16(r + 2U)) return r_be16(r + 4U);
-        }
-    }
-    return 0U;
-}
-
 std::vector<uint16_t> read_coverage(const uint8_t* tbl, size_t len) {
     std::vector<uint16_t> out;
     if (len < 4U) return out;
@@ -1143,6 +1268,261 @@ bool find_sfnt_tbl(const uint8_t* sfnt, size_t len, const char tag[4],
         }
     }
     return false;
+}
+
+/* Compact OpenType ClassDef parser & O(log R) lookup (OpenType 1.9 Layout Common Tables). */
+bool parse_compact_class_def(const uint8_t* tbl,
+                             size_t len,
+                             FontShapingContext::CompactClassDef& out) {
+    out = FontShapingContext::CompactClassDef{};
+    if (tbl == nullptr || len < 4U) return false;
+    const uint16_t fmt = r_be16(tbl);
+    out.format = fmt;
+    if (fmt == 1U && len >= 6U) {
+        out.start_gid = r_be16(tbl + 2U);
+        const uint16_t cnt = r_be16(tbl + 4U);
+        const size_t avail = (len - 6U) / 2U;
+        const size_t n = std::min<size_t>(cnt, avail);
+        out.fmt1_classes.resize(n);
+        for (size_t i = 0U; i < n; ++i) {
+            out.fmt1_classes[i] = r_be16(tbl + 6U + i * 2U);
+        }
+        return true;
+    }
+    if (fmt == 2U) {
+        const uint16_t nrec = r_be16(tbl + 2U);
+        const size_t avail = (len - 4U) / 6U;
+        const size_t n = std::min<size_t>(nrec, avail);
+        out.fmt2_ranges.reserve(n);
+        for (size_t i = 0U; i < n; ++i) {
+            const uint8_t* rec = tbl + 4U + i * 6U;
+            out.fmt2_ranges.push_back(FontShapingContext::ClassRange{
+                r_be16(rec), r_be16(rec + 2U), r_be16(rec + 4U)});
+        }
+        std::sort(out.fmt2_ranges.begin(), out.fmt2_ranges.end(),
+                  [](const FontShapingContext::ClassRange& a,
+                     const FontShapingContext::ClassRange& b) {
+                      return a.start_gid < b.start_gid;
+                  });
+        return true;
+    }
+    return false;
+}
+
+uint16_t lookup_compact_class_def(const FontShapingContext::CompactClassDef& cd,
+                                  uint16_t gid) noexcept {
+    if (cd.format == 1U) {
+        if (gid >= cd.start_gid) {
+            const size_t idx = static_cast<size_t>(gid - cd.start_gid);
+            if (idx < cd.fmt1_classes.size()) return cd.fmt1_classes[idx];
+        }
+        return 0U;
+    }
+    if (cd.format == 2U && !cd.fmt2_ranges.empty()) {
+        size_t lo = 0U;
+        size_t hi = cd.fmt2_ranges.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2U;
+            const auto& r = cd.fmt2_ranges[mid];
+            if (gid < r.start_gid) {
+                hi = mid;
+            } else if (gid > r.end_gid) {
+                lo = mid + 1U;
+            } else {
+                return r.cls;
+            }
+        }
+    }
+    return 0U;
+}
+
+/* OpenType 1.9 Variable Font horizontal metrics variations (fvar + avar + HVAR). */
+void parse_fvar_avar_hvar(const uint8_t* sfnt_bytes,
+                          size_t sfnt_len,
+                          FontShapingContext::HvarTable& out) {
+    out = FontShapingContext::HvarTable{};
+    constexpr float kFixed1616Divisor = 65536.0F;
+    constexpr float kF2Dot14Divisor = 16384.0F;
+    constexpr size_t kFvarHeaderMinBytes = 16U;
+    constexpr size_t kFvarAxisRecordMinBytes = 20U;
+    constexpr size_t kAvarHeaderMinBytes = 8U;
+    constexpr size_t kHvarHeaderMinBytes = 20U;
+    constexpr uint16_t kMaxVarAxes = 64U;
+    constexpr uint16_t kMaxVarRegions = 4096U;
+    constexpr uint32_t kMaxAdvMapEntries = 65536U;
+    constexpr uint16_t kWordDeltaLongBit = 0x8000U;
+    constexpr uint16_t kWordDeltaCountMask = 0x7FFFU;
+
+    const uint8_t* fp = nullptr;
+    size_t fl = 0U;
+    if (!find_sfnt_tbl(sfnt_bytes, sfnt_len, "fvar", fp, fl) || fl < kFvarHeaderMinBytes) {
+        return;
+    }
+    const uint16_t axes_off = r_be16(fp + 4U);
+    const uint16_t axis_cnt = r_be16(fp + 8U);
+    const uint16_t axis_sz = r_be16(fp + 10U);
+    if (axis_cnt == 0U || axis_cnt > kMaxVarAxes || axis_sz < kFvarAxisRecordMinBytes ||
+        static_cast<size_t>(axes_off) + static_cast<size_t>(axis_cnt) * axis_sz > fl) {
+        return;
+    }
+    out.axes.reserve(axis_cnt);
+    for (uint16_t a = 0U; a < axis_cnt; ++a) {
+        const uint8_t* rec = fp + axes_off + static_cast<size_t>(a) * axis_sz;
+        FontShapingContext::VarAxis va{};
+        std::memcpy(va.tag, rec, 4U);
+        va.min_value = static_cast<float>(static_cast<int32_t>(r_be32(rec + 4U))) / kFixed1616Divisor;
+        va.default_value = static_cast<float>(static_cast<int32_t>(r_be32(rec + 8U))) / kFixed1616Divisor;
+        va.max_value = static_cast<float>(static_cast<int32_t>(r_be32(rec + 12U))) / kFixed1616Divisor;
+        out.axes.push_back(std::move(va));
+    }
+
+    const uint8_t* ap = nullptr;
+    size_t al = 0U;
+    if (find_sfnt_tbl(sfnt_bytes, sfnt_len, "avar", ap, al) && al >= kAvarHeaderMinBytes) {
+        const uint16_t avar_axes = r_be16(ap + 6U);
+        if (avar_axes == axis_cnt) {
+            size_t pos = kAvarHeaderMinBytes;
+            for (uint16_t a = 0U; a < axis_cnt && pos + 2U <= al; ++a) {
+                const uint16_t pair_cnt = r_be16(ap + pos);
+                pos += 2U;
+                if (pos + static_cast<size_t>(pair_cnt) * 4U > al) break;
+                out.axes[a].avar_map.reserve(pair_cnt);
+                for (uint16_t p = 0U; p < pair_cnt; ++p) {
+                    const float from_c = static_cast<float>(r_bes16(ap + pos)) / kF2Dot14Divisor;
+                    const float to_c = static_cast<float>(r_bes16(ap + pos + 2U)) / kF2Dot14Divisor;
+                    out.axes[a].avar_map.emplace_back(from_c, to_c);
+                    pos += 4U;
+                }
+            }
+        }
+    }
+
+    const uint8_t* hp = nullptr;
+    size_t hl = 0U;
+    if (!find_sfnt_tbl(sfnt_bytes, sfnt_len, "HVAR", hp, hl) || hl < kHvarHeaderMinBytes) {
+        return;
+    }
+    const uint32_t ivs_off = r_be32(hp + 4U);
+    const uint32_t adv_map_off = r_be32(hp + 8U);
+    if (ivs_off == 0U || static_cast<size_t>(ivs_off) + 8U > hl) return;
+
+    const uint8_t* ivs = hp + ivs_off;
+    const size_t ivs_len = hl - ivs_off;
+    if (r_be16(ivs) != 1U) return;
+    const uint32_t vrl_off = r_be32(ivs + 2U);
+    const uint16_t ivd_cnt = r_be16(ivs + 6U);
+    if (static_cast<size_t>(vrl_off) + 4U > ivs_len ||
+        8U + static_cast<size_t>(ivd_cnt) * 4U > ivs_len) {
+        return;
+    }
+
+    const uint8_t* vrl = ivs + vrl_off;
+    const size_t vrl_len = ivs_len - vrl_off;
+    const uint16_t reg_axis_cnt = r_be16(vrl);
+    const uint16_t reg_cnt = r_be16(vrl + 2U);
+    if (reg_axis_cnt != axis_cnt || reg_cnt > kMaxVarRegions ||
+        4U + static_cast<size_t>(reg_cnt) * reg_axis_cnt * 6U > vrl_len) {
+        return;
+    }
+    out.region_axis_count = reg_axis_cnt;
+    out.region_count = reg_cnt;
+    out.regions.resize(static_cast<size_t>(reg_cnt) * reg_axis_cnt);
+    for (size_t i = 0U; i < out.regions.size(); ++i) {
+        const uint8_t* rc = vrl + 4U + i * 6U;
+        out.regions[i].start_coord = static_cast<float>(r_bes16(rc)) / kF2Dot14Divisor;
+        out.regions[i].peak_coord = static_cast<float>(r_bes16(rc + 2U)) / kF2Dot14Divisor;
+        out.regions[i].end_coord = static_cast<float>(r_bes16(rc + 4U)) / kF2Dot14Divisor;
+    }
+
+    out.item_data.resize(ivd_cnt);
+    for (uint16_t di = 0U; di < ivd_cnt; ++di) {
+        const uint32_t doff = r_be32(ivs + 8U + static_cast<size_t>(di) * 4U);
+        if (doff == 0U || static_cast<size_t>(doff) + 6U > ivs_len) continue;
+        const uint8_t* ivd = ivs + doff;
+        const size_t ivd_len = ivs_len - doff;
+        const uint16_t item_cnt = r_be16(ivd);
+        const uint16_t word_delta_raw = r_be16(ivd + 2U);
+        const uint16_t reg_idx_cnt = r_be16(ivd + 4U);
+        const bool long_words = ((word_delta_raw & kWordDeltaLongBit) != 0U);
+        const uint16_t word_cnt = static_cast<uint16_t>(word_delta_raw & kWordDeltaCountMask);
+        if (word_cnt > reg_idx_cnt) continue;
+        const size_t hdr_bytes = 6U + static_cast<size_t>(reg_idx_cnt) * 2U;
+        const size_t row_bytes = long_words
+            ? (static_cast<size_t>(word_cnt) * 4U + static_cast<size_t>(reg_idx_cnt - word_cnt) * 2U)
+            : (static_cast<size_t>(word_cnt) * 2U + static_cast<size_t>(reg_idx_cnt - word_cnt));
+        if (hdr_bytes > ivd_len ||
+            static_cast<size_t>(item_cnt) * row_bytes > ivd_len - hdr_bytes) {
+            continue;
+        }
+        auto& dst = out.item_data[di];
+        dst.item_count = item_cnt;
+        dst.region_indices.resize(reg_idx_cnt);
+        for (uint16_t ri = 0U; ri < reg_idx_cnt; ++ri) {
+            dst.region_indices[ri] = r_be16(ivd + 6U + static_cast<size_t>(ri) * 2U);
+        }
+        dst.deltas.resize(static_cast<size_t>(item_cnt) * reg_idx_cnt);
+        size_t dp = hdr_bytes;
+        for (uint16_t it = 0U; it < item_cnt; ++it) {
+            const size_t row_base = static_cast<size_t>(it) * reg_idx_cnt;
+            for (uint16_t ri = 0U; ri < reg_idx_cnt; ++ri) {
+                int32_t dv = 0;
+                if (long_words) {
+                    if (ri < word_cnt) {
+                        dv = static_cast<int32_t>(r_be32(ivd + dp));
+                        dp += 4U;
+                    } else {
+                        dv = static_cast<int32_t>(r_bes16(ivd + dp));
+                        dp += 2U;
+                    }
+                } else {
+                    if (ri < word_cnt) {
+                        dv = static_cast<int32_t>(r_bes16(ivd + dp));
+                        dp += 2U;
+                    } else {
+                        dv = static_cast<int32_t>(static_cast<int8_t>(ivd[dp]));
+                        dp += 1U;
+                    }
+                }
+                dst.deltas[row_base + ri] = dv;
+            }
+        }
+    }
+
+    if (adv_map_off != 0U && static_cast<size_t>(adv_map_off) + 4U <= hl) {
+        const uint8_t* mp = hp + adv_map_off;
+        const size_t ml = hl - adv_map_off;
+        const uint8_t fmt = mp[0];
+        const uint8_t ef = mp[1];
+        const uint32_t inner_bits = static_cast<uint32_t>(ef & 0x0FU) + 1U;
+        const uint32_t entry_sz = static_cast<uint32_t>((ef & 0x30U) >> 4U) + 1U;
+        uint32_t map_cnt = 0U;
+        size_t mpos = 0U;
+        if (fmt == 0U && ml >= 4U) {
+            map_cnt = r_be16(mp + 2U);
+            mpos = 4U;
+        } else if (fmt == 1U && ml >= 6U) {
+            map_cnt = r_be32(mp + 2U);
+            mpos = 6U;
+        }
+        if (map_cnt > 0U && map_cnt <= kMaxAdvMapEntries && entry_sz >= 1U && entry_sz <= 4U &&
+            mpos + static_cast<size_t>(map_cnt) * entry_sz <= ml) {
+            const uint32_t inner_mask =
+                (inner_bits >= 32U) ? 0xFFFFFFFFU : ((1U << inner_bits) - 1U);
+            out.adv_map_outer_inner.resize(map_cnt);
+            for (uint32_t mi = 0U; mi < map_cnt; ++mi) {
+                uint32_t raw = 0U;
+                for (uint32_t b = 0U; b < entry_sz; ++b) {
+                    raw = (raw << 8U) | mp[mpos + static_cast<size_t>(mi) * entry_sz + b];
+                }
+                const uint16_t outer_i = static_cast<uint16_t>(raw >> inner_bits);
+                const uint16_t inner_i = static_cast<uint16_t>(raw & inner_mask);
+                out.adv_map_outer_inner[mi] =
+                    (static_cast<uint32_t>(outer_i) << 16U) | static_cast<uint32_t>(inner_i);
+            }
+            out.has_adv_map = true;
+        }
+    }
+    out.valid = !out.axes.empty() && !out.regions.empty() && !out.item_data.empty();
 }
 
 } /* namespace */
@@ -1537,10 +1917,28 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                     const uint16_t lidx = r_be16(gp + f_tbl + 4U + static_cast<size_t>(li) * 2U);
                     if (lidx >= lcnt || ll_off + 2U + static_cast<size_t>(lidx + 1U) * 2U > gl) continue;
                     const size_t lk_off = ll_off + r_be16(gp + ll_off + 2U + static_cast<size_t>(lidx) * 2U);
-                    if (lk_off + 6U > gl || r_be16(gp + lk_off) != 2U) continue;
+                    if (lk_off + 6U > gl) continue;
+                    constexpr uint16_t kGposPairAdjustment = 2U;
+                    constexpr uint16_t kGposExtensionPositioning = 9U;
+                    constexpr uint16_t kOtExtensionFormat1 = 1U;
+                    const uint16_t lk_type = r_be16(gp + lk_off);
+                    if (lk_type != kGposPairAdjustment && lk_type != kGposExtensionPositioning) continue;
                     const uint16_t sc = r_be16(gp + lk_off + 4U);
                     for (uint16_t si = 0U; si < sc && lk_off + 6U + static_cast<size_t>(si + 1U) * 2U <= gl; ++si) {
-                        const size_t sub = lk_off + r_be16(gp + lk_off + 6U + static_cast<size_t>(si) * 2U);
+                        size_t sub = lk_off + r_be16(gp + lk_off + 6U + static_cast<size_t>(si) * 2U);
+                        if (lk_type == kGposExtensionPositioning) {
+                            /* OpenType 1.9 GPOS LookupType 9: Extension Positioning Format 1
+                               unwraps 32-bit offsets for GPOS tables exceeding 64 KiB (e.g. Inter). */
+                            if (sub + 8U > gl) continue;
+                            const uint16_t ext_fmt = r_be16(gp + sub);
+                            const uint16_t ext_type = r_be16(gp + sub + 2U);
+                            const uint32_t ext_off = r_be32(gp + sub + 4U);
+                            if (ext_fmt != kOtExtensionFormat1 || ext_type != kGposPairAdjustment ||
+                                static_cast<size_t>(ext_off) > gl - sub) {
+                                continue;
+                            }
+                            sub += static_cast<size_t>(ext_off);
+                        }
                         if (sub + 10U > gl) continue;
                         const uint16_t fmt = r_be16(gp + sub);
                         const uint16_t cov_off = r_be16(gp + sub + 2U);
@@ -1584,25 +1982,29 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                             const int xadv1_idx = ((vf1 & 0x04U) != 0U)
                                                       ? ((vf1 & 0x01U ? 1 : 0) + (vf1 & 0x02U ? 1 : 0))
                                                       : -1;
+                            constexpr size_t kMaxClassMatrixCells = 262144U;
+                            const size_t total_cells = static_cast<size_t>(c1_cnt) * c2_cnt;
                             if (xadv1_idx >= 0 && sub + cd1_off < gl && sub + cd2_off < gl &&
-                                rec_sz > 0U && c1_cnt > 0U && c2_cnt > 0U) {
-                                const size_t mbase = sub + 16U;
-                                for (const uint16_t g1 : cov_glyphs) {
-                                    if (out_ctx.kern_pairs.size() >= GRAVITY_OT_MAX_KERNING_PAIRS) break;
-                                    const uint16_t cls1 =
-                                        read_class_def(gp + sub + cd1_off, gl - (sub + cd1_off), g1);
-                                    if (cls1 >= c1_cnt) continue;
-                                    for (uint16_t g2 = 0U; g2 < 256U && out_ctx.kern_pairs.size() < GRAVITY_OT_MAX_KERNING_PAIRS; ++g2) {
-                                        const uint16_t cls2 =
-                                            read_class_def(gp + sub + cd2_off, gl - (sub + cd2_off), g2);
-                                        if (cls2 >= c2_cnt) continue;
-                                        const size_t roff = mbase + (static_cast<size_t>(cls1) * c2_cnt + cls2) * rec_sz;
-                                        if (roff + rec_sz > gl) continue;
-                                        const int16_t dx = r_bes16(gp + roff + xadv1_idx * 2);
-                                        if (dx != 0) {
-                                            out_ctx.kern_pairs.push_back(FontShapingContext::KernPair{
-                                                (static_cast<uint32_t>(g1) << 16U) | g2, dx});
-                                        }
+                                rec_sz > 0U && c1_cnt > 0U && c2_cnt > 0U &&
+                                total_cells <= kMaxClassMatrixCells &&
+                                sub + 16U + total_cells * rec_sz <= gl) {
+                                FontShapingContext::KernClassSubtable kcs{};
+                                kcs.coverage_sorted = cov_glyphs;
+                                std::sort(kcs.coverage_sorted.begin(), kcs.coverage_sorted.end());
+                                if (parse_compact_class_def(gp + sub + cd1_off, gl - (sub + cd1_off), kcs.class1) &&
+                                    parse_compact_class_def(gp + sub + cd2_off, gl - (sub + cd2_off), kcs.class2)) {
+                                    kcs.class1_count = c1_cnt;
+                                    kcs.class2_count = c2_cnt;
+                                    kcs.deltas.resize(total_cells, 0);
+                                    const size_t mbase = sub + 16U;
+                                    bool any_nonzero = false;
+                                    for (size_t idx = 0U; idx < total_cells; ++idx) {
+                                        const int16_t dx = r_bes16(gp + mbase + idx * rec_sz + xadv1_idx * 2);
+                                        kcs.deltas[idx] = dx;
+                                        if (dx != 0) any_nonzero = true;
+                                    }
+                                    if (any_nonzero) {
+                                        out_ctx.kern_class_tables.push_back(std::move(kcs));
                                     }
                                 }
                             }
@@ -1641,11 +2043,33 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                     if (lidx >= lcnt || ll_off + 2U + static_cast<size_t>(lidx + 1U) * 2U > sl) continue;
                     const size_t lk_off = ll_off + r_be16(sp + ll_off + 2U + static_cast<size_t>(lidx) * 2U);
                     if (lk_off + 6U > sl) continue;
+                    constexpr uint16_t kGsubSingleSubst = 1U;
+                    constexpr uint16_t kGsubLigatureSubst = 4U;
+                    constexpr uint16_t kGsubExtensionSubst = 7U;
+                    constexpr uint16_t kGsubExtensionFormat1 = 1U;
                     const uint16_t lk_type = r_be16(sp + lk_off);
-                    if (is_ctx && lk_type == 1U) {
-                        const uint16_t sc = r_be16(sp + lk_off + 4U);
+                    const uint16_t sc = r_be16(sp + lk_off + 4U);
+                    auto resolve_gsub_sub = [&](uint16_t si, uint16_t want_type, size_t& out_sub) noexcept -> bool {
+                        size_t sub = lk_off + r_be16(sp + lk_off + 6U + static_cast<size_t>(si) * 2U);
+                        if (lk_type == kGsubExtensionSubst) {
+                            if (sub + 8U > sl) return false;
+                            if (r_be16(sp + sub) != kGsubExtensionFormat1 ||
+                                r_be16(sp + sub + 2U) != want_type) {
+                                return false;
+                            }
+                            const uint32_t ext_off = r_be32(sp + sub + 4U);
+                            if (static_cast<size_t>(ext_off) > sl - sub) return false;
+                            sub += static_cast<size_t>(ext_off);
+                        } else if (lk_type != want_type) {
+                            return false;
+                        }
+                        out_sub = sub;
+                        return true;
+                    };
+                    if (is_ctx && (lk_type == kGsubSingleSubst || lk_type == kGsubExtensionSubst)) {
                         for (uint16_t si = 0U; si < sc && lk_off + 6U + static_cast<size_t>(si + 1U) * 2U <= sl; ++si) {
-                            const size_t sub = lk_off + r_be16(sp + lk_off + 6U + static_cast<size_t>(si) * 2U);
+                            size_t sub = 0U;
+                            if (!resolve_gsub_sub(si, kGsubSingleSubst, sub)) continue;
                             if (sub + 6U > sl) continue;
                             const uint16_t sfmt = r_be16(sp + sub);
                             const uint16_t cov_off = r_be16(sp + sub + 2U);
@@ -1674,10 +2098,10 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                         }
                         continue;
                     }
-                    if (!is_liga || lk_type != 4U) continue;
-                    const uint16_t sc = r_be16(sp + lk_off + 4U);
+                    if (!is_liga || (lk_type != kGsubLigatureSubst && lk_type != kGsubExtensionSubst)) continue;
                     for (uint16_t si = 0U; si < sc && lk_off + 6U + static_cast<size_t>(si + 1U) * 2U <= sl; ++si) {
-                        const size_t sub = lk_off + r_be16(sp + lk_off + 6U + static_cast<size_t>(si) * 2U);
+                        size_t sub = 0U;
+                        if (!resolve_gsub_sub(si, kGsubLigatureSubst, sub)) continue;
                         if (sub + 6U > sl || r_be16(sp + sub) != 1U) continue;
                         const uint16_t cov_off = r_be16(sp + sub + 2U);
                         if (sub + cov_off >= sl) continue;
@@ -1714,19 +2138,132 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                  const FontShapingContext::LigatureEntry& b) {
                   return a.comp_glyphs.size() > b.comp_glyphs.size();
               });
+    parse_fvar_avar_hvar(sfnt_bytes, sfnt_len, out_ctx.hvar);
     out_ctx.valid = true;
 }
 
 int16_t lookup_kern_delta(const FontShapingContext& ctx,
                           uint16_t left_gid,
                           uint16_t right_gid) noexcept {
-    if (ctx.kern_pairs.empty()) return 0;
-    const uint32_t target = (static_cast<uint32_t>(left_gid) << 16U) | right_gid;
-    auto it = std::lower_bound(
-        ctx.kern_pairs.begin(), ctx.kern_pairs.end(), target,
-        [](const FontShapingContext::KernPair& p, uint32_t k) { return p.key < k; });
-    if (it != ctx.kern_pairs.end() && it->key == target) return it->value;
+    if (!ctx.kern_pairs.empty()) {
+        const uint32_t target = (static_cast<uint32_t>(left_gid) << 16U) | right_gid;
+        auto it = std::lower_bound(
+            ctx.kern_pairs.begin(), ctx.kern_pairs.end(), target,
+            [](const FontShapingContext::KernPair& p, uint32_t k) { return p.key < k; });
+        if (it != ctx.kern_pairs.end() && it->key == target) return it->value;
+    }
+    for (const auto& kcs : ctx.kern_class_tables) {
+        if (!std::binary_search(kcs.coverage_sorted.begin(), kcs.coverage_sorted.end(), left_gid)) {
+            continue;
+        }
+        const uint16_t c1 = lookup_compact_class_def(kcs.class1, left_gid);
+        const uint16_t c2 = lookup_compact_class_def(kcs.class2, right_gid);
+        if (c1 < kcs.class1_count && c2 < kcs.class2_count) {
+            const int16_t dx = kcs.deltas[static_cast<size_t>(c1) * kcs.class2_count + c2];
+            if (dx != 0) return dx;
+        }
+    }
     return 0;
+}
+
+float lookup_hvar_advance_delta(const FontShapingContext& ctx,
+                                uint16_t gid,
+                                float font_size_px,
+                                uint16_t font_weight) noexcept {
+    const auto& hv = ctx.hvar;
+    if (!hv.valid || hv.axes.empty()) return 0.0F;
+
+    /* CSS Fonts 4 §4.6: font-optical-sizing: auto maps font-size in typographic points (px * 72 / 96). */
+    constexpr float kCssPtPerPx =
+        static_cast<float>(GRAVITY_CSS_POINTS_PER_INCH) /
+        static_cast<float>(GRAVITY_CSS_DPI_BASE);
+    constexpr size_t kStackAxisMax = 64U;
+    float norm_coords[kStackAxisMax]{};
+    const size_t n_axes = std::min(hv.axes.size(), kStackAxisMax);
+    bool any_nonzero = false;
+
+    for (size_t a = 0U; a < n_axes; ++a) {
+        const auto& ax = hv.axes[a];
+        float user_val = ax.default_value;
+        if (std::memcmp(ax.tag, "opsz", 4U) == 0 && font_size_px > 0.0F) {
+            user_val = font_size_px * kCssPtPerPx;
+        } else if (std::memcmp(ax.tag, "wght", 4U) == 0 && font_weight > 0U) {
+            user_val = static_cast<float>(font_weight);
+        }
+        user_val = std::clamp(user_val, ax.min_value, ax.max_value);
+        float nc = 0.0F;
+        if (user_val < ax.default_value && ax.default_value > ax.min_value) {
+            nc = (user_val - ax.default_value) / (ax.default_value - ax.min_value);
+        } else if (user_val > ax.default_value && ax.max_value > ax.default_value) {
+            nc = (user_val - ax.default_value) / (ax.max_value - ax.default_value);
+        }
+        /* OpenType avar piecewise-linear axis normalization */
+        if (ax.avar_map.size() >= 2U) {
+            if (nc <= ax.avar_map.front().first) {
+                nc = ax.avar_map.front().second;
+            } else if (nc >= ax.avar_map.back().first) {
+                nc = ax.avar_map.back().second;
+            } else {
+                for (size_t m = 1U; m < ax.avar_map.size(); ++m) {
+                    const float x0 = ax.avar_map[m - 1U].first;
+                    const float x1 = ax.avar_map[m].first;
+                    if (nc <= x1) {
+                        const float y0 = ax.avar_map[m - 1U].second;
+                        const float y1 = ax.avar_map[m].second;
+                        const float span = x1 - x0;
+                        nc = (span > 0.0F) ? (y0 + (y1 - y0) * ((nc - x0) / span)) : y1;
+                        break;
+                    }
+                }
+            }
+        }
+        norm_coords[a] = std::clamp(nc, -1.0F, 1.0F);
+        if (norm_coords[a] != 0.0F) any_nonzero = true;
+    }
+    if (!any_nonzero) return 0.0F;
+
+    uint16_t outer_i = 0U;
+    uint16_t inner_i = gid;
+    if (hv.has_adv_map && !hv.adv_map_outer_inner.empty()) {
+        const size_t midx = std::min<size_t>(gid, hv.adv_map_outer_inner.size() - 1U);
+        const uint32_t packed = hv.adv_map_outer_inner[midx];
+        outer_i = static_cast<uint16_t>(packed >> 16U);
+        inner_i = static_cast<uint16_t>(packed & 0xFFFFU);
+    }
+    if (outer_i >= hv.item_data.size()) return 0.0F;
+    const auto& ivd = hv.item_data[outer_i];
+    if (inner_i >= ivd.item_count || ivd.region_indices.empty()) return 0.0F;
+
+    const size_t row_base = static_cast<size_t>(inner_i) * ivd.region_indices.size();
+    float total_delta = 0.0F;
+    for (size_t k = 0U; k < ivd.region_indices.size(); ++k) {
+        const uint16_t ridx = ivd.region_indices[k];
+        if (ridx >= hv.region_count) continue;
+        const int32_t dval = ivd.deltas[row_base + k];
+        if (dval == 0) continue;
+        float scalar = 1.0F;
+        const size_t rbase = static_cast<size_t>(ridx) * hv.region_axis_count;
+        for (size_t a = 0U; a < n_axes && a < hv.region_axis_count; ++a) {
+            const auto& ra = hv.regions[rbase + a];
+            const float c = norm_coords[a];
+            if (ra.peak_coord == 0.0F || c == ra.peak_coord) {
+                continue;
+            }
+            if (c <= ra.start_coord || c >= ra.end_coord) {
+                scalar = 0.0F;
+                break;
+            }
+            if (c < ra.peak_coord) {
+                scalar *= (c - ra.start_coord) / (ra.peak_coord - ra.start_coord);
+            } else {
+                scalar *= (ra.end_coord - c) / (ra.end_coord - ra.peak_coord);
+            }
+        }
+        if (scalar != 0.0F) {
+            total_delta += static_cast<float>(dval) * scalar;
+        }
+    }
+    return total_delta;
 }
 
 void apply_gsub_ligatures(const FontShapingContext& ctx, std::vector<uint16_t>& gids) {

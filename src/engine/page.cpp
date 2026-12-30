@@ -36,6 +36,8 @@ struct PageDecodedImageUrlEntry {
     uint32_t width = 0U;
     uint32_t height = 0U;
     std::vector<uint8_t> rgba;
+    bool is_svg_img_viewbox = false;
+    std::vector<uint8_t> svg_source_bytes;
 };
 
 constexpr size_t kMaxSubresourceCacheEntries = 256U;
@@ -47,7 +49,17 @@ struct PageDecodedImage {
     std::string url_override;
     uint32_t width = 0U;
     uint32_t height = 0U;
+    uint32_t intrinsic_width = 0U;
+    uint32_t intrinsic_height = 0U;
+    bool is_svg_img_viewbox = false;
+    std::vector<uint8_t> svg_source_bytes;
     std::vector<uint8_t> rgba;
+};
+
+enum class PageReadyState : uint8_t {
+    Loading = 0U,
+    Interactive = 1U,
+    Complete = 2U
 };
 
 struct PageTimerTask {
@@ -143,6 +155,21 @@ struct PageCachedInlineSheet {
     GravityCssStylesheet* sheet = nullptr;
 };
 
+struct PageUnicodeRange {
+    uint32_t lo = 0U;
+    uint32_t hi = static_cast<uint32_t>(GRAVITY_UNICODE_MAX_CODE_POINT);
+};
+
+struct PageLoadedFontFace {
+    GravityFontFaceData face{};
+    std::string family_lower;
+    uint16_t weight = static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    uint16_t weight_min = static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    uint16_t weight_max = static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    bool italic = false;
+    std::vector<PageUnicodeRange> ranges;
+};
+
 struct PageKeyframesStyleEntry {
     GravityNodeId owner_parent = GRAVITY_NODE_INVALID;
     std::string css;
@@ -175,7 +202,7 @@ struct GravityPage {
     std::unordered_map<std::string, PageSubresourceCacheEntry> subresource_cache;
     size_t subresource_cache_bytes = 0U;
     std::unordered_map<std::string, PageDecodedImageUrlEntry> decoded_image_url_cache;
-    std::vector<GravityFontFaceData> loaded_fonts;
+    std::vector<PageLoadedFontFace> loaded_fonts;
     std::vector<PageLoadedWebFontMetric> loaded_font_metrics;
     std::vector<GravityStrSpan> loaded_font_spans;
     std::vector<float> loaded_font_ch_arr;
@@ -210,6 +237,7 @@ struct GravityPage {
     bool has_load_deadline = false;
     float animation_time_sec = 0.0F;
     bool load_event_fired = false;
+    PageReadyState ready_state = PageReadyState::Complete;
     std::unordered_map<GravityNodeId, std::string> fired_svg_load_hrefs;
     std::unordered_set<GravityNodeId> fired_animation_end_nodes;
     bool is_flushing_layout = false;
@@ -2005,9 +2033,9 @@ void clear_pipeline_artifacts(GravityPage* page, bool keep_document_and_url) {
         page->subresource_cache.clear();
         page->subresource_cache_bytes = 0U;
         page->decoded_image_url_cache.clear();
-        for (GravityFontFaceData& ff : page->loaded_fonts) {
+        for (PageLoadedFontFace& ff : page->loaded_fonts) {
             if (page->config.font_loader_port.unload_font != nullptr) {
-                page->config.font_loader_port.unload_font(&ff, page->config.font_loader_port.user_ctx);
+                page->config.font_loader_port.unload_font(&ff.face, page->config.font_loader_port.user_ctx);
             }
         }
         page->loaded_fonts.clear();
@@ -2417,8 +2445,10 @@ void collect_page_image_bindings(const GravityPage* page,
              di.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE) ||
              di.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER));
         if (out_intr_sizes != nullptr && supplies_intrinsic) {
+            const uint32_t iw = (di.intrinsic_width > 0U) ? di.intrinsic_width : di.width;
+            const uint32_t ih = (di.intrinsic_height > 0U) ? di.intrinsic_height : di.height;
             out_intr_sizes->push_back(GravityNodeIntrinsicSize{
-                di.dom_node, static_cast<float>(di.width), static_cast<float>(di.height),
+                di.dom_node, static_cast<float>(iw), static_cast<float>(ih),
                 di.pseudo_kind});
         }
         out_img_bindings->push_back(GravityNodeImageBinding{
@@ -2820,6 +2850,10 @@ void fetch_pending_link_stylesheets(GravityPage* page, GravityDocument* doc) {
                 }
             }
         }
+        const GravityNodeId link_sr = gravity_dom_shadow_root(doc, nid);
+        if (link_sr != GRAVITY_NODE_INVALID) {
+            lstack.push_back(link_sr);
+        }
         for (GravityNodeId ch = gravity_dom_node_first_child(doc, nid);
              ch != GRAVITY_NODE_INVALID;
              ch = gravity_dom_node_next_sibling(doc, ch)) {
@@ -2877,12 +2911,27 @@ GravityStatus resolve_page_styles_only(GravityPage* page,
     if (page->config.text_port.measure_text != nullptr) {
         out_copts.measure_ch_px = [](float font_size_px, uint16_t font_weight,
                                      const char* font_family, void* user_ctx) -> float {
-            (void)font_family;
             const auto* tp = static_cast<const GravityTextPort*>(user_ctx);
-            if (tp == nullptr || tp->measure_text == nullptr) return 0.0F;
+            if (tp == nullptr) return 0.0F;
+            if (tp->measure_text_family != nullptr) {
+                const size_t flen = (font_family != nullptr) ? std::strlen(font_family) : 0U;
+                return tp->measure_text_family("0", 1U, font_size_px, font_weight,
+                                               font_family, flen, false, tp->user_ctx).width_px;
+            }
+            if (tp->measure_text == nullptr) return 0.0F;
             return tp->measure_text("0", 1U, font_size_px, font_weight, tp->user_ctx).width_px;
         };
         out_copts.measure_ch_user_ctx = &page->config.text_port;
+        if (page->config.text_port.normal_line_height_family != nullptr) {
+            out_copts.measure_normal_lh_px = [](float font_size_px, uint16_t font_weight,
+                                                const char* font_family, void* user_ctx) -> float {
+                const auto* tp = static_cast<const GravityTextPort*>(user_ctx);
+                if (tp == nullptr || tp->normal_line_height_family == nullptr) return 0.0F;
+                const size_t flen = (font_family != nullptr) ? std::strlen(font_family) : 0U;
+                return tp->normal_line_height_family(font_size_px, font_weight,
+                                                     font_family, flen, false, tp->user_ctx);
+            };
+        }
     }
 
     /* Fall through to the inline-sheet-cached + incremental style resolver even while parsing. */
@@ -3144,6 +3193,9 @@ GravityStatus resolve_page_styles_only(GravityPage* page,
 }
 
 void fetch_and_load_page_fonts(GravityPage* page);
+GravityTextPort page_composite_text_port(GravityPage* page) noexcept;
+GravityTextShapingPort page_composite_shaping_port(GravityPage* page) noexcept;
+GravityGlyphPort page_composite_glyph_port(GravityPage* page) noexcept;
 
 bool svg_frag_is_ws(char c) noexcept;
 std::string svg_frag_lower(std::string_view sv);
@@ -4189,6 +4241,19 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                                                std::string(src_sv).c_str());
                         }
                     }
+                } else {
+                    const GravityStrSpan tag_sp = gravity_dom_node_tag_name(doc, nid);
+                    if (gravity_str_eq_ascii_ci(tag_sp, {"video", 5U})) {
+                        const GravityAtom poster_a =
+                            gravity_atom_lookup(gravity_document_atoms_const(doc), "poster", 6U);
+                        GravityStrSpan psp{};
+                        if (poster_a != GRAVITY_ATOM_INVALID &&
+                            gravity_dom_element_get_attr(doc, nid, poster_a, &psp) &&
+                            psp.data != nullptr && psp.length > 0U) {
+                            push_styled_target(nid, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT),
+                                               std::string(psp.data, psp.length).c_str());
+                        }
+                    }
                 }
                 const GravityComputedStyleExt* cext =
                     gravity_css_style_ext_for_node(page->styles, nid);
@@ -4222,6 +4287,10 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                                            aext->mask_image_url);
                     }
                 }
+            }
+            const GravityNodeId sr = gravity_dom_shadow_root(doc, nid);
+            if (sr != GRAVITY_NODE_INVALID) {
+                img_scan_stk.push_back(sr);
             }
             for (GravityNodeId ch = gravity_dom_node_first_child(doc, nid);
                  ch != GRAVITY_NODE_INVALID;
@@ -4537,7 +4606,7 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                     page->subresource_cache_bytes + px_bytes <= kMaxSubresourceCacheBytes) {
                     page->subresource_cache_bytes += px_bytes;
                     page->decoded_image_url_cache.emplace(
-                        cache_key, PageDecodedImageUrlEntry{iw, ih, pdi.rgba});
+                        cache_key, PageDecodedImageUrlEntry{iw, ih, pdi.rgba, false, {}});
                 }
                 page->decoded_images.erase(
                     std::remove_if(page->decoded_images.begin(), page->decoded_images.end(),
@@ -4841,6 +4910,10 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                     }
                     continue;
                 }
+                const GravityNodeId svg_sr = gravity_dom_shadow_root(doc, n);
+                if (svg_sr != GRAVITY_NODE_INVALID) {
+                    svg_stk.push_back(svg_sr);
+                }
                 for (GravityNodeId ch = gravity_dom_node_first_child(doc, n);
                      ch != GRAVITY_NODE_INVALID;
                      ch = gravity_dom_node_next_sibling(doc, ch)) {
@@ -4864,14 +4937,8 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
     lopts.text_port = page->config.text_port;
     lopts.shaping_port = page->config.shaping_port;
     if (!page->loaded_fonts.empty()) {
-        if (page->loaded_fonts[0].text_port.measure_text != nullptr &&
-            lopts.text_port.measure_text == nullptr) {
-            lopts.text_port = page->loaded_fonts[0].text_port;
-        }
-        if (page->loaded_fonts[0].shaping_port.shape_run != nullptr &&
-            lopts.shaping_port.shape_run == nullptr) {
-            lopts.shaping_port = page->loaded_fonts[0].shaping_port;
-        }
+        lopts.text_port = page_composite_text_port(page);
+        lopts.shaping_port = page_composite_shaping_port(page);
     }
     if (!intr_sizes.empty()) {
         lopts.intrinsic_sizes = intr_sizes.data();
@@ -4953,12 +5020,71 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             page->config.enable_scrollbar_chrome, page->allocator, &page->display_list);
     };
     if (with_paint) {
-        /* SVG 2 §8.2 / CSS Sizing 3 §5.1: re-rasterize abspos viewBox-only <svg> at its resolved layout box size. */
+        /* SVG 2 §7.8 & §8.2 / CSS Sizing 3 §5.1: re-rasterize viewBox SVG <img> and abspos viewBox-only
+           <svg> directly at their resolved layout box so preserveAspectRatio (xMidYMid meet) and vector AA match. */
         bool rescaled_abspos_svg = false;
         if (page->layout != nullptr && page->styles != nullptr &&
             page->config.image_port.decode_image != nullptr) {
             const std::string doc_css_ap = collect_doc_style_text(doc);
             for (auto& pdi : page->decoded_images) {
+                if (pdi.is_svg_img_viewbox && !pdi.svg_source_bytes.empty() &&
+                    pdi.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)) {
+                    const GravityBoxId bid = gravity_layout_box_for_node(page->layout, pdi.dom_node);
+                    GravityLayoutBoxView bv{};
+                    if (bid == GRAVITY_BOX_INVALID || !gravity_layout_get_box(page->layout, bid, &bv)) {
+                        continue;
+                    }
+                    const uint32_t lw = static_cast<uint32_t>(std::lround(bv.content_box.width));
+                    const uint32_t lh = static_cast<uint32_t>(std::lround(bv.content_box.height));
+                    if (lw == 0U || lh == 0U || (lw == pdi.width && lh == pdi.height) ||
+                        lw > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
+                        lh > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM)) {
+                        continue;
+                    }
+                    std::string sxml(
+                        reinterpret_cast<const char*>(pdi.svg_source_bytes.data()),
+                        pdi.svg_source_bytes.size());
+                    size_t sp = std::string::npos;
+                    for (size_t k = 0U; k + 4U <= sxml.size(); ++k) {
+                        if (sxml[k] == '<' &&
+                            (sxml[k + 1U] == 's' || sxml[k + 1U] == 'S') &&
+                            (sxml[k + 2U] == 'v' || sxml[k + 2U] == 'V') &&
+                            (sxml[k + 3U] == 'g' || sxml[k + 3U] == 'G') &&
+                            (k + 4U == sxml.size() || sxml[k + 4U] == ' ' || sxml[k + 4U] == '\t' ||
+                             sxml[k + 4U] == '\r' || sxml[k + 4U] == '\n' || sxml[k + 4U] == '>')) {
+                            sp = k;
+                            break;
+                        }
+                    }
+                    const size_t sg = (sp != std::string::npos) ? sxml.find('>', sp) : std::string::npos;
+                    if (sp == std::string::npos || sg == std::string::npos) continue;
+                    std::string ot = sxml.substr(sp, sg - sp + 1U);
+                    char wb[32]{}, hb[32]{};
+                    std::snprintf(wb, sizeof(wb), "%u", lw);
+                    std::snprintf(hb, sizeof(hb), "%u", lh);
+                    ot = svg_frag_set_or_replace_attr(std::move(ot), "width", wb);
+                    ot = svg_frag_set_or_replace_attr(std::move(ot), "height", hb);
+                    sxml.replace(sp, sg - sp + 1U, ot);
+                    uint32_t iw = 0U, ih = 0U;
+                    uint8_t* rgba = nullptr;
+                    size_t rgba_len = 0U;
+                    if (page->config.image_port.decode_image(
+                            reinterpret_cast<const uint8_t*>(sxml.data()), sxml.size(),
+                            &iw, &ih, &rgba, &rgba_len, page->config.image_port.user_ctx) == GRAVITY_OK &&
+                        rgba != nullptr && iw > 0U && ih > 0U &&
+                        rgba_len >= static_cast<size_t>(iw) * ih * kRgbaStride) {
+                        if (pdi.intrinsic_width == 0U) pdi.intrinsic_width = pdi.width;
+                        if (pdi.intrinsic_height == 0U) pdi.intrinsic_height = pdi.height;
+                        pdi.width = iw;
+                        pdi.height = ih;
+                        pdi.rgba.assign(rgba, rgba + static_cast<size_t>(iw) * ih * kRgbaStride);
+                        rescaled_abspos_svg = true;
+                    }
+                    if (rgba != nullptr && page->config.image_port.free_image != nullptr) {
+                        page->config.image_port.free_image(rgba, rgba_len, page->config.image_port.user_ctx);
+                    }
+                    continue;
+                }
                 if (gravity_dom_node_local_name(doc, pdi.dom_node) != GRAVITY_ATOM_SVG) continue;
                 const GravityComputedStyle* cs = gravity_css_style_for_node(page->styles, pdi.dom_node);
                 if (cs == nullptr ||
@@ -5752,6 +5878,12 @@ void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNo
                 pdi.url_override = img_cache_key;
                 pdi.width = dec_it->second.width;
                 pdi.height = dec_it->second.height;
+                pdi.is_svg_img_viewbox = dec_it->second.is_svg_img_viewbox;
+                if (pdi.is_svg_img_viewbox) {
+                    pdi.intrinsic_width = dec_it->second.width;
+                    pdi.intrinsic_height = dec_it->second.height;
+                    pdi.svg_source_bytes = dec_it->second.svg_source_bytes;
+                }
                 pdi.rgba = dec_it->second.rgba;
                 page->decoded_images.push_back(std::move(pdi));
                 continue;
@@ -5965,6 +6097,36 @@ void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNo
             pdi.url_override = store_cache_key;
             pdi.width = iw;
             pdi.height = ih;
+            if (gravity_dom_node_local_name(page->document, node) == GRAVITY_ATOM_IMG &&
+                encoded.size() >= 16U) {
+                const std::string_view esv(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+                size_t svg_pos = std::string_view::npos;
+                for (size_t k = 0U; k + 4U <= esv.size(); ++k) {
+                    if (esv[k] == '<' &&
+                        (esv[k + 1U] == 's' || esv[k + 1U] == 'S') &&
+                        (esv[k + 2U] == 'v' || esv[k + 2U] == 'V') &&
+                        (esv[k + 3U] == 'g' || esv[k + 3U] == 'G')) {
+                        svg_pos = k;
+                        break;
+                    }
+                }
+                if (svg_pos != std::string_view::npos) {
+                    const size_t gt_pos = esv.find('>', svg_pos);
+                    if (gt_pos != std::string_view::npos) {
+                        const std::string_view head_tag = esv.substr(svg_pos, gt_pos - svg_pos);
+                        for (size_t k = 0U; k + 7U <= head_tag.size(); ++k) {
+                            if (gravity_str_eq_ascii_ci(
+                                    GravityStrSpan{head_tag.data() + k, 7U}, {"viewbox", 7U})) {
+                                pdi.is_svg_img_viewbox = true;
+                                pdi.intrinsic_width = iw;
+                                pdi.intrinsic_height = ih;
+                                pdi.svg_source_bytes = encoded;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             pdi.rgba.assign(rgba, rgba + px_bytes);
             if (!store_cache_key.empty() &&
                 (page->styles != nullptr || store_cache_key == url_override_str) &&
@@ -5972,7 +6134,9 @@ void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNo
                 page->subresource_cache_bytes + px_bytes <= kMaxSubresourceCacheBytes) {
                 page->subresource_cache_bytes += px_bytes;
                 page->decoded_image_url_cache.emplace(
-                    store_cache_key, PageDecodedImageUrlEntry{iw, ih, pdi.rgba});
+                    store_cache_key,
+                    PageDecodedImageUrlEntry{
+                        iw, ih, pdi.rgba, pdi.is_svg_img_viewbox, pdi.svg_source_bytes});
             }
             page->decoded_images.push_back(std::move(pdi));
         }
@@ -5982,6 +6146,443 @@ void fetch_and_decode_page_images(GravityPage* page, const std::vector<GravityNo
     }
 }
 
+/* CSS Fonts 4 §4.5: parse unicode-range descriptor (e.g. "U+0000-00FF, U+0131, U+20??"). */
+void parse_css_unicode_ranges(std::string_view raw, std::vector<PageUnicodeRange>& out) {
+    out.clear();
+    constexpr uint32_t kHexBase = static_cast<uint32_t>(GRAVITY_RADIX_HEXADECIMAL);
+    constexpr uint32_t kMaxCp = static_cast<uint32_t>(GRAVITY_UNICODE_MAX_CODE_POINT);
+    auto hex_val = [](char ch) noexcept -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+        if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+        return -1;
+    };
+    size_t pos = 0U;
+    const bool maybe_truncated = (raw.size() >= static_cast<size_t>(GRAVITY_CSS_FONT_FAMILY_MAX - 1));
+    while (pos < raw.size()) {
+        while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == ',')) ++pos;
+        if (pos >= raw.size()) break;
+        size_t end = pos;
+        while (end < raw.size() && raw[end] != ',') ++end;
+        if (maybe_truncated && end == raw.size() && !out.empty()) break;
+        std::string_view item = raw.substr(pos, end - pos);
+        pos = end;
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.remove_suffix(1U);
+        if (item.size() < 3U || (item[0] != 'U' && item[0] != 'u') || item[1] != '+') continue;
+        item.remove_prefix(2U);
+        const size_t dash = item.find('-');
+        if (dash != std::string_view::npos) {
+            const std::string_view s_lo = item.substr(0U, dash);
+            const std::string_view s_hi = item.substr(dash + 1U);
+            if (s_lo.empty() || s_hi.empty()) continue;
+            uint32_t lo = 0U, hi = 0U;
+            bool ok = true;
+            for (char c : s_lo) {
+                const int d = hex_val(c);
+                if (d < 0) { ok = false; break; }
+                lo = lo * kHexBase + static_cast<uint32_t>(d);
+            }
+            for (char c : s_hi) {
+                const int d = hex_val(c);
+                if (d < 0) { ok = false; break; }
+                hi = hi * kHexBase + static_cast<uint32_t>(d);
+            }
+            if (ok && lo <= hi && lo <= kMaxCp) {
+                out.push_back(PageUnicodeRange{lo, std::min(hi, kMaxCp)});
+            }
+        } else {
+            uint32_t lo = 0U, hi = 0U;
+            bool ok = !item.empty();
+            for (char c : item) {
+                if (c == '?') {
+                    lo = lo * kHexBase;
+                    hi = hi * kHexBase + (kHexBase - 1U);
+                } else {
+                    const int d = hex_val(c);
+                    if (d < 0) { ok = false; break; }
+                    lo = lo * kHexBase + static_cast<uint32_t>(d);
+                    hi = hi * kHexBase + static_cast<uint32_t>(d);
+                }
+            }
+            if (ok && lo <= hi && lo <= kMaxCp) {
+                out.push_back(PageUnicodeRange{lo, std::min(hi, kMaxCp)});
+            }
+        }
+    }
+}
+
+bool page_unicode_ranges_cover_cp(const std::vector<PageUnicodeRange>& ranges, uint32_t cp) noexcept {
+    if (ranges.empty()) return true;
+    for (const PageUnicodeRange& r : ranges) {
+        if (cp >= r.lo && cp <= r.hi) return true;
+    }
+    return false;
+}
+
+uint32_t page_decode_utf8_cp(const char* s, size_t len, size_t& i) noexcept {
+    const uint8_t b = static_cast<uint8_t>(s[i++]);
+    if (b < 0x80U) return b;
+    if ((b & 0xE0U) == 0xC0U && i < len) {
+        return ((b & 0x1FU) << 6U) | (static_cast<uint8_t>(s[i++]) & 0x3FU);
+    }
+    if ((b & 0xF0U) == 0xE0U && i + 1U < len) {
+        const uint8_t b1 = static_cast<uint8_t>(s[i++]);
+        const uint8_t b2 = static_cast<uint8_t>(s[i++]);
+        return ((b & 0x0FU) << 12U) | ((b1 & 0x3FU) << 6U) | (b2 & 0x3FU);
+    }
+    if ((b & 0xF8U) == 0xF0U && i + 2U < len) {
+        const uint8_t b1 = static_cast<uint8_t>(s[i++]);
+        const uint8_t b2 = static_cast<uint8_t>(s[i++]);
+        const uint8_t b3 = static_cast<uint8_t>(s[i++]);
+        return ((b & 0x07U) << 18U) | ((b1 & 0x3FU) << 12U) | ((b2 & 0x3FU) << 6U) | (b3 & 0x3FU);
+    }
+    return static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+}
+
+std::string page_normalize_family_token(std::string_view raw) {
+    size_t s = 0U;
+    size_t e = raw.size();
+    while (s < e && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) ++s;
+    while (e > s && (raw[e - 1U] == ' ' || raw[e - 1U] == '\t' || raw[e - 1U] == '\r' || raw[e - 1U] == '\n')) --e;
+    if (e >= s + 2U && ((raw[s] == '"' && raw[e - 1U] == '"') || (raw[s] == '\'' && raw[e - 1U] == '\''))) {
+        ++s;
+        --e;
+    }
+    std::string out;
+    out.reserve(e - s);
+    bool prev_ws = false;
+    for (size_t i = s; i < e; ++i) {
+        char ch = raw[i];
+        if (ch == ' ' || ch == '\t') {
+            if (!out.empty() && !prev_ws) out.push_back(' ');
+            prev_ws = true;
+            continue;
+        }
+        prev_ws = false;
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        out.push_back(ch);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool page_is_standard_system_family(std::string_view fam_lower) noexcept {
+    return fam_lower == "sans-serif" || fam_lower == "serif" || fam_lower == "monospace" ||
+           fam_lower == "system-ui" || fam_lower == "-apple-system" || fam_lower == "blinkmacsystemfont" ||
+           fam_lower == "ui-sans-serif" || fam_lower == "ui-serif" || fam_lower == "ui-monospace" ||
+           fam_lower == "arial" || fam_lower == "verdana" || fam_lower == "segoe ui" ||
+           fam_lower == "times new roman" || fam_lower == "times" || fam_lower == "georgia" ||
+           fam_lower == "consolas" || fam_lower == "courier new" || fam_lower == "courier" ||
+           fam_lower == "helvetica" || fam_lower == "helvetica neue";
+}
+
+/* CSS Fonts 4 §5.2: select best matching page @font-face covering cp/run; nullptr falls back to config port. */
+const PageLoadedFontFace* page_select_web_font_for_run(const GravityPage* page,
+                                                       const char* fam_utf8,
+                                                       size_t fam_len,
+                                                       uint16_t weight,
+                                                       bool italic,
+                                                       const char* utf8,
+                                                       size_t utf8_len,
+                                                       uint32_t single_cp) {
+    if (page == nullptr || page->loaded_fonts.empty()) return nullptr;
+    const bool has_fallback = (page->config.text_port.measure_text != nullptr ||
+                               page->config.glyph_port.rasterize_codepoint != nullptr);
+    if (fam_utf8 == nullptr || fam_len == 0U) {
+        return has_fallback ? nullptr : &page->loaded_fonts[0];
+    }
+    const uint16_t target_w =
+        weight > 0U ? weight : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    constexpr uint16_t kBoldThresh = 600U;
+    constexpr int kBoldPen = 1000;
+    constexpr int kItalPen = 5000;
+    const bool want_bold = (target_w >= kBoldThresh);
+
+    std::vector<uint32_t> check_cps;
+    if (utf8 != nullptr && utf8_len > 0U) {
+        size_t i = 0U;
+        while (i < utf8_len) {
+            const uint32_t cp = page_decode_utf8_cp(utf8, utf8_len, i);
+            if (cp > 0x20U) check_cps.push_back(cp);
+        }
+        if (check_cps.empty()) check_cps.push_back(static_cast<uint32_t>(' '));
+    } else if (single_cp > 0U) {
+        check_cps.push_back(single_cp);
+    }
+
+    const std::string_view fam_sv(fam_utf8, fam_len);
+    size_t pos = 0U;
+    while (pos < fam_sv.size()) {
+        bool in_sq = false, in_dq = false;
+        size_t end = pos;
+        while (end < fam_sv.size()) {
+            const char ch = fam_sv[end];
+            if (ch == '\'' && !in_dq) in_sq = !in_sq;
+            else if (ch == '"' && !in_sq) in_dq = !in_dq;
+            else if (ch == ',' && !in_sq && !in_dq) break;
+            ++end;
+        }
+        const std::string tok = page_normalize_family_token(fam_sv.substr(pos, end - pos));
+        pos = (end < fam_sv.size()) ? (end + 1U) : fam_sv.size();
+        if (tok.empty()) continue;
+
+        const PageLoadedFontFace* best = nullptr;
+        int best_score = 0x7FFFFFFF;
+        for (const PageLoadedFontFace& ff : page->loaded_fonts) {
+            if (ff.family_lower != tok) continue;
+            bool all_covered = true;
+            for (const uint32_t cp : check_cps) {
+                if (!page_unicode_ranges_cover_cp(ff.ranges, cp)) {
+                    all_covered = false;
+                    break;
+                }
+                if (cp > static_cast<uint32_t>(GRAVITY_UNICODE_SPACE) &&
+                    ff.face.glyph_port.has_glyph != nullptr &&
+                    !ff.face.glyph_port.has_glyph(cp, ff.face.glyph_port.user_ctx)) {
+                    all_covered = false;
+                    break;
+                }
+            }
+            if (!all_covered) continue;
+            const bool in_range = (target_w >= ff.weight_min && target_w <= ff.weight_max);
+            const uint16_t nearest_w =
+                in_range ? target_w
+                         : ((target_w < ff.weight_min) ? ff.weight_min : ff.weight_max);
+            const bool face_bold = (nearest_w >= kBoldThresh);
+            const int sc = ((italic != ff.italic) ? kItalPen : 0) +
+                           ((!in_range && want_bold != face_bold) ? kBoldPen : 0) +
+                           std::abs(static_cast<int>(nearest_w) - static_cast<int>(target_w));
+            if (best == nullptr || sc < best_score) {
+                best = &ff;
+                best_score = sc;
+            }
+        }
+        if (best != nullptr) return best;
+        if (has_fallback && page_is_standard_system_family(tok)) return nullptr;
+    }
+    return has_fallback ? nullptr : &page->loaded_fonts[0];
+}
+
+struct CompositePortToken {
+    void* inner_tok = nullptr;
+    void (*free_fn)(void*, void*) = nullptr;
+    void* free_ctx = nullptr;
+};
+
+GravityTextPort page_composite_text_port(GravityPage* page) noexcept {
+    GravityTextPort port{};
+    port.user_ctx = page;
+    port.measure_text = [](const char* utf8, size_t len, float fs, uint16_t weight,
+                           void* ctx) -> GravityTextMetrics {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr) return gravity_layout_default_measure_text(utf8, len, fs, weight);
+        if (p->config.text_port.measure_text != nullptr) {
+            return p->config.text_port.measure_text(utf8, len, fs, weight, p->config.text_port.user_ctx);
+        }
+        if (!p->loaded_fonts.empty() && p->loaded_fonts[0].face.text_port.measure_text != nullptr) {
+            return p->loaded_fonts[0].face.text_port.measure_text(
+                utf8, len, fs, weight, p->loaded_fonts[0].face.text_port.user_ctx);
+        }
+        return gravity_layout_default_measure_text(utf8, len, fs, weight);
+    };
+    port.measure_text_family = [](const char* utf8, size_t len, float fs, uint16_t weight,
+                                  const char* fam, size_t fam_len, bool italic,
+                                  void* ctx) -> GravityTextMetrics {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr) return gravity_layout_default_measure_text(utf8, len, fs, weight);
+        if (const PageLoadedFontFace* wf =
+                page_select_web_font_for_run(p, fam, fam_len, weight, italic, utf8, len, 0U)) {
+            if (wf->face.text_port.measure_text != nullptr) {
+                return wf->face.text_port.measure_text(
+                    utf8, len, fs, weight, wf->face.text_port.user_ctx);
+            }
+        }
+        if (p->config.text_port.measure_text_family != nullptr) {
+            return p->config.text_port.measure_text_family(
+                utf8, len, fs, weight, fam, fam_len, italic, p->config.text_port.user_ctx);
+        }
+        if (p->config.text_port.measure_text != nullptr) {
+            return p->config.text_port.measure_text(utf8, len, fs, weight, p->config.text_port.user_ctx);
+        }
+        return gravity_layout_default_measure_text(utf8, len, fs, weight);
+    };
+    return port;
+}
+
+GravityTextShapingPort page_composite_shaping_port(GravityPage* page) noexcept {
+    GravityTextShapingPort port{};
+    port.user_ctx = page;
+    port.shape_run = [](const char* utf8, size_t len, float fs, uint16_t weight,
+                        GravityCssDirection dir, float* out_w, void* ctx) {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr || out_w == nullptr) return;
+        if (p->config.shaping_port.shape_run != nullptr) {
+            p->config.shaping_port.shape_run(utf8, len, fs, weight, dir, out_w, p->config.shaping_port.user_ctx);
+            return;
+        }
+        if (!p->loaded_fonts.empty() && p->loaded_fonts[0].face.shaping_port.shape_run != nullptr) {
+            p->loaded_fonts[0].face.shaping_port.shape_run(
+                utf8, len, fs, weight, dir, out_w, p->loaded_fonts[0].face.shaping_port.user_ctx);
+        }
+    };
+    port.shape_run_family = [](const char* utf8, size_t len, float fs, uint16_t weight,
+                               GravityCssDirection dir, const char* fam, size_t fam_len, bool italic,
+                               float* out_w, void* ctx) {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr || out_w == nullptr) return;
+        if (const PageLoadedFontFace* wf =
+                page_select_web_font_for_run(p, fam, fam_len, weight, italic, utf8, len, 0U)) {
+            if (wf->face.shaping_port.shape_run != nullptr) {
+                wf->face.shaping_port.shape_run(
+                    utf8, len, fs, weight, dir, out_w, wf->face.shaping_port.user_ctx);
+                return;
+            }
+        }
+        if (p->config.shaping_port.shape_run_family != nullptr) {
+            p->config.shaping_port.shape_run_family(
+                utf8, len, fs, weight, dir, fam, fam_len, italic, out_w, p->config.shaping_port.user_ctx);
+            return;
+        }
+        if (p->config.shaping_port.shape_run != nullptr) {
+            p->config.shaping_port.shape_run(utf8, len, fs, weight, dir, out_w, p->config.shaping_port.user_ctx);
+            return;
+        }
+        *out_w = gravity_layout_default_measure_text(utf8, len, fs, weight).width_px;
+    };
+    return port;
+}
+
+GravityGlyphPort page_composite_glyph_port(GravityPage* page) noexcept {
+    GravityGlyphPort port{};
+    port.user_ctx = page;
+    port.rasterize_codepoint = [](uint32_t cp, float fs, uint16_t weight,
+                                  GravityGlyphBitmap* out_bmp, void** out_tok,
+                                  void* ctx) -> bool {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr) return false;
+        const GravityGlyphPort* gp =
+            (p->config.glyph_port.rasterize_codepoint != nullptr)
+                ? &p->config.glyph_port
+                : (!p->loaded_fonts.empty() ? &p->loaded_fonts[0].face.glyph_port : nullptr);
+        if (gp == nullptr || gp->rasterize_codepoint == nullptr) return false;
+        void* inner = nullptr;
+        if (!gp->rasterize_codepoint(cp, fs, weight, out_bmp, &inner, gp->user_ctx)) return false;
+        if (out_tok != nullptr) {
+            *out_tok = (inner != nullptr && gp->free_glyph != nullptr)
+                           ? new (std::nothrow) CompositePortToken{inner, gp->free_glyph, gp->user_ctx}
+                           : nullptr;
+        }
+        return true;
+    };
+    port.free_glyph = [](void* tok, void*) {
+        auto* ct = static_cast<CompositePortToken*>(tok);
+        if (ct == nullptr) return;
+        if (ct->free_fn != nullptr) ct->free_fn(ct->inner_tok, ct->free_ctx);
+        delete ct;
+    };
+    port.rasterize_codepoint_family = [](uint32_t cp, float fs, uint16_t weight,
+                                         const char* fam, size_t fam_len, bool italic,
+                                         GravityGlyphBitmap* out_bmp, void** out_tok,
+                                         void* ctx) -> bool {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr) return false;
+        if (const PageLoadedFontFace* wf =
+                page_select_web_font_for_run(p, fam, fam_len, weight, italic, nullptr, 0U, cp)) {
+            const GravityGlyphPort& gp = wf->face.glyph_port;
+            if (gp.rasterize_codepoint != nullptr) {
+                void* inner = nullptr;
+                if (gp.rasterize_codepoint(cp, fs, weight, out_bmp, &inner, gp.user_ctx)) {
+                    if (out_tok != nullptr) {
+                        *out_tok = (inner != nullptr && gp.free_glyph != nullptr)
+                                       ? new (std::nothrow) CompositePortToken{inner, gp.free_glyph, gp.user_ctx}
+                                       : nullptr;
+                    }
+                    return true;
+                }
+            }
+        }
+        const GravityGlyphPort& cfg_gp = p->config.glyph_port;
+        void* inner = nullptr;
+        bool ok = false;
+        if (cfg_gp.rasterize_codepoint_family != nullptr) {
+            ok = cfg_gp.rasterize_codepoint_family(
+                cp, fs, weight, fam, fam_len, italic, out_bmp, &inner, cfg_gp.user_ctx);
+        } else if (cfg_gp.rasterize_codepoint != nullptr) {
+            ok = cfg_gp.rasterize_codepoint(cp, fs, weight, out_bmp, &inner, cfg_gp.user_ctx);
+        }
+        if (ok && out_tok != nullptr) {
+            *out_tok = (inner != nullptr && cfg_gp.free_glyph != nullptr)
+                           ? new (std::nothrow) CompositePortToken{inner, cfg_gp.free_glyph, cfg_gp.user_ctx}
+                           : nullptr;
+        }
+        return ok;
+    };
+    port.rasterize_shaped_run_family = [](const char* utf8, size_t utf8_len, float fs, uint16_t weight,
+                                          uint8_t direction, const char* fam, size_t fam_len, bool italic,
+                                          const GravityShapedGlyph** out_glyphs, size_t* out_count,
+                                          void** out_run_token, void* ctx) -> bool {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr) return false;
+        if (const PageLoadedFontFace* wf =
+                page_select_web_font_for_run(p, fam, fam_len, weight, italic, utf8, utf8_len, 0U)) {
+            const GravityGlyphPort& gp = wf->face.glyph_port;
+            if (gp.rasterize_shaped_run != nullptr) {
+                void* inner = nullptr;
+                if (gp.rasterize_shaped_run(utf8, utf8_len, fs, weight, direction,
+                                            out_glyphs, out_count, &inner, gp.user_ctx)) {
+                    if (out_run_token != nullptr) {
+                        *out_run_token =
+                            (inner != nullptr && gp.free_shaped_run != nullptr)
+                                ? new (std::nothrow) CompositePortToken{inner, gp.free_shaped_run, gp.user_ctx}
+                                : nullptr;
+                    }
+                    return true;
+                }
+            }
+        }
+        const GravityGlyphPort& cfg_gp = p->config.glyph_port;
+        void* inner = nullptr;
+        bool ok = false;
+        if (cfg_gp.rasterize_shaped_run_family != nullptr) {
+            ok = cfg_gp.rasterize_shaped_run_family(
+                utf8, utf8_len, fs, weight, direction, fam, fam_len, italic,
+                out_glyphs, out_count, &inner, cfg_gp.user_ctx);
+        } else if (cfg_gp.rasterize_shaped_run != nullptr) {
+            ok = cfg_gp.rasterize_shaped_run(
+                utf8, utf8_len, fs, weight, direction, out_glyphs, out_count, &inner, cfg_gp.user_ctx);
+        }
+        if (ok && out_run_token != nullptr) {
+            *out_run_token =
+                (inner != nullptr && cfg_gp.free_shaped_run != nullptr)
+                    ? new (std::nothrow) CompositePortToken{inner, cfg_gp.free_shaped_run, cfg_gp.user_ctx}
+                    : nullptr;
+        }
+        return ok;
+    };
+    port.free_shaped_run = [](void* tok, void*) {
+        auto* ct = static_cast<CompositePortToken*>(tok);
+        if (ct == nullptr) return;
+        if (ct->free_fn != nullptr) ct->free_fn(ct->inner_tok, ct->free_ctx);
+        delete ct;
+    };
+    port.has_glyph = [](uint32_t cp, void* ctx) -> bool {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr) return false;
+        if (p->config.glyph_port.has_glyph != nullptr &&
+            p->config.glyph_port.has_glyph(cp, p->config.glyph_port.user_ctx)) {
+            return true;
+        }
+        for (const PageLoadedFontFace& ff : p->loaded_fonts) {
+            if (ff.face.glyph_port.has_glyph != nullptr &&
+                ff.face.glyph_port.has_glyph(cp, ff.face.glyph_port.user_ctx)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return port;
+}
+
 bool load_and_register_page_font(GravityPage* page,
                                  std::string_view family,
                                  const uint8_t* bytes,
@@ -5989,7 +6590,11 @@ bool load_and_register_page_font(GravityPage* page,
                                  uint16_t weight,
                                  std::string_view integrity,
                                  float* out_ch_ratio,
-                                 float* out_lh_ratio) {
+                                 float* out_lh_ratio,
+                                 bool italic = false,
+                                 std::string_view unicode_range = {},
+                                 uint16_t weight_min = 0U,
+                                 uint16_t weight_max = 0U) {
     if (out_ch_ratio != nullptr) *out_ch_ratio = 0.0F;
     if (out_lh_ratio != nullptr) *out_lh_ratio = 0.0F;
     if (page == nullptr || page->config.font_loader_port.load_font == nullptr ||
@@ -6016,18 +6621,42 @@ bool load_and_register_page_font(GravityPage* page,
         if (tm.width_px > 0.0F && std::isfinite(tm.width_px)) {
             ch_r = tm.width_px / kFontMetricSamplePx;
         }
-        const float lh_px = tm.ascent_px + tm.descent_px;
+        float lh_px = 0.0F;
+        if (face.text_port.normal_line_height_family != nullptr) {
+            lh_px = face.text_port.normal_line_height_family(
+                kFontMetricSamplePx,
+                weight > 0U ? weight : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL),
+                nullptr, 0U, italic, face.text_port.user_ctx);
+        }
+        if (!(lh_px > 0.0F && std::isfinite(lh_px))) {
+            lh_px = tm.ascent_px + tm.descent_px;
+        }
         if (lh_px > 0.0F && std::isfinite(lh_px)) {
             lh_r = lh_px / kFontMetricSamplePx;
         }
     }
     if (out_ch_ratio != nullptr) *out_ch_ratio = ch_r;
     if (out_lh_ratio != nullptr) *out_lh_ratio = lh_r;
-    page->loaded_fonts.push_back(face);
-    std::string fam_l(family);
-    for (char& c : fam_l) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string fam_l = page_normalize_family_token(family);
+    PageLoadedFontFace entry{};
+    entry.face = face;
+    entry.family_lower = fam_l;
+    entry.weight = weight > 0U ? weight : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    entry.weight_min = (weight_min > 0U) ? weight_min : entry.weight;
+    entry.weight_max = (weight_max >= entry.weight_min) ? weight_max : entry.weight;
+    entry.italic = italic;
+    if (!unicode_range.empty()) {
+        parse_css_unicode_ranges(unicode_range, entry.ranges);
+        /* CSS Fonts 4 §4.5: if a non-empty unicode-range descriptor parses to zero valid ranges,
+           reject this face instead of letting an empty range list match every codepoint. */
+        if (entry.ranges.empty()) {
+            if (page->config.font_loader_port.unload_font != nullptr) {
+                page->config.font_loader_port.unload_font(&face, page->config.font_loader_port.user_ctx);
+            }
+            return false;
+        }
     }
+    page->loaded_fonts.push_back(std::move(entry));
     bool updated = false;
     for (auto& lm : page->loaded_font_metrics) {
         if (lm.family == fam_l) {
@@ -6049,6 +6678,80 @@ void fetch_and_load_page_fonts(GravityPage* page) {
         return;
     }
     const size_t n_ff = gravity_css_style_tree_font_face_count(page->styles);
+    if (n_ff == 0U) return;
+    /* Fast path: if every @font-face rule key is already cached or attempted, avoid rescanning DOM. */
+    bool any_pending_font = false;
+    for (size_t i = 0U; i < n_ff; ++i) {
+        GravityCssFontFaceRule rule{};
+        if (!gravity_css_style_tree_font_face_at(page->styles, i, &rule) || !rule.has_src) continue;
+        const GravityStrSpan full_sp = gravity_css_style_tree_font_face_src_url(page->styles, i);
+        const std::string_view src_sv =
+            (full_sp.data != nullptr && full_sp.length > 0U)
+                ? std::string_view(full_sp.data, full_sp.length)
+                : std::string_view(rule.src_url);
+        std::string key(rule.font_family);
+        key.push_back('\n');
+        key.append(src_sv.substr(0U, std::min<size_t>(src_sv.size(), 256U)));
+        key.push_back('\n');
+        key.append(std::to_string(src_sv.size()));
+        key.push_back('\n');
+        key.append(rule.integrity);
+        if (page->loaded_font_metric_cache.find(key) == page->loaded_font_metric_cache.end() &&
+            std::find(page->attempted_font_keys.begin(), page->attempted_font_keys.end(), key) ==
+                page->attempted_font_keys.end()) {
+            any_pending_font = true;
+            break;
+        }
+    }
+    if (!any_pending_font) return;
+    /* Collect non-ASCII codepoints actually used in the document so unused unicode-range subsets
+       (e.g. cyrillic-ext/greek/vietnamese on Latin pages) are skipped per CSS Fonts 4 §4.5. */
+    std::unordered_set<uint32_t> doc_non_ascii_cps;
+    if (GravityDocument* doc = gravity_page_document_mut(page)) {
+        std::vector<GravityNodeId> stk;
+        const GravityNodeId root = gravity_document_root(doc);
+        if (root != GRAVITY_NODE_INVALID) stk.push_back(root);
+        constexpr size_t kMaxFontScanNodes = 16384U;
+        size_t visited = 0U;
+        while (!stk.empty() && visited < kMaxFontScanNodes) {
+            const GravityNodeId nid = stk.back();
+            stk.pop_back();
+            ++visited;
+            if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_TEXT) {
+                const GravityStrSpan ts = gravity_dom_node_text(doc, nid);
+                if (ts.data != nullptr && ts.length > 0U) {
+                    size_t ti = 0U;
+                    while (ti < ts.length) {
+                        const uint32_t cp = page_decode_utf8_cp(ts.data, ts.length, ti);
+                        if (cp >= 0x80U) doc_non_ascii_cps.insert(cp);
+                    }
+                }
+            }
+            const GravityNodeId sr = gravity_dom_shadow_root(doc, nid);
+            if (sr != GRAVITY_NODE_INVALID) stk.push_back(sr);
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, nid);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                stk.push_back(ch);
+            }
+        }
+    }
+    auto unicode_range_needed = [&](const char* ur_str) -> bool {
+        if (ur_str == nullptr || ur_str[0] == '\0') return true;
+        std::vector<PageUnicodeRange> ranges;
+        parse_css_unicode_ranges(std::string_view(ur_str), ranges);
+        if (ranges.empty()) return true;
+        constexpr uint32_t kAsciiPrintableLo = 0x20U;
+        constexpr uint32_t kAsciiPrintableHi = 0x7EU;
+        for (const PageUnicodeRange& r : ranges) {
+            if (r.lo <= kAsciiPrintableHi && r.hi >= kAsciiPrintableLo) return true;
+        }
+        for (const uint32_t cp : doc_non_ascii_cps) {
+            if (page_unicode_ranges_cover_cp(ranges, cp)) return true;
+        }
+        return false;
+    };
+
     if (page->config.transport.execute != nullptr && n_ff > 0U && !page_subresource_budget_exceeded(page)) {
         std::vector<PrefetchJob> font_jobs;
         for (size_t i = 0U; i < n_ff; ++i) {
@@ -6056,7 +6759,12 @@ void fetch_and_load_page_fonts(GravityPage* page) {
             if (!gravity_css_style_tree_font_face_at(page->styles, i, &rule) || !rule.has_src) {
                 continue;
             }
-            const std::string_view src_sv(rule.src_url);
+            if (!unicode_range_needed(rule.unicode_range)) continue;
+            const GravityStrSpan full_sp = gravity_css_style_tree_font_face_src_url(page->styles, i);
+            const std::string_view src_sv =
+                (full_sp.data != nullptr && full_sp.length > 0U)
+                    ? std::string_view(full_sp.data, full_sp.length)
+                    : std::string_view(rule.src_url);
             if (src_sv.empty() || src_sv.starts_with("data:")) continue;
             GravityUrl* resolved = nullptr;
             if (gravity_url_parse(src_sv.data(), src_sv.size(), page->url, page->allocator,
@@ -6084,20 +6792,27 @@ void fetch_and_load_page_fonts(GravityPage* page) {
         if (!gravity_css_style_tree_font_face_at(page->styles, i, &rule) || !rule.has_src) {
             continue;
         }
+        if (!unicode_range_needed(rule.unicode_range)) continue;
         const std::string_view fam_sv(rule.font_family);
-        const std::string_view src_sv(rule.src_url);
+        const GravityStrSpan full_sp = gravity_css_style_tree_font_face_src_url(page->styles, i);
+        const std::string_view src_sv =
+            (full_sp.data != nullptr && full_sp.length > 0U)
+                ? std::string_view(full_sp.data, full_sp.length)
+                : std::string_view(rule.src_url);
         const std::string_view int_sv(rule.integrity);
+        uint16_t w_min = rule.font_weight;
+        uint16_t w_max = rule.font_weight;
+        (void)gravity_css_style_tree_font_face_weight_range(page->styles, i, &w_min, &w_max);
         std::string key(fam_sv);
         key.push_back('\n');
-        key.append(src_sv);
+        key.append(src_sv.substr(0U, std::min<size_t>(src_sv.size(), 256U)));
+        key.push_back('\n');
+        key.append(std::to_string(src_sv.size()));
         key.push_back('\n');
         key.append(int_sv);
         if (auto cit = page->loaded_font_metric_cache.find(key);
             cit != page->loaded_font_metric_cache.end()) {
-            std::string fam_l(fam_sv);
-            for (char& c : fam_l) {
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            }
+            std::string fam_l = page_normalize_family_token(fam_sv);
             bool updated = false;
             for (auto& lm : page->loaded_font_metrics) {
                 if (lm.family == fam_l) {
@@ -6176,7 +6891,8 @@ void fetch_and_load_page_fonts(GravityPage* page) {
         float out_lh = 0.0F;
         if (load_and_register_page_font(
                 page, fam_sv, font_bytes.data(), font_bytes.size(),
-                rule.font_weight, int_sv, &out_ch, &out_lh)) {
+                rule.font_weight, int_sv, &out_ch, &out_lh, rule.italic,
+                std::string_view(rule.unicode_range), w_min, w_max)) {
             page->loaded_font_metric_cache[key] = std::make_pair(out_ch, out_lh);
         }
     }
@@ -7433,8 +8149,13 @@ void ensure_page_script_coordinator(GravityPage* page) {
             return GRAVITY_OK;
         }
         /* JS style/layout reads (offsetWidth, getComputedStyle, etc.) only require fresh style
-           and layout geometry — defer display list & software rasterization until paint! */
-        return rebuild_style_and_layout_impl(hs->page, false);
+           and layout geometry — defer display list & software rasterization until paint, and clear
+           DOM dirty bits so consecutive layout reads do not redundantly rebuild the entire tree. */
+        const GravityStatus rst = rebuild_style_and_layout_impl(hs->page, false);
+        if (rst == GRAVITY_OK) {
+            gravity_dom_clear_dirty_subtree(doc, root);
+        }
+        return rst;
     };
     host.now_ms = [](void* ctx) -> uint64_t {
         const auto* hs = static_cast<const PageScriptHostState*>(ctx);
@@ -8588,6 +9309,132 @@ void ensure_page_script_coordinator(GravityPage* page) {
         const auto* hs = static_cast<const PageScriptHostState*>(ctx);
         return hs != nullptr ? hs->current_script_node : GRAVITY_NODE_INVALID;
     };
+    host.set_current_script = [](GravityNodeId sn, void* ctx) {
+        auto* hs = static_cast<PageScriptHostState*>(ctx);
+        if (hs != nullptr) hs->current_script_node = sn;
+    };
+    host.get_ready_state = [](void* ctx) -> GravityStrSpan {
+        const auto* hs = static_cast<const PageScriptHostState*>(ctx);
+        if (hs == nullptr || hs->page == nullptr) return GravityStrSpan{"complete", 8U};
+        switch (hs->page->ready_state) {
+            case PageReadyState::Loading: return GravityStrSpan{"loading", 7U};
+            case PageReadyState::Interactive: return GravityStrSpan{"interactive", 11U};
+            case PageReadyState::Complete:
+            default: return GravityStrSpan{"complete", 8U};
+        }
+    };
+    host.list_font_faces = [](const GravityAllocator* alloc,
+                              GravityOwnedBuffer* out_json,
+                              void* ctx) -> GravityStatus {
+        if (out_json == nullptr) return GRAVITY_ERR_INVALID_ARG;
+        std::memset(out_json, 0, sizeof(*out_json));
+        const auto* hs = static_cast<const PageScriptHostState*>(ctx);
+        const GravityAllocator* dst_alloc =
+            alloc != nullptr
+                ? alloc
+                : (hs != nullptr && hs->page != nullptr ? hs->page->allocator
+                                                        : gravity_default_allocator());
+        if (hs == nullptr || hs->page == nullptr) {
+            return append_owned_buffer_utf8(dst_alloc, out_json, "[]", 2U);
+        }
+        const GravityPage* pg = hs->page;
+        auto json_esc = [](std::string_view s) -> std::string {
+            std::string o;
+            o.reserve(s.size() + 4U);
+            for (const char ch : s) {
+                if (ch == '"' || ch == '\\') {
+                    o.push_back('\\');
+                    o.push_back(ch);
+                } else if (static_cast<unsigned char>(ch) >= 0x20U) {
+                    o.push_back(ch);
+                }
+            }
+            return o;
+        };
+        std::string out = "[";
+        bool first = true;
+        auto emit_face = [&](std::string_view fam, std::string_view url_sv,
+                             uint16_t wt, bool ital, uint8_t cred_m, std::string_view integ) {
+            if (fam.empty() || url_sv.empty()) return;
+            if (!first) out.push_back(',');
+            first = false;
+            out.append("{\"fam\":\"");
+            out.append(json_esc(fam));
+            out.append("\",\"srcUrl\":\"");
+            out.append(json_esc(url_sv));
+            out.append("\",\"wt\":\"");
+            out.append(std::to_string(
+                wt > 0U ? wt : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL)));
+            out.append("\",\"st\":\"");
+            out.append(ital ? "italic" : "normal");
+            out.append("\",\"cred\":\"");
+            out.append(cred_m == static_cast<uint8_t>(GRAVITY_CREDENTIALS_INCLUDE)
+                           ? "include"
+                           : "same-origin");
+            out.append("\",\"integ\":\"");
+            out.append(json_esc(integ));
+            out.append("\"}");
+        };
+        if (pg->styles != nullptr && gravity_css_style_tree_font_face_count(pg->styles) > 0U) {
+            const size_t n = gravity_css_style_tree_font_face_count(pg->styles);
+            for (size_t i = 0U; i < n; ++i) {
+                GravityCssFontFaceRule r{};
+                if (!gravity_css_style_tree_font_face_at(pg->styles, i, &r) || !r.has_src) continue;
+                const GravityStrSpan fsp = gravity_css_style_tree_font_face_src_url(pg->styles, i);
+                const std::string_view sv =
+                    (fsp.data != nullptr && fsp.length > 0U)
+                        ? std::string_view(fsp.data, fsp.length)
+                        : std::string_view(r.src_url);
+                std::string resolved_href(sv);
+                if (!sv.starts_with("data:")) {
+                    GravityUrl* u = nullptr;
+                    if (gravity_url_parse(sv.data(), sv.size(), pg->url, pg->allocator, &u) ==
+                        GRAVITY_OK) {
+                        const GravityStrSpan h = gravity_url_href(u);
+                        if (h.data != nullptr && h.length > 0U) resolved_href.assign(h.data, h.length);
+                        gravity_url_destroy(u);
+                    }
+                }
+                emit_face(r.font_family, resolved_href, r.font_weight, r.italic,
+                          r.credentials_mode, r.integrity);
+            }
+        } else {
+            for (const auto& entry : pg->external_sheet_entries) {
+                const GravityCssStylesheet* sh = entry.second;
+                if (sh == nullptr) continue;
+                const size_t n = gravity_css_stylesheet_font_face_count(sh);
+                if (n == 0U) continue;
+                GravityUrl* sh_url = nullptr;
+                if (!entry.first.empty()) {
+                    (void)gravity_url_parse(entry.first.data(), entry.first.size(), pg->url,
+                                            pg->allocator, &sh_url);
+                }
+                const GravityUrl* base_u = sh_url != nullptr ? sh_url : pg->url;
+                for (size_t i = 0U; i < n; ++i) {
+                    GravityCssFontFaceRule r{};
+                    if (!gravity_css_stylesheet_font_face_at(sh, i, &r) || !r.has_src) continue;
+                    const std::string_view sv(r.src_url);
+                    std::string resolved_href(sv);
+                    if (!sv.starts_with("data:")) {
+                        GravityUrl* u = nullptr;
+                        if (gravity_url_parse(sv.data(), sv.size(), base_u, pg->allocator, &u) ==
+                            GRAVITY_OK) {
+                            const GravityStrSpan h = gravity_url_href(u);
+                            if (h.data != nullptr && h.length > 0U) {
+                                resolved_href.assign(h.data, h.length);
+                            }
+                            gravity_url_destroy(u);
+                        }
+                    }
+                    emit_face(r.font_family, resolved_href, r.font_weight, r.italic,
+                              r.credentials_mode, r.integrity);
+                }
+                if (sh_url != nullptr) gravity_url_destroy(sh_url);
+            }
+        }
+        out.push_back(']');
+        return append_owned_buffer_utf8(dst_alloc, out_json, out.data(), out.size());
+    };
     host.get_iframe_document = [](GravityNodeId iframe_node, void* ctx) -> GravityDocument* {
         auto* hs = static_cast<PageScriptHostState*>(ctx);
         if (hs == nullptr || hs->page == nullptr || iframe_node == GRAVITY_NODE_INVALID) return nullptr;
@@ -8767,6 +9614,18 @@ void run_page_scripts(GravityPage* page, const std::vector<GravityNodeId>& scrip
         }
         page->script_state.handled_scripts.push_back(sn);
         run_single_script_node(page, page->document, sn, nullptr, 0U, nullptr);
+    }
+
+    /* HTML §13.2.7: transition readiness to "interactive" and fire readystatechange before defer/DOMContentLoaded. */
+    page->ready_state = PageReadyState::Interactive;
+    if (const GravityNodeId rs_target = gravity_document_root(page->document);
+        rs_target != GRAVITY_NODE_INVALID) {
+        GravityDomEvent rs_ev{};
+        rs_ev.type = "readystatechange";
+        rs_ev.type_len = 16U;
+        rs_ev.bubbles = false;
+        rs_ev.cancelable = false;
+        gravity_dom_dispatch_event(page->document, rs_target, &rs_ev);
     }
 
     gravity_script_flush_deferred_and_dom_ready(page->scripts, page->document);
@@ -8956,8 +9815,69 @@ static GravityStatus load_page_bytes_with_mime(GravityPage* page,
                                             page->config.enable_scripting,
                                             &page->config.preload_sink);
     }
+    /* WHATWG HTML §13.2.8: speculatively prefetch stylesheets, scripts, and images in parallel
+       before blocking parser script execution so slow scripts cannot starve images or budget. */
+    if (!use_xml && page->config.transport.execute != nullptr && page->url != nullptr &&
+        html_bytes != nullptr && html_len > 0U && !page_subresource_budget_exceeded(page)) {
+        struct PreloadCollector {
+            GravityPage* page = nullptr;
+            std::vector<PrefetchJob> jobs;
+            std::unordered_set<std::string> seen;
+        } pc{page, {}, {}};
+        GravityPreloadSink psink{};
+        psink.user_ctx = &pc;
+        psink.emit = [](const GravityPreloadHint* hint, void* uctx) {
+            auto* c = static_cast<PreloadCollector*>(uctx);
+            if (c == nullptr || c->page == nullptr || hint == nullptr ||
+                hint->url.data == nullptr || hint->url.length == 0U) {
+                return;
+            }
+            if (hint->kind != GRAVITY_PRELOAD_STYLE && hint->kind != GRAVITY_PRELOAD_SCRIPT &&
+                hint->kind != GRAVITY_PRELOAD_MODULE && hint->kind != GRAVITY_PRELOAD_IMAGE) {
+                return;
+            }
+            if (!c->page->config.enable_scripting &&
+                (hint->kind == GRAVITY_PRELOAD_SCRIPT || hint->kind == GRAVITY_PRELOAD_MODULE)) {
+                return;
+            }
+            const std::string_view usv(hint->url.data, hint->url.length);
+            if (usv.starts_with("data:") || usv.starts_with("javascript:") || usv.starts_with("blob:")) {
+                return;
+            }
+            GravityUrl* resolved = nullptr;
+            if (gravity_url_parse(usv.data(), usv.size(), c->page->url, c->page->allocator, &resolved) !=
+                GRAVITY_OK) {
+                return;
+            }
+            const GravityStrSpan href = gravity_url_href(resolved);
+            if (href.data != nullptr && href.length > 0U) {
+                std::string hs(href.data, href.length);
+                if (c->seen.insert(hs).second) {
+                    const bool is_mod = (hint->kind == GRAVITY_PRELOAD_MODULE);
+                    /* WHATWG HTML §13.2.8: stylesheets, images, and classic scripts are internal
+                       no-cors subresources whose response body must be readable by the UA. */
+                    const bool is_internal = !is_mod;
+                    c->jobs.push_back(PrefetchJob{
+                        std::move(hs),
+                        is_mod ? GRAVITY_FETCH_MODE_CORS : GRAVITY_FETCH_MODE_NO_CORS,
+                        GRAVITY_CREDENTIALS_SAME_ORIGIN,
+                        is_internal});
+                }
+            }
+            gravity_url_destroy(resolved);
+        };
+        (void)gravity_html_speculative_scan_bytes(html_bytes, html_len,
+                                                  transport_label_sp,
+                                                  GRAVITY_ENC_WINDOWS_1252,
+                                                  page->config.enable_scripting,
+                                                  &psink);
+        if (!pc.jobs.empty()) {
+            prefetch_subresources_parallel(page, pc.jobs);
+        }
+    }
 
     ensure_page_script_coordinator(page);
+    page->ready_state = PageReadyState::Loading;
     GravityStatus pst = GRAVITY_OK;
     if (use_xml) {
         pst = gravity_xml_parse_utf8(
@@ -9152,10 +10072,11 @@ static GravityStatus load_page_html_impl(GravityPage* page,
 
     const GravityStatus st = rebuild_style_and_layout(page);
     if (st != GRAVITY_OK) { std::fprintf(stderr, "DBG load_html rebuild=%d\n", int(st)); return st; }
-    if (page->loaded_fonts.empty() && page->config.font_loader_port.load_font != nullptr &&
+    if (page->config.font_loader_port.load_font != nullptr &&
         gravity_css_style_tree_font_face_count(page->styles) > 0U) {
+        const size_t prev_loaded_fonts = page->loaded_fonts.size();
         fetch_and_load_page_fonts(page);
-        if (!page->loaded_fonts.empty()) {
+        if (page->loaded_fonts.size() > prev_loaded_fonts) {
             const GravityStatus st2 = rebuild_style_and_layout(page);
             if (st2 != GRAVITY_OK) return st2;
         }
@@ -9297,10 +10218,8 @@ GravityStatus gravity_page_render(GravityPage* page) {
         page->framebuffer,
         GravityCssColor{clr_ch, clr_ch, clr_ch, clr_ch});
     GravityRasterizeOptions ropts{};
-    ropts.glyph_port = page->config.glyph_port;
-    if (ropts.glyph_port.rasterize_codepoint == nullptr && !page->loaded_fonts.empty()) {
-        ropts.glyph_port = page->loaded_fonts[0].glyph_port;
-    }
+    ropts.glyph_port = !page->loaded_fonts.empty() ? page_composite_glyph_port(page)
+                                                   : page->config.glyph_port;
     ropts.job_system = page->config.job_system;
     return gravity_paint_rasterize_ex(page->display_list, nullptr, &ropts, page->framebuffer);
 }
@@ -9700,6 +10619,27 @@ GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms) {
                                                                 : page->referrer_policy);
                             }
                             if (opaque_u != nullptr) gravity_url_destroy(opaque_u);
+                            if (!pf.req_headers.empty()) {
+                                size_t hpos = 0U;
+                                while (hpos < pf.req_headers.size()) {
+                                    size_t hend = pf.req_headers.find('\n', hpos);
+                                    if (hend == std::string::npos) hend = pf.req_headers.size();
+                                    std::string_view line(pf.req_headers.data() + hpos, hend - hpos);
+                                    if (!line.empty() && line.back() == '\r') line.remove_suffix(1U);
+                                    const size_t colon = line.find(':');
+                                    if (colon != std::string_view::npos && colon > 0U) {
+                                        std::string_view hk = line.substr(0U, colon);
+                                        std::string_view hv = line.substr(colon + 1U);
+                                        while (!hk.empty() && (hk.back() == ' ' || hk.back() == '\t')) hk.remove_suffix(1U);
+                                        while (!hv.empty() && (hv.front() == ' ' || hv.front() == '\t')) hv.remove_prefix(1U);
+                                        if (!hk.empty()) {
+                                            (void)gravity_net_request_set_header(
+                                                req, hk.data(), hk.size(), hv.data(), hv.size());
+                                        }
+                                    }
+                                    hpos = (hend < pf.req_headers.size()) ? (hend + 1U) : pf.req_headers.size();
+                                }
+                            }
                             if (!pf.req_body.empty()) {
                                 (void)gravity_net_request_set_body(req, pf.req_body.data(), pf.req_body.size());
                             }
@@ -9865,8 +10805,13 @@ GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms) {
     if (!page->load_event_fired && page->document != nullptr) {
         dispatch_pending_svg_resource_loads(page);
         page->load_event_fired = true;
+        page->ready_state = PageReadyState::Complete;
         const GravityNodeId lt = gravity_document_root(page->document);
         if (lt != GRAVITY_NODE_INVALID) {
+            GravityDomEvent rse{};
+            rse.type = "readystatechange"; rse.type_len = 16U;
+            rse.bubbles = false; rse.cancelable = false;
+            gravity_dom_dispatch_event(page->document, lt, &rse);
             GravityDomEvent le{};
             le.type = "load"; le.type_len = 4U;
             le.bubbles = false; le.cancelable = false;

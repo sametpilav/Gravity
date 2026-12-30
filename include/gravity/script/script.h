@@ -261,6 +261,14 @@ typedef struct GravityScriptHostCallbacks {
                                      GravityNodeId node,
                                      void* host_ctx);
     void* host_ctx;
+    /* HTML §4.12.1.1: restore document.currentScript when executing queued classic defer/async scripts. */
+    void (*set_current_script)(GravityNodeId script_node, void* host_ctx);
+    /* HTML §13.2.7: live document readiness ("loading", "interactive", "complete"). */
+    GravityStrSpan (*get_ready_state)(void* host_ctx);
+    /* CSS Font Loading 3 §4: enumerate resolved @font-face rules from external stylesheets as JSON. */
+    GravityStatus (*list_font_faces)(const GravityAllocator* allocator,
+                                     GravityOwnedBuffer* out_json,
+                                     void* host_ctx);
 } GravityScriptHostCallbacks;
 
 /* Dependency-inverted external JS/WASM VM adapter port */

@@ -805,7 +805,7 @@ float estimate_vertical_item_min_content_h(const GravityLayoutTree* tree,
                     max_w = std::max(
                         max_w, measure_text(opts, std::string_view(cb.text.data() + ws, ti - ws),
                                             cb.style.font_size_px, cb.style.font_weight,
-                                            tls, tws, tna, wf_ch).width_px);
+                                            tls, tws, tna, wf_ch, tex).width_px);
                 }
             }
         } else {
@@ -974,7 +974,7 @@ float estimate_orthogonal_vert_item_width(const GravityLayoutTree* tree,
             const bool tna = font_is_explicit_non_ahem(tex);
             const float wf_ch = (tex != nullptr) ? tex->loaded_font_ch_ratio : 0.0F;
             const float sp_w = measure_text(opts, " ", cb.style.font_size_px, cb.style.font_weight,
-                                            tls, tws, tna, wf_ch).width_px;
+                                            tls, tws, tna, wf_ch, tex).width_px;
             max_col_lh = std::max(max_col_lh, std::max(0.0F, cb.style.line_height_px));
             size_t ti = 0U;
             while (ti < cb.text.size()) {
@@ -985,7 +985,7 @@ float estimate_orthogonal_vert_item_width(const GravityLayoutTree* tree,
                 any_text = true;
                 const float ww = measure_text(opts, std::string_view(cb.text.data() + ws, ti - ws),
                                               cb.style.font_size_px, cb.style.font_weight,
-                                              tls, tws, tna, wf_ch).width_px;
+                                              tls, tws, tna, wf_ch, tex).width_px;
                 if (!has_word_on_col) {
                     ++col_count;
                     cur_y = ww;
@@ -3586,8 +3586,12 @@ void layout_flex_container(GravityLayoutTree* tree,
                 if (!items[ln.start_idx + i].is_collapsed) ++active_cnt;
             }
             bool min_h_expanded = false;
+            bool max_h_clamped = false;
             float resolve_avail = has_definite_main ? avail_main : wrap_limit_main;
-            if (!is_row && !has_definite_main && cont_min_h_bound > 0.0F && lines.size() == 1U) {
+            if (!is_row && !has_definite_main && (cont_min_h_bound > 0.0F || has_wrap_max_main)) {
+                /* CSS Flexbox 1 §9.7: an indefinite-main-size container clamps to [min-height, max-height]
+                   only when hypothetical content size underflows min-height or overflows max-height;
+                   it must not stretch flex-grow items up to max-height when content fits naturally. */
                 float hypo_sum = main_gap * static_cast<float>(active_cnt > 1U ? active_cnt - 1U : 0U);
                 for (size_t i = 0U; i < ln.count; ++i) {
                     const FlexItem& hi = items[ln.start_idx + i];
@@ -3595,16 +3599,20 @@ void layout_flex_container(GravityLayoutTree* tree,
                     const float emx = std::max(hi.min_main, hi.max_main);
                     hypo_sum += std::clamp(hi.base_main, hi.min_main, emx) + hi.outer_main_chrome;
                 }
-                if (cont_min_h_bound > hypo_sum + kEps) {
+                if (cont_min_h_bound > 0.0F && lines.size() == 1U && cont_min_h_bound > hypo_sum + kEps) {
                     min_h_expanded = true;
                     resolve_avail = has_wrap_max_main ? std::min(cont_min_h_bound, wrap_limit_main)
                                                       : cont_min_h_bound;
+                } else if (has_wrap_max_main &&
+                           (hypo_sum > wrap_limit_main + kEps || lines.size() > 1U)) {
+                    max_h_clamped = true;
+                    resolve_avail = wrap_limit_main;
                 }
             }
             const float line_avail_main =
                 std::max(0.0F, resolve_avail - main_gap * static_cast<float>(active_cnt > 1U ? active_cnt - 1U : 0U));
             resolve_flex_line_lengths(items, ln.start_idx, ln.count, line_avail_main,
-                                      has_definite_main || has_wrap_max_main || min_h_expanded);
+                                      has_definite_main || max_h_clamped || min_h_expanded);
 
             for (size_t i = 0U; i < ln.count; ++i) {
                 FlexItem& it = items[ln.start_idx + i];
@@ -3641,7 +3649,7 @@ void layout_flex_container(GravityLayoutTree* tree,
                       (p2_is_content_fb && p2_def_col_main)));
                 const bool is_indef_max_col_h =
                     (!is_row && !is_def_col_h && cbox.style.flex_wrap == GRAVITY_FLEX_NOWRAP &&
-                     (has_wrap_max_main || p2_is_content_fb || min_h_expanded));
+                     (max_h_clamped || p2_is_content_fb || min_h_expanded));
                 if (is_row) {
                     b.style.width = GravityCssLength{
                         GRAVITY_LEN_PX, is_bb ? (it.target_main + it.content_main_chrome) : it.target_main, 0.0F};
@@ -6513,7 +6521,7 @@ void layout_grid_container(GravityLayoutTree* tree,
                         if (ti > s) {
                             const float ww = measure_text(
                                 opts, std::string_view(cur_b.text.data() + s, ti - s),
-                                cur_b.style.font_size_px, cur_b.style.font_weight, tls, tws, tna)
+                                cur_b.style.font_size_px, cur_b.style.font_weight, tls, tws, tna, 0.0F, tex)
                                 .width_px;
                             max_w = std::max(max_w, ww);
                             found_text_word = true;

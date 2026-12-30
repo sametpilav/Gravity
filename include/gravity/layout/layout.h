@@ -62,9 +62,29 @@ typedef GravityTextMetrics (*GravityMeasureTextFn)(const char* utf8,
                                                    uint16_t font_weight,
                                                    void* user_ctx);
 
+typedef GravityTextMetrics (*GravityMeasureTextFamilyFn)(const char* utf8,
+                                                         size_t len,
+                                                         float font_size_px,
+                                                         uint16_t font_weight,
+                                                         const char* font_family_utf8,
+                                                         size_t font_family_len,
+                                                         bool italic,
+                                                         void* user_ctx);
+
+typedef float (*GravityNormalLineHeightFamilyFn)(float font_size_px,
+                                                 uint16_t font_weight,
+                                                 const char* font_family_utf8,
+                                                 size_t font_family_len,
+                                                 bool italic,
+                                                 void* user_ctx);
+
 typedef struct GravityTextPort {
     GravityMeasureTextFn measure_text;
     void* user_ctx;
+    /* Optional CSS Fonts 4 §5.2 family/style-aware callback; NULL falls back to measure_text. */
+    GravityMeasureTextFamilyFn measure_text_family;
+    /* Optional CSS Inline 3 §2.2 / OpenType 1.9 normal line-height (ascent + descent + lineGap). */
+    GravityNormalLineHeightFamilyFn normal_line_height_family;
 } GravityTextPort;
 
 typedef void (*GravityShapeTextFn)(const char* utf8,
@@ -75,9 +95,22 @@ typedef void (*GravityShapeTextFn)(const char* utf8,
                                    float* out_advance_px,
                                    void* user_ctx);
 
+typedef void (*GravityShapeTextFamilyFn)(const char* utf8,
+                                         size_t len,
+                                         float font_size_px,
+                                         uint16_t font_weight,
+                                         GravityCssDirection direction,
+                                         const char* font_family_utf8,
+                                         size_t font_family_len,
+                                         bool italic,
+                                         float* out_advance_px,
+                                         void* user_ctx);
+
 typedef struct GravityTextShapingPort {
     GravityShapeTextFn shape_run;
     void* user_ctx;
+    /* Optional CSS Fonts 4 §5.2 family/style-aware callback; NULL falls back to shape_run. */
+    GravityShapeTextFamilyFn shape_run_family;
 } GravityTextShapingPort;
 
 typedef struct GravityScrollOffsetEntry {

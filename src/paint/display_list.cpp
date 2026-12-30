@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <new>
 #include <string>
@@ -112,7 +113,8 @@ bool is_stacking_context(const GravityLayoutTree* layout,
     }
     if (v.style.opacity < 1.0F || v.style.transform.has_transform) return true;
     if (ext != nullptr) {
-        if (ext->transform_3d.has_3d || ext->mix_blend_mode != GRAVITY_BLEND_NORMAL ||
+        if (ext->transform_3d.has_3d || ext->transform_3d.has_pct_translate ||
+            ext->mix_blend_mode != GRAVITY_BLEND_NORMAL ||
             ext->isolate || ext->clip_path.kind != GRAVITY_CLIP_PATH_NONE ||
             ext->has_mask_gradient || ext->mask_image_url[0] != '\0' ||
             is_filter_active(ext->filter) ||
@@ -591,6 +593,48 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
         const bool is_vert_txt = (ext != nullptr && ext->writing_mode != GRAVITY_WM_HORIZONTAL_TB);
         const bool is_vert_up =
             is_vert_txt && (ext->text_orientation == GRAVITY_TEXT_ORIENT_UPRIGHT);
+        const GravityStrSpan fam_span =
+            (ext != nullptr && ext->font_family[0] != '\0')
+                ? GravityStrSpan{ext->font_family, std::strlen(ext->font_family)}
+                : GravityStrSpan{nullptr, 0U};
+        const bool is_italic_txt = (ext != nullptr && ext->font_italic);
+        /* Collect CSS Text Decoration Level 3 propagating lines along in-flow ancestor boxes */
+        std::vector<std::pair<uint8_t, GravityCssColor>> decs;
+        {
+            GravityBoxId anc = v.parent;
+            GravityNodeId prev_dom = v.dom_node;
+            while (anc != GRAVITY_BOX_INVALID) {
+                GravityLayoutBoxView av{};
+                if (!gravity_layout_get_box(layout, anc, &av)) break;
+                if (av.style.position != GRAVITY_POSITION_STATIC || av.style.float_mode != GRAVITY_FLOAT_NONE ||
+                    av.kind == GRAVITY_BOX_INLINE_BLOCK || av.kind == GRAVITY_BOX_TABLE) {
+                    if (av.dom_node != GRAVITY_NODE_INVALID && av.dom_node != prev_dom) {
+                        const GravityComputedStyleExt* aext = gravity_layout_box_style_ext(layout, anc);
+                        if (aext != nullptr && aext->text_decoration_line != 0U) {
+                            const GravityCssColor dc =
+                                aext->text_decoration_color.a > 0U ? aext->text_decoration_color : av.style.color;
+                            if (dc.a > 0U) decs.emplace_back(aext->text_decoration_line, dc);
+                        }
+                    }
+                    break;
+                }
+                if (av.dom_node != GRAVITY_NODE_INVALID && av.dom_node != prev_dom) {
+                    const GravityComputedStyleExt* aext = gravity_layout_box_style_ext(layout, anc);
+                    if (aext != nullptr && aext->text_decoration_line != 0U) {
+                        const GravityCssColor dc =
+                            aext->text_decoration_color.a > 0U ? aext->text_decoration_color : av.style.color;
+                        if (dc.a > 0U) decs.emplace_back(aext->text_decoration_line, dc);
+                    }
+                    prev_dom = av.dom_node;
+                }
+                anc = av.parent;
+            }
+            if (ext != nullptr && ext->text_decoration_line != 0U) {
+                const GravityCssColor dc =
+                    ext->text_decoration_color.a > 0U ? ext->text_decoration_color : v.style.color;
+                if (dc.a > 0U) decs.emplace_back(ext->text_decoration_line, dc);
+            }
+        }
         const auto emit_text_fragment = [&](const GravityRect& frag_rect, const GravityStrSpan& frag_text) {
             if (resolved_ts.has_shadow && resolved_ts.color.a > 0U) {
                 GravityPaintCommand ts{};
@@ -604,6 +648,8 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 ts.vertical_text = is_vert_txt;
                 ts.vertical_upright = is_vert_up;
                 ts.direction = static_cast<uint8_t>(v.style.direction);
+                ts.font_family = fam_span;
+                ts.font_italic = is_italic_txt;
                 ts.dom_node = v.dom_node;
                 out_cmds.push_back(ts);
             }
@@ -630,8 +676,23 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 cmd.vertical_text = is_vert_txt;
                 cmd.vertical_upright = is_vert_up;
                 cmd.direction = static_cast<uint8_t>(v.style.direction);
+                cmd.font_family = fam_span;
+                cmd.font_italic = is_italic_txt;
                 cmd.dom_node = v.dom_node;
                 out_cmds.push_back(cmd);
+            }
+
+            for (size_t di = decs.size(); di > 0U; --di) {
+                GravityPaintCommand dc{};
+                dc.kind = GRAVITY_PAINT_TEXT_DECORATION;
+                dc.rect = frag_rect;
+                dc.font_size_px = v.style.font_size_px;
+                dc.font_weight = v.style.font_weight;
+                dc.text = frag_text;
+                dc.text_decoration_line = decs[di - 1U].first;
+                dc.color = decs[di - 1U].second;
+                dc.dom_node = v.dom_node;
+                out_cmds.push_back(dc);
             }
         };
 
@@ -649,54 +710,6 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
             }
         } else {
             emit_text_fragment(v.content_box, text_span);
-        }
-
-        /* Collect CSS Text Decoration Level 3 propagating lines along in-flow ancestor boxes */
-        std::vector<std::pair<uint8_t, GravityCssColor>> decs;
-        GravityBoxId anc = v.parent;
-        GravityNodeId prev_dom = v.dom_node;
-        while (anc != GRAVITY_BOX_INVALID) {
-            GravityLayoutBoxView av{};
-            if (!gravity_layout_get_box(layout, anc, &av)) break;
-            if (av.style.position != GRAVITY_POSITION_STATIC || av.style.float_mode != GRAVITY_FLOAT_NONE ||
-                av.kind == GRAVITY_BOX_INLINE_BLOCK || av.kind == GRAVITY_BOX_TABLE) {
-                if (av.dom_node != GRAVITY_NODE_INVALID && av.dom_node != prev_dom) {
-                    const GravityComputedStyleExt* aext = gravity_layout_box_style_ext(layout, anc);
-                    if (aext != nullptr && aext->text_decoration_line != 0U) {
-                        const GravityCssColor dc =
-                            aext->text_decoration_color.a > 0U ? aext->text_decoration_color : av.style.color;
-                        if (dc.a > 0U) decs.emplace_back(aext->text_decoration_line, dc);
-                    }
-                }
-                break;
-            }
-            if (av.dom_node != GRAVITY_NODE_INVALID && av.dom_node != prev_dom) {
-                const GravityComputedStyleExt* aext = gravity_layout_box_style_ext(layout, anc);
-                if (aext != nullptr && aext->text_decoration_line != 0U) {
-                    const GravityCssColor dc =
-                        aext->text_decoration_color.a > 0U ? aext->text_decoration_color : av.style.color;
-                    if (dc.a > 0U) decs.emplace_back(aext->text_decoration_line, dc);
-                }
-                prev_dom = av.dom_node;
-            }
-            anc = av.parent;
-        }
-        if (ext != nullptr && ext->text_decoration_line != 0U) {
-            const GravityCssColor dc =
-                ext->text_decoration_color.a > 0U ? ext->text_decoration_color : v.style.color;
-            if (dc.a > 0U) decs.emplace_back(ext->text_decoration_line, dc);
-        }
-        for (size_t di = decs.size(); di > 0U; --di) {
-            GravityPaintCommand dc{};
-            dc.kind = GRAVITY_PAINT_TEXT_DECORATION;
-            dc.rect = v.content_box;
-            dc.font_size_px = v.style.font_size_px;
-            dc.font_weight = v.style.font_weight;
-            dc.text = text_span;
-            dc.text_decoration_line = decs[di - 1U].first;
-            dc.color = decs[di - 1U].second;
-            dc.dom_node = v.dom_node;
-            out_cmds.push_back(dc);
         }
         (void)box_id;
         return;
@@ -1071,6 +1084,124 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
         out_cmd.dom_node = v.dom_node;
         out_cmds.push_back(out_cmd);
     }
+
+    /* CSS Lists 3 §3: paint list-item outside markers (disc, circle, square, decimal, alpha, roman). */
+    if (v.style.display == GRAVITY_DISPLAY_LIST_ITEM && v.pseudo_kind == 0U &&
+        v.style.visibility == GRAVITY_VISIBILITY_VISIBLE && v.style.color.a > 0U &&
+        ext != nullptr && ext->list_style_type != GRAVITY_LIST_NONE && !ext->list_style_inside) {
+        const float fs = v.style.font_size_px > 0.0F
+                             ? v.style.font_size_px
+                             : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+        const float lh = v.style.line_height_px > 0.0F ? v.style.line_height_px : (fs * 1.2F);
+        constexpr float kListBulletDiameterRatio = 0.34F;
+        constexpr float kListBulletGapRatio = 0.72F;
+        constexpr float kListCircleStrokeRatio = 0.075F;
+        constexpr float kListHalf = 0.5F;
+        constexpr float kListMinDiameterPx = 3.0F;
+        constexpr float kListMinStrokePx = 1.0F;
+        const bool is_rtl_li = (v.style.direction == GRAVITY_DIRECTION_RTL);
+        const float line_cy = v.content_box.y + lh * kListHalf;
+        const GravityCssListStyleType lst = ext->list_style_type;
+
+        if (lst == GRAVITY_LIST_DISC || lst == GRAVITY_LIST_CIRCLE || lst == GRAVITY_LIST_SQUARE) {
+            const float dia = std::max(kListMinDiameterPx, std::round(fs * kListBulletDiameterRatio));
+            const float gap = fs * kListBulletGapRatio;
+            const float mx = is_rtl_li ? (v.content_box.x + v.content_box.width + gap)
+                                       : (v.content_box.x - gap - dia);
+            const float my = std::round(line_cy - dia * kListHalf);
+            GravityPaintCommand mk{};
+            mk.rect = GravityRect{mx, my, dia, dia};
+            mk.dom_node = v.dom_node;
+            if (lst == GRAVITY_LIST_CIRCLE) {
+                const float sw = std::max(kListMinStrokePx, std::round(fs * kListCircleStrokeRatio));
+                mk.kind = GRAVITY_PAINT_STROKE_BORDER;
+                mk.border_widths = GravityEdgeSizes{sw, sw, sw, sw};
+                const float rad = dia * kListHalf;
+                mk.radii = GravityCssCornerRadii{rad, rad, rad, rad};
+                for (size_t e = 0U; e < 4U; ++e) {
+                    mk.border_styles[e] = GRAVITY_BORDER_SOLID;
+                    mk.border_colors[e] = v.style.color;
+                }
+            } else {
+                mk.kind = GRAVITY_PAINT_FILL_RECT;
+                mk.color = v.style.color;
+                if (lst == GRAVITY_LIST_DISC) {
+                    const float rad = dia * kListHalf;
+                    mk.radii = GravityCssCornerRadii{rad, rad, rad, rad};
+                }
+            }
+            out_cmds.push_back(mk);
+        } else {
+            uint32_t ordinal = 1U;
+            if (v.parent != GRAVITY_BOX_INVALID) {
+                GravityLayoutBoxView pv{};
+                if (gravity_layout_get_box(layout, v.parent, &pv)) {
+                    for (GravityBoxId sib = pv.first_child;
+                         sib != GRAVITY_BOX_INVALID && sib != box_id;) {
+                        GravityLayoutBoxView sv{};
+                        if (!gravity_layout_get_box(layout, sib, &sv)) break;
+                        if (sv.style.display == GRAVITY_DISPLAY_LIST_ITEM) ++ordinal;
+                        sib = sv.next_sibling;
+                    }
+                }
+            }
+            auto format_roman = [](uint32_t num, bool upper) -> std::string {
+                if (num == 0U || num > 3999U) return std::to_string(num);
+                static constexpr uint32_t kVals[] = {1000U, 900U, 500U, 400U, 100U, 90U, 50U, 40U, 10U, 9U, 5U, 4U, 1U};
+                static constexpr const char* kUp[] = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
+                static constexpr const char* kLo[] = {"m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"};
+                std::string res;
+                for (size_t ri = 0U; ri < 13U; ++ri) {
+                    while (num >= kVals[ri]) {
+                        res.append(upper ? kUp[ri] : kLo[ri]);
+                        num -= kVals[ri];
+                    }
+                }
+                return res;
+            };
+            auto format_alpha = [](uint32_t num, bool upper) -> std::string {
+                if (num == 0U) return "0";
+                std::string res;
+                constexpr uint32_t kAlphaBase = 26U;
+                while (num > 0U) {
+                    --num;
+                    res.push_back(static_cast<char>((upper ? 'A' : 'a') + (num % kAlphaBase)));
+                    num /= kAlphaBase;
+                }
+                std::reverse(res.begin(), res.end());
+                return res;
+            };
+            std::string label;
+            if (lst == GRAVITY_LIST_LOWER_ALPHA) label = format_alpha(ordinal, false);
+            else if (lst == GRAVITY_LIST_UPPER_ALPHA) label = format_alpha(ordinal, true);
+            else if (lst == GRAVITY_LIST_LOWER_ROMAN) label = format_roman(ordinal, false);
+            else if (lst == GRAVITY_LIST_UPPER_ROMAN) label = format_roman(ordinal, true);
+            else label = std::to_string(ordinal);
+            label.append(".");
+            list->text_storage.push_back(std::move(label));
+            const std::string& stored = list->text_storage.back();
+            constexpr float kListCharAdvanceRatio = 0.56F;
+            constexpr float kListTextGapRatio = 0.45F;
+            const float est_w = static_cast<float>(stored.size()) * fs * kListCharAdvanceRatio;
+            const float tx = is_rtl_li
+                                 ? (v.content_box.x + v.content_box.width + fs * kListTextGapRatio)
+                                 : (v.content_box.x - fs * kListTextGapRatio - est_w);
+            GravityPaintCommand mk{};
+            mk.kind = GRAVITY_PAINT_DRAW_TEXT;
+            mk.rect = GravityRect{tx, v.content_box.y, est_w, lh};
+            mk.font_size_px = fs;
+            mk.font_weight = v.style.font_weight;
+            mk.color = v.style.color;
+            mk.text = GravityStrSpan{stored.data(), stored.size()};
+            mk.direction = static_cast<uint8_t>(v.style.direction);
+            if (ext->font_family[0] != '\0') {
+                mk.font_family = GravityStrSpan{ext->font_family, std::strlen(ext->font_family)};
+            }
+            mk.font_italic = ext->font_italic;
+            mk.dom_node = v.dom_node;
+            out_cmds.push_back(mk);
+        }
+    }
 }
 
 struct PaintTask {
@@ -1347,9 +1478,11 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
         const bool svg_baked_transform =
             (v.pseudo_kind == GRAVITY_NODE_IMAGE_CONTENT &&
              find_node_image(list, v.dom_node, GRAVITY_NODE_IMAGE_CONTENT_BAKED_TRANSFORM) != nullptr);
+        const bool has_pct_xf = (ctx_ext != nullptr && ctx_ext->transform_3d.has_pct_translate);
         const bool pushed_transform =
             !svg_baked_transform &&
-            (v.style.transform.has_transform || (ctx_ext != nullptr && ctx_ext->transform_3d.has_3d));
+            (v.style.transform.has_transform ||
+             (ctx_ext != nullptr && (ctx_ext->transform_3d.has_3d || has_pct_xf)));
         if (pushed_transform) {
             GravityPaintCommand xf{};
             xf.kind = GRAVITY_PAINT_PUSH_TRANSFORM;
@@ -1357,6 +1490,32 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
             xf.transform = v.style.transform;
             if (ctx_ext != nullptr) {
                 xf.transform_3d = ctx_ext->transform_3d;
+                /* CSS Transforms 1 §9: resolve percentage translation components against box border-box. */
+                if (has_pct_xf) {
+                    const float bw = v.border_box.width;
+                    const float bh = v.border_box.height;
+                    if (xf.transform_3d.has_3d) {
+                        constexpr size_t kMat4Dim = 4U;
+                        constexpr size_t kMat4TxCol = 3U;
+                        for (size_t r = 0U; r < kMat4Dim; ++r) {
+                            xf.transform_3d.m[r * kMat4Dim + kMat4TxCol] +=
+                                bw * ctx_ext->transform_3d.pct_w_col[r] +
+                                bh * ctx_ext->transform_3d.pct_h_col[r];
+                        }
+                    } else {
+                        if (!xf.transform.has_transform) {
+                            xf.transform.has_transform = true;
+                            xf.transform.a = 1.0F;
+                            xf.transform.b = 0.0F;
+                            xf.transform.c = 0.0F;
+                            xf.transform.d = 1.0F;
+                        }
+                        xf.transform.tx += bw * ctx_ext->transform_3d.pct_w_col[0] +
+                                           bh * ctx_ext->transform_3d.pct_h_col[0];
+                        xf.transform.ty += bw * ctx_ext->transform_3d.pct_w_col[1] +
+                                           bh * ctx_ext->transform_3d.pct_h_col[1];
+                    }
+                }
                 if (ctx_ext->has_transform_origin) {
                     xf.has_transform_origin = true;
                     xf.transform_origin_x = ctx_ext->transform_origin_x_px +
@@ -1380,6 +1539,16 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
                 fx.filter = ctx_ext->filter;
                 fx.has_mask = ctx_ext->has_mask_gradient;
                 fx.mask_gradient = ctx_ext->mask_gradient;
+                fx.mask_repeat = ctx_ext->mask_repeat;
+                fx.mask_size_kind = ctx_ext->mask_size_kind;
+                fx.mask_pos_x_pct = ctx_ext->mask_pos_x_pct;
+                fx.mask_pos_y_pct = ctx_ext->mask_pos_y_pct;
+                fx.mask_pos_x_px = ctx_ext->mask_pos_x_px;
+                fx.mask_pos_y_px = ctx_ext->mask_pos_y_px;
+                fx.mask_pos_x_is_px = ctx_ext->mask_pos_x_is_px;
+                fx.mask_pos_y_is_px = ctx_ext->mask_pos_y_is_px;
+                fx.mask_size_w = ctx_ext->mask_size_w;
+                fx.mask_size_h = ctx_ext->mask_size_h;
             }
             const GravityNodeId mask_node =
                 (v.pseudo_kind != 0U) ? v.pseudo_host_node : v.dom_node;

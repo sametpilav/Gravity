@@ -927,6 +927,146 @@ int test_faz_c_animations_url_clip_transform_om_and_commit_styles() {
     return 0;
 }
 
+int test_visual_parity_url_ready_state_matchmedia_svg_fonts_and_date() {
+    gravity::QuickJsRuntime qjs;
+    GRAVITY_TEST_CHECK(qjs.valid());
+
+    struct MockSubresState {
+        bool saw_custom_fetch_header = false;
+    } mock_state;
+
+    static GravityHttpHeaderView kCssHdrs[1] = {
+        {{"Content-Type", 12U}, {"text/css", 8U}}
+    };
+    static GravityHttpHeaderView kJsHdrs[1] = {
+        {{"Content-Type", 12U}, {"application/javascript", 22U}}
+    };
+    static GravityHttpHeaderView kTxtHdrs[1] = {
+        {{"Content-Type", 12U}, {"text/plain", 10U}}
+    };
+    static constexpr std::string_view kExtCss =
+        "@font-face { font-family: 'ExtSheetFont'; src: url('ext.woff2') format('woff2'); }";
+    static constexpr std::string_view kDynJs =
+        "window.__dynRuns = (window.__dynRuns || 0) + 1;"
+        "window.__dynCurOk = !!(document.currentScript && document.currentScript.src.indexOf('dyn.js') >= 0);";
+    static constexpr std::string_view kApiResp = "hdr-ok";
+
+    GravityTransportPort transport{};
+    transport.user_ctx = &mock_state;
+    transport.execute = [](const GravityTransportRequest* req,
+                           GravityTransportResponse* out_resp,
+                           void* ctx) -> GravityStatus {
+        auto* st = static_cast<MockSubresState*>(ctx);
+        if (req == nullptr || req->url == nullptr || out_resp == nullptr) return GRAVITY_ERR_INVALID_ARG;
+        const GravityStrSpan href = gravity_url_href(req->url);
+        const std::string_view url(href.data ? href.data : "", href.length);
+        std::string_view body;
+        GravityHttpHeaderView* hdrs = kTxtHdrs;
+        if (url.find("ext.css") != std::string_view::npos) {
+            body = kExtCss;
+            hdrs = kCssHdrs;
+        } else if (url.find("dyn.js") != std::string_view::npos) {
+            body = kDynJs;
+            hdrs = kJsHdrs;
+        } else if (url.find("/api/ping") != std::string_view::npos) {
+            for (size_t i = 0U; i < req->header_count; ++i) {
+                const std::string_view hn(req->headers[i].name.data ? req->headers[i].name.data : "",
+                                          req->headers[i].name.length);
+                const std::string_view hv(req->headers[i].value.data ? req->headers[i].value.data : "",
+                                          req->headers[i].value.length);
+                if ((hn == "X-Gravity-Test" || hn == "x-gravity-test") && hv == "42") {
+                    st->saw_custom_fetch_header = true;
+                }
+            }
+            body = kApiResp;
+            hdrs = kTxtHdrs;
+        } else {
+            out_resp->status_code = GRAVITY_HTTP_STATUS_NOT_FOUND;
+            return GRAVITY_OK;
+        }
+        out_resp->status_code = GRAVITY_HTTP_STATUS_OK;
+        out_resp->headers = hdrs;
+        out_resp->header_count = 1U;
+        out_resp->body = reinterpret_cast<uint8_t*>(const_cast<char*>(body.data()));
+        out_resp->body_len = body.size();
+        out_resp->release = nullptr;
+        out_resp->release_ctx = nullptr;
+        return GRAVITY_OK;
+    };
+
+    static constexpr uint32_t kVpW = 400U;
+    static constexpr uint32_t kVpH = 300U;
+    GravityPageConfig cfg = gravity_page_default_config();
+    cfg.viewport_width = kVpW;
+    cfg.viewport_height = kVpH;
+    cfg.script_port = qjs.port();
+    cfg.transport = transport;
+    auto page = gravity::Page::create(&cfg);
+    GRAVITY_TEST_CHECK(page.valid());
+
+    static constexpr std::string_view kHtml =
+        "<!doctype html><html><head>"
+        "<link id='ext_lnk' rel='stylesheet' media='screen' href='https://js.local/ext.css'>"
+        "</head><body>"
+        "<svg id='s_el' xmlns='http://www.w3.org/2000/svg'></svg>"
+        "<script>"
+        "const rsStates = [document.readyState];"
+        "document.addEventListener('readystatechange', () => rsStates.push(document.readyState));"
+        "let dclFired = false, loadFired = false;"
+        "document.addEventListener('DOMContentLoaded', () => { dclFired = true; });"
+        "window.addEventListener('load', () => { loadFired = true; });"
+        /* 1. Live WHATWG URL + URLSearchParams mutation sync + URL.canParse */
+        "const u = new URL('https://example.org/p?a=1&b=2#h');"
+        "u.searchParams.set('a', '9'); u.searchParams.append('c', '3');"
+        "const urlSync1 = u.search === '?a=9&b=2&c=3' && u.href.indexOf('?a=9&b=2&c=3#h') >= 0;"
+        "u.search = '?x=7';"
+        "const urlSync2 = u.searchParams.get('x') === '7' && u.searchParams.get('a') === null;"
+        "const urlCanParse = URL.canParse('https://a.test/') === true && URL.canParse('::bad::') === false;"
+        /* 2. Real window.matchMedia on 400x300 viewport */
+        "const mmOk = window.matchMedia('(min-width: 300px)').matches === true && "
+        "             window.matchMedia('(min-width: 900px)').matches === false;"
+        /* 3. SVG 2 §5.1.2 geometry factory methods */
+        "const svg = document.getElementById('s_el');"
+        "const sr = svg.createSVGRect(), sp = svg.createSVGPoint(), sm = svg.createSVGMatrix();"
+        "const svgOk = sr && typeof sr.width === 'number' && sp && typeof sp.x === 'number' && sm && sm.a === 1 && sm.d === 1;"
+        /* 4. HTMLLinkElement.media, HTMLScriptElement.src, dynamic <script> single-execution guard */
+        "const lnkOk = document.getElementById('ext_lnk').media === 'screen';"
+        "const ds = document.createElement('script');"
+        "ds.src = 'https://js.local/dyn.js';"
+        "document.head.appendChild(ds);"
+        "document.body.appendChild(ds);" /* re-insertion must NOT re-execute */
+        "const ff = new FontFace('FmtFont', \"url('x.woff2') format('woff2')\");"
+        /* 5. ECMA-402 Date.prototype.toLocaleDateString options */
+        "const dStr = new Date(2026, 11, 31).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });"
+        "const dateOk = dStr === 'December 31';"
+        /* 6. fetch() request headers forwarding */
+        "let fetchText = '';"
+        "fetch('https://js.local/api/ping', { headers: { 'X-Gravity-Test': '42' } })"
+        "  .then(r => r.text()).then(t => { fetchText = t; });"
+        "window.addEventListener('load', () => {"
+        "  const dynOk = window.__dynRuns === 1 && window.__dynCurOk === true && ds.src === 'https://js.local/dyn.js';"
+        "  let extFontFound = false;"
+        "  document.fonts.forEach(f => { if (f.family === 'ExtSheetFont') extFontFound = true; });"
+        "  const fontOk = extFontFound && ff.family === 'FmtFont';"
+        "  const rsOk = rsStates[0] === 'loading' && document.readyState === 'complete' && dclFired && loadFired;"
+        "  console.log([urlSync1, urlSync2, urlCanParse, mmOk, svgOk, lnkOk, dynOk, fontOk, dateOk, rsOk, fetchText === 'hdr-ok'].join('|'));"
+        "});"
+        "</script></body></html>";
+
+    GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://js.local/parity.html") == GRAVITY_OK);
+    (void)gravity_page_tick(page.handle(), 16U);
+    GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    GRAVITY_TEST_CHECK(mock_state.saw_custom_fetch_header);
+    const std::string_view log = qjs.console_log();
+    constexpr std::string_view kExpected =
+        "true|true|true|true|true|true|true|true|true|true|true";
+    if (log.find(kExpected) == std::string_view::npos) {
+        std::fprintf(stderr, "visual_parity console: %.*s\n", static_cast<int>(log.size()), log.data());
+    }
+    GRAVITY_TEST_CHECK(log.find(kExpected) != std::string_view::npos);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -945,5 +1085,6 @@ int main() {
     GRAVITY_RUN_TEST(test_wave11_12_clone_template_uaf_and_transform_math);
     GRAVITY_RUN_TEST(test_wave17_18_shadow_mask_position_fsa_and_aspect_ratio);
     GRAVITY_RUN_TEST(test_faz_c_animations_url_clip_transform_om_and_commit_styles);
+    GRAVITY_RUN_TEST(test_visual_parity_url_ready_state_matchmedia_svg_fonts_and_date);
     GRAVITY_TEST_SUMMARY();
 }

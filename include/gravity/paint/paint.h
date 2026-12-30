@@ -92,6 +92,20 @@ typedef struct GravityPaintCommand {
     bool vertical_text;
     bool vertical_upright;
     uint8_t direction; /* GravityCssDirection: 0 = LTR, 1 = RTL */
+    /* CSS Masking 1 §7 mask-size / mask-position / mask-repeat */
+    GravityCssBgRepeat mask_repeat;
+    GravityCssBgSizeKind mask_size_kind;
+    float mask_pos_x_pct;
+    float mask_pos_y_pct;
+    float mask_pos_x_px;
+    float mask_pos_y_px;
+    bool mask_pos_x_is_px;
+    bool mask_pos_y_is_px;
+    GravityCssLength mask_size_w;
+    GravityCssLength mask_size_h;
+    /* CSS Fonts 4 §5.2 font-family list & italic state for DRAW_TEXT / TEXT_SHADOW */
+    GravityStrSpan font_family;
+    bool font_italic;
 } GravityPaintCommand;
 
 typedef struct GravityImageFrame {
@@ -202,6 +216,30 @@ typedef struct GravityGlyphPort {
                                  void* user_ctx);
     void (*free_shaped_run)(void* run_token, void* user_ctx);
     void* user_ctx;
+    /* Optional family/style-aware callbacks (CSS Fonts 4 §5.2); NULL falls back to default callbacks. */
+    bool (*rasterize_codepoint_family)(uint32_t codepoint,
+                                       float font_size_px,
+                                       uint16_t font_weight,
+                                       const char* font_family_utf8,
+                                       size_t font_family_len,
+                                       bool italic,
+                                       GravityGlyphBitmap* out_glyph,
+                                       void** out_glyph_token,
+                                       void* user_ctx);
+    bool (*rasterize_shaped_run_family)(const char* utf8,
+                                        size_t utf8_len,
+                                        float font_size_px,
+                                        uint16_t font_weight,
+                                        uint8_t direction,
+                                        const char* font_family_utf8,
+                                        size_t font_family_len,
+                                        bool italic,
+                                        const GravityShapedGlyph** out_glyphs,
+                                        size_t* out_count,
+                                        void** out_run_token,
+                                        void* user_ctx);
+    /* Optional CSS Fonts 4 §5.2 cmap coverage query: returns false if codepoint maps to .notdef (gid 0). */
+    bool (*has_glyph)(uint32_t codepoint, void* user_ctx);
 } GravityGlyphPort;
 
 typedef struct GravityFontFaceData {
