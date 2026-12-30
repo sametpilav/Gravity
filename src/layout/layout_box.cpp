@@ -37,16 +37,215 @@ bool is_ascii_space(char c) noexcept {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 }
 
-std::string collapse_text_whitespace(std::string_view raw, GravityCssWhiteSpace ws) {
-    if (ws == GRAVITY_WHITE_SPACE_PRE || ws == GRAVITY_WHITE_SPACE_PRE_WRAP) {
-        return std::string(raw);
+/* CSS Text 3 §3 / Unicode General Category Zs (excluding U+0020 ASCII space & U+00A0 NBSP):
+ * other space separators that do not collapse but hang at line ends unless break-spaces. */
+bool is_other_space_separator_cp(uint32_t cp) noexcept {
+    static constexpr uint32_t kOghamSpaceMark = 0x1680U;
+    static constexpr uint32_t kEnQuad = 0x2000U;
+    static constexpr uint32_t kHairSpace = 0x200AU;
+    static constexpr uint32_t kNarrowNoBreakSpace = 0x202FU;
+    static constexpr uint32_t kMediumMathSpace = 0x205FU;
+    return cp == kOghamSpaceMark || (cp >= kEnQuad && cp <= kHairSpace) ||
+           cp == kNarrowNoBreakSpace || cp == kMediumMathSpace ||
+           cp == static_cast<uint32_t>(GRAVITY_UNICODE_IDEOGRAPHIC_SPACE);
+}
+
+/* UAX #14 Glue (GL) characters that prohibit line breaks both before and after. */
+bool is_uax14_glue_box_cp(uint32_t cp) noexcept {
+    static constexpr uint32_t kNbsp = 0x00A0U;
+    static constexpr uint32_t kNonBreakingHyphen = 0x2011U;
+    static constexpr uint32_t kNarrowNoBreakSpace = 0x202FU;
+    static constexpr uint32_t kWordJoiner = 0x2060U;
+    static constexpr uint32_t kZwnbsp = 0xFEFFU;
+    return cp == kNbsp || cp == kNonBreakingHyphen || cp == kNarrowNoBreakSpace ||
+           cp == kWordJoiner || cp == kZwnbsp;
+}
+
+/* RFC 3629 UTF-8 decoding constants and helpers. */
+constexpr uint8_t kBoxUtf8AsciiMax = 0x80U;
+constexpr uint8_t kBoxUtf8ContMask = 0xC0U;
+constexpr uint8_t kBoxUtf8ContTag = 0x80U;
+constexpr uint8_t kBoxUtf8ContDataMask = 0x3FU;
+constexpr uint8_t kBoxUtf8Lead2Mask = 0xE0U;
+constexpr uint8_t kBoxUtf8Lead2Tag = 0xC0U;
+constexpr uint8_t kBoxUtf8Lead2DataMask = 0x1FU;
+constexpr uint8_t kBoxUtf8Lead3Mask = 0xF0U;
+constexpr uint8_t kBoxUtf8Lead3Tag = 0xE0U;
+constexpr uint8_t kBoxUtf8Lead3DataMask = 0x0FU;
+constexpr uint8_t kBoxUtf8Lead4Mask = 0xF8U;
+constexpr uint8_t kBoxUtf8Lead4Tag = 0xF0U;
+constexpr uint8_t kBoxUtf8Lead4DataMask = 0x07U;
+constexpr uint32_t kBoxUtf8Shift1 = 6U;
+constexpr uint32_t kBoxUtf8Shift2 = 12U;
+constexpr uint32_t kBoxUtf8Shift3 = 18U;
+constexpr size_t kBoxUtf8Seq3Len = 3U;
+constexpr size_t kBoxUtf8Seq4Len = 4U;
+
+constexpr uint32_t kCjkRadicalsStart = 0x2E80U;
+constexpr uint32_t kCjkUnifiedEnd = 0x9FFFU;
+constexpr uint32_t kCjkCompatStart = 0xF900U;
+constexpr uint32_t kCjkCompatEnd = 0xFAFFU;
+constexpr uint32_t kCjkCompatFormsStart = 0xFE30U;
+constexpr uint32_t kCjkCompatFormsEnd = 0xFE4FU;
+constexpr uint32_t kFullwidthStart = 0xFF00U;
+constexpr uint32_t kFullwidthEnd = 0xFF60U;
+constexpr uint32_t kHalfwidthKatakanaStart = 0xFF65U;
+constexpr uint32_t kHalfwidthKatakanaEnd = 0xFF9FU;
+constexpr uint32_t kCjkExtBStart = 0x20000U;
+constexpr uint32_t kCjkCompatIdeographSupEnd = 0x2FA1FU;
+
+bool is_box_utf8_cont(char c) noexcept {
+    return (static_cast<uint8_t>(c) & kBoxUtf8ContMask) == kBoxUtf8ContTag;
+}
+
+uint32_t decode_box_utf8(std::string_view sv, size_t at, size_t* out_step = nullptr) noexcept {
+    if (at >= sv.size()) {
+        if (out_step != nullptr) *out_step = 0U;
+        return 0U;
     }
+    const uint8_t b0 = static_cast<uint8_t>(sv[at]);
+    if (b0 < kBoxUtf8AsciiMax) {
+        if (out_step != nullptr) *out_step = 1U;
+        return b0;
+    }
+    if ((b0 & kBoxUtf8Lead2Mask) == kBoxUtf8Lead2Tag && at + 1U < sv.size()) {
+        if (out_step != nullptr) *out_step = 2U;
+        return ((static_cast<uint32_t>(b0) & kBoxUtf8Lead2DataMask) << kBoxUtf8Shift1) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(sv[at + 1U])) & kBoxUtf8ContDataMask);
+    }
+    if ((b0 & kBoxUtf8Lead3Mask) == kBoxUtf8Lead3Tag && at + 2U < sv.size()) {
+        if (out_step != nullptr) *out_step = kBoxUtf8Seq3Len;
+        return ((static_cast<uint32_t>(b0) & kBoxUtf8Lead3DataMask) << kBoxUtf8Shift2) |
+               ((static_cast<uint32_t>(static_cast<uint8_t>(sv[at + 1U])) & kBoxUtf8ContDataMask) << kBoxUtf8Shift1) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(sv[at + 2U])) & kBoxUtf8ContDataMask);
+    }
+    if ((b0 & kBoxUtf8Lead4Mask) == kBoxUtf8Lead4Tag && at + kBoxUtf8Seq3Len < sv.size()) {
+        if (out_step != nullptr) *out_step = kBoxUtf8Seq4Len;
+        return ((static_cast<uint32_t>(b0) & kBoxUtf8Lead4DataMask) << kBoxUtf8Shift3) |
+               ((static_cast<uint32_t>(static_cast<uint8_t>(sv[at + 1U])) & kBoxUtf8ContDataMask) << kBoxUtf8Shift2) |
+               ((static_cast<uint32_t>(static_cast<uint8_t>(sv[at + 2U])) & kBoxUtf8ContDataMask) << kBoxUtf8Shift1) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(sv[at + kBoxUtf8Seq3Len])) & kBoxUtf8ContDataMask);
+    }
+    if (out_step != nullptr) *out_step = 1U;
+    return b0;
+}
+
+size_t trim_trailing_hanging_spaces_len(std::string_view sv, bool include_ascii) noexcept {
+    size_t end = sv.size();
+    bool saw_other_sep = false;
+    while (end > 0U) {
+        size_t pos = end - 1U;
+        while (pos > 0U && is_box_utf8_cont(sv[pos])) --pos;
+        const uint8_t b0 = static_cast<uint8_t>(sv[pos]);
+        if (b0 < kBoxUtf8AsciiMax) {
+            if (include_ascii && saw_other_sep && (b0 == ' ' || b0 == '\t')) {
+                end = pos;
+                continue;
+            }
+            break;
+        }
+        const uint32_t cp = decode_box_utf8(sv.substr(0U, end), pos);
+        if (is_other_space_separator_cp(cp)) {
+            saw_other_sep = true;
+            end = pos;
+            continue;
+        }
+        break;
+    }
+    return end;
+}
+
+bool is_cjk_segbreak_trim_cp(uint32_t cp) noexcept {
+    /* CSS Text 3 §4.1.2: CJK ideographs, Hiragana, Katakana, and CJK symbols/punctuation
+     * drop collapsible segment breaks (Hangul preserves them as spaces). */
+    return (cp >= kCjkRadicalsStart && cp <= kCjkUnifiedEnd) ||
+           (cp >= kCjkCompatStart && cp <= kCjkCompatEnd) ||
+           (cp >= kCjkCompatFormsStart && cp <= kCjkCompatFormsEnd) ||
+           (cp >= kFullwidthStart && cp <= kFullwidthEnd) ||
+           (cp >= kHalfwidthKatakanaStart && cp <= kHalfwidthKatakanaEnd) ||
+           (cp >= kCjkExtBStart && cp <= kCjkCompatIdeographSupEnd);
+}
+
+bool ws_preserves_spaces(GravityCssWhiteSpace ws, GravityCssWhiteSpaceCollapse wsc) noexcept {
+    if (wsc != GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND) {
+        return wsc == GRAVITY_WS_COLLAPSE_PRESERVE ||
+               wsc == GRAVITY_WS_COLLAPSE_PRESERVE_SPACES ||
+               wsc == GRAVITY_WS_COLLAPSE_BREAK_SPACES;
+    }
+    return ws == GRAVITY_WHITE_SPACE_PRE || ws == GRAVITY_WHITE_SPACE_PRE_WRAP;
+}
+
+bool ws_preserves_breaks(GravityCssWhiteSpace ws, GravityCssWhiteSpaceCollapse wsc) noexcept {
+    if (wsc != GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND) {
+        return wsc == GRAVITY_WS_COLLAPSE_PRESERVE ||
+               wsc == GRAVITY_WS_COLLAPSE_PRESERVE_BREAKS ||
+               wsc == GRAVITY_WS_COLLAPSE_BREAK_SPACES;
+    }
+    return ws == GRAVITY_WHITE_SPACE_PRE || ws == GRAVITY_WHITE_SPACE_PRE_WRAP ||
+           ws == GRAVITY_WHITE_SPACE_PRE_LINE;
+}
+
+std::string collapse_text_whitespace(std::string_view raw,
+                                     GravityCssWhiteSpace ws,
+                                     GravityCssWhiteSpaceCollapse wsc = GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND) {
+    const bool keep_spaces = ws_preserves_spaces(ws, wsc);
+    const bool keep_breaks = ws_preserves_breaks(ws, wsc);
+    if (keep_spaces) {
+        std::string out;
+        out.reserve(raw.size());
+        for (size_t i = 0U; i < raw.size(); ++i) {
+            const char ch = raw[i];
+            if (ch == '\r') {
+                if (i + 1U < raw.size() && raw[i + 1U] == '\n') ++i;
+                out.push_back(keep_breaks ? '\n' : ' ');
+            } else if (ch == '\n') {
+                out.push_back(keep_breaks ? '\n' : ' ');
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return out;
+    }
+    auto last_cp_of = [](const std::string& s) noexcept -> uint32_t {
+        if (s.empty()) return 0U;
+        size_t p = s.size() - 1U;
+        while (p > 0U && is_box_utf8_cont(s[p])) --p;
+        return decode_box_utf8(s, p);
+    };
+    auto decode_cp_at = [](std::string_view sv, size_t idx) noexcept -> uint32_t {
+        return decode_box_utf8(sv, idx);
+    };
     std::string out;
+    out.reserve(raw.size());
     bool prev_space = false;
-    for (const char ch : raw) {
-        if (ws == GRAVITY_WHITE_SPACE_PRE_LINE && ch == '\n') {
-            out.push_back('\n');
-            prev_space = true;
+    for (size_t i = 0U; i < raw.size(); ++i) {
+        const char ch = raw[i];
+        if (ch == '\r' || ch == '\n') {
+            if (ch == '\r' && i + 1U < raw.size() && raw[i + 1U] == '\n') ++i;
+            if (keep_breaks) {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                out.push_back('\n');
+                prev_space = true;
+            } else {
+                /* CSS Text 3 §4.1.2: strip spaces/tabs around segment break; discard break
+                 * between CJK characters instead of inserting a space. */
+                const bool had_trailing_sp = (!out.empty() && out.back() == ' ');
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                size_t next_i = i + 1U;
+                while (next_i < raw.size() && is_ascii_space(raw[next_i])) ++next_i;
+                const uint32_t prev_cp = last_cp_of(out);
+                const uint32_t next_cp = (next_i < raw.size()) ? decode_cp_at(raw, next_i) : 0U;
+                const bool drop_cjk_break =
+                    !out.empty() && next_i < raw.size() &&
+                    is_cjk_segbreak_trim_cp(prev_cp) && is_cjk_segbreak_trim_cp(next_cp);
+                if (drop_cjk_break) {
+                    i = next_i - 1U;
+                    prev_space = false;
+                } else if (!prev_space || had_trailing_sp) {
+                    out.push_back(' ');
+                    prev_space = true;
+                }
+            }
             continue;
         }
         if (is_ascii_space(ch)) {
@@ -1010,8 +1209,18 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
         const GravityStrSpan sp = gravity_dom_node_text(doc, dom_node);
         if (sp.data == nullptr || sp.length == 0U) return;
         const GravityComputedStyle* st = gravity_css_style_for_node(styles, dom_node);
+        const GravityNodeId dom_parent = gravity_dom_node_parent(doc, dom_node);
+        const GravityComputedStyleExt* dom_pex =
+            (dom_parent != GRAVITY_NODE_INVALID) ? gravity_css_style_ext_for_node(styles, dom_parent) : nullptr;
+        const GravityComputedStyleExt* tex =
+            (dom_pex != nullptr)
+                ? dom_pex
+                : ((parent_box != GRAVITY_BOX_INVALID) ? box_ext(tree, parent_box)
+                                                       : gravity_css_style_ext_for_node(styles, dom_node));
+        const GravityCssWhiteSpaceCollapse wsc =
+            (tex != nullptr) ? tex->white_space_collapse : GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND;
         std::string text = collapse_text_whitespace(std::string_view(sp.data, sp.length),
-                                                    st->white_space);
+                                                    st->white_space, wsc);
         bool only_space = true;
         for (const char ch : text) {
             if (!is_ascii_space(ch)) {
@@ -1022,8 +1231,7 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
         if (only_space && parent_box != GRAVITY_BOX_INVALID) {
             const BoxRecord& pb = tree->boxes[parent_box];
             const GravityBoxKind pk = pb.kind;
-            const bool keep_ws = (st->white_space == GRAVITY_WHITE_SPACE_PRE ||
-                                  st->white_space == GRAVITY_WHITE_SPACE_PRE_WRAP);
+            const bool keep_ws = ws_preserves_spaces(st->white_space, wsc);
             if (!keep_ws && (pk == GRAVITY_BOX_FLEX || pk == GRAVITY_BOX_GRID)) {
                 return;
             }
@@ -1051,9 +1259,28 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
         }
         const GravityBoxId b = create_box(tree, GRAVITY_BOX_TEXT, dom_node);
         tree->boxes[b].style = *st;
-        const GravityComputedStyleExt* tex =
-            (parent_box != GRAVITY_BOX_INVALID) ? box_ext(tree, parent_box)
-                                                : gravity_css_style_ext_for_node(styles, dom_node);
+        if (tex != nullptr &&
+            (tex->white_space_collapse != GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND ||
+             tex->word_break != GRAVITY_WORD_BREAK_NORMAL ||
+             tex->overflow_wrap != GRAVITY_OVERFLOW_WRAP_NORMAL ||
+             tex->hyphens != GRAVITY_HYPHENS_MANUAL ||
+             tex->has_tab_size ||
+             tex->text_align_last != GRAVITY_TEXT_ALIGN_LAST_AUTO ||
+             tex->hanging_punctuation_flags != GRAVITY_HANGING_PUNCT_NONE)) {
+            const GravityComputedStyleExt* base_tex = gravity_css_style_ext_for_node(styles, dom_node);
+            GravityComputedStyleExt& syn_tex = tree->synthetic_exts[b];
+            syn_tex = (base_tex != nullptr) ? *base_tex : GravityComputedStyleExt{};
+            syn_tex.white_space_collapse = tex->white_space_collapse;
+            syn_tex.word_break = tex->word_break;
+            syn_tex.word_break_break_all = tex->word_break_break_all;
+            syn_tex.overflow_wrap = tex->overflow_wrap;
+            syn_tex.hyphens = tex->hyphens;
+            syn_tex.has_tab_size = tex->has_tab_size;
+            syn_tex.tab_size_is_px = tex->tab_size_is_px;
+            syn_tex.tab_size_value = tex->tab_size_value;
+            syn_tex.text_align_last = tex->text_align_last;
+            syn_tex.hanging_punctuation_flags = tex->hanging_punctuation_flags;
+        }
         if (tex != nullptr && tex->text_transform != GRAVITY_TEXT_TRANSFORM_NONE) {
             text = apply_css_text_transform(text, tex->text_transform);
         }
@@ -1415,11 +1642,24 @@ void wrap_mixed_inline_runs(GravityLayoutTree* tree, GravityBoxId box) {
         std::memcpy(syn.font_family, pex->font_family, sizeof(syn.font_family));
         syn.unicode_bidi_override = pex->unicode_bidi_override;
         syn.text_indent = pex->text_indent;
+        syn.text_indent_hanging = pex->text_indent_hanging;
+        syn.text_indent_each_line = pex->text_indent_each_line;
         syn.text_transform = pex->text_transform;
         syn.caption_side_bottom = pex->caption_side_bottom;
         syn.empty_cells_hide = pex->empty_cells_hide;
         syn.text_wrap = pex->text_wrap;
         syn.line_height_number = pex->line_height_number;
+        syn.loaded_font_ch_ratio = pex->loaded_font_ch_ratio;
+        syn.white_space_collapse = pex->white_space_collapse;
+        syn.word_break = pex->word_break;
+        syn.word_break_break_all = pex->word_break_break_all;
+        syn.overflow_wrap = pex->overflow_wrap;
+        syn.hyphens = pex->hyphens;
+        syn.text_align_last = pex->text_align_last;
+        syn.has_tab_size = pex->has_tab_size;
+        syn.tab_size_is_px = pex->tab_size_is_px;
+        syn.tab_size_value = pex->tab_size_value;
+        syn.hanging_punctuation_flags = pex->hanging_punctuation_flags;
         tree->synthetic_exts[syn_id] = syn;
     };
     auto make_anon_style = [](const GravityComputedStyle& src, GravityCssDisplay disp) {
@@ -1829,6 +2069,31 @@ GravityRect hit_padding_box(const BoxRecord& b) noexcept {
         std::max(0.0F, b.border_box.height - b.border.top - b.border.bottom)};
 }
 
+GravityRect hit_overflow_clip_rect(const GravityLayoutTree* tree,
+                                   GravityBoxId bid,
+                                   const BoxRecord& b) noexcept {
+    GravityRect r = hit_padding_box(b);
+    const GravityComputedStyleExt* ex = box_ext(tree, bid);
+    const bool uses_clip =
+        (b.style.overflow_x == GRAVITY_OVERFLOW_CLIP || b.style.overflow_y == GRAVITY_OVERFLOW_CLIP ||
+         (ex != nullptr && (ex->overflow_x == GRAVITY_OVERFLOW_CLIP || ex->overflow_y == GRAVITY_OVERFLOW_CLIP)));
+    if (uses_clip && ex != nullptr && ex->has_overflow_clip_margin) {
+        if (ex->overflow_clip_margin_box == GRAVITY_BOX_AREA_CONTENT_BOX) {
+            r = b.content_box;
+        } else if (ex->overflow_clip_margin_box == GRAVITY_BOX_AREA_BORDER_BOX) {
+            r = b.border_box;
+        }
+        const float m = std::max(0.0F, ex->overflow_clip_margin_px);
+        if (m > 0.0F) {
+            r.x -= m;
+            r.y -= m;
+            r.width += m * 2.0F;
+            r.height += m * 2.0F;
+        }
+    }
+    return r;
+}
+
 bool hit_is_filter_active(const GravityCssFilter& f) noexcept {
     return f.blur_px > 0.0F || std::fabs(f.brightness - 1.0F) > kHitFilterUnitEps ||
            std::fabs(f.contrast - 1.0F) > kHitFilterUnitEps || f.grayscale > 0.0F ||
@@ -1971,7 +2236,7 @@ void hit_test_walk(const GravityLayoutTree* tree,
             (ctx.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
              ctx.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE);
         const bool point_inside_ctx_overflow =
-            !ctx_clips_overflow || hit_point_in_rect(x, y, hit_padding_box(ctx));
+            !ctx_clips_overflow || hit_point_in_rect(x, y, hit_overflow_clip_rect(tree, top.box, ctx));
 
         std::vector<SortItem> neg_z;
         std::vector<GravityNodeId> flow_hits;
@@ -2109,7 +2374,7 @@ void hit_test_walk(const GravityLayoutTree* tree,
                 (b.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
                  b.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE);
             if (child_clips) {
-                clips.push_back(ActiveClip{hit_padding_box(b),
+                clips.push_back(ActiveClip{hit_overflow_clip_rect(tree, fr.box, b),
                                            b.style.position != GRAVITY_POSITION_STATIC});
             }
             const size_t child_clip_depth = clips.size();
@@ -2163,10 +2428,13 @@ const GravityComputedStyleExt* box_ext(const GravityLayoutTree* tree, GravityBox
         box >= tree->boxes.size()) {
         return nullptr;
     }
+    if (!tree->synthetic_exts.empty()) {
+        const auto sit = tree->synthetic_exts.find(box);
+        if (sit != tree->synthetic_exts.end()) return &sit->second;
+    }
     const GravityNodeId dn = tree->boxes[box].dom_node;
     if (dn == GRAVITY_NODE_INVALID) {
-        const auto sit = tree->synthetic_exts.find(box);
-        return (sit != tree->synthetic_exts.end()) ? &sit->second : nullptr;
+        return nullptr;
     }
     return gravity_css_style_ext_for_node(tree->styles, dn);
 }
@@ -2184,16 +2452,37 @@ bool is_out_of_flow(const BoxRecord& b) noexcept {
 
 bool establishes_bfc(const GravityLayoutTree* tree, const BoxRecord& b) noexcept {
     if (b.parent == GRAVITY_BOX_INVALID) return true;
+    const GravityBoxId self_id =
+        (tree != nullptr && !tree->boxes.empty() &&
+         &b >= tree->boxes.data() && &b < tree->boxes.data() + tree->boxes.size())
+            ? static_cast<GravityBoxId>(&b - tree->boxes.data())
+            : GRAVITY_BOX_INVALID;
+    const GravityComputedStyleExt* ex =
+        (tree != nullptr && self_id != GRAVITY_BOX_INVALID)
+            ? box_ext(tree, self_id)
+            : ((tree != nullptr && tree->styles != nullptr && b.dom_node != GRAVITY_NODE_INVALID)
+                   ? gravity_css_style_ext_for_node(tree->styles, b.dom_node)
+                   : nullptr);
+    /* CSS Multicol 1 §2 & §6.1: multi-column containers and column-span: all elements establish BFCs. */
+    if (ex != nullptr &&
+        (ex->column_count > 0U ||
+         (ex->column_width.unit == GRAVITY_LEN_PX && ex->column_width.value > 0.0F) ||
+         ex->column_span_all)) {
+        return true;
+    }
     if (tree != nullptr && b.parent < tree->boxes.size()) {
         const GravityBoxKind pk = tree->boxes[b.parent].kind;
         if (pk == GRAVITY_BOX_FLEX || pk == GRAVITY_BOX_GRID) {
             return true;
         }
+        /* CSS Writing Modes 4 §7.3: orthogonal flow roots establish an independent BFC. */
+        const GravityComputedStyleExt* pex = box_ext(tree, b.parent);
+        const bool self_vert = (ex != nullptr && is_vertical_writing_mode(ex->writing_mode));
+        const bool par_vert = (pex != nullptr && is_vertical_writing_mode(pex->writing_mode));
+        if (self_vert != par_vert) {
+            return true;
+        }
     }
-    const GravityComputedStyleExt* ex =
-        (tree != nullptr && tree->styles != nullptr && b.dom_node != GRAVITY_NODE_INVALID)
-            ? gravity_css_style_ext_for_node(tree->styles, b.dom_node)
-            : nullptr;
     bool body_overflow_to_viewport = false;
     if (tree != nullptr && tree->document != nullptr && b.dom_node != GRAVITY_NODE_INVALID &&
         gravity_dom_node_local_name(tree->document, b.dom_node) == GRAVITY_ATOM_BODY &&
@@ -2242,8 +2531,12 @@ void insert_box_before(GravityLayoutTree* tree,
                        GravityBoxId sibling_after,
                        GravityBoxId new_box) noexcept {
     if (tree == nullptr || parent == GRAVITY_BOX_INVALID || new_box == GRAVITY_BOX_INVALID) return;
+    if (sibling_after == GRAVITY_BOX_INVALID) {
+        append_box_child(tree, parent, new_box);
+        return;
+    }
     BoxRecord& p = tree->boxes[parent];
-    if (sibling_after == GRAVITY_BOX_INVALID || p.first_child == sibling_after) {
+    if (p.first_child == sibling_after) {
         tree->boxes[new_box].parent = parent;
         tree->boxes[new_box].next_sibling = p.first_child;
         p.first_child = new_box;
@@ -2936,11 +3229,58 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
         }
         const bool non_ahem = font_is_explicit_non_ahem(ex);
         const float wf_ch = (ex != nullptr) ? ex->loaded_font_ch_ratio : 0.0F;
-        const bool break_all = (ex != nullptr && ex->word_break_break_all);
-        const float full_w =
-            measure_text(opts, b.text, b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch, ex).width_px;
+        const bool break_all = (ex != nullptr &&
+                                (ex->word_break_break_all ||
+                                 ex->word_break == GRAVITY_WORD_BREAK_BREAK_ALL ||
+                                 ex->word_break == GRAVITY_WORD_BREAK_BREAK_WORD ||
+                                 ex->overflow_wrap == GRAVITY_OVERFLOW_WRAP_ANYWHERE));
+        const bool keep_all = (ex != nullptr && ex->word_break == GRAVITY_WORD_BREAK_KEEP_ALL);
+        const bool allow_shy = (ex == nullptr || ex->hyphens != GRAVITY_HYPHENS_NONE);
+        const bool no_soft_wrap =
+            (b.style.white_space == GRAVITY_WHITE_SPACE_NOWRAP ||
+             b.style.white_space == GRAVITY_WHITE_SPACE_PRE ||
+             (ex != nullptr && ex->text_wrap == GRAVITY_TEXT_WRAP_NOWRAP));
+        const GravityCssWhiteSpaceCollapse intr_wsc =
+            (ex != nullptr) ? ex->white_space_collapse : GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND;
+        const bool is_break_sp = (intr_wsc == GRAVITY_WS_COLLAPSE_BREAK_SPACES);
+        const bool hang_other_sp = !no_soft_wrap && !is_break_sp;
+        /* CSS Text 3 §4.1.3: under collapsible white-space (normal/pre-line), trailing collapsible
+         * ASCII spaces and Zs separators hang/trim together; under pre-wrap, preserved ASCII spaces
+         * before forced breaks/end-of-block hang conditionally and ARE included in max-content. */
+        const bool trim_ascii_in_max_content = !ws_preserves_spaces(b.style.white_space, intr_wsc);
+        auto measure_line_excluding_hanging = [&](std::string_view sv) -> float {
+            const size_t vis_len = hang_other_sp
+                                       ? trim_trailing_hanging_spaces_len(sv, trim_ascii_in_max_content)
+                                       : sv.size();
+            return (vis_len > 0U)
+                       ? measure_text(opts, sv.substr(0U, vis_len), b.style.font_size_px,
+                                      b.style.font_weight, ls, ws, non_ahem, wf_ch, ex)
+                             .width_px
+                       : 0.0F;
+        };
+        const float full_w = measure_line_excluding_hanging(b.text);
         res.max_content_width = full_w;
-        if (b.style.white_space == GRAVITY_WHITE_SPACE_NOWRAP) {
+        if (b.style.white_space == GRAVITY_WHITE_SPACE_PRE ||
+            b.style.white_space == GRAVITY_WHITE_SPACE_PRE_WRAP ||
+            b.style.white_space == GRAVITY_WHITE_SPACE_PRE_LINE) {
+            float max_line_w = 0.0F;
+            size_t ls_pos = 0U;
+            while (ls_pos <= b.text.size()) {
+                const size_t nl = b.text.find('\n', ls_pos);
+                const size_t le = (nl == std::string::npos) ? b.text.size() : nl;
+                const float lw = measure_line_excluding_hanging(
+                    std::string_view(b.text.data() + ls_pos, le - ls_pos));
+                max_line_w = std::max(max_line_w, lw);
+                if (nl == std::string::npos) break;
+                ls_pos = nl + 1U;
+            }
+            res.max_content_width = max_line_w;
+            if (b.style.white_space == GRAVITY_WHITE_SPACE_PRE || no_soft_wrap) {
+                res.min_content_width = max_line_w;
+                return res;
+            }
+        }
+        if (no_soft_wrap) {
             /* CSS Text 3 §4.1.1 / CSS Sizing 3 §5.1: white-space:nowrap collapses and trims leading/trailing
                spaces at line/block boundaries; min-content width excludes outer trimmable spaces so
                shrink-to-fit inline-blocks (e.g. <button>) maintain min_content_width <= max_content_width. */
@@ -2954,6 +3294,9 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                                    b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch, ex)
                           .width_px
                     : 0.0F;
+            if (trim_ascii_in_max_content && (ls != 0.0F || ws != 0.0F)) {
+                res.max_content_width = res.min_content_width;
+            }
             return res;
         }
         float max_word = 0.0F;
@@ -2961,42 +3304,51 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
         while (i < b.text.size()) {
             while (i < b.text.size() && is_ascii_space(b.text[i])) ++i;
             const size_t s = i;
+            bool ended_shy = false;
             while (i < b.text.size() && !is_ascii_space(b.text[i])) {
                 const uint8_t ch = static_cast<uint8_t>(b.text[i]);
                 if (break_all) {
                     if (i > s) break;
                     size_t step = 1U;
-                    if ((ch & 0xF8U) == 0xF0U && i + 3U < b.text.size()) step = 4U;
-                    else if ((ch & 0xF0U) == 0xE0U && i + 2U < b.text.size()) step = 3U;
-                    else if ((ch & 0xE0U) == 0xC0U && i + 1U < b.text.size()) step = 2U;
+                    uint32_t cur_cp = decode_box_utf8(b.text, i, &step);
                     i += step;
+                    while (i < b.text.size() && !is_ascii_space(b.text[i])) {
+                        size_t nstep = 1U;
+                        const uint32_t ncp = decode_box_utf8(b.text, i, &nstep);
+                        if (!is_uax14_glue_box_cp(cur_cp) && !is_uax14_glue_box_cp(ncp)) break;
+                        i += nstep;
+                        cur_cp = ncp;
+                    }
                     break;
                 }
                 if (ch == '-') {
                     ++i;
                     break;
                 }
-                /* CJK breakable ideographs (>= 0xE2/0xE3..0xE9 UTF-8 3-byte range) */
-                if ((ch & 0xF0U) == 0xE0U && i + 2U < b.text.size()) {
-                    const uint32_t cp =
-                        ((ch & 0x0FU) << 12U) |
-                        ((static_cast<uint8_t>(b.text[i + 1U]) & 0x3FU) << 6U) |
-                        (static_cast<uint8_t>(b.text[i + 2U]) & 0x3FU);
-                    if (cp >= 0x2E80U && cp <= 0xFAFFU) {
-                        if (i > s) break;
-                        i += 3U;
-                        break;
-                    }
-                    i += 3U;
-                    continue;
+                size_t cp_step = 1U;
+                const uint32_t cp = decode_box_utf8(b.text, i, &cp_step);
+                if (allow_shy && cp == static_cast<uint32_t>(GRAVITY_UNICODE_SOFT_HYPHEN)) {
+                    i += cp_step;
+                    ended_shy = true;
+                    break;
                 }
-                ++i;
+                if (!keep_all && cp >= kCjkRadicalsStart && cp <= kCjkCompatEnd) {
+                    if (i > s) break;
+                    i += cp_step;
+                    break;
+                }
+                i += cp_step;
             }
             if (i > s) {
-                const float ww =
+                float ww =
                     measure_text(opts, std::string_view(b.text).substr(s, i - s),
                                  b.style.font_size_px, b.style.font_weight, ls, ws, non_ahem, wf_ch, ex)
                         .width_px;
+                if (ended_shy) {
+                    ww += measure_text(opts, "-", b.style.font_size_px, b.style.font_weight,
+                                       ls, ws, non_ahem, wf_ch, ex)
+                              .width_px;
+                }
                 max_word = std::max(max_word, ww);
             }
         }
@@ -3257,7 +3609,39 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
             const float ci_w = (ex->contain_intrinsic_width.unit == GRAVITY_LEN_PX)
                                    ? ex->contain_intrinsic_width.value
                                    : 0.0F;
-            return apply_calc_size_and_clamp_width(IntrinsicSizes{chrome + ci_w, chrome + ci_w});
+            float mc_min_w = ci_w;
+            float mc_max_w = ci_w;
+            /* CSS Containment 2 §3.2 & CSS Multicol 1 §3.4: a size-contained multicol is sized as
+             * if it had no contents, so column-width and column-gap still contribute to its
+             * intrinsic inline sizes unless an explicit contain-intrinsic-width overrides them. */
+            if (!is_vert_c && ex->contain_intrinsic_width.unit != GRAVITY_LEN_PX &&
+                (b.kind == GRAVITY_BOX_BLOCK || b.kind == GRAVITY_BOX_INLINE_BLOCK ||
+                 b.kind == GRAVITY_BOX_TABLE_CELL)) {
+                const bool has_mc_cnt = (ex->column_count > 0U);
+                const bool has_mc_cw =
+                    (ex->column_width.unit == GRAVITY_LEN_PX && ex->column_width.value > 0.0F);
+                if (has_mc_cnt || has_mc_cw) {
+                    float mc_gap_px = b.style.font_size_px;
+                    if (b.style.column_gap.unit == GRAVITY_LEN_PX ||
+                        (b.style.column_gap.unit == GRAVITY_LEN_CALC &&
+                         std::fabs(b.style.column_gap.percent) <= kIntrinsicCalcEps)) {
+                        mc_gap_px = std::max(0.0F, b.style.column_gap.value);
+                    }
+                    if (has_mc_cnt && has_mc_cw) {
+                        const float n = static_cast<float>(ex->column_count);
+                        mc_max_w = n * ex->column_width.value + (n - 1.0F) * mc_gap_px;
+                        mc_min_w = 0.0F;
+                    } else if (has_mc_cnt) {
+                        const float n = static_cast<float>(ex->column_count);
+                        mc_min_w = (n - 1.0F) * mc_gap_px;
+                        mc_max_w = (n - 1.0F) * mc_gap_px;
+                    } else {
+                        mc_max_w = ex->column_width.value;
+                        mc_min_w = 0.0F;
+                    }
+                }
+            }
+            return apply_calc_size_and_clamp_width(IntrinsicSizes{chrome + mc_min_w, chrome + mc_max_w});
         }
     }
 
@@ -3783,7 +4167,12 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                     s.break_after = true;
                     return s;
                 }
-                const bool break_all = (tex_in != nullptr && tex_in->word_break_break_all);
+                const bool break_all =
+                    (tex_in != nullptr &&
+                     (tex_in->word_break_break_all ||
+                      tex_in->word_break == GRAVITY_WORD_BREAK_BREAK_ALL ||
+                      tex_in->word_break == GRAVITY_WORD_BREAK_BREAK_WORD ||
+                      tex_in->overflow_wrap == GRAVITY_OVERFLOW_WRAP_ANYWHERE));
                 const float tls = tex_in != nullptr ? tex_in->letter_spacing_px : 0.0F;
                 const float tws = tex_in != nullptr ? tex_in->word_spacing_px : 0.0F;
                 const bool non_ah = font_is_explicit_non_ahem(tex_in);
@@ -3993,7 +4382,20 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
                         res.min_content_width =
                             std::max(res.min_content_width, apply_first_inline_indent(cs.min_content_width));
                         const float gap_w = (run_max > 0.0F) ? std::max(trailing_ws, lw) : 0.0F;
-                        run_max += gap_w + std::max(0.0F, cs.max_content_width - lw - tw);
+                        const bool single_line_spaced =
+                            (tls != 0.0F || tws != 0.0F) &&
+                            cb.style.white_space != GRAVITY_WHITE_SPACE_PRE_LINE &&
+                            cb.text.find('\n') == std::string::npos;
+                        const float core_w =
+                            single_line_spaced
+                                ? measure_text(opts,
+                                               std::string_view(cb.text.data() + lead, trail - lead),
+                                               cb.style.font_size_px, cb.style.font_weight, tls, tws,
+                                               font_is_explicit_non_ahem(tex),
+                                               tex != nullptr ? tex->loaded_font_ch_ratio : 0.0F, tex)
+                                      .width_px
+                                : std::max(0.0F, cs.max_content_width - lw - tw);
+                        run_max += gap_w + core_w;
                         trailing_ws = tw;
                         res.max_content_width =
                             std::max(res.max_content_width, std::max(0.0F, run_max + float_run_max));
@@ -4088,6 +4490,55 @@ IntrinsicSizes compute_intrinsic_sizes(const GravityLayoutTree* tree,
         res.min_content_width = std::max(res.min_content_width, ratio_c_w);
         res.max_content_width = res.min_content_width;
     }
+    /* CSS Multicol 1 §3.4 & CSS Containment 2 §3.2: intrinsic inline sizes of multi-column
+     * containers combine column count, column width, and column-gap unless size-contained. */
+    const bool mc_size_contained =
+        (ex != nullptr &&
+         (ex->contain_flags & (GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE)) != 0U);
+    if (ex != nullptr && !mc_size_contained && !is_vertical_writing_mode(ex->writing_mode) &&
+        (b.kind == GRAVITY_BOX_BLOCK || b.kind == GRAVITY_BOX_INLINE_BLOCK ||
+         b.kind == GRAVITY_BOX_TABLE_CELL)) {
+        const bool has_mc_cnt = (ex->column_count > 0U);
+        const bool has_mc_cw = (ex->column_width.unit == GRAVITY_LEN_PX && ex->column_width.value > 0.0F);
+        if (has_mc_cnt || has_mc_cw) {
+            float mc_gap_px = b.style.font_size_px;
+            if (b.style.column_gap.unit == GRAVITY_LEN_PX ||
+                (b.style.column_gap.unit == GRAVITY_LEN_CALC &&
+                 std::fabs(b.style.column_gap.percent) <= kIntrinsicCalcEps)) {
+                mc_gap_px = std::max(0.0F, b.style.column_gap.value);
+            }
+            float spanner_min_w = 0.0F;
+            float spanner_max_w = 0.0F;
+            for (GravityBoxId ch = b.first_child; ch != GRAVITY_BOX_INVALID;
+                 ch = tree->boxes[ch].next_sibling) {
+                const BoxRecord& cb = tree->boxes[ch];
+                if (is_out_of_flow(cb) || cb.style.float_mode != GRAVITY_FLOAT_NONE) continue;
+                const GravityComputedStyleExt* cex = box_ext(tree, ch);
+                if (cex != nullptr && cex->column_span_all) {
+                    const IntrinsicSizes scs = compute_intrinsic_sizes(tree, ch, opts);
+                    const float smh = eval_nonpct_margin_h(cb);
+                    spanner_min_w = std::max(spanner_min_w, std::max(0.0F, scs.min_content_width + smh));
+                    spanner_max_w = std::max(spanner_max_w, std::max(0.0F, scs.max_content_width + smh));
+                }
+            }
+            const float inner_min = res.min_content_width;
+            const float inner_max = res.max_content_width;
+            if (has_mc_cnt && has_mc_cw) {
+                const float n = static_cast<float>(ex->column_count);
+                const float cw_px = ex->column_width.value;
+                res.max_content_width = std::max(spanner_max_w, n * cw_px + (n - 1.0F) * mc_gap_px);
+                res.min_content_width = std::max(spanner_min_w, std::min(cw_px, inner_min));
+            } else if (has_mc_cnt) {
+                const float n = static_cast<float>(ex->column_count);
+                res.max_content_width = std::max(spanner_max_w, n * inner_max + (n - 1.0F) * mc_gap_px);
+                res.min_content_width = std::max(spanner_min_w, n * inner_min + (n - 1.0F) * mc_gap_px);
+            } else {
+                const float cw_px = ex->column_width.value;
+                res.max_content_width = std::max(spanner_max_w, std::max(cw_px, inner_max));
+                res.min_content_width = std::max(spanner_min_w, std::min(cw_px, inner_min));
+            }
+        }
+    }
     res.min_content_width += chrome;
     res.max_content_width += chrome;
     if (!ignore_specified_width && b.kind != GRAVITY_BOX_TABLE_CELL &&
@@ -4140,7 +4591,10 @@ GravityTextMetrics gravity_layout_default_measure_text(const char* utf8,
             w += (b == ' ' || b == '\t') ? space_adv : base_adv;
             ++i;
         } else if ((b & 0xE0U) == 0xC0U) {
-            w += base_adv;
+            const uint32_t cp2 = gravity::layout_internal::decode_box_utf8(std::string_view(utf8, len), i);
+            if (cp2 != static_cast<uint32_t>(GRAVITY_UNICODE_SOFT_HYPHEN)) {
+                w += base_adv;
+            }
             i += 2U;
         } else if ((b & 0xF0U) == 0xE0U) {
             uint32_t cp = 0U;
@@ -4219,6 +4673,51 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
 
     gravity::layout_internal::build_boxes_from_dom(tree, doc, styles, root_dom, GRAVITY_BOX_INVALID, 0U);
     if (tree->root_box != GRAVITY_BOX_INVALID) {
+        /* CSS Writing Modes 4 §8: propagate principal writing-mode & direction from HTML <body>
+         * to the Initial Containing Block / root layout box without mutating StyleTree computed styles. */
+        if (root_dom != GRAVITY_NODE_INVALID &&
+            gravity_dom_node_local_name(doc, root_dom) == GRAVITY_ATOM_HTML) {
+            GravityNodeId body_dom = GRAVITY_NODE_INVALID;
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, root_dom);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT &&
+                    gravity_dom_node_local_name(doc, ch) == GRAVITY_ATOM_BODY) {
+                    body_dom = ch;
+                    break;
+                }
+            }
+            if (body_dom != GRAVITY_NODE_INVALID) {
+                const GravityComputedStyle* bst = gravity_css_style_for_node(styles, body_dom);
+                const GravityComputedStyleExt* bex = gravity_css_style_ext_for_node(styles, body_dom);
+                const GravityComputedStyleExt* rex = gravity_css_style_ext_for_node(styles, root_dom);
+                /* CSS Containment 2 §2: any containment on <html> or <body> suppresses propagation
+                 * of writing-mode and direction from <body> to the Initial Containing Block / root. */
+                const bool contain_blocks_prop =
+                    (rex != nullptr && rex->contain_flags != 0U) ||
+                    (bex != nullptr && bex->contain_flags != 0U);
+                if (!contain_blocks_prop) {
+                    if (bex != nullptr && rex != nullptr && bex->writing_mode != rex->writing_mode) {
+                        GravityComputedStyleExt root_ov = *rex;
+                        root_ov.writing_mode = bex->writing_mode;
+                        tree->synthetic_exts[tree->root_box] = root_ov;
+                    }
+                    if (bst != nullptr && bst->direction != tree->boxes[tree->root_box].style.direction) {
+                        auto& rbox = tree->boxes[tree->root_box];
+                        const GravityCssDirection old_dir = rbox.style.direction;
+                        rbox.style.direction = bst->direction;
+                        const bool was_default_start =
+                            (old_dir == GRAVITY_DIRECTION_LTR && rbox.style.text_align == GRAVITY_TEXT_ALIGN_LEFT) ||
+                            (old_dir == GRAVITY_DIRECTION_RTL && rbox.style.text_align == GRAVITY_TEXT_ALIGN_RIGHT);
+                        if (was_default_start) {
+                            rbox.style.text_align = (bst->direction == GRAVITY_DIRECTION_RTL)
+                                                        ? GRAVITY_TEXT_ALIGN_RIGHT
+                                                        : GRAVITY_TEXT_ALIGN_LEFT;
+                        }
+                    }
+                }
+            }
+        }
         gravity::layout_internal::wrap_mixed_inline_runs(tree, tree->root_box);
         if (gravity::layout_internal::is_out_of_flow(tree->boxes[tree->root_box])) {
             tree->boxes[tree->root_box].oof_queued = true;

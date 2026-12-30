@@ -1,20 +1,137 @@
 #include "gravity/gravity.hpp"
+#include "gravity/core/spec_constants.h"
 #include "test_harness.h"
 
+#include <cmath>
+#include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace {
 
-int test_w1b_abi_and_text_wm_smoke() {
-    /* CSS Text 3 / Multicol 1 / Unicode named constants */
-    GRAVITY_TEST_CHECK(GRAVITY_UNICODE_SOFT_HYPHEN == 0x00AD);
-    GRAVITY_TEST_CHECK(GRAVITY_UNICODE_IDEOGRAPHIC_SPACE == 0x3000);
-    GRAVITY_TEST_CHECK(GRAVITY_CSS_TAB_SIZE_DEFAULT == 8);
-    GRAVITY_TEST_CHECK(GRAVITY_CSS_MULTICOL_GAP_DEFAULT_EM == 1);
-    GRAVITY_TEST_CHECK(GRAVITY_LAYOUT_MAX_COLUMNS == 64);
+constexpr float kDefaultVpWidthPx = 800.0F;
+constexpr float kDefaultVpHeightPx = 600.0F;
+constexpr float kGeomEpsPx = 0.5F;
+constexpr float kTightEpsPx = 0.1F;
+constexpr float kZeroPx = 0.0F;
+constexpr uint32_t kZeroCols = 0U;
+
+bool approx_px(float a, float b, float eps = kGeomEpsPx) noexcept {
+    return std::fabs(a - b) <= eps;
+}
+
+struct LayoutFixture {
+    GravityDocument* doc = nullptr;
+    gravity::StyleTree styles;
+    gravity::LayoutTree layout;
+
+    ~LayoutFixture() {
+        if (doc != nullptr) {
+            gravity_document_destroy(doc);
+        }
+    }
+
+    bool load(std::string_view html,
+              float vp_w = kDefaultVpWidthPx,
+              float vp_h = kDefaultVpHeightPx) {
+        if (doc != nullptr) {
+            gravity_document_destroy(doc);
+            doc = nullptr;
+        }
+        if (gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) != GRAVITY_OK ||
+            doc == nullptr) {
+            return false;
+        }
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = vp_w;
+        copts.viewport_height_px = vp_h;
+        styles = gravity::StyleTree::resolve_document(doc, &copts);
+        if (!styles.valid()) return false;
+
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = vp_w;
+        lopts.viewport_height_px = vp_h;
+        layout = gravity::LayoutTree::compute(doc, styles.handle(), &lopts);
+        return layout.valid();
+    }
+
+    GravityNodeId query_node(const char* sel) const {
+        return gravity::CssSelector::parse(sel).query_first(doc);
+    }
+
+    GravityBoxId query_box_id(const char* sel) const {
+        const GravityNodeId n = query_node(sel);
+        return (n != GRAVITY_NODE_INVALID) ? layout.box_for(n) : GRAVITY_BOX_INVALID;
+    }
+
+    bool query_box(const char* sel, GravityLayoutBoxView& out_view) const {
+        const GravityBoxId bid = query_box_id(sel);
+        return bid != GRAVITY_BOX_INVALID && gravity_layout_get_box(layout.handle(), bid, &out_view);
+    }
+
+    const GravityComputedStyleExt* query_ext(const char* sel) const {
+        const GravityBoxId bid = query_box_id(sel);
+        return (bid != GRAVITY_BOX_INVALID)
+                   ? gravity_layout_box_style_ext(layout.handle(), bid)
+                   : nullptr;
+    }
+
+    size_t count_text_frags_under(GravityBoxId root_box, std::string* out_concat = nullptr) const {
+        if (out_concat != nullptr) out_concat->clear();
+        size_t total = 0U;
+        const size_t n = gravity_layout_box_count(layout.handle());
+        for (size_t bi = 1U; bi <= n; ++bi) {
+            GravityLayoutBoxView v{};
+            if (!gravity_layout_get_box(layout.handle(), static_cast<GravityBoxId>(bi), &v)) continue;
+            if (v.kind != GRAVITY_BOX_TEXT) continue;
+            /* Walk up to verify root_box is an ancestor. */
+            bool under = false;
+            for (GravityBoxId a = v.parent; a != GRAVITY_BOX_INVALID;) {
+                if (a == root_box) { under = true; break; }
+                GravityLayoutBoxView av{};
+                if (!gravity_layout_get_box(layout.handle(), a, &av)) break;
+                a = av.parent;
+            }
+            if (!under) continue;
+            const size_t fc = gravity_layout_box_text_fragment_count(
+                layout.handle(), static_cast<GravityBoxId>(bi));
+            if (fc > 1U) {
+                for (size_t fi = 0U; fi < fc; ++fi) {
+                    GravityTextLineFragmentView fv{};
+                    if (gravity_layout_box_text_fragment_at(
+                            layout.handle(), static_cast<GravityBoxId>(bi), fi, &fv) &&
+                        fv.text.data != nullptr && fv.text.length > 0U) {
+                        ++total;
+                        if (out_concat != nullptr) {
+                            out_concat->append(fv.text.data, fv.text.length);
+                        }
+                    }
+                }
+            } else if (v.text.data != nullptr && v.text.length > 0U &&
+                       v.content_box.width > kZeroPx && v.content_box.height > kZeroPx) {
+                ++total;
+                if (out_concat != nullptr) {
+                    out_concat->append(v.text.data, v.text.length);
+                }
+            }
+        }
+        return total;
+    }
+};
+
+int test_w1b_abi_and_constants() {
+    constexpr int kExpectedSoftHyphenCp = 0x00AD;
+    constexpr int kExpectedIdeographicSpaceCp = 0x3000;
+    constexpr int kExpectedTabSizeDefault = 8;
+    constexpr int kExpectedMulticolGapEm = 1;
+    constexpr int kExpectedMaxColumns = 64;
+    GRAVITY_TEST_CHECK(GRAVITY_UNICODE_SOFT_HYPHEN == kExpectedSoftHyphenCp);
+    GRAVITY_TEST_CHECK(GRAVITY_UNICODE_IDEOGRAPHIC_SPACE == kExpectedIdeographicSpaceCp);
+    GRAVITY_TEST_CHECK(GRAVITY_CSS_TAB_SIZE_DEFAULT == kExpectedTabSizeDefault);
+    GRAVITY_TEST_CHECK(GRAVITY_CSS_MULTICOL_GAP_DEFAULT_EM == kExpectedMulticolGapEm);
+    GRAVITY_TEST_CHECK(GRAVITY_LAYOUT_MAX_COLUMNS == kExpectedMaxColumns);
     GRAVITY_TEST_CHECK(GRAVITY_CSS_MULTICOL_BALANCE_MAX_ITER > 0);
 
-    /* Zero-initialized ABI slots for Track 1B (text breaking, tab-size, hanging punctuation, clip-margin) */
     const GravityComputedStyleExt ext{};
     GRAVITY_TEST_CHECK(ext.writing_mode == GRAVITY_WM_HORIZONTAL_TB);
     GRAVITY_TEST_CHECK(ext.white_space_collapse == GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND);
@@ -26,7 +143,6 @@ int test_w1b_abi_and_text_wm_smoke() {
     GRAVITY_TEST_CHECK(ext.hanging_punctuation_flags == GRAVITY_HANGING_PUNCT_NONE);
     GRAVITY_TEST_CHECK(!ext.has_overflow_clip_margin);
 
-    /* Smoke-test basic layout page load */
     GravityPageConfig cfg = gravity_page_default_config();
     auto page = gravity::Page::create(&cfg);
     GRAVITY_TEST_CHECK(page.valid());
@@ -37,9 +153,606 @@ int test_w1b_abi_and_text_wm_smoke() {
     return 0;
 }
 
+int test_w1b_logical_properties_isomorphism() {
+    /* Verify CSS Logical Properties 1 across horizontal-tb, vertical-rl, vertical-lr, sideways-lr x ltr/rtl. */
+    constexpr float kInlineSizePx = 120.0F;
+    constexpr float kBlockSizePx = 60.0F;
+    constexpr float kMarInlineStartPx = 10.0F;
+    constexpr float kMarInlineEndPx = 20.0F;
+    constexpr float kMarBlockStartPx = 30.0F;
+    constexpr float kMarBlockEndPx = 40.0F;
+    constexpr float kPadInlineStartPx = 5.0F;
+    constexpr float kPadBlockEndPx = 7.0F;
+    constexpr float kInsetInlineStartPx = 12.0F;
+    constexpr float kInsetBlockStartPx = 18.0F;
+    constexpr float kRadStartStartPx = 9.0F;
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; }"
+        ".cb { position: relative; width: 300px; height: 300px; }"
+        ".box {"
+        "  inline-size: 120px; block-size: 60px;"
+        "  margin-inline-start: 10px; margin-inline-end: 20px;"
+        "  margin-block-start: 30px; margin-block-end: 40px;"
+        "  padding-inline-start: 5px; padding-block-end: 7px;"
+        "  border-start-start-radius: 9px;"
+        "  overflow-inline: clip; overflow-block: hidden;"
+        "}"
+        ".abs { position: absolute; inline-size: 20px; block-size: 20px;"
+        "       inset-inline-start: 12px; inset-block-start: 18px; }"
+        ".fl { float: inline-start; width: 20px; height: 20px; }"
+        "</style></head><body>"
+        "<div class='cb' style='writing-mode:horizontal-tb;direction:ltr'><div id='htb_ltr' class='box'></div><div id='a_htb_ltr' class='abs'></div></div>"
+        "<div class='cb' style='writing-mode:horizontal-tb;direction:rtl'><div id='htb_rtl' class='box'></div><div id='a_htb_rtl' class='abs'></div><div id='fl_rtl' class='fl'></div></div>"
+        "<div class='cb' style='writing-mode:vertical-rl;direction:ltr'><div id='vrl_ltr' class='box'></div><div id='a_vrl_ltr' class='abs'></div></div>"
+        "<div class='cb' style='writing-mode:vertical-lr;direction:rtl'><div id='vlr_rtl' class='box'></div><div id='a_vlr_rtl' class='abs'></div></div>"
+        "<div class='cb' style='writing-mode:sideways-lr;direction:ltr'><div id='slr_ltr' class='box'></div><div id='a_slr_ltr' class='abs'></div></div>"
+        "</body></html>";
+
+    LayoutFixture fx;
+    GRAVITY_TEST_CHECK(fx.load(kHtml));
+
+    GravityLayoutBoxView v{};
+    /* horizontal-tb + ltr: inline=X(L->R), block=Y(T->B) */
+    GRAVITY_TEST_CHECK(fx.query_box("#htb_ltr", v));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.width, kInlineSizePx));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kBlockSizePx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.left, kMarInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.right, kMarInlineEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.top, kMarBlockStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.bottom, kMarBlockEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.padding.left, kPadInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.padding.bottom, kPadBlockEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.style.border_radius.top_left, kRadStartStartPx));
+    const GravityComputedStyleExt* htb_ex = fx.query_ext("#htb_ltr");
+    GRAVITY_TEST_CHECK(htb_ex != nullptr);
+    GRAVITY_TEST_CHECK(htb_ex->overflow_x == GRAVITY_OVERFLOW_CLIP);
+    GRAVITY_TEST_CHECK(htb_ex->overflow_y == GRAVITY_OVERFLOW_HIDDEN);
+
+    /* horizontal-tb + rtl: inline=X(R->L), block=Y(T->B).
+     * Computed margin-left equals margin-inline-end (20px); per CSS 2.2 §10.3.3 over-constrained
+     * RTL block flow expands used margin-left to 300 - 120 - 10 - 5 = 165px. */
+    constexpr float kOverconstrainedRtlUsedMarginLeftPx = 165.0F;
+    GRAVITY_TEST_CHECK(fx.query_box("#htb_rtl", v));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.right, kMarInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.style.margin.left.value, kMarInlineEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.left, kOverconstrainedRtlUsedMarginLeftPx));
+    GRAVITY_TEST_CHECK(approx_px(v.padding.right, kPadInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.style.border_radius.top_right, kRadStartStartPx));
+    GRAVITY_TEST_CHECK(fx.query_box("#fl_rtl", v));
+    GRAVITY_TEST_CHECK(v.style.float_mode == GRAVITY_FLOAT_RIGHT);
+
+    /* vertical-rl + ltr: inline=Y(T->B), block=X(R->L) */
+    GRAVITY_TEST_CHECK(fx.query_box("#vrl_ltr", v));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.width, kBlockSizePx));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kInlineSizePx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.top, kMarInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.bottom, kMarInlineEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.right, kMarBlockStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.left, kMarBlockEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.style.border_radius.top_right, kRadStartStartPx));
+    const GravityComputedStyleExt* vrl_ex = fx.query_ext("#vrl_ltr");
+    GRAVITY_TEST_CHECK(vrl_ex != nullptr);
+    GRAVITY_TEST_CHECK(vrl_ex->overflow_y == GRAVITY_OVERFLOW_CLIP);
+    GRAVITY_TEST_CHECK(vrl_ex->overflow_x == GRAVITY_OVERFLOW_HIDDEN);
+
+    /* vertical-lr + rtl: inline=Y(B->T), block=X(L->R) */
+    GRAVITY_TEST_CHECK(fx.query_box("#vlr_rtl", v));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.bottom, kMarInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.top, kMarInlineEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.left, kMarBlockStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.right, kMarBlockEndPx));
+    GRAVITY_TEST_CHECK(approx_px(v.style.border_radius.bottom_left, kRadStartStartPx));
+
+    /* sideways-lr + ltr: inline=Y(B->T), block=X(L->R) */
+    GRAVITY_TEST_CHECK(fx.query_box("#slr_ltr", v));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.bottom, kMarInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.margin.left, kMarBlockStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.style.border_radius.bottom_left, kRadStartStartPx));
+
+    /* Logical inset verification (relative to positioned .cb containing block) */
+    GravityLayoutBoxView cb_v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#a_htb_ltr", v));
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(fx.layout.handle(), v.parent, &cb_v));
+    GRAVITY_TEST_CHECK(approx_px(v.border_box.x - cb_v.content_box.x, kInsetInlineStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.border_box.y - cb_v.content_box.y, kInsetBlockStartPx));
+    GRAVITY_TEST_CHECK(fx.query_box("#a_vrl_ltr", v));
+    const GravityBoxId vrl_parent = v.parent;
+    GRAVITY_TEST_CHECK(gravity_layout_get_box(fx.layout.handle(), vrl_parent, &cb_v));
+    GRAVITY_TEST_CHECK(approx_px((cb_v.content_box.x + cb_v.content_box.width) -
+                                     (v.border_box.x + v.border_box.width),
+                                 kInsetBlockStartPx));
+    GRAVITY_TEST_CHECK(approx_px(v.border_box.y - cb_v.content_box.y, kInsetInlineStartPx));
+    return 0;
+}
+
+int test_w1b_writing_modes_axes_and_containment() {
+    constexpr float kVertBlockW = 40.0F;
+    constexpr float kVertGapCollapsed = 25.0F;
+
+    /* 1. vertical-rl block progression right-to-left + vertical margin collapsing */
+    constexpr std::string_view kVertHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; }"
+        ".vrl { writing-mode: vertical-rl; width: 200px; height: 100px; }"
+        ".b1 { width: 40px; height: 100px; margin-left: 25px; }"
+        ".b2 { width: 40px; height: 100px; margin-right: 15px; }"
+        ".vlr { writing-mode: vertical-lr; width: 200px; height: 100px; }"
+        ".l1 { width: 40px; height: 100px; margin-right: 25px; }"
+        ".l2 { width: 40px; height: 100px; margin-left: 15px; }"
+        ".orth { writing-mode: vertical-rl; height: 120px; }"
+        "</style></head><body>"
+        "<div class='vrl'><div id='b1' class='b1'></div><div id='b2' class='b2'></div></div>"
+        "<div class='vlr'><div id='l1' class='l1'></div><div id='l2' class='l2'></div></div>"
+        "<div style='width:300px'><div id='orth' class='orth'><div style='width:50px;height:120px'></div></div></div>"
+        "</body></html>";
+
+    LayoutFixture fx;
+    GRAVITY_TEST_CHECK(fx.load(kVertHtml));
+    GravityLayoutBoxView b1{}, b2{}, l1{}, l2{}, orth{};
+    GRAVITY_TEST_CHECK(fx.query_box("#b1", b1));
+    GRAVITY_TEST_CHECK(fx.query_box("#b2", b2));
+    /* vertical-rl: b1 sits on the right, b2 sits left of b1 separated by max(25, 15) = 25px */
+    GRAVITY_TEST_CHECK(b1.border_box.x > b2.border_box.x);
+    GRAVITY_TEST_CHECK(approx_px(b1.border_box.x - (b2.border_box.x + kVertBlockW), kVertGapCollapsed));
+
+    GRAVITY_TEST_CHECK(fx.query_box("#l1", l1));
+    GRAVITY_TEST_CHECK(fx.query_box("#l2", l2));
+    /* vertical-lr: l1 sits on the left, l2 sits right of l1 separated by max(25, 15) = 25px */
+    GRAVITY_TEST_CHECK(l2.border_box.x > l1.border_box.x);
+    GRAVITY_TEST_CHECK(approx_px(l2.border_box.x - (l1.border_box.x + kVertBlockW), kVertGapCollapsed));
+
+    /* Orthogonal flow auto inline-size (height) & shrink-to-fit block-size (width) */
+    GRAVITY_TEST_CHECK(fx.query_box("#orth", orth));
+    constexpr float kOrthChildW = 50.0F;
+    GRAVITY_TEST_CHECK(approx_px(orth.border_box.width, kOrthChildW));
+
+    /* 2. CSS Containment 2 §2: contain: layout on <body> suppresses writing-mode propagation to <html> */
+    constexpr std::string_view kPropHtml =
+        "<!DOCTYPE html><html id='h'><body style='writing-mode:vertical-rl;direction:rtl'>ok</body></html>";
+    LayoutFixture fx_prop;
+    GRAVITY_TEST_CHECK(fx_prop.load(kPropHtml));
+    const GravityComputedStyleExt* h_prop_ex = fx_prop.query_ext("#h");
+    GRAVITY_TEST_CHECK(h_prop_ex != nullptr && h_prop_ex->writing_mode == GRAVITY_WM_VERTICAL_RL);
+
+    constexpr std::string_view kContainHtml =
+        "<!DOCTYPE html><html id='h'><body style='contain:layout;writing-mode:vertical-rl'>ok</body></html>";
+    LayoutFixture fx_cont;
+    GRAVITY_TEST_CHECK(fx_cont.load(kContainHtml));
+    const GravityComputedStyleExt* h_cont_ex = fx_cont.query_ext("#h");
+    GRAVITY_TEST_CHECK(h_cont_ex != nullptr && h_cont_ex->writing_mode == GRAVITY_WM_HORIZONTAL_TB);
+    return 0;
+}
+
+int test_w1b_text3_breaking_whitespace_and_tabs() {
+    constexpr float kFontPx = 20.0F;
+    constexpr float kTwoLinesMinPx = 39.0F;
+    constexpr float kOneLineMaxPx = 21.0F;
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; font: 20px/20px monospace; }"
+        "#ba { width: 4ch; word-break: break-all; }"
+        "#ba_nbsp { width: 4ch; word-break: break-all; }"
+        "#ka { width: 2em; word-break: keep-all; }"
+        "#ow_span { width: 8ch; }"
+        "#ow_span span { overflow-wrap: anywhere; }"
+        "#pre_in_norm { width: 1em; white-space: normal; }"
+        "#pre_in_norm span { white-space: pre; }"
+        "#norm_in_pre { width: 10ch; white-space: pre; }"
+        "#norm_in_pre span { white-space: normal; }"
+        "#shy { width: 5ch; }"
+        "#tab_near, #tab_far { white-space: pre; tab-size: 80px; }"
+        "</style></head><body>"
+        "<div id='ba'>abcdefgh</div>"
+        "<div id='ba_nbsp'>a\xC2\xA0""b</div>"
+        "<div id='ka'>\xE5\xAD\x97\xE5\xAD\x97\xE5\xAD\x97</div>"
+        "<div id='ow_span'>12345<span>67890</span></div>"
+        "<div id='pre_in_norm'><span><span style='display:inline-block;width:20px;height:20px'></span></span>"
+        "<span><span style='display:inline-block;width:20px;height:20px'></span></span></div>"
+        "<div id='norm_in_pre'>12345 <span>67890 abcde</span></div>"
+        "<div id='shy'>abcd\xC2\xAD""efgh</div>"
+        "<div id='tab_far'><span style='display:inline-block;width:70px'></span>\tX</div>"
+        "<div id='tab_near'><span style='display:inline-block;width:78px'></span>\tX</div>"
+        "</body></html>";
+
+    LayoutFixture fx;
+    GRAVITY_TEST_CHECK(fx.load(kHtml));
+
+    GravityLayoutBoxView v{};
+    /* word-break: break-all wraps long ASCII word into >= 2 lines */
+    GRAVITY_TEST_CHECK(fx.query_box("#ba", v));
+    GRAVITY_TEST_CHECK(v.content_box.height >= kTwoLinesMinPx);
+
+    /* UAX #14 NBSP glue stays intact on 1 line inside 4ch */
+    GRAVITY_TEST_CHECK(fx.query_box("#ba_nbsp", v));
+    GRAVITY_TEST_CHECK(v.content_box.height <= kOneLineMaxPx);
+
+    /* word-break: keep-all suppresses CJK ideograph breaks -> stays 1 line */
+    GRAVITY_TEST_CHECK(fx.query_box("#ka", v));
+    GRAVITY_TEST_CHECK(v.content_box.height <= kOneLineMaxPx);
+
+    /* overflow-wrap: anywhere inside <span> splits inside span (2 lines total: 12345678 / 90) */
+    GRAVITY_TEST_CHECK(fx.query_box("#ow_span", v));
+    GRAVITY_TEST_CHECK(v.content_box.height >= kTwoLinesMinPx);
+    GRAVITY_TEST_CHECK(v.content_box.height <= kFontPx * 2.0F + kGeomEpsPx);
+
+    /* CSS Text 3 §5.1 NCA boundary rule: two white-space:pre spans inside normal div wrap between spans */
+    GRAVITY_TEST_CHECK(fx.query_box("#pre_in_norm", v));
+    GRAVITY_TEST_CHECK(v.content_box.height >= kTwoLinesMinPx);
+
+    /* white-space: normal span inside white-space: pre container wraps inside the span */
+    GRAVITY_TEST_CHECK(fx.query_box("#norm_in_pre", v));
+    GRAVITY_TEST_CHECK(v.content_box.height >= kTwoLinesMinPx);
+
+    /* Soft hyphen U+00AD wraps and emits visible '-' */
+    const GravityBoxId shy_bid = fx.query_box_id("#shy");
+    GRAVITY_TEST_CHECK(shy_bid != GRAVITY_BOX_INVALID);
+    GRAVITY_TEST_CHECK(fx.query_box("#shy", v));
+    GRAVITY_TEST_CHECK(v.content_box.height >= kTwoLinesMinPx);
+    std::string shy_rendered;
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(shy_bid, &shy_rendered) >= 2U);
+    GRAVITY_TEST_CHECK(shy_rendered.find('-') != std::string::npos);
+
+    /* Tab-stop 0.5ch threshold (CSS Text 3 §4.2): with tab-size: 80px, 70px is 10px (> 0.5ch)
+     * before stop 80px, while 78px is 2px (< 0.5ch) before stop 80px so the tab jumps +80px to 160px. */
+    auto find_x_under = [&](GravityBoxId parent_bid, float& out_x) -> bool {
+        const size_t nboxes = gravity_layout_box_count(fx.layout.handle());
+        for (size_t bi = 1U; bi <= nboxes; ++bi) {
+            GravityLayoutBoxView bv{};
+            if (!gravity_layout_get_box(fx.layout.handle(), static_cast<GravityBoxId>(bi), &bv)) continue;
+            if (bv.kind != GRAVITY_BOX_TEXT) continue;
+            bool under = false;
+            for (GravityBoxId a = bv.parent; a != GRAVITY_BOX_INVALID;) {
+                if (a == parent_bid) { under = true; break; }
+                GravityLayoutBoxView av{};
+                if (!gravity_layout_get_box(fx.layout.handle(), a, &av)) break;
+                a = av.parent;
+            }
+            if (!under) continue;
+            const size_t fc = gravity_layout_box_text_fragment_count(
+                fx.layout.handle(), static_cast<GravityBoxId>(bi));
+            if (fc > 1U) {
+                for (size_t fi = 0U; fi < fc; ++fi) {
+                    GravityTextLineFragmentView fv{};
+                    if (gravity_layout_box_text_fragment_at(
+                            fx.layout.handle(), static_cast<GravityBoxId>(bi), fi, &fv) &&
+                        fv.text.data != nullptr &&
+                        std::string_view(fv.text.data, fv.text.length).find('X') != std::string_view::npos) {
+                        out_x = fv.content_box.x;
+                        return true;
+                    }
+                }
+            } else if (bv.text.data != nullptr &&
+                       std::string_view(bv.text.data, bv.text.length).find('X') != std::string_view::npos) {
+                out_x = bv.content_box.x + bv.content_box.width;
+                return true;
+            }
+        }
+        return false;
+    };
+    const GravityBoxId tab_far_bid = fx.query_box_id("#tab_far");
+    const GravityBoxId tab_near_bid = fx.query_box_id("#tab_near");
+    GRAVITY_TEST_CHECK(tab_far_bid != GRAVITY_BOX_INVALID && tab_near_bid != GRAVITY_BOX_INVALID);
+    float x_far = kZeroPx;
+    float x_near = kZeroPx;
+    GRAVITY_TEST_CHECK(find_x_under(tab_far_bid, x_far) && find_x_under(tab_near_bid, x_near));
+    constexpr float kExpectedTabStopJumpPx = 80.0F;
+    GRAVITY_TEST_CHECK(approx_px(x_near - x_far, kExpectedTabStopJumpPx));
+    return 0;
+}
+
+int test_w1b_text3_4_alignment_bidi_spacing_and_transforms() {
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html id='root' style='text-align:match-parent'><head><style>"
+        "body { margin: 0; font: 20px/20px monospace; }"
+        "#just_ic { width: 200px; text-align-last: justify; text-justify: inter-character; }"
+        "#just_none { width: 200px; text-align-last: justify; text-justify: none; }"
+        "#indent { width: 300px; text-indent: 40px each-line; }"
+        "#wst { word-space-transform: ideographic-space; }"
+        "#as_on { text-autospace: ideograph-alpha; }"
+        "#as_off { text-autospace: no-autospace; }"
+        "#trim { white-space-trim: discard-inner; }"
+        "#wrap_av { width: 7ch; }"
+        "#wrap_av span { wrap-inside: avoid; }"
+        "</style></head><body>"
+        "<div id='dir_rtl' dir='auto'>\xD7\x90\xD7\x91</div>"
+        "<div id='dir_ltr' dir='auto'>abc</div>"
+        "<div id='just_ic'>AB</div>"
+        "<div id='just_none'>AB</div>"
+        "<div id='indent'>L1<br>L2</div>"
+        "<div id='wst'>\xE3\x81\x82<wbr>\xE3\x81\x84\xE2\x80\x8B\xE3\x81\x86</div>"
+        "<div id='as_on'><div style='display:contents'>A\xE6\xB0\xB4</div></div>"
+        "<div id='as_off'>A\xE6\xB0\xB4</div>"
+        "<div id='trim'>  hello  </div>"
+        "<div id='wrap_av'>aa <span>bb cc</span></div>"
+        "</body></html>";
+
+    LayoutFixture fx;
+    GRAVITY_TEST_CHECK(fx.load(kHtml));
+
+    /* Root text-align: match-parent stays logical start (left in LTR) */
+    GravityLayoutBoxView v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#root", v));
+    GRAVITY_TEST_CHECK(v.style.text_align == GRAVITY_TEXT_ALIGN_LEFT);
+
+    /* HTML dir="auto" resolves RTL for Hebrew and LTR for Latin */
+    GRAVITY_TEST_CHECK(fx.query_box("#dir_rtl", v));
+    GRAVITY_TEST_CHECK(v.style.direction == GRAVITY_DIRECTION_RTL);
+    GRAVITY_TEST_CHECK(fx.query_box("#dir_ltr", v));
+    GRAVITY_TEST_CHECK(v.style.direction == GRAVITY_DIRECTION_LTR);
+
+    /* text-justify: inter-character splits 'A' and 'B' to opposite edges of 200px; none keeps them together */
+    const GravityBoxId jic = fx.query_box_id("#just_ic");
+    const GravityBoxId jno = fx.query_box_id("#just_none");
+    GRAVITY_TEST_CHECK(jic != GRAVITY_BOX_INVALID && jno != GRAVITY_BOX_INVALID);
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(jic) == 2U);
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(jno) == 1U);
+
+    /* text-indent: 40px each-line indents line 2 after <br> */
+    const GravityBoxId ind = fx.query_box_id("#indent");
+    GRAVITY_TEST_CHECK(ind != GRAVITY_BOX_INVALID);
+    bool saw_indented_l2 = false;
+    constexpr float kExpectedIndentPx = 40.0F;
+    const size_t nboxes = gravity_layout_box_count(fx.layout.handle());
+    for (size_t bi = 1U; bi <= nboxes; ++bi) {
+        GravityLayoutBoxView bv{};
+        if (!gravity_layout_get_box(fx.layout.handle(), static_cast<GravityBoxId>(bi), &bv)) continue;
+        if (bv.kind == GRAVITY_BOX_TEXT && bv.parent == ind &&
+            bv.text.data != nullptr && std::string_view(bv.text.data, bv.text.length) == "L2") {
+            saw_indented_l2 = approx_px(bv.content_box.x, kExpectedIndentPx);
+        }
+    }
+    GRAVITY_TEST_CHECK(saw_indented_l2);
+
+    /* word-space-transform: ideographic-space expands both <wbr> and U+200B */
+    const GravityBoxId wst_b = fx.query_box_id("#wst");
+    GRAVITY_TEST_CHECK(wst_b != GRAVITY_BOX_INVALID);
+    float wst_max_x = kZeroPx;
+    for (size_t bi = 1U; bi <= nboxes; ++bi) {
+        GravityLayoutBoxView bv{};
+        if (!gravity_layout_get_box(fx.layout.handle(), static_cast<GravityBoxId>(bi), &bv)) continue;
+        if (bv.kind == GRAVITY_BOX_TEXT && bv.parent == wst_b) {
+            wst_max_x = std::max(wst_max_x, bv.content_box.x + bv.content_box.width);
+        }
+    }
+    /* 3 CJK chars + 2 ideographic spaces > 3 chars alone */
+    constexpr float kWstMinTotalPx = 70.0F;
+    GRAVITY_TEST_CHECK(wst_max_x > kWstMinTotalPx);
+
+    /* text-autospace: ideograph-alpha (even through display:contents) adds 0.125em (2.5px) gap */
+    const GravityBoxId as_on = fx.query_box_id("#as_on");
+    const GravityBoxId as_off = fx.query_box_id("#as_off");
+    GRAVITY_TEST_CHECK(as_on != GRAVITY_BOX_INVALID && as_off != GRAVITY_BOX_INVALID);
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(as_on) == 2U);
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(as_off) == 1U);
+
+    /* wrap-inside: avoid pushes entire 'bb cc' span onto line 2 instead of splitting 'bb' / 'cc' */
+    GRAVITY_TEST_CHECK(fx.query_box("#wrap_av", v));
+    constexpr float kTwoLinesExactPx = 40.0F;
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kTwoLinesExactPx));
+    return 0;
+}
+
+int test_w1b_overflow_clip_ellipsis_and_line_clamp() {
+    constexpr float kLineH = 20.0F;
+    constexpr float kTwoLinesH = 40.0F;
+    constexpr float kClipMarginPx = 12.0F;
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; font: 16px/20px monospace; }"
+        "#clip_box { width: 100px; height: 40px; overflow-x: clip; overflow-y: visible;"
+        "            overflow-clip-margin: 12px; }"
+        "#to_box { width: 6ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }"
+        "#lc_n { width: 300px; white-space: pre; line-clamp: 2; background: yellow; }"
+        "#lc_child { font: 24px/40px monospace; color: rgb(0, 0, 255); }"
+        "#lc_ifc { width: 300px; white-space: pre; line-clamp: 1; }"
+        "#lc_ifc .ifc { overflow: hidden; }"
+        "#lc_abs { width: 300px; white-space: pre; line-clamp: 1; position: relative; }"
+        "#lc_abs .rel { position: relative; }"
+        "#lc_abs .abs_in_clamped { position: absolute; width: 20px; height: 20px; }"
+        "#lc_abs .abs_in_outer { position: absolute; width: 20px; height: 20px; }"
+        "#lc_auto { width: 300px; max-height: 40px; white-space: pre; line-clamp: auto; }"
+        "#cont_disc { width: 300px; max-height: 40px; white-space: pre; continue: discard; }"
+        "</style></head><body>"
+        "<div id='clip_box'>clipped</div>"
+        "<div id='to_box'>abcdefghijkl</div>"
+        "<div id='lc_n'>L1<div id='lc_child'>L2\nL3</div></div>"
+        "<div id='lc_ifc'><div class='ifc'>I1\nI2</div>M1\nM2</div>"
+        "<div id='lc_abs'>L1<div class='rel'><div id='a_hide' class='abs_in_clamped'></div>L2</div>"
+        "<div><div id='a_keep' class='abs_in_outer'></div>L3</div></div>"
+        "<div id='lc_auto'>A1\nA2\nA3\nA4</div>"
+        "<div id='cont_disc'>D1\nD2\nD3</div>"
+        "</body></html>";
+
+    LayoutFixture fx;
+    GRAVITY_TEST_CHECK(fx.load(kHtml));
+
+    /* CSS Overflow 3 §3.1: overflow-x: clip + overflow-y: visible do NOT promote to auto */
+    const GravityComputedStyleExt* clip_ex = fx.query_ext("#clip_box");
+    GRAVITY_TEST_CHECK(clip_ex != nullptr);
+    GRAVITY_TEST_CHECK(clip_ex->overflow_x == GRAVITY_OVERFLOW_CLIP);
+    GRAVITY_TEST_CHECK(clip_ex->overflow_y == GRAVITY_OVERFLOW_VISIBLE);
+    GRAVITY_TEST_CHECK(clip_ex->has_overflow_clip_margin);
+    GRAVITY_TEST_CHECK(approx_px(clip_ex->overflow_clip_margin_px, kClipMarginPx, kTightEpsPx));
+
+    /* text-overflow: ellipsis emits synthetic ellipsis fragment with transparent background */
+    const GravityBoxId to_bid = fx.query_box_id("#to_box");
+    GRAVITY_TEST_CHECK(to_bid != GRAVITY_BOX_INVALID);
+    std::string to_text;
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(to_bid, &to_text) >= 2U);
+    GRAVITY_TEST_CHECK(to_text.find("\xE2\x80\xA6") != std::string::npos);
+
+    /* line-clamp: 2 clamps inside #lc_child and styles block-ellipsis from #lc_child (blue, 24px, transparent bg) */
+    GravityLayoutBoxView v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#lc_n", v));
+    constexpr float kLcChildTotalH = 60.0F; /* L1 (20px) + L2 (40px) */
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kLcChildTotalH));
+    const GravityBoxId lc_child_bid = fx.query_box_id("#lc_child");
+    GRAVITY_TEST_CHECK(lc_child_bid != GRAVITY_BOX_INVALID);
+    bool found_styled_be = false;
+    const size_t nboxes = gravity_layout_box_count(fx.layout.handle());
+    for (size_t bi = 1U; bi <= nboxes; ++bi) {
+        GravityLayoutBoxView bv{};
+        if (!gravity_layout_get_box(fx.layout.handle(), static_cast<GravityBoxId>(bi), &bv)) continue;
+        if (bv.kind == GRAVITY_BOX_TEXT && bv.parent == lc_child_bid &&
+            bv.text.data != nullptr && std::string_view(bv.text.data, bv.text.length) == "\xE2\x80\xA6") {
+            constexpr float kChildFontPx = 24.0F;
+            constexpr uint8_t kBlueMax = 255U;
+            found_styled_be =
+                approx_px(bv.style.font_size_px, kChildFontPx, kTightEpsPx) &&
+                bv.style.color.b == kBlueMax && bv.style.background_color.a == 0U;
+        }
+    }
+    GRAVITY_TEST_CHECK(found_styled_be);
+
+    /* line-clamp skips IFC lines (.ifc has 2 lines, then M1 is line 1, M2 is clamped) */
+    GRAVITY_TEST_CHECK(fx.query_box("#lc_ifc", v));
+    constexpr float kIfcTotalH = 60.0F; /* I1+I2 (40px) + M1 (20px) */
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kIfcTotalH));
+
+    /* line-clamp abspos CB rule: #a_hide (CB=.rel past clamp) is hidden; #a_keep (CB=#lc_abs) stays visible */
+    GravityLayoutBoxView a_hide{}, a_keep{};
+    GRAVITY_TEST_CHECK(fx.query_box("#a_hide", a_hide));
+    GRAVITY_TEST_CHECK(fx.query_box("#a_keep", a_keep));
+    GRAVITY_TEST_CHECK(a_hide.border_box.width <= kZeroPx || a_hide.style.visibility == GRAVITY_VISIBILITY_HIDDEN);
+    GRAVITY_TEST_CHECK(a_keep.border_box.width > kZeroPx && a_keep.style.visibility == GRAVITY_VISIBILITY_VISIBLE);
+
+    /* line-clamp: auto clamps at max-height (40px = 2 lines) with ellipsis */
+    const GravityComputedStyleExt* lc_auto_ex = fx.query_ext("#lc_auto");
+    GRAVITY_TEST_CHECK(lc_auto_ex != nullptr && lc_auto_ex->line_clamp == UINT32_MAX);
+    GRAVITY_TEST_CHECK(fx.query_box("#lc_auto", v));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kTwoLinesH));
+    std::string auto_txt;
+    GRAVITY_TEST_CHECK(fx.count_text_frags_under(fx.query_box_id("#lc_auto"), &auto_txt) >= 2U);
+    GRAVITY_TEST_CHECK(auto_txt.find("\xE2\x80\xA6") != std::string::npos);
+
+    /* continue: discard without block-ellipsis clamps to 40px with NO ellipsis */
+    GRAVITY_TEST_CHECK(fx.query_box("#cont_disc", v));
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kTwoLinesH));
+    std::string disc_txt;
+    (void)fx.count_text_frags_under(fx.query_box_id("#cont_disc"), &disc_txt);
+    GRAVITY_TEST_CHECK(disc_txt.find("\xE2\x80\xA6") == std::string::npos);
+    (void)kLineH;
+    return 0;
+}
+
+int test_w1b_multicol_balance_spanners_and_margin_trim() {
+    constexpr uint32_t kThreeCols = 3U;
+    constexpr uint32_t kTwoCols = 2U;
+    constexpr float kColRuleZeroPx = 0.0F;
+    constexpr float kColRuleValidPx = 4.0F;
+    constexpr float kColGapValidPx = 10.0F;
+
+    constexpr std::string_view kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; font: 20px/20px monospace; }"
+        "#mc_bal { width: 320px; column-count: 3; column-gap: 10px; column-gap: -5px;"
+        "          column-rule: 4px solid green; column-rule: invalid bogus; }"
+        "#mc_calc_rule { width: 200px; column-count: 2; column-rule-style: solid;"
+        "                column-rule-width: calc(10px - 20px); }"
+        "#mc_span { width: 300px; height: 200px; column-count: 2; column-gap: 20px;"
+        "           column-rule: 2px solid black; }"
+        "#mc_span .sp { column-span: all; height: 40px; }"
+        "#mc_span .fl_sp { column-span: all; float: left; width: 30px; height: 20px; }"
+        "#mc_bfc_wrap { margin-top: 10px; }"
+        "#mc_bfc { width: 200px; column-count: 2; margin-top: 10px; }"
+        "#mc_bfc .ch { margin-top: 30px; height: 20px; }"
+        "#mc_cell { display: table-cell; column-count: 4; column-gap: 0; }"
+        "#mc_disc { width: 300px; height: 40px; column-count: 2; column-fill: auto; continue: discard; }"
+        "#mtrim { margin-trim: block; }"
+        "#mtrim .f { margin-top: 25px; height: 20px; }"
+        "#mtrim .l { margin-bottom: 35px; height: 20px; }"
+        "</style></head><body>"
+        "<div id='mc_bal'><div style='height:40px'></div><div style='height:40px'></div><div style='height:40px'></div></div>"
+        "<div id='mc_calc_rule'>A<br>B</div>"
+        "<div id='mc_span'><div style='height:60px'></div><div id='sp_el' class='sp'></div><div id='fl_el' class='fl_sp'></div><div style='height:40px'></div></div>"
+        "<div id='mc_bfc_wrap'><div id='mc_bfc'><div id='mc_ch' class='ch'></div></div></div>"
+        "<div><div id='mc_cell'>A<br>B<br>C<br>D</div></div>"
+        "<div id='mc_disc'><div style='height:40px'></div><div style='height:40px'></div><div style='height:40px'></div></div>"
+        "<div id='mtrim'><div id='mt_f' class='f'></div><div id='mt_l' class='l'></div></div>"
+        "</body></html>";
+
+    LayoutFixture fx;
+    GRAVITY_TEST_CHECK(fx.load(kHtml));
+
+    /* 1. Balanced 3-column layout with invalid negative column-gap & invalid column-rule shorthand rejected */
+    GravityLayoutBoxView v{};
+    const GravityBoxId mc_bal = fx.query_box_id("#mc_bal");
+    GRAVITY_TEST_CHECK(mc_bal != GRAVITY_BOX_INVALID);
+    GRAVITY_TEST_CHECK(fx.query_box("#mc_bal", v));
+    constexpr float kBalancedRowH = 40.0F;
+    GRAVITY_TEST_CHECK(approx_px(v.content_box.height, kBalancedRowH));
+    uint32_t g_cols = kZeroCols;
+    float g_col_w = kZeroPx;
+    float g_gap = kZeroPx;
+    GRAVITY_TEST_CHECK(gravity_layout_box_multicol_geometry(fx.layout.handle(), mc_bal, &g_cols, &g_col_w, &g_gap));
+    GRAVITY_TEST_CHECK(g_cols == kThreeCols);
+    GRAVITY_TEST_CHECK(approx_px(g_gap, kColGapValidPx));
+    constexpr float kExpectedColW = 100.0F; /* (320 - 2*10) / 3 */
+    GRAVITY_TEST_CHECK(approx_px(g_col_w, kExpectedColW));
+    const GravityComputedStyleExt* mc_ex = fx.query_ext("#mc_bal");
+    GRAVITY_TEST_CHECK(mc_ex != nullptr && approx_px(mc_ex->column_rule_width_px, kColRuleValidPx, kTightEpsPx));
+
+    /* 2. calc(10px - 20px) on column-rule-width clamps to 0px per CSS Values 4 */
+    const GravityComputedStyleExt* calc_ex = fx.query_ext("#mc_calc_rule");
+    GRAVITY_TEST_CHECK(calc_ex != nullptr && approx_px(calc_ex->column_rule_width_px, kColRuleZeroPx, kTightEpsPx));
+
+    /* 3. column-span: all spans full container width (300px) & floats cannot span */
+    GravityLayoutBoxView sp_v{}, fl_v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#sp_el", sp_v));
+    GRAVITY_TEST_CHECK(fx.query_box("#fl_el", fl_v));
+    constexpr float kMcSpanW = 300.0F;
+    constexpr float kMcSpanBeforeH = 30.0F; /* empty 60px block balanced cleanly across 2 cols -> 30px! */
+    GRAVITY_TEST_CHECK(approx_px(sp_v.border_box.width, kMcSpanW));
+    GravityLayoutBoxView mc_sp_v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#mc_span", mc_sp_v));
+    GRAVITY_TEST_CHECK(approx_px(sp_v.border_box.y - mc_sp_v.content_box.y, kMcSpanBeforeH));
+    constexpr float kFloatW = 30.0F;
+    GRAVITY_TEST_CHECK(approx_px(fl_v.border_box.width, kFloatW));
+
+    /* 4. CSS Multicol 1 §2: multicol establishes BFC so child's 30px margin-top does NOT collapse out */
+    GravityLayoutBoxView mc_bfc_v{}, mc_ch_v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#mc_bfc", mc_bfc_v));
+    GRAVITY_TEST_CHECK(fx.query_box("#mc_ch", mc_ch_v));
+    constexpr float kChildTopMarginPx = 30.0F;
+    GRAVITY_TEST_CHECK(approx_px(mc_ch_v.border_box.y - mc_bfc_v.content_box.y, kChildTopMarginPx));
+
+    /* 5. CSS Multicol 1 §3.4: multicol intrinsic width on table-cell scales with column-count */
+    GravityLayoutBoxView cell_v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#mc_cell", cell_v));
+    constexpr float kMinFourColCellW = 30.0F;
+    GRAVITY_TEST_CHECK(cell_v.content_box.width >= kMinFourColCellW);
+
+    /* 6. continue: discard on constrained multicol caps projected pages to column-count (2) */
+    GravityMulticolProjectionView mp{};
+    const GravityBoxId mc_disc = fx.query_box_id("#mc_disc");
+    GRAVITY_TEST_CHECK(mc_disc != GRAVITY_BOX_INVALID);
+    GRAVITY_TEST_CHECK(gravity_layout_box_multicol_projection(fx.layout.handle(), mc_disc, &mp));
+    GRAVITY_TEST_CHECK(mp.active && mp.page_count == kTwoCols);
+
+    /* 7. CSS Box Model 4: margin-trim: block trims first child margin-top and last child margin-bottom */
+    GravityLayoutBoxView mtrim_v{}, mt_f_v{}, mt_l_v{};
+    GRAVITY_TEST_CHECK(fx.query_box("#mtrim", mtrim_v));
+    GRAVITY_TEST_CHECK(fx.query_box("#mt_f", mt_f_v));
+    GRAVITY_TEST_CHECK(fx.query_box("#mt_l", mt_l_v));
+    constexpr float kTwoBlockChildrenH = 40.0F;
+    GRAVITY_TEST_CHECK(approx_px(mt_f_v.border_box.y - mtrim_v.content_box.y, kZeroPx));
+    GRAVITY_TEST_CHECK(approx_px(mtrim_v.content_box.height, kTwoBlockChildrenH));
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
-    GRAVITY_RUN_TEST(test_w1b_abi_and_text_wm_smoke);
+    GRAVITY_RUN_TEST(test_w1b_abi_and_constants);
+    GRAVITY_RUN_TEST(test_w1b_logical_properties_isomorphism);
+    GRAVITY_RUN_TEST(test_w1b_writing_modes_axes_and_containment);
+    GRAVITY_RUN_TEST(test_w1b_text3_breaking_whitespace_and_tabs);
+    GRAVITY_RUN_TEST(test_w1b_text3_4_alignment_bidi_spacing_and_transforms);
+    GRAVITY_RUN_TEST(test_w1b_overflow_clip_ellipsis_and_line_clamp);
+    GRAVITY_RUN_TEST(test_w1b_multicol_balance_spanners_and_margin_trim);
     GRAVITY_TEST_SUMMARY();
 }
