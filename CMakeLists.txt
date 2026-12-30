@@ -338,7 +338,12 @@ if(GRAVITY_ENABLE_QUICKJS)
     endif()
 
     add_library(gravity_script_quickjs STATIC
-        src/adapters/script_quickjs.cpp
+        src/adapters/quickjs/quickjs_core.cpp
+        src/adapters/quickjs/quickjs_dom.cpp
+        src/adapters/quickjs/quickjs_cssom.cpp
+        src/adapters/quickjs/quickjs_svg_url.cpp
+        src/adapters/quickjs/quickjs_html_forms.cpp
+        src/adapters/quickjs/quickjs_html_media_canvas.cpp
     )
     target_include_directories(gravity_script_quickjs PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
