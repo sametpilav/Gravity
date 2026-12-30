@@ -48,7 +48,11 @@ inline bool read_file_bounded(const std::string& path,
 
 inline std::vector<std::string_view> system_font_candidates() noexcept {
 #if defined(_WIN32)
+    /* CSS Fonts 4 / HTML UA default: generic serif (Times New Roman on Windows) leads fallback order. */
     return {
+        "C:\\Windows\\Fonts\\times.ttf",
+        "C:\\Windows\\Fonts\\timesbd.ttf",
+        "C:\\Windows\\Fonts\\timesi.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\segoeuib.ttf",
         "C:\\Windows\\Fonts\\segoeuii.ttf",
@@ -58,9 +62,6 @@ inline std::vector<std::string_view> system_font_candidates() noexcept {
         "C:\\Windows\\Fonts\\verdana.ttf",
         "C:\\Windows\\Fonts\\verdanab.ttf",
         "C:\\Windows\\Fonts\\verdanai.ttf",
-        "C:\\Windows\\Fonts\\times.ttf",
-        "C:\\Windows\\Fonts\\timesbd.ttf",
-        "C:\\Windows\\Fonts\\timesi.ttf",
         "C:\\Windows\\Fonts\\georgia.ttf",
         "C:\\Windows\\Fonts\\georgiab.ttf",
         "C:\\Windows\\Fonts\\georgiai.ttf",

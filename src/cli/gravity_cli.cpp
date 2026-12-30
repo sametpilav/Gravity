@@ -100,6 +100,13 @@ int main(int argc, char** argv) {
     cfg.enable_scrollbar_chrome = opts.enable_scrollbars;
     cfg.prefers_dark_color_scheme = opts.prefers_dark;
     cfg.subresource_budget_ms = opts.subresource_budget_ms;
+    cfg.image_resample_filter = GRAVITY_IMAGE_RESAMPLE_AUTO;
+    cfg.enable_subpixel_glyphs = true;
+    cfg.has_deterministic_random_seed = opts.has_random_seed;
+    cfg.deterministic_random_seed = opts.random_seed;
+    if (!opts.snapshot_dir.empty()) {
+        cfg.snapshot_dir_utf8 = opts.snapshot_dir.c_str();
+    }
 
 #ifdef GRAVITY_HAVE_BUILTIN_CODECS
     gravity::BuiltinCodecs codecs;
@@ -151,6 +158,11 @@ int main(int argc, char** argv) {
     net_cfg.transfer_timeout_ms = opts.transfer_timeout_ms;
     net_cfg.max_response_bytes = opts.max_response_mib * kBytesPerMiB;
     net_cfg.verify_tls_peer = !opts.allow_insecure_tls;
+    net_cfg.enable_http_cache = true;
+    net_cfg.max_connections_per_host =
+        static_cast<uint32_t>(GRAVITY_NET_CURL_DEFAULT_MAX_CONNS_PER_HOST);
+    net_cfg.max_total_connections =
+        static_cast<uint32_t>(GRAVITY_NET_CURL_DEFAULT_MAX_TOTAL_CONNS);
     if (!opts.user_agent.empty()) {
         net_cfg.user_agent = opts.user_agent.c_str();
     }

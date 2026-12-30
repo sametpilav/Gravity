@@ -35,12 +35,15 @@ struct CliOptions {
     std::string png_path;
     std::string json_report_path;
     std::string user_agent;
+    std::string snapshot_dir;
     std::vector<std::string> font_paths;
 
     uint32_t width = GRAVITY_DEFAULT_VIEWPORT_WIDTH;
     uint32_t height = GRAVITY_DEFAULT_VIEWPORT_HEIGHT;
     uint32_t wait_ms = 0U;
     bool has_explicit_wait_ms = false;
+    bool has_random_seed = false;
+    uint64_t random_seed = 0ULL;
     uint32_t max_ticks = kDefaultMaxTicks;
     uint32_t js_timeout_ms = kDefaultJsTimeoutMs;
     uint32_t connect_timeout_ms = kDefaultConnectTimeoutMs;
@@ -73,6 +76,22 @@ inline bool parse_u32_arg(std::string_view text, uint32_t min_val, uint32_t max_
     }
     if (val < static_cast<uint64_t>(min_val)) return false;
     out = static_cast<uint32_t>(val);
+    return true;
+}
+
+inline bool parse_u64_arg(std::string_view text, uint64_t& out) noexcept {
+    if (text.empty()) return false;
+    constexpr uint64_t kDecRadix = 10ULL;
+    constexpr uint64_t kMaxDiv10 = std::numeric_limits<uint64_t>::max() / kDecRadix;
+    constexpr uint64_t kMaxMod10 = std::numeric_limits<uint64_t>::max() % kDecRadix;
+    uint64_t val = 0ULL;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (val > kMaxDiv10 || (val == kMaxDiv10 && digit > kMaxMod10)) return false;
+        val = (val * kDecRadix) + digit;
+    }
+    out = val;
     return true;
 }
 
@@ -145,6 +164,17 @@ inline bool parse_cli_options(int argc, char** argv, CliOptions& opts, std::stri
             const char* v = need_val(arg);
             if (v == nullptr) return false;
             opts.user_agent = v;
+        } else if (arg == "--snapshot-dir") {
+            const char* v = need_val(arg);
+            if (v == nullptr) return false;
+            opts.snapshot_dir = v;
+        } else if (arg == "--seed-random") {
+            const char* v = need_val(arg);
+            if (v == nullptr || !parse_u64_arg(v, opts.random_seed)) {
+                if (out_error.empty()) out_error = "Invalid --seed-random value (uint64)";
+                return false;
+            }
+            opts.has_random_seed = true;
         } else if (arg == "--wait-ms") {
             const char* v = need_val(arg);
             if (v == nullptr || !parse_u32_arg(v, 0U, 60000U, opts.wait_ms)) {
@@ -263,6 +293,8 @@ inline std::string_view usage_text() noexcept {
            "  --max-response-mb <N>      Max HTTP response size in MiB (default: 16)\n"
            "  --max-font-mb <N>          Max font file size in MiB (default: 16)\n"
            "  --user-agent <str>         Custom HTTP User-Agent header\n"
+           "  --snapshot-dir <dir>       Record/replay HTTP subresources in directory\n"
+           "  --seed-random <u64>        Deterministic Math.random() PRNG seed\n"
            "  --no-tls-verify            Disable TLS certificate verification\n";
 }
 

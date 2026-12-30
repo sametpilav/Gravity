@@ -1,12 +1,20 @@
 #include "gravity/adapters/net_curl.h"
+#include "gravity/core/spec_constants.h"
 #include "gravity/url/url.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <ctime>
+#include <list>
 #include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(GRAVITY_NET_CURL_USE_LIBCURL)
@@ -21,10 +29,22 @@
 
 namespace {
 
+using SteadyClock = std::chrono::steady_clock;
+
 constexpr char kDefaultUserAgent[] = "GravityEngine/0.1";
+constexpr size_t kMaxHttpCacheTotalBytes = 64U * 1024U * 1024U;
+constexpr int64_t kMsPerSecond = 1000LL;
+constexpr uint16_t kHttpStatusNotModified = 304U;
+constexpr uint16_t kHttpStatusOkMin = 200U;
+constexpr uint16_t kHttpStatusRedirectMin = 300U;
+constexpr uint32_t kDefaultMaxAgeFallbackSec = 0U;
+constexpr int kAsciiUpperToLowerDelta = 'a' - 'A';
+constexpr int kDecimalBase = 10;
+constexpr int kMaxHttpCacheHeaderAgeDigits = 10;
+
 #if !defined(GRAVITY_NET_CURL_USE_LIBCURL) && defined(_WIN32)
-constexpr size_t kMaxCachedConnections = 8U;
 constexpr size_t kReadChunkBytes = 16384U;
+constexpr int kMaxGetRetryAttempts = 2;
 #endif
 
 struct StoredHdr {
@@ -129,6 +149,11 @@ const char* method_str(GravityHttpMethod m) noexcept {
     return "GET";
 }
 
+bool is_unsafe_http_method(GravityHttpMethod m) noexcept {
+    return m == GRAVITY_HTTP_POST || m == GRAVITY_HTTP_PUT ||
+           m == GRAVITY_HTTP_DELETE || m == GRAVITY_HTTP_PATCH;
+}
+
 std::string_view trim_ows(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
                            sv.front() == '\n')) {
@@ -141,23 +166,380 @@ std::string_view trim_ows(std::string_view sv) noexcept {
     return sv;
 }
 
+bool ascii_eq_ci(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0U; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + kAsciiUpperToLowerDelta);
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + kAsciiUpperToLowerDelta);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+std::string ascii_lower(std::string_view sv) {
+    std::string out(sv);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + kAsciiUpperToLowerDelta);
+    }
+    return out;
+}
+
+/* RFC 9111 §5.2: Parse Cache-Control directives. */
+struct ParsedCacheControl {
+    bool no_store = false;
+    bool no_cache = false;
+    bool must_revalidate = false;
+    bool immutable = false;
+    bool is_private = false;
+    bool is_public = false;
+    bool has_max_age = false;
+    uint32_t max_age_sec = kDefaultMaxAgeFallbackSec;
+};
+
+ParsedCacheControl parse_cache_control(std::string_view raw) noexcept {
+    ParsedCacheControl cc{};
+    size_t pos = 0U;
+    while (pos < raw.size()) {
+        const size_t comma = raw.find(',', pos);
+        const std::string_view tok = trim_ows(
+            comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos));
+        pos = (comma == std::string_view::npos) ? raw.size() : (comma + 1U);
+        if (tok.empty()) continue;
+
+        const size_t eq = tok.find('=');
+        const std::string_view name = trim_ows(eq == std::string_view::npos ? tok : tok.substr(0U, eq));
+        std::string_view val = (eq == std::string_view::npos) ? std::string_view{} : trim_ows(tok.substr(eq + 1U));
+        if (val.size() >= 2U && val.front() == '"' && val.back() == '"') {
+            val = val.substr(1U, val.size() - 2U);
+        }
+
+        if (ascii_eq_ci(name, "no-store")) {
+            cc.no_store = true;
+        } else if (ascii_eq_ci(name, "no-cache")) {
+            cc.no_cache = true;
+        } else if (ascii_eq_ci(name, "must-revalidate")) {
+            cc.must_revalidate = true;
+        } else if (ascii_eq_ci(name, "immutable")) {
+            cc.immutable = true;
+        } else if (ascii_eq_ci(name, "private")) {
+            cc.is_private = true;
+        } else if (ascii_eq_ci(name, "public")) {
+            cc.is_public = true;
+        } else if (ascii_eq_ci(name, "max-age") || ascii_eq_ci(name, "s-maxage")) {
+            if (!val.empty()) {
+                uint64_t acc = 0ULL;
+                int digits = 0;
+                bool ok = true;
+                for (char ch : val) {
+                    if (ch < '0' || ch > '9') {
+                        ok = false;
+                        break;
+                    }
+                    if (digits < kMaxHttpCacheHeaderAgeDigits) {
+                        acc = acc * static_cast<uint64_t>(kDecimalBase) + static_cast<uint64_t>(ch - '0');
+                    }
+                    ++digits;
+                }
+                if (ok && digits > 0) {
+                    const uint32_t clamped = (acc > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(acc);
+                    /* RFC 9111 §5.2.2.10: private/browser caches prefer max-age over s-maxage. */
+                    if (ascii_eq_ci(name, "max-age") || !cc.has_max_age) {
+                        cc.has_max_age = true;
+                        cc.max_age_sec = clamped;
+                    }
+                }
+            }
+        }
+    }
+    return cc;
+}
+
+/* RFC 9110 §5.6.7: Parse IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") to epoch seconds. */
+bool parse_imf_fixdate(std::string_view raw, int64_t& out_epoch_sec) noexcept {
+    static constexpr std::array<std::string_view, 12U> kMonths = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    raw = trim_ows(raw);
+    const size_t comma = raw.find(',');
+    if (comma != std::string_view::npos) {
+        raw = trim_ows(raw.substr(comma + 1U));
+    }
+    auto next_tok = [](std::string_view& sv) noexcept -> std::string_view {
+        sv = trim_ows(sv);
+        size_t i = 0U;
+        while (i < sv.size() && sv[i] != ' ' && sv[i] != '\t') ++i;
+        const std::string_view t = sv.substr(0U, i);
+        sv.remove_prefix(i);
+        return t;
+    };
+    auto parse_int = [](std::string_view sv, int& out) noexcept -> bool {
+        if (sv.empty()) return false;
+        int acc = 0;
+        for (char c : sv) {
+            if (c < '0' || c > '9') return false;
+            acc = acc * kDecimalBase + (c - '0');
+        }
+        out = acc;
+        return true;
+    };
+    std::string_view cur = raw;
+    const std::string_view day_s = next_tok(cur);
+    const std::string_view mon_s = next_tok(cur);
+    const std::string_view year_s = next_tok(cur);
+    const std::string_view time_s = next_tok(cur);
+    int day = 0, year = 0;
+    if (!parse_int(day_s, day) || !parse_int(year_s, year)) return false;
+    int mon = -1;
+    for (size_t i = 0U; i < kMonths.size(); ++i) {
+        if (ascii_eq_ci(mon_s, kMonths[i])) {
+            mon = static_cast<int>(i) + 1;
+            break;
+        }
+    }
+    constexpr int kMaxMonthDay = 31;
+    constexpr int kUnixEpochYear = 1970;
+    constexpr size_t kImfTimeStrLen = 8U;
+    constexpr int kMaxHour = 23;
+    constexpr int kMaxMinute = 59;
+    constexpr int kMaxSecond = 60;
+    if (mon < 1 || day < 1 || day > kMaxMonthDay || year < kUnixEpochYear ||
+        time_s.size() != kImfTimeStrLen || time_s[2] != ':' || time_s[5] != ':') {
+        return false;
+    }
+    int hh = 0, mm = 0, ss = 0;
+    if (!parse_int(time_s.substr(0U, 2U), hh) ||
+        !parse_int(time_s.substr(3U, 2U), mm) ||
+        !parse_int(time_s.substr(6U, 2U), ss) ||
+        hh > kMaxHour || mm > kMaxMinute || ss > kMaxSecond) {
+        return false;
+    }
+    /* Howard Hinnant civil-from-days / days-from-civil formula (exact Gregorian epoch days). */
+    constexpr int64_t kYearsPerEra = 400LL;
+    constexpr int64_t kDaysPerEra = 146097LL;
+    constexpr int64_t kUnixEpochDaysOffset = 719468LL;
+    constexpr uint64_t kDaysPerCommonYear = 365ULL;
+    constexpr uint64_t kYearsPerCentury = 100ULL;
+    constexpr uint64_t kMonthDayScale = 153ULL;
+    const int64_t y_adj = static_cast<int64_t>(year) - (mon <= 2 ? 1LL : 0LL);
+    const int64_t era = (y_adj >= 0 ? y_adj : y_adj - (kYearsPerEra - 1LL)) / kYearsPerEra;
+    const uint64_t yoe = static_cast<uint64_t>(y_adj - era * kYearsPerEra);
+    const uint64_t m_adj = static_cast<uint64_t>(mon + (mon > 2 ? -3 : 9));
+    const uint64_t doy = (kMonthDayScale * m_adj + 2ULL) / 5ULL + static_cast<uint64_t>(day) - 1ULL;
+    const uint64_t doe = yoe * kDaysPerCommonYear + yoe / 4ULL - yoe / kYearsPerCentury + doy;
+    const int64_t days = era * kDaysPerEra + static_cast<int64_t>(doe) - kUnixEpochDaysOffset;
+    constexpr int64_t kSecPerDay = 86400LL;
+    constexpr int64_t kSecPerHour = 3600LL;
+    constexpr int64_t kSecPerMin = 60LL;
+    out_epoch_sec = days * kSecPerDay + hh * kSecPerHour + mm * kSecPerMin + ss;
+    return true;
+}
+
+const StoredHdr* find_stored_header(const std::vector<StoredHdr>& hdrs,
+                                    std::string_view name) noexcept {
+    for (const StoredHdr& h : hdrs) {
+        if (ascii_eq_ci(h.name, name)) return &h;
+    }
+    return nullptr;
+}
+
+bool request_has_header(const GravityTransportRequest* req, std::string_view name) noexcept {
+    if (req == nullptr || req->headers == nullptr) return false;
+    for (size_t i = 0U; i < req->header_count; ++i) {
+        const std::string_view hn(
+            req->headers[i].name.data != nullptr ? req->headers[i].name.data : "",
+            req->headers[i].name.length);
+        if (ascii_eq_ci(hn, name)) return true;
+    }
+    return false;
+}
+
+std::string find_request_header_value(const GravityTransportRequest* req,
+                                      std::string_view name) {
+    if (req == nullptr || req->headers == nullptr) return {};
+    for (size_t i = 0U; i < req->header_count; ++i) {
+        const std::string_view hn(
+            req->headers[i].name.data != nullptr ? req->headers[i].name.data : "",
+            req->headers[i].name.length);
+        if (ascii_eq_ci(hn, name) && req->headers[i].value.data != nullptr) {
+            return std::string(req->headers[i].value.data, req->headers[i].value.length);
+        }
+    }
+    return {};
+}
+
+struct TransportCacheEntry {
+    std::string url_key;
+    uint16_t status_code = 0U;
+    std::vector<StoredHdr> headers;
+    std::vector<uint8_t> body;
+    std::string etag;
+    std::string last_modified;
+    std::vector<std::pair<std::string, std::string>> vary_req_headers;
+    bool vary_star = false;
+    bool must_revalidate = false;
+    bool no_cache = false;
+    bool immutable = false;
+    SteadyClock::time_point stored_at{};
+    int64_t freshness_lifetime_ms = 0LL;
+};
+
+struct TransportHttpCache {
+    std::mutex mutex;
+    std::list<TransportCacheEntry> lru_list;
+    std::unordered_map<std::string, std::list<TransportCacheEntry>::iterator> index;
+    size_t total_body_bytes = 0U;
+};
+
+void cache_evict_to_limits_locked(TransportHttpCache& cache,
+                                  size_t max_entries,
+                                  size_t reserve_bytes) {
+    while (!cache.lru_list.empty() &&
+           (cache.lru_list.size() >= max_entries ||
+            (reserve_bytes <= kMaxHttpCacheTotalBytes &&
+             cache.total_body_bytes + reserve_bytes > kMaxHttpCacheTotalBytes))) {
+        const auto last_it = std::prev(cache.lru_list.end());
+        cache.total_body_bytes -= last_it->body.size();
+        cache.index.erase(last_it->url_key);
+        cache.lru_list.pop_back();
+    }
+}
+
+bool cache_entry_matches_vary(const TransportCacheEntry& entry,
+                              const GravityTransportRequest* req) {
+    if (entry.vary_star) return false;
+    for (const auto& [hname, hval] : entry.vary_req_headers) {
+        if (find_request_header_value(req, hname) != hval) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cache_entry_is_fresh(const TransportCacheEntry& entry,
+                          SteadyClock::time_point now) noexcept {
+    if (entry.no_cache) return false;
+    if (entry.freshness_lifetime_ms <= 0LL) return false;
+    const int64_t age_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.stored_at).count();
+    return age_ms >= 0LL && age_ms < entry.freshness_lifetime_ms;
+}
+
+int64_t compute_freshness_lifetime_ms(const std::vector<StoredHdr>& hdrs,
+                                      const ParsedCacheControl& cc) noexcept {
+    if (cc.has_max_age) {
+        return static_cast<int64_t>(cc.max_age_sec) * kMsPerSecond;
+    }
+    if (const StoredHdr* exp_hdr = find_stored_header(hdrs, "Expires")) {
+        int64_t exp_sec = 0LL;
+        if (parse_imf_fixdate(exp_hdr->value, exp_sec)) {
+            int64_t ref_sec = 0LL;
+            if (const StoredHdr* date_hdr = find_stored_header(hdrs, "Date");
+                date_hdr == nullptr || !parse_imf_fixdate(date_hdr->value, ref_sec)) {
+                ref_sec = static_cast<int64_t>(std::time(nullptr));
+            }
+            const int64_t delta_sec = exp_sec - ref_sec;
+            return delta_sec > 0LL ? delta_sec * kMsPerSecond : 0LL;
+        }
+    }
+    return 0LL;
+}
+
+void populate_cache_entry_metadata(TransportCacheEntry& entry,
+                                   const GravityTransportRequest* req,
+                                   const std::vector<StoredHdr>& hdrs,
+                                   const ParsedCacheControl& cc,
+                                   SteadyClock::time_point now) {
+    entry.no_cache = cc.no_cache;
+    entry.must_revalidate = cc.must_revalidate;
+    entry.immutable = cc.immutable;
+    entry.stored_at = now;
+    entry.freshness_lifetime_ms = compute_freshness_lifetime_ms(hdrs, cc);
+
+    if (const StoredHdr* et = find_stored_header(hdrs, "ETag")) {
+        entry.etag = et->value;
+    }
+    if (const StoredHdr* lm = find_stored_header(hdrs, "Last-Modified")) {
+        entry.last_modified = lm->value;
+    }
+
+    entry.vary_star = false;
+    entry.vary_req_headers.clear();
+    if (const StoredHdr* vary = find_stored_header(hdrs, "Vary")) {
+        size_t pos = 0U;
+        const std::string_view vsv(vary->value);
+        while (pos < vsv.size()) {
+            const size_t comma = vsv.find(',', pos);
+            const std::string_view tok = trim_ows(
+                comma == std::string_view::npos ? vsv.substr(pos) : vsv.substr(pos, comma - pos));
+            pos = (comma == std::string_view::npos) ? vsv.size() : (comma + 1U);
+            if (tok == "*") {
+                entry.vary_star = true;
+                entry.vary_req_headers.clear();
+                break;
+            }
+            if (!tok.empty()) {
+                entry.vary_req_headers.emplace_back(ascii_lower(tok),
+                                                    find_request_header_value(req, tok));
+            }
+        }
+    }
+}
+
+void merge_304_headers(std::vector<StoredHdr>& cached_hdrs,
+                       const std::vector<StoredHdr>& resp304_hdrs) {
+    for (const StoredHdr& nh : resp304_hdrs) {
+        if (ascii_eq_ci(nh.name, "Content-Length") ||
+            ascii_eq_ci(nh.name, "Transfer-Encoding") ||
+            ascii_eq_ci(nh.name, "Connection")) {
+            continue;
+        }
+        bool replaced = false;
+        for (StoredHdr& oh : cached_hdrs) {
+            if (ascii_eq_ci(oh.name, nh.name)) {
+                oh.value = nh.value;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            cached_hdrs.push_back(nh);
+        }
+    }
+}
+
 } /* namespace */
 
-#if !defined(GRAVITY_NET_CURL_USE_LIBCURL) && defined(_WIN32)
+#if defined(GRAVITY_NET_CURL_USE_LIBCURL)
+struct CachedCurlEasy {
+    std::string host_key;
+    CURL* easy = nullptr;
+    SteadyClock::time_point last_used{};
+};
+#elif defined(_WIN32)
 struct CachedWinHttpConn {
     bool is_https = false;
     uint16_t port = 0U;
     std::wstring host;
     HINTERNET h_connect = nullptr;
+    SteadyClock::time_point last_used{};
 };
 #endif
 
 struct GravityNetCurlTransport {
     const GravityAllocator* allocator = nullptr;
     GravityNetCurlConfig config{};
+    uint32_t eff_max_conns_per_host = GRAVITY_NET_CURL_DEFAULT_MAX_CONNS_PER_HOST;
+    uint32_t eff_max_total_conns = GRAVITY_NET_CURL_DEFAULT_MAX_TOTAL_CONNS;
+    uint32_t eff_keepalive_idle_ms = GRAVITY_NET_CURL_DEFAULT_KEEPALIVE_IDLE_MS;
+    uint32_t eff_max_http_cache_entries = GRAVITY_NET_MAX_CACHE_ENTRIES;
     mutable std::mutex pool_mutex;
+    mutable TransportHttpCache http_cache;
 #if defined(GRAVITY_NET_CURL_USE_LIBCURL)
-    mutable CURL* pooled_curl = nullptr;
+    mutable CURLSH* curl_share = nullptr;
+    mutable std::array<std::mutex, CURL_LOCK_DATA_LAST> share_mutexes;
+    mutable std::vector<CachedCurlEasy> pooled_easies;
 #elif defined(_WIN32)
     mutable HINTERNET pooled_session = nullptr;
     mutable std::vector<CachedWinHttpConn> pooled_conns;
@@ -169,6 +551,37 @@ namespace {
 #if defined(GRAVITY_NET_CURL_USE_LIBCURL)
 
 std::once_flag g_curl_init_once;
+
+void on_curl_share_lock(CURL*, curl_lock_data data, curl_lock_access, void* userptr) {
+    auto* tr = static_cast<const GravityNetCurlTransport*>(userptr);
+    if (tr == nullptr) return;
+    const size_t idx = static_cast<size_t>(data);
+    if (idx < tr->share_mutexes.size()) {
+        tr->share_mutexes[idx].lock();
+    }
+}
+
+void on_curl_share_unlock(CURL*, curl_lock_data data, void* userptr) {
+    auto* tr = static_cast<const GravityNetCurlTransport*>(userptr);
+    if (tr == nullptr) return;
+    const size_t idx = static_cast<size_t>(data);
+    if (idx < tr->share_mutexes.size()) {
+        tr->share_mutexes[idx].unlock();
+    }
+}
+
+void prune_expired_curl_locked(const GravityNetCurlTransport* tr, SteadyClock::time_point now) {
+    const auto idle_limit = std::chrono::milliseconds(tr->eff_keepalive_idle_ms);
+    auto it = tr->pooled_easies.begin();
+    while (it != tr->pooled_easies.end()) {
+        if (it->easy == nullptr || (now - it->last_used) >= idle_limit) {
+            if (it->easy != nullptr) curl_easy_cleanup(it->easy);
+            it = tr->pooled_easies.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 struct CurlWriteBuf {
     std::vector<uint8_t> body;
@@ -233,7 +646,7 @@ size_t on_curl_header(char* buffer, size_t size, size_t nitems, void* userdata) 
     }
     const std::string_view trimmed = trim_ows(line);
     if (trimmed.empty()) {
-        if (hb->stream_cbs != nullptr && !hb->headers_sent && hb->status_code >= 200U &&
+        if (hb->stream_cbs != nullptr && !hb->headers_sent && hb->status_code >= kHttpStatusOkMin &&
             hb->stream_cbs->on_headers != nullptr) {
             hb->headers_sent = true;
             std::vector<GravityHttpHeaderView> views;
@@ -259,10 +672,13 @@ size_t on_curl_header(char* buffer, size_t size, size_t nitems, void* userdata) 
     return total;
 }
 
-GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
-                                 const GravityTransportRequest* req,
-                                 GravityTransportResponse* out_resp,
-                                 const GravityHttpStreamCallbacks* stream_cbs) {
+GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
+                                  const GravityTransportRequest* req,
+                                  const std::vector<StoredHdr>& extra_headers,
+                                  uint16_t* out_status,
+                                  std::vector<StoredHdr>* out_hdrs,
+                                  std::vector<uint8_t>* out_body,
+                                  const GravityHttpStreamCallbacks* stream_cbs) {
     std::call_once(g_curl_init_once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
 
     const GravityStrSpan scheme_sp = gravity_url_scheme(req->url);
@@ -273,13 +689,55 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
 
     const GravityStrSpan href_sp = gravity_url_href(req->url);
     const std::string href(href_sp.data != nullptr ? href_sp.data : "", href_sp.length);
+    const GravityStrSpan host_sp = gravity_url_hostname(req->url);
+    uint16_t port = gravity_url_port(req->url);
+    if (port == GRAVITY_URL_DEFAULT_PORT_NONE) {
+        port = static_cast<uint16_t>(
+            (scheme == "https") ? GRAVITY_URL_HTTPS_PORT : GRAVITY_URL_HTTP_PORT);
+    }
+    constexpr size_t kHostKeyPortSlack = 12U;
+    std::string host_key;
+    host_key.reserve(scheme.size() + host_sp.length + kHostKeyPortSlack);
+    host_key.append(scheme);
+    host_key.push_back('|');
+    if (host_sp.data != nullptr && host_sp.length > 0U) {
+        host_key.append(host_sp.data, host_sp.length);
+    }
+    host_key.push_back(':');
+    host_key.append(std::to_string(port));
 
+    const bool use_pool = !tr->config.disable_connection_pool;
     CURL* curl = nullptr;
-    {
+    CURLSH* share_handle = nullptr;
+    if (use_pool) {
         std::lock_guard<std::mutex> lock(tr->pool_mutex);
-        if (tr->pooled_curl != nullptr) {
-            curl = tr->pooled_curl;
-            tr->pooled_curl = nullptr;
+        const SteadyClock::time_point now = SteadyClock::now();
+        prune_expired_curl_locked(tr, now);
+        if (tr->curl_share == nullptr) {
+            tr->curl_share = curl_share_init();
+            if (tr->curl_share != nullptr) {
+                curl_share_setopt(tr->curl_share, CURLSHOPT_LOCKFUNC, &on_curl_share_lock);
+                curl_share_setopt(tr->curl_share, CURLSHOPT_UNLOCKFUNC, &on_curl_share_unlock);
+                curl_share_setopt(tr->curl_share, CURLSHOPT_USERDATA,
+                                  const_cast<GravityNetCurlTransport*>(tr));
+                curl_share_setopt(tr->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+                curl_share_setopt(tr->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+                curl_share_setopt(tr->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+            }
+        }
+        share_handle = tr->curl_share;
+        /* LIFO match on same host_key for hottest persistent socket, else reuse any idle handle. */
+        for (size_t i = tr->pooled_easies.size(); i > 0U; --i) {
+            if (tr->pooled_easies[i - 1U].host_key == host_key) {
+                curl = tr->pooled_easies[i - 1U].easy;
+                tr->pooled_easies.erase(tr->pooled_easies.begin() + static_cast<ptrdiff_t>(i - 1U));
+                curl_easy_reset(curl);
+                break;
+            }
+        }
+        if (curl == nullptr && !tr->pooled_easies.empty()) {
+            curl = tr->pooled_easies.back().easy;
+            tr->pooled_easies.pop_back();
             curl_easy_reset(curl);
         }
     }
@@ -310,6 +768,31 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
                      static_cast<long>(tr->config.transfer_timeout_ms));
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, tr->config.verify_tls_peer ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, tr->config.verify_tls_peer ? 2L : 0L);
+    if (use_pool) {
+        if (share_handle != nullptr) {
+            curl_easy_setopt(curl, CURLOPT_SHARE, share_handle);
+        }
+        curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, static_cast<long>(tr->eff_max_total_conns));
+        curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 0L);
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 0L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+#ifdef CURLOPT_PIPEWAIT
+        if (tr->config.enable_http2) {
+            curl_easy_setopt(curl, CURLOPT_PIPEWAIT, 1L);
+        }
+#endif
+#ifdef CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS
+        /* RFC 8305 §5: Connection Attempt Delay (250 ms) prevents multi-second IPv6 blackhole stalls. */
+        static constexpr long kHappyEyeballsDelayMs = 250L;
+        curl_easy_setopt(curl, CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS, kHappyEyeballsDelayMs);
+#endif
+#ifdef CURLOPT_TCP_FASTOPEN
+        curl_easy_setopt(curl, CURLOPT_TCP_FASTOPEN, 1L);
+#endif
+    } else {
+        curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L);
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+    }
 #ifdef CURL_HTTP_VERSION_2TLS
     if (tr->config.enable_http2) {
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
@@ -336,9 +819,16 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         line.append(": ");
         line.append(req->headers[i].value.data, req->headers[i].value.length);
         struct curl_slist* next = curl_slist_append(slist, line.c_str());
-        if (next != nullptr) {
-            slist = next;
-        }
+        if (next != nullptr) slist = next;
+    }
+    for (const StoredHdr& eh : extra_headers) {
+        std::string line;
+        line.reserve(eh.name.size() + eh.value.size() + 2U);
+        line.append(eh.name);
+        line.append(": ");
+        line.append(eh.value);
+        struct curl_slist* next = curl_slist_append(slist, line.c_str());
+        if (next != nullptr) slist = next;
     }
     if (slist != nullptr) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
@@ -356,10 +846,22 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     if (slist != nullptr) {
         curl_slist_free_all(slist);
     }
-    {
+    const bool reusable =
+        use_pool && rc == CURLE_OK && !wb.overflow && wb.stream_err == GRAVITY_OK;
+    if (reusable) {
         std::lock_guard<std::mutex> lock(tr->pool_mutex);
-        if (tr->pooled_curl == nullptr) {
-            tr->pooled_curl = curl;
+        const SteadyClock::time_point now = SteadyClock::now();
+        prune_expired_curl_locked(tr, now);
+        size_t host_count = 0U;
+        for (const CachedCurlEasy& e : tr->pooled_easies) {
+            if (e.host_key == host_key) ++host_count;
+        }
+        if (host_count < static_cast<size_t>(tr->eff_max_conns_per_host)) {
+            while (tr->pooled_easies.size() >= static_cast<size_t>(tr->eff_max_total_conns)) {
+                curl_easy_cleanup(tr->pooled_easies.front().easy);
+                tr->pooled_easies.erase(tr->pooled_easies.begin());
+            }
+            tr->pooled_easies.push_back(CachedCurlEasy{std::move(host_key), curl, now});
             curl = nullptr;
         }
     }
@@ -367,15 +869,10 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         curl_easy_cleanup(curl);
     }
 
-    if (wb.stream_err != GRAVITY_OK) {
-        return wb.stream_err;
-    }
-    if (wb.overflow) {
-        return GRAVITY_ERR_BUDGET_EXCEEDED;
-    }
-    if (rc != CURLE_OK) {
-        return GRAVITY_ERR_IO;
-    }
+    if (wb.stream_err != GRAVITY_OK) return wb.stream_err;
+    if (wb.overflow) return GRAVITY_ERR_BUDGET_EXCEEDED;
+    if (rc != CURLE_OK) return GRAVITY_ERR_IO;
+
     if (stream_cbs != nullptr) {
         if (!hb.headers_sent && stream_cbs->on_headers != nullptr) {
             std::vector<GravityHttpHeaderView> views;
@@ -391,8 +888,10 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         return GRAVITY_OK;
     }
 
-    return finalize_response(tr->allocator, static_cast<uint16_t>(status_code),
-                             std::move(hb.headers), wb.body, out_resp);
+    if (out_status != nullptr) *out_status = static_cast<uint16_t>(status_code);
+    if (out_hdrs != nullptr) *out_hdrs = std::move(hb.headers);
+    if (out_body != nullptr) *out_body = std::move(wb.body);
+    return GRAVITY_OK;
 }
 
 #elif defined(_WIN32)
@@ -415,10 +914,70 @@ std::string wide_to_utf8(const wchar_t* ws, size_t wlen) {
     return out;
 }
 
-GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
-                                 const GravityTransportRequest* req,
-                                 GravityTransportResponse* out_resp,
-                                 const GravityHttpStreamCallbacks* stream_cbs) {
+void prune_expired_winhttp_locked(const GravityNetCurlTransport* tr, SteadyClock::time_point now) {
+    const auto idle_limit = std::chrono::milliseconds(tr->eff_keepalive_idle_ms);
+    auto it = tr->pooled_conns.begin();
+    while (it != tr->pooled_conns.end()) {
+        if (it->h_connect == nullptr || (now - it->last_used) >= idle_limit) {
+            if (it->h_connect != nullptr) WinHttpCloseHandle(it->h_connect);
+            it = tr->pooled_conns.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void configure_winhttp_session(HINTERNET h_session, const GravityNetCurlTransport* tr) {
+    const int conn_ms = static_cast<int>(tr->config.connect_timeout_ms);
+    const int xfer_ms = static_cast<int>(tr->config.transfer_timeout_ms);
+    WinHttpSetTimeouts(h_session, conn_ms, conn_ms, xfer_ms, xfer_ms);
+#ifdef WINHTTP_OPTION_MAX_CONNS_PER_SERVER
+    DWORD max_per_host = static_cast<DWORD>(tr->eff_max_conns_per_host);
+    (void)WinHttpSetOption(h_session, WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
+                           &max_per_host, sizeof(max_per_host));
+#endif
+#ifdef WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER
+    DWORD max_per_host_10 = static_cast<DWORD>(tr->eff_max_conns_per_host);
+    (void)WinHttpSetOption(h_session, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER,
+                           &max_per_host_10, sizeof(max_per_host_10));
+#endif
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+    DWORD decomp_flags = WINHTTP_DECOMPRESSION_FLAG_ALL;
+    (void)WinHttpSetOption(h_session, WINHTTP_OPTION_DECOMPRESSION,
+                           &decomp_flags, sizeof(decomp_flags));
+#endif
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+    if (tr->config.enable_http2) {
+        DWORD h2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        (void)WinHttpSetOption(h_session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                               &h2_flag, sizeof(h2_flag));
+    }
+#endif
+#ifdef WINHTTP_OPTION_IPV6_FAST_FALLBACK
+    /* RFC 8305 Happy Eyeballs: race IPv4 rapidly when IPv6 SYN stalls instead of waiting 3s/host. */
+    BOOL ipv6_fast_fallback = TRUE;
+    (void)WinHttpSetOption(h_session, WINHTTP_OPTION_IPV6_FAST_FALLBACK,
+                           &ipv6_fast_fallback, sizeof(ipv6_fast_fallback));
+#endif
+#ifdef WINHTTP_OPTION_TCP_FAST_OPEN
+    BOOL tcp_fast_open = TRUE;
+    (void)WinHttpSetOption(h_session, WINHTTP_OPTION_TCP_FAST_OPEN,
+                           &tcp_fast_open, sizeof(tcp_fast_open));
+#endif
+#ifdef WINHTTP_OPTION_TLS_FALSE_START
+    BOOL tls_false_start = TRUE;
+    (void)WinHttpSetOption(h_session, WINHTTP_OPTION_TLS_FALSE_START,
+                           &tls_false_start, sizeof(tls_false_start));
+#endif
+}
+
+GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
+                                  const GravityTransportRequest* req,
+                                  const std::vector<StoredHdr>& extra_headers,
+                                  uint16_t* out_status,
+                                  std::vector<StoredHdr>* out_hdrs,
+                                  std::vector<uint8_t>* out_body,
+                                  const GravityHttpStreamCallbacks* stream_cbs) {
     const GravityStrSpan scheme_sp = gravity_url_scheme(req->url);
     const std::string_view scheme(scheme_sp.data != nullptr ? scheme_sp.data : "", scheme_sp.length);
     const bool is_https = (scheme == "https");
@@ -449,62 +1008,81 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     if (query_sp.data != nullptr && query_sp.length > 0U) {
         target.append(query_sp.data, query_sp.length);
     }
-    if (target.front() == '/' && target.size() > 1U && query_sp.length == 0U) {
-        /* Target already contains leading slash */
-    }
     const std::wstring w_target = utf8_to_wide(target);
     const std::wstring w_ua = utf8_to_wide(
         tr->config.user_agent != nullptr ? tr->config.user_agent : kDefaultUserAgent);
 
-    auto acquire_session = [&]() -> HINTERNET {
+    const bool use_pool = !tr->config.disable_connection_pool;
+    HINTERNET owned_session = nullptr;
+    HINTERNET h_session = nullptr;
+    if (use_pool) {
         std::lock_guard<std::mutex> lock(tr->pool_mutex);
         if (tr->pooled_session == nullptr) {
             tr->pooled_session = WinHttpOpen(
                 w_ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
                 WINHTTP_NO_PROXY_BYPASS, 0);
             if (tr->pooled_session != nullptr) {
-                const int conn_ms = static_cast<int>(tr->config.connect_timeout_ms);
-                const int xfer_ms = static_cast<int>(tr->config.transfer_timeout_ms);
-                WinHttpSetTimeouts(tr->pooled_session, conn_ms, conn_ms, xfer_ms, xfer_ms);
+                configure_winhttp_session(tr->pooled_session, tr);
             }
         }
-        return tr->pooled_session;
-    };
-
-    HINTERNET h_session = acquire_session();
+        h_session = tr->pooled_session;
+    } else {
+        owned_session = WinHttpOpen(
+            w_ua.c_str(), WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS, 0);
+        if (owned_session != nullptr) {
+            configure_winhttp_session(owned_session, tr);
+        }
+        h_session = owned_session;
+    }
     if (h_session == nullptr) {
         return GRAVITY_ERR_IO;
     }
 
     auto acquire_conn = [&]() -> HINTERNET {
-        std::lock_guard<std::mutex> lock(tr->pool_mutex);
-        for (size_t i = 0U; i < tr->pooled_conns.size(); ++i) {
-            CachedWinHttpConn& c = tr->pooled_conns[i];
-            if (c.is_https == is_https && c.port == port && c.host == w_host &&
-                c.h_connect != nullptr) {
-                HINTERNET hc = c.h_connect;
-                tr->pooled_conns.erase(tr->pooled_conns.begin() + static_cast<ptrdiff_t>(i));
-                return hc;
+        if (use_pool) {
+            std::lock_guard<std::mutex> lock(tr->pool_mutex);
+            prune_expired_winhttp_locked(tr, SteadyClock::now());
+            /* LIFO lookup prioritizes the warmest active keep-alive connection. */
+            for (size_t i = tr->pooled_conns.size(); i > 0U; --i) {
+                CachedWinHttpConn& c = tr->pooled_conns[i - 1U];
+                if (c.is_https == is_https && c.port == port && c.host == w_host &&
+                    c.h_connect != nullptr) {
+                    HINTERNET hc = c.h_connect;
+                    tr->pooled_conns.erase(tr->pooled_conns.begin() + static_cast<ptrdiff_t>(i - 1U));
+                    return hc;
+                }
             }
         }
         return WinHttpConnect(h_session, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
     };
     auto release_conn = [&](HINTERNET hc, bool reusable) {
         if (hc == nullptr) return;
-        if (reusable) {
+        if (use_pool && reusable) {
             std::lock_guard<std::mutex> lock(tr->pool_mutex);
-            if (tr->pooled_conns.size() >= kMaxCachedConnections) {
-                WinHttpCloseHandle(tr->pooled_conns.front().h_connect);
-                tr->pooled_conns.erase(tr->pooled_conns.begin());
+            const SteadyClock::time_point now = SteadyClock::now();
+            prune_expired_winhttp_locked(tr, now);
+            size_t host_count = 0U;
+            for (const CachedWinHttpConn& c : tr->pooled_conns) {
+                if (c.is_https == is_https && c.port == port && c.host == w_host) {
+                    ++host_count;
+                }
             }
-            tr->pooled_conns.push_back(CachedWinHttpConn{is_https, port, w_host, hc});
-            return;
+            if (host_count < static_cast<size_t>(tr->eff_max_conns_per_host)) {
+                while (tr->pooled_conns.size() >= static_cast<size_t>(tr->eff_max_total_conns)) {
+                    WinHttpCloseHandle(tr->pooled_conns.front().h_connect);
+                    tr->pooled_conns.erase(tr->pooled_conns.begin());
+                }
+                tr->pooled_conns.push_back(CachedWinHttpConn{is_https, port, w_host, hc, now});
+                return;
+            }
         }
         WinHttpCloseHandle(hc);
     };
 
     HINTERNET h_connect = acquire_conn();
     if (h_connect == nullptr) {
+        if (owned_session != nullptr) WinHttpCloseHandle(owned_session);
         return GRAVITY_ERR_IO;
     }
 
@@ -519,12 +1097,22 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         line.append("\r\n");
         hdr_block.append(utf8_to_wide(line));
     }
+    for (const StoredHdr& eh : extra_headers) {
+        std::string line;
+        line.reserve(eh.name.size() + eh.value.size() + 4U);
+        line.append(eh.name);
+        line.append(": ");
+        line.append(eh.value);
+        line.append("\r\n");
+        hdr_block.append(utf8_to_wide(line));
+    }
 
     HINTERNET h_request = nullptr;
     BOOL req_ok = FALSE;
     const bool allow_retry =
         (req->method == GRAVITY_HTTP_GET || req->method == GRAVITY_HTTP_HEAD);
-    for (int attempt = 0; attempt < (allow_retry ? 2 : 1); ++attempt) {
+    const int max_attempts = allow_retry ? kMaxGetRetryAttempts : 1;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
         h_request = WinHttpOpenRequest(
             h_connect, w_method.c_str(), w_target.c_str(), nullptr, WINHTTP_NO_REFERER,
             WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
@@ -534,11 +1122,17 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
                 h_connect = WinHttpConnect(h_session, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
                 if (h_connect != nullptr) continue;
             }
+            if (owned_session != nullptr) WinHttpCloseHandle(owned_session);
             return GRAVITY_ERR_IO;
         }
 
         DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
+        if (!use_pool) {
+            DWORD disable_flags = WINHTTP_DISABLE_KEEP_ALIVE;
+            (void)WinHttpSetOption(h_request, WINHTTP_OPTION_DISABLE_FEATURE,
+                                   &disable_flags, sizeof(disable_flags));
+        }
 #ifdef WINHTTP_OPTION_DECOMPRESSION
         DWORD decomp_flags = WINHTTP_DECOMPRESSION_FLAG_ALL;
         (void)WinHttpSetOption(h_request, WINHTTP_OPTION_DECOMPRESSION, &decomp_flags, sizeof(decomp_flags));
@@ -579,6 +1173,7 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     }
     if (!req_ok || h_request == nullptr) {
         release_conn(h_connect, false);
+        if (owned_session != nullptr) WinHttpCloseHandle(owned_session);
         return GRAVITY_ERR_IO;
     }
 
@@ -695,33 +1290,169 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
 
     WinHttpCloseHandle(h_request);
     release_conn(h_connect, !overflow && !io_err && stream_err == GRAVITY_OK);
+    if (owned_session != nullptr) {
+        WinHttpCloseHandle(owned_session);
+    }
 
-    if (stream_err != GRAVITY_OK) {
-        return stream_err;
-    }
-    if (overflow) {
-        return GRAVITY_ERR_BUDGET_EXCEEDED;
-    }
-    if (io_err) {
-        return GRAVITY_ERR_IO;
-    }
-    if (stream_cbs != nullptr) {
-        return GRAVITY_OK;
-    }
-    return finalize_response(tr->allocator, static_cast<uint16_t>(status_code),
-                             std::move(parsed_hdrs), body, out_resp);
+    if (stream_err != GRAVITY_OK) return stream_err;
+    if (overflow) return GRAVITY_ERR_BUDGET_EXCEEDED;
+    if (io_err) return GRAVITY_ERR_IO;
+    if (stream_cbs != nullptr) return GRAVITY_OK;
+
+    if (out_status != nullptr) *out_status = static_cast<uint16_t>(status_code);
+    if (out_hdrs != nullptr) *out_hdrs = std::move(parsed_hdrs);
+    if (out_body != nullptr) *out_body = std::move(body);
+    return GRAVITY_OK;
 }
 
 #else
 
-GravityStatus execute_backend_ex(const GravityNetCurlTransport*,
-                                 const GravityTransportRequest*,
-                                 GravityTransportResponse*,
-                                 const GravityHttpStreamCallbacks*) {
+GravityStatus execute_network_raw(const GravityNetCurlTransport*,
+                                  const GravityTransportRequest*,
+                                  const std::vector<StoredHdr>&,
+                                  uint16_t*,
+                                  std::vector<StoredHdr>*,
+                                  std::vector<uint8_t>*,
+                                  const GravityHttpStreamCallbacks*) {
     return GRAVITY_ERR_INVALID_ARG;
 }
 
 #endif
+
+GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
+                                 const GravityTransportRequest* req,
+                                 GravityTransportResponse* out_resp,
+                                 const GravityHttpStreamCallbacks* stream_cbs) {
+    const bool cache_active = tr->config.enable_http_cache && stream_cbs == nullptr;
+    const GravityStrSpan href_sp = gravity_url_href(req->url);
+    const std::string url_key(href_sp.data != nullptr ? href_sp.data : "", href_sp.length);
+
+    if (cache_active && is_unsafe_http_method(req->method) && !url_key.empty()) {
+        /* RFC 9111 §4.4: Unsafe methods invalidate stored responses for the target URI. */
+        std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+        const auto it = tr->http_cache.index.find(url_key);
+        if (it != tr->http_cache.index.end()) {
+            tr->http_cache.total_body_bytes -= it->second->body.size();
+            tr->http_cache.lru_list.erase(it->second);
+            tr->http_cache.index.erase(it);
+        }
+    }
+
+    const bool can_cache_get =
+        cache_active && req->method == GRAVITY_HTTP_GET && !url_key.empty() &&
+        !request_has_header(req, "Authorization") &&
+        !request_has_header(req, "Range") &&
+        !request_has_header(req, "If-None-Match") &&
+        !request_has_header(req, "If-Modified-Since");
+
+    ParsedCacheControl req_cc{};
+    if (can_cache_get) {
+        const std::string rcc_str = find_request_header_value(req, "Cache-Control");
+        if (!rcc_str.empty()) req_cc = parse_cache_control(rcc_str);
+    }
+
+    std::vector<StoredHdr> extra_cond_headers;
+    bool had_revalidatable_entry = false;
+    if (can_cache_get && !req_cc.no_store) {
+        std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+        const auto it = tr->http_cache.index.find(url_key);
+        if (it != tr->http_cache.index.end()) {
+            auto entry_it = it->second;
+            if (cache_entry_matches_vary(*entry_it, req)) {
+                const SteadyClock::time_point now = SteadyClock::now();
+                const bool fresh = cache_entry_is_fresh(*entry_it, now) &&
+                                   !req_cc.no_cache &&
+                                   !(req_cc.has_max_age && req_cc.max_age_sec == 0U);
+                if (fresh) {
+                    /* Promote to MRU head on fresh hit. */
+                    tr->http_cache.lru_list.splice(tr->http_cache.lru_list.begin(),
+                                                   tr->http_cache.lru_list, entry_it);
+                    std::vector<StoredHdr> hdr_copy = entry_it->headers;
+                    const std::vector<uint8_t> body_copy = entry_it->body;
+                    const uint16_t sc = entry_it->status_code;
+                    return finalize_response(tr->allocator, sc, std::move(hdr_copy),
+                                             body_copy, out_resp);
+                }
+                if (!entry_it->etag.empty()) {
+                    extra_cond_headers.push_back(StoredHdr{"If-None-Match", entry_it->etag});
+                    had_revalidatable_entry = true;
+                }
+                if (!entry_it->last_modified.empty()) {
+                    extra_cond_headers.push_back(
+                        StoredHdr{"If-Modified-Since", entry_it->last_modified});
+                    had_revalidatable_entry = true;
+                }
+            }
+        }
+    }
+
+    uint16_t status_code = 0U;
+    std::vector<StoredHdr> resp_hdrs;
+    std::vector<uint8_t> resp_body;
+    const GravityStatus st = execute_network_raw(
+        tr, req, extra_cond_headers, &status_code, &resp_hdrs, &resp_body, stream_cbs);
+    if (st != GRAVITY_OK || stream_cbs != nullptr) {
+        return st;
+    }
+
+    if (can_cache_get && !req_cc.no_store) {
+        const SteadyClock::time_point now = SteadyClock::now();
+        if (status_code == kHttpStatusNotModified && had_revalidatable_entry) {
+            std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+            const auto it = tr->http_cache.index.find(url_key);
+            if (it != tr->http_cache.index.end()) {
+                auto entry_it = it->second;
+                merge_304_headers(entry_it->headers, resp_hdrs);
+                const StoredHdr* cc_hdr = find_stored_header(entry_it->headers, "Cache-Control");
+                const ParsedCacheControl resp_cc =
+                    cc_hdr != nullptr ? parse_cache_control(cc_hdr->value) : ParsedCacheControl{};
+                populate_cache_entry_metadata(*entry_it, req, entry_it->headers, resp_cc, now);
+                tr->http_cache.lru_list.splice(tr->http_cache.lru_list.begin(),
+                                               tr->http_cache.lru_list, entry_it);
+                std::vector<StoredHdr> merged_hdrs = entry_it->headers;
+                const std::vector<uint8_t> cached_body = entry_it->body;
+                const uint16_t cached_status = entry_it->status_code;
+                return finalize_response(tr->allocator, cached_status, std::move(merged_hdrs),
+                                         cached_body, out_resp);
+            }
+        } else if (status_code >= kHttpStatusOkMin && status_code < kHttpStatusRedirectMin &&
+                   resp_body.size() <= kMaxHttpCacheTotalBytes) {
+            const StoredHdr* cc_hdr = find_stored_header(resp_hdrs, "Cache-Control");
+            const ParsedCacheControl resp_cc =
+                cc_hdr != nullptr ? parse_cache_control(cc_hdr->value) : ParsedCacheControl{};
+            const int64_t fresh_ms = compute_freshness_lifetime_ms(resp_hdrs, resp_cc);
+            const bool has_validator =
+                find_stored_header(resp_hdrs, "ETag") != nullptr ||
+                find_stored_header(resp_hdrs, "Last-Modified") != nullptr;
+            if (!resp_cc.no_store && (fresh_ms > 0LL || has_validator)) {
+                TransportCacheEntry entry{};
+                entry.url_key = url_key;
+                entry.status_code = status_code;
+                entry.headers = resp_hdrs;
+                entry.body = resp_body;
+                populate_cache_entry_metadata(entry, req, resp_hdrs, resp_cc, now);
+                if (!entry.vary_star) {
+                    std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+                    const auto existing = tr->http_cache.index.find(url_key);
+                    if (existing != tr->http_cache.index.end()) {
+                        tr->http_cache.total_body_bytes -= existing->second->body.size();
+                        tr->http_cache.lru_list.erase(existing->second);
+                        tr->http_cache.index.erase(existing);
+                    }
+                    const size_t max_entries =
+                        std::max<size_t>(1U, static_cast<size_t>(tr->eff_max_http_cache_entries));
+                    cache_evict_to_limits_locked(tr->http_cache, max_entries, entry.body.size());
+                    const size_t bsz = entry.body.size();
+                    tr->http_cache.lru_list.push_front(std::move(entry));
+                    tr->http_cache.index[url_key] = tr->http_cache.lru_list.begin();
+                    tr->http_cache.total_body_bytes += bsz;
+                }
+            }
+        }
+    }
+
+    return finalize_response(tr->allocator, status_code, std::move(resp_hdrs), resp_body, out_resp);
+}
 
 GravityStatus port_execute_thunk(const GravityTransportRequest* req,
                                  GravityTransportResponse* out_resp,
@@ -757,6 +1488,13 @@ GravityNetCurlConfig gravity_net_curl_default_config(void) {
     cfg.verify_tls_peer = true;
     cfg.enable_http2 = true;
     cfg.user_agent = kDefaultUserAgent;
+    /* Wave 0 ABI slots remain zero-initialized by default for strict backwards compatibility. */
+    cfg.max_connections_per_host = 0U;
+    cfg.max_total_connections = 0U;
+    cfg.keepalive_idle_timeout_ms = 0U;
+    cfg.disable_connection_pool = false;
+    cfg.enable_http_cache = false;
+    cfg.max_http_cache_entries = 0U;
     return cfg;
 }
 
@@ -779,6 +1517,25 @@ GravityStatus gravity_net_curl_transport_create(const GravityNetCurlConfig* conf
     tr->allocator = alloc;
     tr->config = eff;
     tr->config.allocator = alloc;
+    tr->eff_max_conns_per_host =
+        eff.max_connections_per_host > 0U
+            ? eff.max_connections_per_host
+            : static_cast<uint32_t>(GRAVITY_NET_CURL_DEFAULT_MAX_CONNS_PER_HOST);
+    tr->eff_max_total_conns =
+        eff.max_total_connections > 0U
+            ? eff.max_total_connections
+            : static_cast<uint32_t>(GRAVITY_NET_CURL_DEFAULT_MAX_TOTAL_CONNS);
+    if (tr->eff_max_total_conns < tr->eff_max_conns_per_host) {
+        tr->eff_max_total_conns = tr->eff_max_conns_per_host;
+    }
+    tr->eff_keepalive_idle_ms =
+        eff.keepalive_idle_timeout_ms > 0U
+            ? eff.keepalive_idle_timeout_ms
+            : static_cast<uint32_t>(GRAVITY_NET_CURL_DEFAULT_KEEPALIVE_IDLE_MS);
+    tr->eff_max_http_cache_entries =
+        eff.max_http_cache_entries > 0U
+            ? eff.max_http_cache_entries
+            : static_cast<uint32_t>(GRAVITY_NET_MAX_CACHE_ENTRIES);
     *out_transport = tr;
     return GRAVITY_OK;
 }
@@ -790,9 +1547,15 @@ void gravity_net_curl_transport_destroy(GravityNetCurlTransport* transport) {
     {
         std::lock_guard<std::mutex> lock(transport->pool_mutex);
 #if defined(GRAVITY_NET_CURL_USE_LIBCURL)
-        if (transport->pooled_curl != nullptr) {
-            curl_easy_cleanup(transport->pooled_curl);
-            transport->pooled_curl = nullptr;
+        for (CachedCurlEasy& e : transport->pooled_easies) {
+            if (e.easy != nullptr) {
+                curl_easy_cleanup(e.easy);
+            }
+        }
+        transport->pooled_easies.clear();
+        if (transport->curl_share != nullptr) {
+            curl_share_cleanup(transport->curl_share);
+            transport->curl_share = nullptr;
         }
 #elif defined(_WIN32)
         for (CachedWinHttpConn& c : transport->pooled_conns) {

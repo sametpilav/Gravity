@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 
 namespace gravity::codecs_internal {
@@ -2689,6 +2691,367 @@ uint16_t lookup_gsub_feature_single(const FontShapingContext& ctx,
         }
     }
     return gid;
+}
+
+/* OpenType 1.9 GPOS Extended Positioning: LookupType 3 (Cursive), 4 (MarkToBase), 6 (MarkToMark). */
+struct GposAnchor {
+    int16_t x = 0;
+    int16_t y = 0;
+    bool valid = false;
+};
+
+struct GposMarkRecord {
+    uint16_t glyph_id = 0U;
+    uint16_t mark_class = 0U;
+    GposAnchor anchor{};
+};
+
+struct GposBaseRecord {
+    uint16_t glyph_id = 0U;
+    std::vector<GposAnchor> class_anchors;
+};
+
+struct GposMarkAttachSubtable {
+    uint16_t class_count = 0U;
+    std::vector<GposMarkRecord> marks;
+    std::vector<GposBaseRecord> bases;
+};
+
+struct GposCursiveEntry {
+    uint16_t glyph_id = 0U;
+    GposAnchor entry{};
+    GposAnchor exit{};
+};
+
+struct GposCursiveSubtable {
+    std::vector<GposCursiveEntry> entries;
+};
+
+struct GposExtendedTable {
+    std::vector<GposCursiveSubtable> cursive_tables;
+    std::vector<GposMarkAttachSubtable> mark_to_base_tables;
+    std::vector<GposMarkAttachSubtable> mark_to_mark_tables;
+    bool valid = false;
+};
+
+namespace {
+
+constexpr uint16_t kGposExtensionLookupType = 9U;
+constexpr uint16_t kGposSubtableFormat1 = 1U;
+constexpr size_t kGposHeaderMinBytes = 10U;
+constexpr size_t kGposFeatureRecBytes = 6U;
+constexpr size_t kGposLookupHdrBytes = 6U;
+constexpr size_t kGposExtSubHdrBytes = 8U;
+constexpr size_t kGposAnchorMinBytes = 6U;
+constexpr size_t kGposCursiveHdrBytes = 6U;
+constexpr size_t kGposCursiveRecBytes = 4U;
+constexpr size_t kGposMarkAttachHdrBytes = 12U;
+constexpr size_t kGposMarkRecBytes = 4U;
+constexpr uint16_t kGposMaxAnchorFormat = 3U;
+constexpr size_t kGposMaxSubtableRecords = 65535U;
+constexpr size_t kGposMaxMarkClasses = 512U;
+
+GposAnchor read_gpos_anchor(const uint8_t* gp, size_t gl, size_t anchor_off) noexcept {
+    GposAnchor a{};
+    if (anchor_off == 0U || anchor_off + kGposAnchorMinBytes > gl) return a;
+    const uint16_t fmt = r_be16(gp + anchor_off);
+    if (fmt < 1U || fmt > kGposMaxAnchorFormat) return a;
+    a.x = r_bes16(gp + anchor_off + 2U);
+    a.y = r_bes16(gp + anchor_off + 4U);
+    a.valid = true;
+    return a;
+}
+
+bool parse_gpos_mark_attach_subtable(const uint8_t* gp,
+                                     size_t gl,
+                                     size_t sub,
+                                     GposMarkAttachSubtable& out_st) {
+    if (sub + kGposMarkAttachHdrBytes > gl) return false;
+    const uint16_t fmt = r_be16(gp + sub);
+    if (fmt != kGposSubtableFormat1) return false;
+
+    constexpr size_t kGposMarkCovOff = 2U;
+    constexpr size_t kGposBaseCovOff = 4U;
+    constexpr size_t kGposClassCntOff = 6U;
+    constexpr size_t kGposMarkArrOff = 8U;
+    constexpr size_t kGposBaseArrOff = 10U;
+    const uint16_t mark_cov_rel = r_be16(gp + sub + kGposMarkCovOff);
+    const uint16_t base_cov_rel = r_be16(gp + sub + kGposBaseCovOff);
+    const uint16_t class_cnt = r_be16(gp + sub + kGposClassCntOff);
+    const uint16_t mark_arr_rel = r_be16(gp + sub + kGposMarkArrOff);
+    const uint16_t base_arr_rel = r_be16(gp + sub + kGposBaseArrOff);
+    if (class_cnt == 0U || class_cnt > kGposMaxMarkClasses ||
+        sub + mark_cov_rel >= gl || sub + base_cov_rel >= gl ||
+        sub + mark_arr_rel + 2U > gl || sub + base_arr_rel + 2U > gl) {
+        return false;
+    }
+
+    const auto mark_cov = read_coverage(gp + sub + mark_cov_rel, gl - (sub + mark_cov_rel));
+    const auto base_cov = read_coverage(gp + sub + base_cov_rel, gl - (sub + base_cov_rel));
+    const size_t mark_arr = sub + mark_arr_rel;
+    const size_t base_arr = sub + base_arr_rel;
+    const uint16_t mark_cnt = r_be16(gp + mark_arr);
+    const uint16_t base_cnt = r_be16(gp + base_arr);
+    if (mark_cnt == 0U || base_cnt == 0U ||
+        mark_cnt > kGposMaxSubtableRecords || base_cnt > kGposMaxSubtableRecords) {
+        return false;
+    }
+
+    const size_t eff_marks = std::min<size_t>(mark_cnt, mark_cov.size());
+    const size_t eff_bases = std::min<size_t>(base_cnt, base_cov.size());
+    if (mark_arr + 2U + eff_marks * kGposMarkRecBytes > gl) return false;
+    const size_t base_stride = static_cast<size_t>(class_cnt) * 2U;
+    if (eff_bases > (gl - (base_arr + 2U)) / base_stride) return false;
+
+    out_st = GposMarkAttachSubtable{};
+    out_st.class_count = class_cnt;
+    out_st.marks.reserve(eff_marks);
+    for (size_t i = 0U; i < eff_marks; ++i) {
+        const size_t ro = mark_arr + 2U + i * kGposMarkRecBytes;
+        const uint16_t mc = r_be16(gp + ro);
+        const uint16_t a_rel = r_be16(gp + ro + 2U);
+        if (mc >= class_cnt || a_rel == 0U) continue;
+        const GposAnchor anc = read_gpos_anchor(gp, gl, mark_arr + a_rel);
+        if (!anc.valid) continue;
+        out_st.marks.push_back(GposMarkRecord{mark_cov[i], mc, anc});
+    }
+
+    out_st.bases.reserve(eff_bases);
+    for (size_t i = 0U; i < eff_bases; ++i) {
+        const size_t bo = base_arr + 2U + i * base_stride;
+        GposBaseRecord br{};
+        br.glyph_id = base_cov[i];
+        br.class_anchors.resize(class_cnt);
+        bool any_valid = false;
+        for (uint16_t c = 0U; c < class_cnt; ++c) {
+            const uint16_t a_rel = r_be16(gp + bo + static_cast<size_t>(c) * 2U);
+            if (a_rel != 0U) {
+                const GposAnchor anc = read_gpos_anchor(gp, gl, base_arr + a_rel);
+                if (anc.valid) {
+                    br.class_anchors[c] = anc;
+                    any_valid = true;
+                }
+            }
+        }
+        if (any_valid) {
+            out_st.bases.push_back(std::move(br));
+        }
+    }
+
+    if (out_st.marks.empty() || out_st.bases.empty()) return false;
+    std::sort(out_st.marks.begin(), out_st.marks.end(),
+              [](const GposMarkRecord& a, const GposMarkRecord& b) noexcept {
+                  return a.glyph_id < b.glyph_id;
+              });
+    std::sort(out_st.bases.begin(), out_st.bases.end(),
+              [](const GposBaseRecord& a, const GposBaseRecord& b) noexcept {
+                  return a.glyph_id < b.glyph_id;
+              });
+    return true;
+}
+
+bool parse_gpos_cursive_subtable(const uint8_t* gp,
+                                 size_t gl,
+                                 size_t sub,
+                                 GposCursiveSubtable& out_st) {
+    if (sub + kGposCursiveHdrBytes > gl) return false;
+    const uint16_t fmt = r_be16(gp + sub);
+    if (fmt != kGposSubtableFormat1) return false;
+
+    const uint16_t cov_rel = r_be16(gp + sub + 2U);
+    const uint16_t ee_cnt = r_be16(gp + sub + 4U);
+    if (ee_cnt == 0U || ee_cnt > kGposMaxSubtableRecords || sub + cov_rel >= gl) {
+        return false;
+    }
+    const auto cov = read_coverage(gp + sub + cov_rel, gl - (sub + cov_rel));
+    const size_t eff = std::min<size_t>(ee_cnt, cov.size());
+    if (sub + kGposCursiveHdrBytes + eff * kGposCursiveRecBytes > gl) return false;
+
+    out_st = GposCursiveSubtable{};
+    out_st.entries.reserve(eff);
+    for (size_t i = 0U; i < eff; ++i) {
+        const size_t ro = sub + kGposCursiveHdrBytes + i * kGposCursiveRecBytes;
+        const uint16_t entry_rel = r_be16(gp + ro);
+        const uint16_t exit_rel = r_be16(gp + ro + 2U);
+        GposCursiveEntry ce{};
+        ce.glyph_id = cov[i];
+        if (entry_rel != 0U) ce.entry = read_gpos_anchor(gp, gl, sub + entry_rel);
+        if (exit_rel != 0U) ce.exit = read_gpos_anchor(gp, gl, sub + exit_rel);
+        if (ce.entry.valid || ce.exit.valid) {
+            out_st.entries.push_back(ce);
+        }
+    }
+    if (out_st.entries.empty()) return false;
+    std::sort(out_st.entries.begin(), out_st.entries.end(),
+              [](const GposCursiveEntry& a, const GposCursiveEntry& b) noexcept {
+                  return a.glyph_id < b.glyph_id;
+              });
+    return true;
+}
+
+bool lookup_mark_attach_list(const std::vector<GposMarkAttachSubtable>& tables,
+                             uint16_t base_gid,
+                             uint16_t mark_gid,
+                             int16_t& out_dx_units,
+                             int16_t& out_dy_units) noexcept {
+    for (const GposMarkAttachSubtable& st : tables) {
+        const auto mit = std::lower_bound(
+            st.marks.begin(), st.marks.end(), mark_gid,
+            [](const GposMarkRecord& rec, uint16_t g) noexcept { return rec.glyph_id < g; });
+        if (mit == st.marks.end() || mit->glyph_id != mark_gid || !mit->anchor.valid) continue;
+        const auto bit = std::lower_bound(
+            st.bases.begin(), st.bases.end(), base_gid,
+            [](const GposBaseRecord& rec, uint16_t g) noexcept { return rec.glyph_id < g; });
+        if (bit == st.bases.end() || bit->glyph_id != base_gid) continue;
+        if (mit->mark_class >= bit->class_anchors.size()) continue;
+        const GposAnchor& banc = bit->class_anchors[mit->mark_class];
+        if (!banc.valid) continue;
+        out_dx_units = static_cast<int16_t>(banc.x - mit->anchor.x);
+        out_dy_units = static_cast<int16_t>(banc.y - mit->anchor.y);
+        return true;
+    }
+    return false;
+}
+
+} /* namespace */
+
+GposExtendedTable* create_gpos_extended_table(const uint8_t* sfnt_bytes, size_t sfnt_len) {
+    const uint8_t* gp = nullptr;
+    size_t gl = 0U;
+    if (!find_sfnt_tbl(sfnt_bytes, sfnt_len, "GPOS", gp, gl) || gl < kGposHeaderMinBytes) {
+        return nullptr;
+    }
+    const uint16_t fl_off = r_be16(gp + 6U);
+    const uint16_t ll_off = r_be16(gp + 8U);
+    if (fl_off + 2U > gl || ll_off + 2U > gl) return nullptr;
+
+    const uint16_t fcnt = r_be16(gp + fl_off);
+    const uint16_t lcnt = r_be16(gp + ll_off);
+    std::vector<uint16_t> seen_lookups;
+    auto tbl = std::unique_ptr<GposExtendedTable>(new (std::nothrow) GposExtendedTable());
+    if (tbl == nullptr) return nullptr;
+
+    for (uint16_t fi = 0U;
+         fi < fcnt && fl_off + 2U + static_cast<size_t>(fi + 1U) * kGposFeatureRecBytes <= gl;
+         ++fi) {
+        const uint8_t* fr = gp + fl_off + 2U + static_cast<size_t>(fi) * kGposFeatureRecBytes;
+        const bool is_curs = (std::memcmp(fr, "curs", 4U) == 0);
+        const bool is_mark = (std::memcmp(fr, "mark", 4U) == 0);
+        const bool is_mkmk = (std::memcmp(fr, "mkmk", 4U) == 0);
+        if (!is_curs && !is_mark && !is_mkmk) continue;
+
+        const size_t f_tbl = fl_off + r_be16(fr + 4U);
+        if (f_tbl + 4U > gl) continue;
+        const uint16_t lc = r_be16(gp + f_tbl + 2U);
+        for (uint16_t li = 0U; li < lc && f_tbl + 4U + static_cast<size_t>(li + 1U) * 2U <= gl; ++li) {
+            const uint16_t lidx = r_be16(gp + f_tbl + 4U + static_cast<size_t>(li) * 2U);
+            if (lidx >= lcnt || ll_off + 2U + static_cast<size_t>(lidx + 1U) * 2U > gl) continue;
+            if (std::find(seen_lookups.begin(), seen_lookups.end(), lidx) != seen_lookups.end()) {
+                continue;
+            }
+            seen_lookups.push_back(lidx);
+
+            const size_t lk_off = ll_off + r_be16(gp + ll_off + 2U + static_cast<size_t>(lidx) * 2U);
+            if (lk_off + kGposLookupHdrBytes > gl) continue;
+            const uint16_t lk_type = r_be16(gp + lk_off);
+            const uint16_t sc = r_be16(gp + lk_off + 4U);
+            for (uint16_t si = 0U;
+                 si < sc && lk_off + kGposLookupHdrBytes + static_cast<size_t>(si + 1U) * 2U <= gl;
+                 ++si) {
+                size_t sub = lk_off + r_be16(gp + lk_off + kGposLookupHdrBytes + static_cast<size_t>(si) * 2U);
+                uint16_t eff_type = lk_type;
+                if (lk_type == kGposExtensionLookupType) {
+                    if (sub + kGposExtSubHdrBytes > gl) continue;
+                    if (r_be16(gp + sub) != kGposSubtableFormat1) continue;
+                    eff_type = r_be16(gp + sub + 2U);
+                    const uint32_t ext_off = r_be32(gp + sub + 4U);
+                    if (static_cast<size_t>(ext_off) > gl - sub) continue;
+                    sub += static_cast<size_t>(ext_off);
+                }
+                if (eff_type == static_cast<uint16_t>(GRAVITY_OT_GPOS_LOOKUP_CURSIVE)) {
+                    GposCursiveSubtable cst{};
+                    if (parse_gpos_cursive_subtable(gp, gl, sub, cst)) {
+                        tbl->cursive_tables.push_back(std::move(cst));
+                    }
+                } else if (eff_type == static_cast<uint16_t>(GRAVITY_OT_GPOS_LOOKUP_MARK_TO_BASE)) {
+                    GposMarkAttachSubtable mst{};
+                    if (parse_gpos_mark_attach_subtable(gp, gl, sub, mst)) {
+                        tbl->mark_to_base_tables.push_back(std::move(mst));
+                    }
+                } else if (eff_type == static_cast<uint16_t>(GRAVITY_OT_GPOS_LOOKUP_MARK_TO_MARK)) {
+                    GposMarkAttachSubtable mst{};
+                    if (parse_gpos_mark_attach_subtable(gp, gl, sub, mst)) {
+                        tbl->mark_to_mark_tables.push_back(std::move(mst));
+                    }
+                }
+            }
+        }
+    }
+
+    if (tbl->cursive_tables.empty() && tbl->mark_to_base_tables.empty() &&
+        tbl->mark_to_mark_tables.empty()) {
+        return nullptr;
+    }
+    tbl->valid = true;
+    return tbl.release();
+}
+
+void destroy_gpos_extended_table(GposExtendedTable* tbl) noexcept {
+    delete tbl;
+}
+
+bool lookup_gpos_mark_to_base(const GposExtendedTable* tbl,
+                              uint16_t base_gid,
+                              uint16_t mark_gid,
+                              int16_t& out_dx_units,
+                              int16_t& out_dy_units) noexcept {
+    out_dx_units = 0;
+    out_dy_units = 0;
+    if (tbl == nullptr || !tbl->valid) return false;
+    return lookup_mark_attach_list(tbl->mark_to_base_tables, base_gid, mark_gid,
+                                   out_dx_units, out_dy_units);
+}
+
+bool lookup_gpos_mark_to_mark(const GposExtendedTable* tbl,
+                              uint16_t mark1_gid,
+                              uint16_t mark2_gid,
+                              int16_t& out_dx_units,
+                              int16_t& out_dy_units) noexcept {
+    out_dx_units = 0;
+    out_dy_units = 0;
+    if (tbl == nullptr || !tbl->valid) return false;
+    return lookup_mark_attach_list(tbl->mark_to_mark_tables, mark1_gid, mark2_gid,
+                                   out_dx_units, out_dy_units);
+}
+
+bool lookup_gpos_cursive(const GposExtendedTable* tbl,
+                         uint16_t prev_gid,
+                         uint16_t curr_gid,
+                         int16_t& out_prev_exit_x,
+                         int16_t& out_prev_exit_y,
+                         int16_t& out_curr_entry_x,
+                         int16_t& out_curr_entry_y) noexcept {
+    out_prev_exit_x = 0;
+    out_prev_exit_y = 0;
+    out_curr_entry_x = 0;
+    out_curr_entry_y = 0;
+    if (tbl == nullptr || !tbl->valid) return false;
+    for (const GposCursiveSubtable& st : tbl->cursive_tables) {
+        const auto pit = std::lower_bound(
+            st.entries.begin(), st.entries.end(), prev_gid,
+            [](const GposCursiveEntry& e, uint16_t g) noexcept { return e.glyph_id < g; });
+        if (pit == st.entries.end() || pit->glyph_id != prev_gid || !pit->exit.valid) continue;
+        const auto cit = std::lower_bound(
+            st.entries.begin(), st.entries.end(), curr_gid,
+            [](const GposCursiveEntry& e, uint16_t g) noexcept { return e.glyph_id < g; });
+        if (cit == st.entries.end() || cit->glyph_id != curr_gid || !cit->entry.valid) continue;
+        out_prev_exit_x = pit->exit.x;
+        out_prev_exit_y = pit->exit.y;
+        out_curr_entry_x = cit->entry.x;
+        out_curr_entry_y = cit->entry.y;
+        return true;
+    }
+    return false;
 }
 
 } /* namespace gravity::codecs_internal */

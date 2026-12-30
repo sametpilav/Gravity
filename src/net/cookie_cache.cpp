@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <new>
 #include <string>
 #include <string_view>
@@ -273,6 +274,8 @@ struct GravityHttpCache {
     const GravityAllocator* allocator = nullptr;
     const GravityClockPort* clock = nullptr;
     std::unordered_map<std::string, CachedHttpEntry> entries;
+    mutable std::list<std::string> lru_order;
+    mutable std::unordered_map<std::string, std::list<std::string>::iterator> lru_pos;
 };
 
 struct PreflightEntry {
@@ -463,6 +466,9 @@ bool cache_lookup_match(const GravityHttpCache* cache,
 
     const bool is_fresh = !entry.no_cache && (freshness > current_age);
     if (is_fresh) {
+        if (const auto lit = cache->lru_pos.find(key); lit != cache->lru_pos.end()) {
+            cache->lru_order.splice(cache->lru_order.begin(), cache->lru_order, lit->second);
+        }
         *out_entry = &entry;
         *out_needs_revalidation = false;
         return true;
@@ -526,8 +532,17 @@ void cache_store_response(GravityHttpCache* cache,
 
     const GravityStrSpan href = gravity_url_href(url);
     const std::string key(href.data != nullptr ? href.data : "", href.length);
-    if (!cache->entries.contains(key) && cache->entries.size() >= GRAVITY_NET_MAX_CACHE_ENTRIES) {
-        cache->entries.erase(cache->entries.begin());
+    if (!cache->entries.contains(key)) {
+        while (cache->entries.size() >= GRAVITY_NET_MAX_CACHE_ENTRIES && !cache->lru_order.empty()) {
+            const std::string victim = std::move(cache->lru_order.back());
+            cache->lru_order.pop_back();
+            cache->lru_pos.erase(victim);
+            cache->entries.erase(victim);
+        }
+        cache->lru_order.push_front(key);
+        cache->lru_pos[key] = cache->lru_order.begin();
+    } else if (const auto lit = cache->lru_pos.find(key); lit != cache->lru_pos.end()) {
+        cache->lru_order.splice(cache->lru_order.begin(), cache->lru_order, lit->second);
     }
     cache->entries[key] = std::move(e);
 }

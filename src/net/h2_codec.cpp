@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <deque>
 #include <new>
 #include <string>
 #include <string_view>
@@ -85,7 +86,100 @@ constexpr uint32_t kH2StreamMask = 0x7FFFFFFFU;
 constexpr uint8_t kH2IndexedFlag = 0x80U;
 constexpr uint8_t kH2LitIncIndexFlag = 0x40U;
 constexpr uint8_t kH2DynSizeFlag = 0x20U;
+constexpr uint8_t kH2NeverIndexFlag = 0x10U;
 constexpr uint8_t kH2HuffmanFlag = 0x80U;
+constexpr uint8_t kH2IndexedPrefixBits = 7U;
+constexpr uint8_t kH2LitIncPrefixBits = 6U;
+constexpr uint8_t kH2DynSizePrefixBits = 5U;
+constexpr uint8_t kH2LitNoIndexPrefixBits = 4U;
+constexpr uint8_t kH2StringPrefixBits = 7U;
+constexpr size_t kHpackEntryOverheadBytes = 32U;      /* RFC 7541 §4.1 */
+constexpr size_t kHpackDefaultMaxTableBytes = 4096U;  /* RFC 9113 §6.5.2 SETTINGS_HEADER_TABLE_SIZE */
+constexpr size_t kHpackHardMaxTableBytes = 65536U;    /* Bounded DoS guard for HPACK dynamic table */
+
+/* RFC 7541 §2.3.2 & §4: FIFO HPACK Dynamic Table with exact 32-byte per-entry accounting. */
+class HpackDynamicTable {
+public:
+    void set_max_size(size_t next_max) noexcept {
+        max_bytes_ = next_max;
+        evict_to_fit(0U);
+    }
+
+    void insert(std::string name, std::string value) {
+        const size_t entry_sz = name.size() + value.size() + kHpackEntryOverheadBytes;
+        if (entry_sz > max_bytes_) {
+            /* RFC 7541 §4.4: entry larger than max_size empties table without error. */
+            entries_.clear();
+            current_bytes_ = 0U;
+            return;
+        }
+        evict_to_fit(entry_sz);
+        entries_.emplace_front(std::move(name), std::move(value));
+        current_bytes_ += entry_sz;
+    }
+
+    bool lookup(uint64_t idx, std::string_view& out_name, std::string_view& out_value) const noexcept {
+        if (idx == 0U) return false;
+        if (idx <= kHpackStaticTable.size()) {
+            const auto& se = kHpackStaticTable[static_cast<size_t>(idx - 1U)];
+            out_name = se.name;
+            out_value = se.value;
+            return true;
+        }
+        const uint64_t dyn_idx = idx - static_cast<uint64_t>(kHpackStaticTable.size()) - 1ULL;
+        if (dyn_idx >= entries_.size()) return false;
+        const auto& de = entries_[static_cast<size_t>(dyn_idx)];
+        out_name = de.first;
+        out_value = de.second;
+        return true;
+    }
+
+    void find_match(std::string_view name,
+                    std::string_view value,
+                    uint32_t& out_exact_idx,
+                    uint32_t& out_name_idx) const noexcept {
+        out_exact_idx = 0U;
+        out_name_idx = 0U;
+        for (size_t s = 0U; s < kHpackStaticTable.size(); ++s) {
+            if (kHpackStaticTable[s].name == name) {
+                if (out_name_idx == 0U) out_name_idx = static_cast<uint32_t>(s + 1U);
+                if (kHpackStaticTable[s].value == value) {
+                    out_exact_idx = static_cast<uint32_t>(s + 1U);
+                    return;
+                }
+            }
+        }
+        for (size_t d = 0U; d < entries_.size(); ++d) {
+            if (entries_[d].first == name) {
+                const uint32_t hidx = static_cast<uint32_t>(kHpackStaticTable.size() + 1U + d);
+                if (out_name_idx == 0U) out_name_idx = hidx;
+                if (entries_[d].second == value) {
+                    out_exact_idx = hidx;
+                    return;
+                }
+            }
+        }
+    }
+
+private:
+    void evict_to_fit(size_t incoming_bytes) noexcept {
+        while (!entries_.empty() && current_bytes_ + incoming_bytes > max_bytes_) {
+            const auto& oldest = entries_.back();
+            const size_t sz = oldest.first.size() + oldest.second.size() + kHpackEntryOverheadBytes;
+            current_bytes_ = (current_bytes_ >= sz) ? (current_bytes_ - sz) : 0U;
+            entries_.pop_back();
+        }
+    }
+
+    std::deque<std::pair<std::string, std::string>> entries_;
+    size_t current_bytes_ = 0U;
+    size_t max_bytes_ = kHpackDefaultMaxTableBytes;
+};
+
+bool is_sensitive_hpack_header(std::string_view name) noexcept {
+    return name == "authorization" || name == "cookie" || name == "set-cookie" ||
+           name == "proxy-authorization";
+}
 
 void append_hpack_int(std::vector<uint8_t>& out, uint8_t first_mask, uint8_t prefix_bits, uint64_t val) {
     const uint64_t max_prefix = (1ULL << prefix_bits) - 1ULL;
@@ -231,29 +325,34 @@ GravityStatus gravity_net_h2_encode_headers(const GravityHttpHeaderView* headers
         return GRAVITY_ERR_INVALID_ARG;
     }
     std::vector<uint8_t> out;
+    HpackDynamicTable dyn;
     for (size_t i = 0U; i < header_count; ++i) {
         const std::string_view n(headers[i].name.data ? headers[i].name.data : "", headers[i].name.length);
         const std::string_view v(headers[i].value.data ? headers[i].value.data : "", headers[i].value.length);
         uint32_t exact_idx = 0U;
         uint32_t name_idx = 0U;
-        for (size_t s = 0U; s < kHpackStaticTable.size(); ++s) {
-            if (kHpackStaticTable[s].name == n) {
-                if (name_idx == 0U) name_idx = static_cast<uint32_t>(s + 1U);
-                if (kHpackStaticTable[s].value == v) {
-                    exact_idx = static_cast<uint32_t>(s + 1U);
-                    break;
-                }
-            }
-        }
+        dyn.find_match(n, v, exact_idx, name_idx);
         if (exact_idx != 0U) {
-            append_hpack_int(out, kH2IndexedFlag, 7U, exact_idx);
-        } else if (name_idx != 0U) {
-            append_hpack_int(out, 0x00U, 4U, name_idx);
-            append_hpack_string(out, v);
+            append_hpack_int(out, kH2IndexedFlag, kH2IndexedPrefixBits, exact_idx);
+        } else if (is_sensitive_hpack_header(n)) {
+            if (name_idx != 0U) {
+                append_hpack_int(out, kH2NeverIndexFlag, kH2LitNoIndexPrefixBits, name_idx);
+                append_hpack_string(out, v);
+            } else {
+                out.push_back(kH2NeverIndexFlag);
+                append_hpack_string(out, n);
+                append_hpack_string(out, v);
+            }
         } else {
-            out.push_back(0x00U);
-            append_hpack_string(out, n);
-            append_hpack_string(out, v);
+            if (name_idx != 0U) {
+                append_hpack_int(out, kH2LitIncIndexFlag, kH2LitIncPrefixBits, name_idx);
+                append_hpack_string(out, v);
+            } else {
+                out.push_back(kH2LitIncIndexFlag);
+                append_hpack_string(out, n);
+                append_hpack_string(out, v);
+            }
+            dyn.insert(std::string(n), std::string(v));
         }
     }
     return alloc_buffer_from_vec(allocator, out, out_hpack);
@@ -274,34 +373,47 @@ GravityStatus gravity_net_h2_decode_headers(const uint8_t* hpack_bytes,
     std::memset(out_backing_arena, 0, sizeof(*out_backing_arena));
 
     std::vector<std::pair<std::string, std::string>> pairs;
+    HpackDynamicTable dyn;
     size_t pos = 0U;
     while (pos < len) {
         const uint8_t b = hpack_bytes[pos];
         if ((b & kH2IndexedFlag) != 0U) {
             uint64_t idx = 0U;
-            if (!read_hpack_int(hpack_bytes, len, pos, 7U, idx) ||
-                idx == 0U || idx > kHpackStaticTable.size()) {
+            std::string_view n_sv;
+            std::string_view v_sv;
+            if (!read_hpack_int(hpack_bytes, len, pos, kH2IndexedPrefixBits, idx) ||
+                !dyn.lookup(idx, n_sv, v_sv)) {
                 return GRAVITY_ERR_SYNTAX;
             }
-            const auto& e = kHpackStaticTable[static_cast<size_t>(idx - 1U)];
-            pairs.emplace_back(std::string(e.name), std::string(e.value));
+            pairs.emplace_back(std::string(n_sv), std::string(v_sv));
         } else if ((b & kH2DynSizeFlag) != 0U && (b & kH2LitIncIndexFlag) == 0U) {
-            uint64_t unused = 0U;
-            if (!read_hpack_int(hpack_bytes, len, pos, 5U, unused)) return GRAVITY_ERR_SYNTAX;
+            uint64_t next_max = 0U;
+            if (!read_hpack_int(hpack_bytes, len, pos, kH2DynSizePrefixBits, next_max)) {
+                return GRAVITY_ERR_SYNTAX;
+            }
+            if (next_max > kHpackHardMaxTableBytes) {
+                return GRAVITY_ERR_BUDGET_EXCEEDED;
+            }
+            dyn.set_max_size(static_cast<size_t>(next_max));
         } else {
-            const uint8_t prefix = ((b & kH2LitIncIndexFlag) != 0U) ? 6U : 4U;
+            const bool inc_index = (b & kH2LitIncIndexFlag) != 0U;
+            const uint8_t prefix = inc_index ? kH2LitIncPrefixBits : kH2LitNoIndexPrefixBits;
             uint64_t nidx = 0U;
             if (!read_hpack_int(hpack_bytes, len, pos, prefix, nidx)) return GRAVITY_ERR_SYNTAX;
             std::string name;
             if (nidx == 0U) {
                 if (!read_hpack_string(hpack_bytes, len, pos, name)) return GRAVITY_ERR_SYNTAX;
-            } else if (nidx <= kHpackStaticTable.size()) {
-                name = std::string(kHpackStaticTable[static_cast<size_t>(nidx - 1U)].name);
             } else {
-                return GRAVITY_ERR_SYNTAX;
+                std::string_view n_sv;
+                std::string_view v_unused;
+                if (!dyn.lookup(nidx, n_sv, v_unused)) return GRAVITY_ERR_SYNTAX;
+                name.assign(n_sv.data(), n_sv.size());
             }
             std::string val;
             if (!read_hpack_string(hpack_bytes, len, pos, val)) return GRAVITY_ERR_SYNTAX;
+            if (inc_index) {
+                dyn.insert(name, val);
+            }
             pairs.emplace_back(std::move(name), std::move(val));
         }
     }

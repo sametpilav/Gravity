@@ -3,10 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <new>
 #include <string>
@@ -51,8 +54,12 @@ struct PageDecodedImage {
     uint32_t height = 0U;
     uint32_t intrinsic_width = 0U;
     uint32_t intrinsic_height = 0U;
+    uint32_t source_width = 0U;
+    uint32_t source_height = 0U;
     bool is_svg_img_viewbox = false;
+    bool is_video_poster_composited = false;
     std::vector<uint8_t> svg_source_bytes;
+    std::vector<uint8_t> source_rgba;
     std::vector<uint8_t> rgba;
 };
 
@@ -176,6 +183,28 @@ struct PageKeyframesStyleEntry {
     GravityCssStylesheet* sheet = nullptr;
 };
 
+struct PageStyleCacheKey {
+    bool valid = false;
+    const GravityDocument* doc = nullptr;
+    uint64_t dom_style_epoch = 0ULL;
+    size_t node_count = 0U;
+    uint64_t sheet_cache_epoch = 0ULL;
+    uint64_t loaded_fonts_hash = 0ULL;
+    uint64_t interaction_hash = 0ULL;
+    float viewport_w = 0.0F;
+    float viewport_h = 0.0F;
+    float root_font_px = 0.0F;
+    float animation_time_sec = 0.0F;
+    bool prefers_dark = false;
+    std::vector<const GravityCssStylesheet*> sheets;
+    std::vector<GravityNodeId> scopes;
+};
+
+struct PageAdoptedSheetCacheEntry {
+    std::string css;
+    GravityCssStylesheet* sheet = nullptr;
+};
+
 struct GravityPage {
     const GravityAllocator* allocator = nullptr;
     GravityPageConfig config{};
@@ -198,6 +227,11 @@ struct GravityPage {
     uint64_t sheet_cache_epoch = 1U;
     std::vector<std::string> attempted_import_urls;
     std::vector<std::pair<GravityNodeId, std::string>> adopted_sheets;
+    std::unordered_map<uint64_t, PageAdoptedSheetCacheEntry> adopted_sheet_cache;
+    PageStyleCacheKey style_cache_key{};
+    std::unordered_set<GravityNodeId> fired_link_load_nodes;
+    std::unordered_set<GravityNodeId> fired_script_load_nodes;
+    size_t last_dyn_script_scan_nodes = 0U;
     std::vector<PageDecodedImage> decoded_images;
     std::unordered_map<std::string, PageSubresourceCacheEntry> subresource_cache;
     size_t subresource_cache_bytes = 0U;
@@ -214,6 +248,17 @@ struct GravityPage {
     GravityDisplayList* display_list = nullptr;
     GravityFramebuffer* framebuffer = nullptr;
     GravityDamageRegion last_damage{};
+    uint64_t image_content_epoch = 1ULL;
+    bool fb_rendered_valid = false;
+    uint64_t rendered_dl_signature = 0ULL;
+    uint32_t rendered_clear_rgba = 0U;
+    GravityImageResampleFilter rendered_resample_filter = GRAVITY_IMAGE_RESAMPLE_AUTO;
+    bool rendered_subpixel_glyphs = false;
+    std::vector<uint64_t> prev_dl_cmd_hashes;
+    std::vector<GravityRect> prev_dl_cmd_rects;
+    std::string snapshot_dir;
+    GravityTransportPort underlying_transport{};
+    bool snapshot_transport_active = false;
     GravityScriptCoordinator* scripts = nullptr;
     PageScriptHostState script_state{};
 
@@ -346,12 +391,15 @@ void prefetch_subresources_parallel(GravityPage* page, const std::vector<Prefetc
     const bool can_parallel =
         (unique_jobs.size() >= 2U &&
          (page->allocator == nullptr || page->allocator == gravity_default_allocator()));
-    const size_t max_workers =
+    const size_t configured_workers =
         (page->config.max_subresource_workers > 0U)
             ? static_cast<size_t>(page->config.max_subresource_workers)
-            : kMaxParallelSubresourceFetches;
+            : ((page->config.max_connections_per_host > 0U)
+                   ? std::max<size_t>(static_cast<size_t>(page->config.max_connections_per_host),
+                                      kMaxParallelSubresourceFetches)
+                   : kMaxParallelSubresourceFetches);
     const size_t n_workers = can_parallel
-                                 ? std::min<size_t>(unique_jobs.size(), max_workers)
+                                 ? std::min<size_t>(unique_jobs.size(), configured_workers)
                                  : 1U;
     const bool has_deadline = page->has_load_deadline;
     const auto deadline = page->load_deadline;
@@ -365,14 +413,17 @@ void prefetch_subresources_parallel(GravityPage* page, const std::vector<Prefetc
         if (sp.data != nullptr && sp.length > 0U) origin_href.assign(sp.data, sp.length);
     }
 
-    auto run_range = [&](size_t worker_idx) {
+    std::atomic<size_t> next_job_idx{0U};
+    auto run_worker = [&]() {
         GravityUrl* thread_origin = nullptr;
         if (!origin_href.empty()) {
             (void)gravity_url_parse(origin_href.data(), origin_href.size(), nullptr, alloc,
                                     &thread_origin);
         }
-        for (size_t i = worker_idx; i < unique_jobs.size(); i += n_workers) {
+        while (true) {
             if (has_deadline && std::chrono::steady_clock::now() >= deadline) break;
+            const size_t i = next_job_idx.fetch_add(1U, std::memory_order_relaxed);
+            if (i >= unique_jobs.size()) break;
             const PrefetchJob& job = unique_jobs[i];
             GravityHttpRequest* req = nullptr;
             if (gravity_net_request_create(GRAVITY_HTTP_GET, job.url.data(), job.url.size(), alloc,
@@ -406,12 +457,12 @@ void prefetch_subresources_parallel(GravityPage* page, const std::vector<Prefetc
     };
 
     if (n_workers == 1U) {
-        run_range(0U);
+        run_worker();
     } else {
         std::vector<std::thread> workers;
         workers.reserve(n_workers);
         for (size_t w = 0U; w < n_workers; ++w) {
-            workers.emplace_back(run_range, w);
+            workers.emplace_back(run_worker);
         }
         for (std::thread& t : workers) t.join();
     }
@@ -738,6 +789,11 @@ int hex_digit_val(char c) noexcept {
 
 bool try_extract_data_uri(std::string_view uri, std::vector<uint8_t>& out_bytes) {
     if (!uri.starts_with("data:")) return false;
+    /* WHATWG Fetch §6.1: data: URL processor excludes the #fragment before decoding payload. */
+    const size_t hash = uri.find('#');
+    if (hash != std::string_view::npos) {
+        uri = uri.substr(0U, hash);
+    }
     const size_t comma = uri.find(',');
     if (comma == std::string_view::npos) return false;
     const std::string_view meta = uri.substr(5U, comma - 5U);
@@ -2014,12 +2070,526 @@ void collect_external_links_scripts_and_imgs(const GravityDocument* doc,
     }
 }
 
+constexpr uint64_t kPageFnvOffset = 14695981039346656037ULL;
+constexpr uint64_t kPageFnvPrime = 1099511628211ULL;
+constexpr size_t kMaxIncrementalDirtyLeafSnapshot = 64U;
+constexpr float kIncrementalDamagePadPx = 4.0F;
+constexpr float kIncrementalPartialRepaintAreaRatio = 0.75F;
+constexpr size_t kMaxResampledImagePixels = 4096U * 4096U;
+constexpr size_t kMaxDynamicScriptWaves = 4U;
+
+uint64_t fnv1a_mix_bytes(uint64_t h, const void* data, size_t len) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0U; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= kPageFnvPrime;
+    }
+    return h;
+}
+
+template <typename T>
+uint64_t fnv1a_mix_val(uint64_t h, const T& v) noexcept {
+    return fnv1a_mix_bytes(h, &v, sizeof(T));
+}
+
+/* Separable premultiplied-alpha high-quality resampler (Lanczos-3 / Mitchell-Netravali / Bilinear). */
+float page_resample_kernel_weight(float x, GravityImageResampleFilter filt) noexcept {
+    constexpr double kPi = 3.14159265358979323846;
+    const float ax = std::fabs(x);
+    if (filt == GRAVITY_IMAGE_RESAMPLE_LANCZOS3) {
+        const float a = static_cast<float>(GRAVITY_IMAGE_RESAMPLE_LANCZOS_A);
+        if (ax >= a) return 0.0F;
+        if (ax < 1e-6F) return 1.0F;
+        const double px = kPi * static_cast<double>(ax);
+        const double pxa = px / static_cast<double>(a);
+        return static_cast<float>((std::sin(px) / px) * (std::sin(pxa) / pxa));
+    }
+    if (filt == GRAVITY_IMAGE_RESAMPLE_MITCHELL) {
+        constexpr float kB = static_cast<float>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_B_NUM) /
+                             static_cast<float>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_B_DEN);
+        constexpr float kC = static_cast<float>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_C_NUM) /
+                             static_cast<float>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_C_DEN);
+        if (ax < 1.0F) {
+            return (((12.0F - 9.0F * kB - 6.0F * kC) * ax +
+                     (-18.0F + 12.0F * kB + 6.0F * kC)) * ax * ax +
+                    (6.0F - 2.0F * kB)) / 6.0F;
+        }
+        if (ax < 2.0F) {
+            return ((((-kB - 6.0F * kC) * ax + (6.0F * kB + 30.0F * kC)) * ax +
+                     (-12.0F * kB - 48.0F * kC)) * ax + (8.0F * kB + 24.0F * kC)) / 6.0F;
+        }
+        return 0.0F;
+    }
+    return (ax < 1.0F) ? (1.0F - ax) : 0.0F;
+}
+
+float page_resample_kernel_radius(GravityImageResampleFilter filt) noexcept {
+    if (filt == GRAVITY_IMAGE_RESAMPLE_LANCZOS3) {
+        return static_cast<float>(GRAVITY_IMAGE_RESAMPLE_LANCZOS_A);
+    }
+    if (filt == GRAVITY_IMAGE_RESAMPLE_MITCHELL) return 2.0F;
+    return 1.0F;
+}
+
+bool resample_rgba_surface(const uint8_t* src,
+                           uint32_t sw,
+                           uint32_t sh,
+                           uint32_t dw,
+                           uint32_t dh,
+                           GravityImageResampleFilter filter,
+                           std::vector<uint8_t>& out_rgba) {
+    if (src == nullptr || sw == 0U || sh == 0U || dw == 0U || dh == 0U) return false;
+    if (static_cast<uint64_t>(dw) * dh > kMaxResampledImagePixels) return false;
+    if (sw == dw && sh == dh) {
+        out_rgba.assign(src, src + static_cast<size_t>(sw) * sh * kRgbaStride);
+        return true;
+    }
+    auto resolve_axis = [&](uint32_t in_n, uint32_t out_n) noexcept -> GravityImageResampleFilter {
+        if (filter != GRAVITY_IMAGE_RESAMPLE_AUTO) return filter;
+        return (out_n < in_n) ? GRAVITY_IMAGE_RESAMPLE_LANCZOS3 : GRAVITY_IMAGE_RESAMPLE_MITCHELL;
+    };
+    const GravityImageResampleFilter fx = resolve_axis(sw, dw);
+    const GravityImageResampleFilter fy = resolve_axis(sh, dh);
+    constexpr float kInv255 = 1.0F / static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+    constexpr float kChannelMax = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+    constexpr float kCenterHalf = 0.5F;
+    constexpr float kAlphaEps = 1e-6F;
+
+    struct TapSpan {
+        uint32_t start = 0U;
+        uint32_t count = 0U;
+        size_t w_off = 0U;
+    };
+    auto build_taps = [](uint32_t in_n, uint32_t out_n, GravityImageResampleFilter flt,
+                         std::vector<TapSpan>& spans, std::vector<float>& weights) {
+        spans.resize(out_n);
+        weights.clear();
+        const float ratio = static_cast<float>(in_n) / static_cast<float>(out_n);
+        const float scale = (ratio > 1.0F) ? ratio : 1.0F;
+        const float radius = page_resample_kernel_radius(flt) * scale;
+        const float inv_scale = 1.0F / scale;
+        weights.reserve(static_cast<size_t>(out_n) *
+                        static_cast<size_t>(std::ceil(radius * 2.0F) + 2.0F));
+        for (uint32_t o = 0U; o < out_n; ++o) {
+            const float center = (static_cast<float>(o) + kCenterHalf) * ratio - kCenterHalf;
+            const int32_t left = std::max<int32_t>(0, static_cast<int32_t>(std::floor(center - radius)));
+            const int32_t right = std::min<int32_t>(
+                static_cast<int32_t>(in_n) - 1, static_cast<int32_t>(std::ceil(center + radius)));
+            const size_t off = weights.size();
+            float wsum = 0.0F;
+            for (int32_t s = left; s <= right; ++s) {
+                const float w = page_resample_kernel_weight((static_cast<float>(s) - center) * inv_scale, flt);
+                weights.push_back(w);
+                wsum += w;
+            }
+            const uint32_t cnt = static_cast<uint32_t>(right - left + 1);
+            if (std::fabs(wsum) > kAlphaEps) {
+                const float inv_sum = 1.0F / wsum;
+                for (uint32_t k = 0U; k < cnt; ++k) weights[off + k] *= inv_sum;
+            } else if (cnt > 0U) {
+                weights[off] = 1.0F;
+            }
+            spans[o] = TapSpan{static_cast<uint32_t>(left), cnt, off};
+        }
+    };
+
+    std::vector<TapSpan> x_spans, y_spans;
+    std::vector<float> x_w, y_w;
+    build_taps(sw, dw, fx, x_spans, x_w);
+    build_taps(sh, dh, fy, y_spans, y_w);
+
+    /* Horizontal pass in premultiplied linear-alpha space */
+    std::vector<float> tmp(static_cast<size_t>(sh) * dw * kRgbaStride, 0.0F);
+    for (uint32_t y = 0U; y < sh; ++y) {
+        const uint8_t* srow = src + static_cast<size_t>(y) * sw * kRgbaStride;
+        float* drow = tmp.data() + static_cast<size_t>(y) * dw * kRgbaStride;
+        for (uint32_t x = 0U; x < dw; ++x) {
+            const TapSpan& sp = x_spans[x];
+            float r = 0.0F, g = 0.0F, b = 0.0F, a = 0.0F;
+            for (uint32_t k = 0U; k < sp.count; ++k) {
+                const float w = x_w[sp.w_off + k];
+                const uint8_t* p = srow + static_cast<size_t>(sp.start + k) * kRgbaStride;
+                const float pa = static_cast<float>(p[3]) * kInv255;
+                r += (static_cast<float>(p[0]) * kInv255 * pa) * w;
+                g += (static_cast<float>(p[1]) * kInv255 * pa) * w;
+                b += (static_cast<float>(p[2]) * kInv255 * pa) * w;
+                a += pa * w;
+            }
+            float* dst = drow + static_cast<size_t>(x) * kRgbaStride;
+            dst[0] = r; dst[1] = g; dst[2] = b; dst[3] = a;
+        }
+    }
+
+    /* Vertical pass + un-premultiply */
+    out_rgba.resize(static_cast<size_t>(dw) * dh * kRgbaStride);
+    for (uint32_t y = 0U; y < dh; ++y) {
+        const TapSpan& sp = y_spans[y];
+        uint8_t* drow = out_rgba.data() + static_cast<size_t>(y) * dw * kRgbaStride;
+        for (uint32_t x = 0U; x < dw; ++x) {
+            float r = 0.0F, g = 0.0F, b = 0.0F, a = 0.0F;
+            for (uint32_t k = 0U; k < sp.count; ++k) {
+                const float w = y_w[sp.w_off + k];
+                const float* p = tmp.data() +
+                                 (static_cast<size_t>(sp.start + k) * dw + x) * kRgbaStride;
+                r += p[0] * w;
+                g += p[1] * w;
+                b += p[2] * w;
+                a += p[3] * w;
+            }
+            const float ac = std::clamp(a, 0.0F, 1.0F);
+            float ur = 0.0F, ug = 0.0F, ub = 0.0F;
+            if (ac > kAlphaEps) {
+                const float inv_a = 1.0F / ac;
+                ur = std::clamp(r * inv_a, 0.0F, 1.0F);
+                ug = std::clamp(g * inv_a, 0.0F, 1.0F);
+                ub = std::clamp(b * inv_a, 0.0F, 1.0F);
+            }
+            uint8_t* dst = drow + static_cast<size_t>(x) * kRgbaStride;
+            dst[0] = static_cast<uint8_t>(std::lround(ur * kChannelMax));
+            dst[1] = static_cast<uint8_t>(std::lround(ug * kChannelMax));
+            dst[2] = static_cast<uint8_t>(std::lround(ub * kChannelMax));
+            dst[3] = static_cast<uint8_t>(std::lround(ac * kChannelMax));
+        }
+    }
+    return true;
+}
+
+/* WHATWG HTML §4.8.9: standard UA play-button badge overlay for <video controls poster="...">. */
+void composite_video_poster_controls_overlay(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) noexcept {
+    constexpr uint32_t kMinVideoBadgeDim = 48U;
+    constexpr float kBadgeRadiusFraction = 0.145F;
+    constexpr float kBadgeMinRadiusPx = 16.0F;
+    constexpr float kBadgeMaxRadiusPx = 28.0F;
+    constexpr float kDiscAlpha = 0.68F;
+    constexpr float kTriHalfHeightRatio = 0.40F;
+    constexpr float kTriLeftRatio = -0.26F;
+    constexpr float kTriRightRatio = 0.44F;
+    constexpr int kAaSamples = 4;
+    constexpr float kAaStep = 1.0F / static_cast<float>(kAaSamples);
+    constexpr float kAaInvTotal = 1.0F / static_cast<float>(kAaSamples * kAaSamples);
+    constexpr float kChannelMax = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+
+    if (w < kMinVideoBadgeDim || h < kMinVideoBadgeDim ||
+        rgba.size() < static_cast<size_t>(w) * h * kRgbaStride) {
+        return;
+    }
+    const float cx = static_cast<float>(w) * 0.5F;
+    const float cy = static_cast<float>(h) * 0.5F;
+    const float r = std::clamp(
+        static_cast<float>(std::min(w, h)) * kBadgeRadiusFraction,
+        kBadgeMinRadiusPx, kBadgeMaxRadiusPx);
+    const float r2 = r * r;
+    const float tx0 = cx + r * kTriLeftRatio;
+    const float ty0 = cy - r * kTriHalfHeightRatio;
+    const float tx1 = cx + r * kTriLeftRatio;
+    const float ty1 = cy + r * kTriHalfHeightRatio;
+    const float tx2 = cx + r * kTriRightRatio;
+    const float ty2 = cy;
+
+    auto edge_fn = [](float ax, float ay, float bx, float by, float px, float py) noexcept {
+        return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+    };
+    const uint32_t x0 = static_cast<uint32_t>(std::max(0.0F, std::floor(cx - r - 2.0F)));
+    const uint32_t x1 = static_cast<uint32_t>(std::min(static_cast<float>(w), std::ceil(cx + r + 2.0F)));
+    const uint32_t y0 = static_cast<uint32_t>(std::max(0.0F, std::floor(cy - r - 2.0F)));
+    const uint32_t y1 = static_cast<uint32_t>(std::min(static_cast<float>(h), std::ceil(cy + r + 2.0F)));
+
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            int disc_hits = 0;
+            int tri_hits = 0;
+            for (int sy = 0; sy < kAaSamples; ++sy) {
+                const float py = static_cast<float>(y) + (static_cast<float>(sy) + 0.5F) * kAaStep;
+                const float dy = py - cy;
+                for (int sx = 0; sx < kAaSamples; ++sx) {
+                    const float px = static_cast<float>(x) + (static_cast<float>(sx) + 0.5F) * kAaStep;
+                    const float dx = px - cx;
+                    if (dx * dx + dy * dy <= r2) {
+                        ++disc_hits;
+                        const float e0 = edge_fn(tx0, ty0, tx1, ty1, px, py);
+                        const float e1 = edge_fn(tx1, ty1, tx2, ty2, px, py);
+                        const float e2 = edge_fn(tx2, ty2, tx0, ty0, px, py);
+                        if ((e0 >= 0.0F && e1 >= 0.0F && e2 >= 0.0F) ||
+                            (e0 <= 0.0F && e1 <= 0.0F && e2 <= 0.0F)) {
+                            ++tri_hits;
+                        }
+                    }
+                }
+            }
+            if (disc_hits == 0) continue;
+            uint8_t* p = rgba.data() + (static_cast<size_t>(y) * w + x) * kRgbaStride;
+            const float d_cov = static_cast<float>(disc_hits) * kAaInvTotal * kDiscAlpha;
+            const float inv_d = 1.0F - d_cov;
+            float cr = static_cast<float>(p[0]) * inv_d;
+            float cg = static_cast<float>(p[1]) * inv_d;
+            float cb = static_cast<float>(p[2]) * inv_d;
+            if (tri_hits > 0) {
+                const float t_cov = static_cast<float>(tri_hits) * kAaInvTotal;
+                const float inv_t = 1.0F - t_cov;
+                cr = cr * inv_t + kChannelMax * t_cov;
+                cg = cg * inv_t + kChannelMax * t_cov;
+                cb = cb * inv_t + kChannelMax * t_cov;
+            }
+            p[0] = static_cast<uint8_t>(std::clamp(std::lround(cr), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+            p[1] = static_cast<uint8_t>(std::clamp(std::lround(cg), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+            p[2] = static_cast<uint8_t>(std::clamp(std::lround(cb), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+            p[3] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+        }
+    }
+}
+
+uint64_t hash_paint_command_full(const GravityPaintCommand& cmd) noexcept {
+    uint64_t h = kPageFnvOffset;
+    h = fnv1a_mix_val(h, cmd.kind);
+    h = fnv1a_mix_val(h, cmd.rect);
+    h = fnv1a_mix_val(h, cmd.border_widths);
+    h = fnv1a_mix_bytes(h, cmd.border_styles, sizeof(cmd.border_styles));
+    h = fnv1a_mix_val(h, cmd.radii);
+    h = fnv1a_mix_val(h, cmd.color);
+    h = fnv1a_mix_bytes(h, cmd.border_colors, sizeof(cmd.border_colors));
+    h = fnv1a_mix_val(h, cmd.gradient);
+    h = fnv1a_mix_val(h, cmd.box_shadow);
+    h = fnv1a_mix_val(h, cmd.transform);
+    h = fnv1a_mix_val(h, cmd.opacity);
+    h = fnv1a_mix_val(h, cmd.font_size_px);
+    h = fnv1a_mix_val(h, cmd.font_weight);
+    h = fnv1a_mix_val(h, cmd.font_italic);
+    if (cmd.text.data != nullptr && cmd.text.length > 0U) {
+        h = fnv1a_mix_bytes(h, cmd.text.data, cmd.text.length);
+    }
+    if (cmd.font_family.data != nullptr && cmd.font_family.length > 0U) {
+        h = fnv1a_mix_bytes(h, cmd.font_family.data, cmd.font_family.length);
+    }
+    h = fnv1a_mix_val(h, cmd.image_width);
+    h = fnv1a_mix_val(h, cmd.image_height);
+    if (cmd.image_rgba != nullptr && cmd.image_width > 0U && cmd.image_height > 0U) {
+        const size_t nbytes = static_cast<size_t>(cmd.image_width) * cmd.image_height * kRgbaStride;
+        /* Full 64-bit word-at-a-time FNV-1a mix over entire image (zero striding blind spots). */
+        const size_t nwords = nbytes / sizeof(uint64_t);
+        const uint8_t* p = cmd.image_rgba;
+        for (size_t wi = 0U; wi < nwords; ++wi) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, p + wi * sizeof(uint64_t), sizeof(uint64_t));
+            h ^= w;
+            h *= kPageFnvPrime;
+        }
+        const size_t tail_off = nwords * sizeof(uint64_t);
+        if (tail_off < nbytes) {
+            h = fnv1a_mix_bytes(h, p + tail_off, nbytes - tail_off);
+        }
+    }
+    h = fnv1a_mix_val(h, cmd.gradient_repeating);
+    h = fnv1a_mix_val(h, cmd.gradient_cx_pct);
+    h = fnv1a_mix_val(h, cmd.gradient_cy_pct);
+    h = fnv1a_mix_val(h, cmd.shadow_inset);
+    h = fnv1a_mix_val(h, cmd.blend_mode);
+    h = fnv1a_mix_val(h, cmd.filter);
+    h = fnv1a_mix_val(h, cmd.clip_path);
+    h = fnv1a_mix_val(h, cmd.transform_3d);
+    h = fnv1a_mix_val(h, cmd.has_transform_origin);
+    h = fnv1a_mix_val(h, cmd.transform_origin_x);
+    h = fnv1a_mix_val(h, cmd.transform_origin_y);
+    h = fnv1a_mix_val(h, cmd.text_shadow);
+    h = fnv1a_mix_val(h, cmd.text_decoration_line);
+    h = fnv1a_mix_val(h, cmd.has_mask);
+    h = fnv1a_mix_val(h, cmd.bg_repeat);
+    h = fnv1a_mix_val(h, cmd.bg_size_kind);
+    h = fnv1a_mix_val(h, cmd.vertical_text);
+    h = fnv1a_mix_val(h, cmd.vertical_upright);
+    h = fnv1a_mix_val(h, cmd.direction);
+    h = fnv1a_mix_val(h, cmd.text_stroke_width_px);
+    h = fnv1a_mix_val(h, cmd.text_stroke_color);
+    h = fnv1a_mix_val(h, cmd.backface_hidden);
+    h = fnv1a_mix_val(h, cmd.preserve_3d);
+    return h;
+}
+
+bool is_scope_stack_paint_op(GravityPaintOpKind k) noexcept {
+    return k == GRAVITY_PAINT_PUSH_CLIP || k == GRAVITY_PAINT_POP_CLIP ||
+           k == GRAVITY_PAINT_PUSH_OPACITY || k == GRAVITY_PAINT_POP_OPACITY ||
+           k == GRAVITY_PAINT_PUSH_TRANSFORM || k == GRAVITY_PAINT_POP_TRANSFORM ||
+           k == GRAVITY_PAINT_PUSH_LAYER_FX || k == GRAVITY_PAINT_POP_LAYER_FX ||
+           k == GRAVITY_PAINT_PUSH_CLIP_PATH || k == GRAVITY_PAINT_POP_CLIP_PATH ||
+           k == GRAVITY_PAINT_PUSH_BACKDROP_FILTER || k == GRAVITY_PAINT_PUSH_PRESERVE_3D ||
+           k == GRAVITY_PAINT_POP_PRESERVE_3D;
+}
+
+std::string snapshot_key_hex(GravityHttpMethod method, std::string_view href) {
+    constexpr uint64_t kSecondFnvSeed = 0x9E3779B97F4A7C15ULL;
+    uint64_t h1 = kPageFnvOffset;
+    uint64_t h2 = kPageFnvOffset ^ kSecondFnvSeed;
+    const uint32_t m = static_cast<uint32_t>(method);
+    h1 = fnv1a_mix_val(h1, m);
+    h1 = fnv1a_mix_bytes(h1, href.data(), href.size());
+    h2 = fnv1a_mix_bytes(h2, href.data(), href.size());
+    h2 = fnv1a_mix_val(h2, m);
+    constexpr size_t kSnapHexBufCap = 36U;
+    char buf[kSnapHexBufCap]{};
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                  static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    return std::string(buf);
+}
+
+struct SnapshotOwnedResponse {
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::vector<GravityHttpHeaderView> views;
+    std::vector<uint8_t> body;
+};
+
+void snapshot_release_response(GravityTransportResponse*, void* ctx) {
+    delete static_cast<SnapshotOwnedResponse*>(ctx);
+}
+
+bool read_u32_le(const std::vector<uint8_t>& buf, size_t& pos, uint32_t& out) noexcept {
+    if (pos + 4U > buf.size()) return false;
+    out = static_cast<uint32_t>(buf[pos]) |
+          (static_cast<uint32_t>(buf[pos + 1U]) << 8U) |
+          (static_cast<uint32_t>(buf[pos + 2U]) << 16U) |
+          (static_cast<uint32_t>(buf[pos + 3U]) << 24U);
+    pos += 4U;
+    return true;
+}
+
+void append_u32_le(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+}
+
+bool load_snapshot_file(const std::filesystem::path& path,
+                        uint16_t& out_status,
+                        SnapshotOwnedResponse& out_resp) {
+    constexpr uint32_t kSnapshotMagic = 0x504E5347U; /* "GSNP" */
+    constexpr uint32_t kMaxSnapshotHeaders = 512U;
+    constexpr std::streamoff kSnapshotMinFileBytes = 16;
+    constexpr uint32_t kHttpStatusMaxValid = 999U;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    ifs.seekg(0, std::ios::end);
+    const std::streamoff fsz = ifs.tellg();
+    if (fsz < kSnapshotMinFileBytes || static_cast<size_t>(fsz) > kMaxSubresourceCacheBytes) return false;
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> raw(static_cast<size_t>(fsz));
+    if (!ifs.read(reinterpret_cast<char*>(raw.data()), fsz)) return false;
+
+    size_t pos = 0U;
+    uint32_t magic = 0U, status_u32 = 0U, hdr_cnt = 0U, body_len = 0U;
+    if (!read_u32_le(raw, pos, magic) || magic != kSnapshotMagic) return false;
+    if (!read_u32_le(raw, pos, status_u32) || status_u32 > kHttpStatusMaxValid) return false;
+    if (!read_u32_le(raw, pos, hdr_cnt) || hdr_cnt > kMaxSnapshotHeaders) return false;
+    out_resp.headers.clear();
+    out_resp.headers.reserve(hdr_cnt);
+    for (uint32_t i = 0U; i < hdr_cnt; ++i) {
+        uint32_t nlen = 0U, vlen = 0U;
+        if (!read_u32_le(raw, pos, nlen) || pos + nlen > raw.size()) return false;
+        std::string nm(reinterpret_cast<const char*>(raw.data() + pos), nlen);
+        pos += nlen;
+        if (!read_u32_le(raw, pos, vlen) || pos + vlen > raw.size()) return false;
+        std::string vl(reinterpret_cast<const char*>(raw.data() + pos), vlen);
+        pos += vlen;
+        out_resp.headers.emplace_back(std::move(nm), std::move(vl));
+    }
+    if (!read_u32_le(raw, pos, body_len) || pos + body_len > raw.size()) return false;
+    out_resp.body.assign(raw.begin() + static_cast<ptrdiff_t>(pos),
+                         raw.begin() + static_cast<ptrdiff_t>(pos + body_len));
+    out_resp.views.clear();
+    out_resp.views.reserve(out_resp.headers.size());
+    for (const auto& kv : out_resp.headers) {
+        out_resp.views.push_back(GravityHttpHeaderView{
+            GravityStrSpan{kv.first.data(), kv.first.size()},
+            GravityStrSpan{kv.second.data(), kv.second.size()}});
+    }
+    out_status = static_cast<uint16_t>(status_u32);
+    return true;
+}
+
+void save_snapshot_file(const std::filesystem::path& path, const GravityTransportResponse& resp) {
+    constexpr uint32_t kSnapshotMagic = 0x504E5347U; /* "GSNP" */
+    constexpr size_t kSnapshotHeaderReserveBytes = 64U;
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::vector<uint8_t> raw;
+    raw.reserve(kSnapshotHeaderReserveBytes + resp.body_len);
+    append_u32_le(raw, kSnapshotMagic);
+    append_u32_le(raw, static_cast<uint32_t>(resp.status_code));
+    append_u32_le(raw, static_cast<uint32_t>(resp.header_count));
+    for (size_t i = 0U; i < resp.header_count; ++i) {
+        const uint32_t nlen = static_cast<uint32_t>(resp.headers[i].name.length);
+        const uint32_t vlen = static_cast<uint32_t>(resp.headers[i].value.length);
+        append_u32_le(raw, nlen);
+        if (nlen > 0U && resp.headers[i].name.data != nullptr) {
+            raw.insert(raw.end(),
+                       reinterpret_cast<const uint8_t*>(resp.headers[i].name.data),
+                       reinterpret_cast<const uint8_t*>(resp.headers[i].name.data) + nlen);
+        }
+        append_u32_le(raw, vlen);
+        if (vlen > 0U && resp.headers[i].value.data != nullptr) {
+            raw.insert(raw.end(),
+                       reinterpret_cast<const uint8_t*>(resp.headers[i].value.data),
+                       reinterpret_cast<const uint8_t*>(resp.headers[i].value.data) + vlen);
+        }
+    }
+    append_u32_le(raw, static_cast<uint32_t>(resp.body_len));
+    if (resp.body != nullptr && resp.body_len > 0U) {
+        raw.insert(raw.end(), resp.body, resp.body + resp.body_len);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (ofs) {
+        ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+}
+
+GravityStatus snapshot_transport_execute(const GravityTransportRequest* req,
+                                         GravityTransportResponse* out_resp,
+                                         void* user_ctx) {
+    auto* page = static_cast<GravityPage*>(user_ctx);
+    if (page == nullptr || req == nullptr || req->url == nullptr || out_resp == nullptr) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    const GravityStrSpan hsp = gravity_url_href(req->url);
+    const std::string_view href(hsp.data != nullptr ? hsp.data : "", hsp.length);
+    const std::filesystem::path snap_path =
+        std::filesystem::path(page->snapshot_dir) / (snapshot_key_hex(req->method, href) + ".gsnap");
+    auto* owned = new (std::nothrow) SnapshotOwnedResponse();
+    if (owned == nullptr) return GRAVITY_ERR_OOM;
+    uint16_t status_code = 0U;
+    if (load_snapshot_file(snap_path, status_code, *owned)) {
+        std::memset(out_resp, 0, sizeof(*out_resp));
+        out_resp->status_code = status_code;
+        out_resp->headers = owned->views.empty() ? nullptr : owned->views.data();
+        out_resp->header_count = owned->views.size();
+        out_resp->body = owned->body.empty() ? nullptr : owned->body.data();
+        out_resp->body_len = owned->body.size();
+        out_resp->release = &snapshot_release_response;
+        out_resp->release_ctx = owned;
+        return GRAVITY_OK;
+    }
+    delete owned;
+    if (page->underlying_transport.execute == nullptr) {
+        return GRAVITY_ERR_NOT_FOUND;
+    }
+    const GravityStatus st = page->underlying_transport.execute(
+        req, out_resp, page->underlying_transport.user_ctx);
+    if (st == GRAVITY_OK) {
+        save_snapshot_file(snap_path, *out_resp);
+    }
+    return st;
+}
+
 void clear_pipeline_artifacts(GravityPage* page, bool keep_document_and_url) {
     gravity_display_list_destroy(page->display_list);
     page->display_list = nullptr;
 
     gravity_css_style_tree_destroy(page->styles);
     page->styles = nullptr;
+    page->style_cache_key.valid = false;
+    page->fb_rendered_valid = false;
+    page->prev_dl_cmd_hashes.clear();
+    page->prev_dl_cmd_rects.clear();
 
     if (!keep_document_and_url) {
         gravity_layout_destroy(page->layout);
@@ -2047,6 +2617,13 @@ void clear_pipeline_artifacts(GravityPage* page, bool keep_document_and_url) {
         page->prev_svg_fills.clear();
         page->active_svg_fill_transitions.clear();
         page->adopted_sheets.clear();
+        for (const auto& kv : page->adopted_sheet_cache) {
+            gravity_css_stylesheet_destroy(kv.second.sheet);
+        }
+        page->adopted_sheet_cache.clear();
+        page->fired_link_load_nodes.clear();
+        page->fired_script_load_nodes.clear();
+        page->last_dyn_script_scan_nodes = 0U;
         page->decoded_images.clear();
         page->subresource_cache.clear();
         page->subresource_cache_bytes = 0U;
@@ -2402,47 +2979,61 @@ std::vector<GravityNodeInteractionState> collect_interaction_states(const Gravit
         }
     }
 
-    const size_t total = gravity_document_node_count(doc);
-    GravityAtomTable* atoms = gravity_document_atoms(const_cast<GravityDocument*>(doc));
-    const GravityAtom disabled_atom = gravity_atom_lookup(atoms, "disabled", 8U);
-    for (size_t id = 1U; id <= total; ++id) {
-        const GravityNodeId nid = static_cast<GravityNodeId>(id);
-        if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT) continue;
-        const GravityAtom tag = gravity_dom_node_local_name(doc, nid);
-        if (tag == GRAVITY_ATOM_A) {
+    /* CSS Selectors 4 §9.1 / §12 / §14: :link, :checked, :disabled, and :indeterminate are
+       evaluated directly from DOM state in css_selectors.cpp; interaction_states carries only
+       dynamic pointer/focus/user-interaction state and truly visited URLs so large pages keep
+       interaction_state_count == 0 (preserving incremental style caching and avoiding double cascade). */
+    if (page->url != nullptr) {
+        const GravityStrSpan page_href = gravity_url_href(page->url);
+        const std::string_view page_href_sv(
+            page_href.data != nullptr ? page_href.data : "", page_href.length);
+        const size_t total = gravity_document_node_count(doc);
+        for (size_t id = 1U; id <= total; ++id) {
+            const GravityNodeId nid = static_cast<GravityNodeId>(id);
+            if (gravity_dom_node_kind(doc, nid) != GRAVITY_NODE_ELEMENT ||
+                gravity_dom_node_local_name(doc, nid) != GRAVITY_ATOM_A) {
+                continue;
+            }
             GravityStrSpan href_sp{};
-            if (gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_HREF, &href_sp)) {
-                add_bits(nid, GRAVITY_STATE_LINK);
-                const std::string_view href_sv =
-                    href_sp.data != nullptr ? std::string_view(href_sp.data, href_sp.length)
-                                            : std::string_view{};
-                if (href_sv.empty() || href_sv[0] == '#') {
+            if (!gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_HREF, &href_sp)) {
+                continue;
+            }
+            const std::string_view href_sv(
+                href_sp.data != nullptr ? href_sp.data : "", href_sp.length);
+            if (href_sv.empty()) {
+                add_bits(nid, GRAVITY_STATE_VISITED);
+                continue;
+            }
+            if (href_sv[0] == '#') {
+                /* Only visited if the current page URL already carries the identical #fragment. */
+                const size_t page_hash = page_href_sv.find('#');
+                if (page_hash != std::string_view::npos &&
+                    page_href_sv.substr(page_hash) == href_sv) {
                     add_bits(nid, GRAVITY_STATE_VISITED);
-                } else if (page->url != nullptr) {
-                    GravityUrl* resolved = nullptr;
-                    if (gravity_url_parse(href_sv.data(), href_sv.size(), page->url,
-                                          page->allocator, &resolved) == GRAVITY_OK) {
-                        const GravityStrSpan res_href = gravity_url_href(resolved);
-                        const GravityStrSpan page_href = gravity_url_href(page->url);
-                        if (res_href.data != nullptr && page_href.data != nullptr &&
-                            res_href.length == page_href.length &&
-                            std::memcmp(res_href.data, page_href.data, res_href.length) == 0) {
+                }
+                continue;
+            }
+            if (href_sv == page_href_sv) {
+                add_bits(nid, GRAVITY_STATE_VISITED);
+                continue;
+            }
+            if (page->session_history.size() > 1U) {
+                GravityUrl* resolved = nullptr;
+                if (gravity_url_parse(href_sv.data(), href_sv.size(), page->url,
+                                      page->allocator, &resolved) == GRAVITY_OK &&
+                    resolved != nullptr) {
+                    const GravityStrSpan res_href = gravity_url_href(resolved);
+                    const std::string_view res_sv(
+                        res_href.data != nullptr ? res_href.data : "", res_href.length);
+                    for (const auto& he : page->session_history) {
+                        if (he.url == res_sv) {
                             add_bits(nid, GRAVITY_STATE_VISITED);
+                            break;
                         }
-                        gravity_url_destroy(resolved);
                     }
+                    gravity_url_destroy(resolved);
                 }
             }
-        }
-        if (gravity_dom_effective_checked(doc, nid)) {
-            add_bits(nid, GRAVITY_STATE_CHECKED);
-        }
-        if (disabled_atom != GRAVITY_ATOM_INVALID &&
-            gravity_dom_element_has_attr(doc, nid, disabled_atom)) {
-            add_bits(nid, GRAVITY_STATE_DISABLED);
-        }
-        if (gravity_dom_is_indeterminate(doc, nid)) {
-            add_bits(nid, GRAVITY_STATE_INDETERMINATE);
         }
     }
     return states;
@@ -2885,16 +3476,15 @@ GravityStatus resolve_page_styles_only(GravityPage* page,
                                        std::vector<GravityCssStylesheet*>& out_owned_sheets,
                                        std::vector<const GravityCssStylesheet*>& out_ordered_sheets,
                                        std::vector<GravityNodeId>& out_ordered_scopes,
-                                       GravityCssResolveOptions& out_copts) {
+                                       GravityCssResolveOptions& out_copts,
+                                       bool* out_styles_recomputed = nullptr) {
+    if (out_styles_recomputed != nullptr) *out_styles_recomputed = true;
     GravityDocument* doc =
         (page != nullptr && page->active_parsing_doc != nullptr)
             ? page->active_parsing_doc
             : gravity_page_document_mut(page);
     if (doc == nullptr) return GRAVITY_ERR_INVALID_STATE;
     fetch_pending_link_stylesheets(page, doc);
-
-    gravity_display_list_destroy(page->display_list);
-    page->display_list = nullptr;
 
     const std::vector<GravityNodeInteractionState> inter_states = collect_interaction_states(page);
 
@@ -3207,27 +3797,107 @@ GravityStatus resolve_page_styles_only(GravityPage* page,
     }
     for (const auto& ad : page->adopted_sheets) {
         if (ad.second.empty()) continue;
-        GravityCssStylesheet* ash = nullptr;
-        if (gravity_css_parse_stylesheet(ad.second.data(), ad.second.size(),
-                                         GRAVITY_CSS_ORIGIN_AUTHOR, page->allocator,
-                                         &ash) == GRAVITY_OK &&
-            ash != nullptr) {
-            out_owned_sheets.push_back(ash);
-            append_with_imports(append_with_imports, ash, ad.first, GRAVITY_NODE_INVALID);
+        const uint64_t ad_hash = hash_inline_sheet(ad.first, ad.second);
+        const GravityCssStylesheet* cached_ad = nullptr;
+        if (const auto ait = page->adopted_sheet_cache.find(ad_hash);
+            ait != page->adopted_sheet_cache.end() && ait->second.sheet != nullptr &&
+            ait->second.css == ad.second) {
+            cached_ad = ait->second.sheet;
+        }
+        if (cached_ad != nullptr) {
+            append_with_imports(append_with_imports, cached_ad, ad.first, GRAVITY_NODE_INVALID);
+        } else {
+            GravityCssStylesheet* ash = nullptr;
+            if (gravity_css_parse_stylesheet(ad.second.data(), ad.second.size(),
+                                             GRAVITY_CSS_ORIGIN_AUTHOR, page->allocator,
+                                             &ash) == GRAVITY_OK &&
+                ash != nullptr) {
+                static constexpr size_t kMaxAdoptedSheetCache = 256U;
+                if (page->adopted_sheet_cache.size() < kMaxAdoptedSheetCache) {
+                    auto& slot = page->adopted_sheet_cache[ad_hash];
+                    if (slot.sheet != nullptr) out_owned_sheets.push_back(slot.sheet);
+                    slot = PageAdoptedSheetCacheEntry{ad.second, ash};
+                } else {
+                    out_owned_sheets.push_back(ash);
+                }
+                append_with_imports(append_with_imports, ash, ad.first, GRAVITY_NODE_INVALID);
+            }
         }
     }
-    if (!out_owned_sheets.empty()) {
+
+    uint64_t lf_hash = kPageFnvOffset;
+    for (const auto& lm : page->loaded_font_metrics) {
+        lf_hash = fnv1a_mix_bytes(lf_hash, lm.family.data(), lm.family.size());
+        lf_hash = fnv1a_mix_val(lf_hash, lm.ch_ratio);
+        lf_hash = fnv1a_mix_val(lf_hash, lm.lh_ratio);
+    }
+    uint64_t inter_hash = kPageFnvOffset;
+    for (const auto& ist : inter_states) {
+        inter_hash = fnv1a_mix_val(inter_hash, ist.node);
+        inter_hash = fnv1a_mix_val(inter_hash, ist.state_bits);
+    }
+    const uint64_t cur_dom_epoch = gravity_dom_style_epoch(doc);
+    const size_t cur_node_count = gravity_document_node_count(doc);
+    size_t dirty_leaf_cnt = 0U;
+    (void)gravity_dom_style_dirty_leaves(doc, &dirty_leaf_cnt);
+    const bool dirty_all = gravity_dom_style_dirty_all(doc);
+
+    if (!page->config.disable_incremental_layout && page->styles != nullptr &&
+        page->style_cache_key.valid && out_owned_sheets.empty() &&
+        !dirty_all && dirty_leaf_cnt == 0U &&
+        page->style_cache_key.doc == doc &&
+        page->style_cache_key.dom_style_epoch == cur_dom_epoch &&
+        page->style_cache_key.node_count == cur_node_count &&
+        page->style_cache_key.sheet_cache_epoch == page->sheet_cache_epoch &&
+        page->style_cache_key.loaded_fonts_hash == lf_hash &&
+        page->style_cache_key.interaction_hash == inter_hash &&
+        page->style_cache_key.viewport_w == out_copts.viewport_width_px &&
+        page->style_cache_key.viewport_h == out_copts.viewport_height_px &&
+        page->style_cache_key.root_font_px == out_copts.root_font_px &&
+        page->style_cache_key.animation_time_sec == out_copts.animation_time_sec &&
+        page->style_cache_key.prefers_dark == out_copts.prefers_dark_color_scheme &&
+        page->style_cache_key.sheets == out_ordered_sheets &&
+        page->style_cache_key.scopes == out_ordered_scopes) {
+        if (out_styles_recomputed != nullptr) *out_styles_recomputed = false;
+        return GRAVITY_OK;
+    }
+
+    gravity_display_list_destroy(page->display_list);
+    page->display_list = nullptr;
+
+    GravityStatus rst = GRAVITY_OK;
+    if (page->config.disable_incremental_layout || !out_owned_sheets.empty()) {
         gravity_css_style_tree_destroy(page->styles);
         page->styles = nullptr;
-        return gravity_css_resolve_styles_scoped(
+        rst = gravity_css_resolve_styles_scoped(
             doc, out_ordered_sheets.empty() ? nullptr : out_ordered_sheets.data(),
             out_ordered_scopes.empty() ? nullptr : out_ordered_scopes.data(),
             out_ordered_sheets.size(), &out_copts, nullptr, 0U, page->allocator, &page->styles);
+    } else {
+        rst = gravity_css_resolve_styles_incremental(
+            doc, out_ordered_sheets.empty() ? nullptr : out_ordered_sheets.data(),
+            out_ordered_scopes.empty() ? nullptr : out_ordered_scopes.data(), out_ordered_sheets.size(),
+            page->sheet_cache_epoch, &out_copts, page->allocator, &page->styles);
     }
-    return gravity_css_resolve_styles_incremental(
-        doc, out_ordered_sheets.empty() ? nullptr : out_ordered_sheets.data(),
-        out_ordered_scopes.empty() ? nullptr : out_ordered_scopes.data(), out_ordered_sheets.size(),
-        page->sheet_cache_epoch, &out_copts, page->allocator, &page->styles);
+    if (rst == GRAVITY_OK && out_owned_sheets.empty() && page->styles != nullptr) {
+        page->style_cache_key.valid = true;
+        page->style_cache_key.doc = doc;
+        page->style_cache_key.dom_style_epoch = gravity_dom_style_epoch(doc);
+        page->style_cache_key.node_count = cur_node_count;
+        page->style_cache_key.sheet_cache_epoch = page->sheet_cache_epoch;
+        page->style_cache_key.loaded_fonts_hash = lf_hash;
+        page->style_cache_key.interaction_hash = inter_hash;
+        page->style_cache_key.viewport_w = out_copts.viewport_width_px;
+        page->style_cache_key.viewport_h = out_copts.viewport_height_px;
+        page->style_cache_key.root_font_px = out_copts.root_font_px;
+        page->style_cache_key.animation_time_sec = out_copts.animation_time_sec;
+        page->style_cache_key.prefers_dark = out_copts.prefers_dark_color_scheme;
+        page->style_cache_key.sheets = out_ordered_sheets;
+        page->style_cache_key.scopes = out_ordered_scopes;
+    } else {
+        page->style_cache_key.valid = false;
+    }
+    return rst;
 }
 
 void fetch_and_load_page_fonts(GravityPage* page);
@@ -4132,20 +4802,91 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
     GravityLayoutTree* prev_layout = page->layout;
     page->layout = nullptr;
 
+    /* Incremental dirty-subtree short-circuit: snapshot dirty leaf computed styles before cascade. */
+    struct DirtyLeafStyleSnap {
+        GravityNodeId node = GRAVITY_NODE_INVALID;
+        GravityComputedStyle style{};
+        GravityComputedStyleExt ext{};
+    };
+    std::vector<DirtyLeafStyleSnap> pre_leaf_snaps;
+    const GravityStyleTree* pre_styles_ptr = page->styles;
+    const size_t pre_font_count = page->loaded_fonts.size();
+    const size_t pre_ext_sheet_count = page->external_sheets.size();
+    bool can_check_leaf_noop = false;
+    if (!page->config.disable_incremental_layout && !reuse_existing_styles &&
+        page->styles != nullptr && prev_layout != nullptr && !page->style_needs_layout) {
+        size_t dl_cnt = 0U;
+        const GravityNodeId* dl_nodes = gravity_dom_style_dirty_leaves(doc, &dl_cnt);
+        if (!gravity_dom_style_dirty_all(doc) && dl_nodes != nullptr &&
+            dl_cnt > 0U && dl_cnt <= kMaxIncrementalDirtyLeafSnapshot) {
+            can_check_leaf_noop = true;
+            pre_leaf_snaps.reserve(dl_cnt);
+            for (size_t li = 0U; li < dl_cnt; ++li) {
+                const GravityNodeId ln = dl_nodes[li];
+                const GravityAtom ltag =
+                    (gravity_dom_node_kind(doc, ln) == GRAVITY_NODE_ELEMENT)
+                        ? gravity_dom_node_local_name(doc, ln)
+                        : GRAVITY_ATOM_INVALID;
+                if (ltag == GRAVITY_ATOM_SVG || ltag == GRAVITY_ATOM_IMG ||
+                    ltag == GRAVITY_ATOM_STYLE || ltag == GRAVITY_ATOM_LINK ||
+                    gravity_dom_node_namespace(doc, ln) == GRAVITY_NS_SVG) {
+                    can_check_leaf_noop = false;
+                    break;
+                }
+                const GravityComputedStyle* pcs = gravity_css_style_for_node(page->styles, ln);
+                const GravityComputedStyleExt* pex = gravity_css_style_ext_for_node(page->styles, ln);
+                if (pcs == nullptr || pex == nullptr) {
+                    can_check_leaf_noop = false;
+                    break;
+                }
+                pre_leaf_snaps.push_back(DirtyLeafStyleSnap{ln, *pcs, *pex});
+            }
+        }
+    }
+
     std::vector<GravityCssStylesheet*> owned_style_sheets;
     std::vector<const GravityCssStylesheet*> ordered_sheets;
     std::vector<GravityNodeId> ordered_scopes;
     GravityCssResolveOptions copts{};
     bool svg_pixels_changed = false;
+    bool styles_recomputed = false;
     if (!reuse_existing_styles || page->styles == nullptr) {
         const GravityStatus st = resolve_page_styles_only(
-            page, owned_style_sheets, ordered_sheets, ordered_scopes, copts);
+            page, owned_style_sheets, ordered_sheets, ordered_scopes, copts, &styles_recomputed);
         if (st != GRAVITY_OK) {
             for (GravityCssStylesheet* sh : owned_style_sheets) {
                 gravity_css_stylesheet_destroy(sh);
             }
             gravity_layout_destroy(prev_layout);
             return st;
+        }
+        if (can_check_leaf_noop && page->styles == pre_styles_ptr &&
+            owned_style_sheets.empty() &&
+            page->loaded_fonts.size() == pre_font_count &&
+            page->external_sheets.size() == pre_ext_sheet_count &&
+            !page->layout_needs_paint &&
+            (!with_paint || page->display_list != nullptr)) {
+            bool all_same = true;
+            for (const DirtyLeafStyleSnap& sn : pre_leaf_snaps) {
+                const GravityComputedStyle* ncs = gravity_css_style_for_node(page->styles, sn.node);
+                const GravityComputedStyleExt* nex = gravity_css_style_ext_for_node(page->styles, sn.node);
+                if (ncs == nullptr || nex == nullptr ||
+                    std::memcmp(ncs, &sn.style, sizeof(GravityComputedStyle)) != 0 ||
+                    std::memcmp(nex, &sn.ext, sizeof(GravityComputedStyleExt)) != 0) {
+                    all_same = false;
+                    break;
+                }
+            }
+            if (all_same) {
+                page->layout = prev_layout;
+                page->last_damage =
+                    GravityDamageRegion{GravityRect{0.0F, 0.0F, 0.0F, 0.0F}, true, 0U};
+                gravity_dom_clear_dirty_subtree(doc, gravity_document_root(doc));
+                if (page->scripts != nullptr) {
+                    gravity_script_notify_layout_observers(page->scripts);
+                }
+                return GRAVITY_OK;
+            }
         }
         /* CSS Transitions 1 §3 / CSS Easing 1 §2.3.1: track transitions on SVG fill property. */
         if (page->styles != nullptr && page->document != nullptr) {
@@ -4213,7 +4954,8 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             }
             page->has_svg_fill_snapshot = true;
         }
-        if (page->styles != nullptr && page->config.font_loader_port.load_font != nullptr &&
+        if (page->styles != nullptr && page->active_parsing_doc == nullptr &&
+            page->config.font_loader_port.load_font != nullptr &&
             gravity_css_style_tree_font_face_count(page->styles) > 0U) {
             const auto prev_fm = page->loaded_font_metrics;
             fetch_and_load_page_fonts(page);
@@ -4282,37 +5024,47 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                                                std::string(src_sv).c_str());
                         } else {
                             /* Dynamic or Shadow DOM <img> (including extensionless endpoints such as /pimg/...):
-                               fetch and decode if not already bound for this node & resolved URL. */
-                            std::string resolved_str(src_sv);
-                            if (page->url != nullptr) {
-                                GravityUrl* ru = nullptr;
-                                if (gravity_url_parse(src_sv.data(), src_sv.size(), page->url,
-                                                      page->allocator, &ru) == GRAVITY_OK &&
-                                    ru != nullptr) {
-                                    const GravityStrSpan hsp = gravity_url_href(ru);
-                                    if (hsp.data != nullptr && hsp.length > 0U) {
-                                        resolved_str.assign(hsp.data, hsp.length);
-                                    }
-                                    gravity_url_destroy(ru);
-                                }
-                            }
+                               fast-check existing binding before URL resolution to keep JS reflows O(1). */
                             bool bound = false;
-                            if (const auto cit = page->subresource_cache.find(resolved_str);
-                                cit != page->subresource_cache.end() && !cit->second.ok) {
-                                bound = true;
-                            }
                             for (const auto& ex : page->decoded_images) {
-                                if (bound) break;
                                 if (ex.dom_node == nid &&
                                     ex.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT) &&
-                                    (ex.url_override == src_sv || ex.url_override == resolved_str)) {
+                                    ex.url_override == src_sv) {
                                     bound = true;
                                     break;
                                 }
                             }
                             if (!bound) {
-                                push_styled_target(nid, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT),
-                                                   resolved_str.c_str());
+                                std::string resolved_str(src_sv);
+                                if (page->url != nullptr) {
+                                    GravityUrl* ru = nullptr;
+                                    if (gravity_url_parse(src_sv.data(), src_sv.size(), page->url,
+                                                          page->allocator, &ru) == GRAVITY_OK &&
+                                        ru != nullptr) {
+                                        const GravityStrSpan hsp = gravity_url_href(ru);
+                                        if (hsp.data != nullptr && hsp.length > 0U) {
+                                            resolved_str.assign(hsp.data, hsp.length);
+                                        }
+                                        gravity_url_destroy(ru);
+                                    }
+                                }
+                                if (const auto cit = page->subresource_cache.find(resolved_str);
+                                    cit != page->subresource_cache.end() && !cit->second.ok) {
+                                    bound = true;
+                                }
+                                for (const auto& ex : page->decoded_images) {
+                                    if (bound) break;
+                                    if (ex.dom_node == nid &&
+                                        ex.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT) &&
+                                        ex.url_override == resolved_str) {
+                                        bound = true;
+                                        break;
+                                    }
+                                }
+                                if (!bound) {
+                                    push_styled_target(nid, static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT),
+                                                       resolved_str.c_str());
+                                }
                             }
                         }
                     }
@@ -4426,7 +5178,20 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             gravity_url_destroy(resolved);
             return ok;
         };
-        const std::string doc_css_for_params = collect_doc_style_text(doc);
+        bool need_doc_css_for_params = with_paint;
+        if (!need_doc_css_for_params) {
+            for (const auto& tgt : styled_targets) {
+                if (tgt.url.find('?') != std::string::npos ||
+                    tgt.url.find(".svg") != std::string::npos ||
+                    tgt.url.find(".SVG") != std::string::npos ||
+                    tgt.url.starts_with("data:image/svg")) {
+                    need_doc_css_for_params = true;
+                    break;
+                }
+            }
+        }
+        const std::string doc_css_for_params =
+            need_doc_css_for_params ? collect_doc_style_text(doc) : std::string{};
         for (const auto& tgt : styled_targets) {
             std::vector<std::pair<std::string, std::string>> lparams;
             resolve_element_link_params(doc, page->styles, tgt.nid, doc_css_for_params, tgt.url, lparams);
@@ -4641,16 +5406,27 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                                 sxml.replace(sp, sg - sp + 1U, ot);
                                 enc.assign(sxml.begin(), sxml.end());
                             }
-                        } else if (svg_frag_get_attr(ot, "width").empty() && svg_frag_get_attr(ot, "height").empty() &&
-                                   sxml.find("non-scaling-stroke") == std::string::npos) {
-                            /* viewBox-only SVG inside <img>: size viewport to <img> CSS box so preserveAspectRatio (xMidYMid meet) centers it. */
-                            char wb[48]{}, hb[48]{};
-                            std::snprintf(wb, sizeof(wb), "%g", iw_box);
-                            std::snprintf(hb, sizeof(hb), "%g", ih_box);
-                            ot = svg_frag_set_or_replace_attr(std::move(ot), "width", wb);
-                            ot = svg_frag_set_or_replace_attr(std::move(ot), "height", hb);
-                            sxml.replace(sp, sg - sp + 1U, ot);
-                            enc.assign(sxml.begin(), sxml.end());
+                        } else if (sxml.find("non-scaling-stroke") == std::string::npos) {
+                            /* SVG 2 §7.8 / CSS Images 3: for viewBox-only SVGs, or integer-sized <img> boxes
+                               whose aspect ratio differs from the SVG's viewBox (avoiding integer-rounding
+                               distortion on fractional-pixel sprite sheets), size the SVG viewport to
+                               iw_box x ih_box so preserveAspectRatio (xMidYMid meet) centers it vectorially. */
+                            const bool no_wh =
+                                svg_frag_get_attr(ot, "width").empty() &&
+                                svg_frag_get_attr(ot, "height").empty();
+                            const bool int_box =
+                                std::fabs(iw_box - std::round(iw_box)) <= 1e-3F &&
+                                std::fabs(ih_box - std::round(ih_box)) <= 1e-3F;
+                            if (no_wh || int_box) {
+                                constexpr size_t kSvgDimFmtBufCap = 48U;
+                                char wb[kSvgDimFmtBufCap]{}, hb[kSvgDimFmtBufCap]{};
+                                std::snprintf(wb, sizeof(wb), "%g", iw_box);
+                                std::snprintf(hb, sizeof(hb), "%g", ih_box);
+                                ot = svg_frag_set_or_replace_attr(std::move(ot), "width", wb);
+                                ot = svg_frag_set_or_replace_attr(std::move(ot), "height", hb);
+                                sxml.replace(sp, sg - sp + 1U, ot);
+                                enc.assign(sxml.begin(), sxml.end());
+                            }
                         }
                     }
                 }
@@ -4676,12 +5452,23 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                 pdi.url_override = cache_key;
                 pdi.width = iw;
                 pdi.height = ih;
+                /* Preserve intrinsic dimensions & SVG viewBox source bytes when updating an existing image. */
+                for (const auto& ex : page->decoded_images) {
+                    if (ex.dom_node == tgt.nid && ex.pseudo_kind == tgt.role) {
+                        pdi.intrinsic_width = (ex.intrinsic_width > 0U) ? ex.intrinsic_width : ex.width;
+                        pdi.intrinsic_height = (ex.intrinsic_height > 0U) ? ex.intrinsic_height : ex.height;
+                        pdi.is_svg_img_viewbox = ex.is_svg_img_viewbox;
+                        pdi.svg_source_bytes = ex.svg_source_bytes;
+                        break;
+                    }
+                }
                 pdi.rgba.assign(rgba, rgba + px_bytes);
                 if (page->decoded_image_url_cache.size() < kMaxSubresourceCacheEntries &&
                     page->subresource_cache_bytes + px_bytes <= kMaxSubresourceCacheBytes) {
                     page->subresource_cache_bytes += px_bytes;
                     page->decoded_image_url_cache.emplace(
-                        cache_key, PageDecodedImageUrlEntry{iw, ih, pdi.rgba, false, {}});
+                        cache_key, PageDecodedImageUrlEntry{
+                            iw, ih, pdi.rgba, pdi.is_svg_img_viewbox, pdi.svg_source_bytes});
                 }
                 page->decoded_images.erase(
                     std::remove_if(page->decoded_images.begin(), page->decoded_images.end(),
@@ -4696,6 +5483,7 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
             }
         }
         std::vector<PageDecodedImage> extra_ov_images;
+        if (with_paint) {
         for (auto& pdi : page->decoded_images) {
             if (pdi.pseudo_kind != static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT)) continue;
             if (gravity_dom_node_local_name(doc, pdi.dom_node) != GRAVITY_ATOM_SVG) continue;
@@ -4996,6 +5784,7 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                 }
             }
         }
+        } /* if (with_paint) */
     }
 
     std::vector<GravityNodeIntrinsicSize> intr_sizes;
@@ -5081,6 +5870,9 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
         return st;
     }
 
+    if (svg_pixels_changed) {
+        ++page->image_content_epoch;
+    }
     page->last_damage = gravity_paint_compute_damage(
         svg_pixels_changed ? nullptr : prev_layout, page->layout,
         page->config.viewport_width, page->config.viewport_height);
@@ -5088,6 +5880,8 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
     page->style_needs_layout = false;
 
     auto rebuild_dl_only = [&]() -> GravityStatus {
+        gravity_display_list_destroy(page->display_list);
+        page->display_list = nullptr;
         std::vector<GravityNodeImageBinding> dl_imgs;
         collect_page_image_bindings(page, nullptr, &dl_imgs);
         return gravity_paint_build_display_list_chrome(
@@ -5109,9 +5903,12 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                     if (bid == GRAVITY_BOX_INVALID || !gravity_layout_get_box(page->layout, bid, &bv)) {
                         continue;
                     }
+                    const bool is_frac_box =
+                        std::fabs(bv.content_box.width - std::round(bv.content_box.width)) > 1e-3F ||
+                        std::fabs(bv.content_box.height - std::round(bv.content_box.height)) > 1e-3F;
                     const uint32_t lw = static_cast<uint32_t>(std::lround(bv.content_box.width));
                     const uint32_t lh = static_cast<uint32_t>(std::lround(bv.content_box.height));
-                    if (lw == 0U || lh == 0U || (lw == pdi.width && lh == pdi.height) ||
+                    if (is_frac_box || lw == 0U || lh == 0U || (lw == pdi.width && lh == pdi.height) ||
                         lw > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) ||
                         lh > static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM)) {
                         continue;
@@ -5119,6 +5916,11 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                     std::string sxml(
                         reinterpret_cast<const char*>(pdi.svg_source_bytes.data()),
                         pdi.svg_source_bytes.size());
+                    /* SVG 2 §13.5.4: vector-effect="non-scaling-stroke" depends on the outer zoom/transform
+                       scaling factor relative to the intrinsic SVG coordinate system; preserve original decode. */
+                    if (sxml.find("non-scaling-stroke") != std::string::npos) {
+                        continue;
+                    }
                     size_t sp = std::string::npos;
                     for (size_t k = 0U; k + 4U <= sxml.size(); ++k) {
                         if (sxml[k] == '<' &&
@@ -5159,6 +5961,55 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                         page->config.image_port.free_image(rgba, rgba_len, page->config.image_port.user_ctx);
                     }
                     continue;
+                }
+                /* WHATWG HTML §4.8.9: composite standard UA play-button badge on <video controls poster>. */
+                if (pdi.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT) &&
+                    !pdi.is_video_poster_composited && pdi.dom_node != GRAVITY_NODE_INVALID &&
+                    gravity_dom_node_kind(doc, pdi.dom_node) == GRAVITY_NODE_ELEMENT &&
+                    gravity_str_eq_ascii_ci(gravity_dom_node_tag_name(doc, pdi.dom_node), {"video", 5U})) {
+                    const GravityAtom ctrl_atom =
+                        gravity_atom_lookup(gravity_document_atoms_const(doc), "controls", 8U);
+                    if (ctrl_atom != GRAVITY_ATOM_INVALID &&
+                        gravity_dom_element_has_attr(doc, pdi.dom_node, ctrl_atom)) {
+                        composite_video_poster_controls_overlay(pdi.rgba, pdi.width, pdi.height);
+                        pdi.is_video_poster_composited = true;
+                        rescaled_abspos_svg = true;
+                    }
+                }
+                /* Track 1F: high-quality Lanczos-3 / Mitchell-Netravali layout-box resampling for scaled raster <img>. */
+                if (!pdi.is_svg_img_viewbox &&
+                    pdi.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_CONTENT) &&
+                    page->config.image_resample_filter != GRAVITY_IMAGE_RESAMPLE_BILINEAR &&
+                    pdi.dom_node != GRAVITY_NODE_INVALID &&
+                    gravity_dom_node_local_name(doc, pdi.dom_node) == GRAVITY_ATOM_IMG &&
+                    !pdi.rgba.empty()) {
+                    const GravityBoxId bid = gravity_layout_box_for_node(page->layout, pdi.dom_node);
+                    GravityLayoutBoxView bv{};
+                    if (bid != GRAVITY_BOX_INVALID && gravity_layout_get_box(page->layout, bid, &bv)) {
+                        const uint32_t lw = static_cast<uint32_t>(std::lround(bv.content_box.width));
+                        const uint32_t lh = static_cast<uint32_t>(std::lround(bv.content_box.height));
+                        if (lw > 0U && lh > 0U && (lw != pdi.width || lh != pdi.height) &&
+                            lw <= static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) &&
+                            lh <= static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM) &&
+                            static_cast<uint64_t>(lw) * lh <= kMaxResampledImagePixels) {
+                            if (pdi.source_rgba.empty()) {
+                                pdi.source_rgba = pdi.rgba;
+                                pdi.source_width = pdi.width;
+                                pdi.source_height = pdi.height;
+                            }
+                            if (pdi.intrinsic_width == 0U) pdi.intrinsic_width = pdi.source_width;
+                            if (pdi.intrinsic_height == 0U) pdi.intrinsic_height = pdi.source_height;
+                            std::vector<uint8_t> resampled;
+                            if (resample_rgba_surface(
+                                    pdi.source_rgba.data(), pdi.source_width, pdi.source_height,
+                                    lw, lh, page->config.image_resample_filter, resampled)) {
+                                pdi.width = lw;
+                                pdi.height = lh;
+                                pdi.rgba = std::move(resampled);
+                                rescaled_abspos_svg = true;
+                            }
+                        }
+                    }
                 }
                 if (gravity_dom_node_local_name(doc, pdi.dom_node) != GRAVITY_ATOM_SVG) continue;
                 const GravityComputedStyle* cs = gravity_css_style_for_node(page->styles, pdi.dom_node);
@@ -5218,9 +6069,14 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                 }
             }
         }
+        if (rescaled_abspos_svg) {
+            ++page->image_content_epoch;
+        }
         const bool had_subframes = !page->subframes.empty();
         sync_and_render_subframes(page);
         if (!rescaled_abspos_svg && !had_subframes && page->subframes.empty()) {
+            gravity_display_list_destroy(page->display_list);
+            page->display_list = nullptr;
             st = gravity_paint_build_display_list_chrome(
                 page->layout, img_bindings.empty() ? nullptr : img_bindings.data(), img_bindings.size(),
                 page->config.enable_scrollbar_chrome, page->allocator, &page->display_list);
@@ -6655,6 +7511,59 @@ GravityGlyphPort page_composite_glyph_port(GravityPage* page) noexcept {
         }
         return false;
     };
+    port.rasterize_shaped_run_subpixel =
+        [](const char* utf8, size_t utf8_len, float fs, uint16_t weight, uint8_t direction,
+           const char* fam, size_t fam_len, bool italic, float origin_x_subpixel,
+           const GravityShapedGlyph** out_glyphs, size_t* out_count, void** out_run_token,
+           void* ctx) -> bool {
+        const auto* p = static_cast<const GravityPage*>(ctx);
+        if (p == nullptr) return false;
+        if (const PageLoadedFontFace* wf =
+                page_select_web_font_for_run(p, fam, fam_len, weight, italic, utf8, utf8_len, 0U)) {
+            const GravityGlyphPort& gp = wf->face.glyph_port;
+            void* inner = nullptr;
+            bool ok = false;
+            if (gp.rasterize_shaped_run_subpixel != nullptr) {
+                ok = gp.rasterize_shaped_run_subpixel(
+                    utf8, utf8_len, fs, weight, direction, fam, fam_len, italic, origin_x_subpixel,
+                    out_glyphs, out_count, &inner, gp.user_ctx);
+            } else if (gp.rasterize_shaped_run != nullptr) {
+                ok = gp.rasterize_shaped_run(
+                    utf8, utf8_len, fs, weight, direction, out_glyphs, out_count, &inner, gp.user_ctx);
+            }
+            if (ok) {
+                if (out_run_token != nullptr) {
+                    *out_run_token =
+                        (inner != nullptr && gp.free_shaped_run != nullptr)
+                            ? new (std::nothrow) CompositePortToken{inner, gp.free_shaped_run, gp.user_ctx}
+                            : nullptr;
+                }
+                return true;
+            }
+        }
+        const GravityGlyphPort& cfg_gp = p->config.glyph_port;
+        void* inner = nullptr;
+        bool ok = false;
+        if (cfg_gp.rasterize_shaped_run_subpixel != nullptr) {
+            ok = cfg_gp.rasterize_shaped_run_subpixel(
+                utf8, utf8_len, fs, weight, direction, fam, fam_len, italic, origin_x_subpixel,
+                out_glyphs, out_count, &inner, cfg_gp.user_ctx);
+        } else if (cfg_gp.rasterize_shaped_run_family != nullptr) {
+            ok = cfg_gp.rasterize_shaped_run_family(
+                utf8, utf8_len, fs, weight, direction, fam, fam_len, italic,
+                out_glyphs, out_count, &inner, cfg_gp.user_ctx);
+        } else if (cfg_gp.rasterize_shaped_run != nullptr) {
+            ok = cfg_gp.rasterize_shaped_run(
+                utf8, utf8_len, fs, weight, direction, out_glyphs, out_count, &inner, cfg_gp.user_ctx);
+        }
+        if (ok && out_run_token != nullptr) {
+            *out_run_token =
+                (inner != nullptr && cfg_gp.free_shaped_run != nullptr)
+                    ? new (std::nothrow) CompositePortToken{inner, cfg_gp.free_shaped_run, cfg_gp.user_ctx}
+                    : nullptr;
+        }
+        return ok;
+    };
     return port;
 }
 
@@ -7111,10 +8020,23 @@ void run_single_script_node(GravityPage* page,
                             GravityHttpResponse* resp = nullptr;
                             if (gravity_net_fetch(req, &page->config.transport, page->allocator, &resp) ==
                                 GRAVITY_OK) {
+                                const uint16_t hst = gravity_net_response_status(resp);
                                 size_t bl = 0U;
                                 const uint8_t* bd = gravity_net_response_body(resp, &bl);
-                                if (bd != nullptr && bl > 0U) {
+                                const bool ok_body =
+                                    (hst >= GRAVITY_HTTP_STATUS_OK && hst < 300U && bd != nullptr && bl > 0U);
+                                if (ok_body) {
                                     source_code.assign(reinterpret_cast<const char*>(bd), bl);
+                                    if (page->subresource_cache.size() < kMaxSubresourceCacheEntries &&
+                                        page->subresource_cache_bytes + bl <= kMaxSubresourceCacheBytes) {
+                                        page->subresource_cache_bytes += bl;
+                                        page->subresource_cache.emplace(
+                                            source_url,
+                                            PageSubresourceCacheEntry{true, std::vector<uint8_t>(bd, bd + bl)});
+                                    }
+                                } else if (page->subresource_cache.size() < kMaxSubresourceCacheEntries) {
+                                    page->subresource_cache.emplace(
+                                        source_url, PageSubresourceCacheEntry{false, {}});
                                 }
                                 gravity_net_response_destroy(resp);
                             }
@@ -7242,8 +8164,12 @@ bool compute_and_serialize_node_style_ex(GravityPage* target,
         std::vector<const GravityCssStylesheet*> ordered_sh;
         std::vector<GravityNodeId> ordered_sc;
         GravityCssResolveOptions copts{};
-        if (resolve_page_styles_only(target, owned_sh, ordered_sh, ordered_sc, copts) == GRAVITY_OK) {
-            target->style_needs_layout = true;
+        bool styles_recomputed = true;
+        if (resolve_page_styles_only(target, owned_sh, ordered_sh, ordered_sc, copts,
+                                     &styles_recomputed) == GRAVITY_OK) {
+            if (styles_recomputed) {
+                target->style_needs_layout = true;
+            }
             gravity_dom_clear_dirty_subtree(doc, gravity_document_root(doc));
         }
         for (GravityCssStylesheet* sh : owned_sh) gravity_css_stylesheet_destroy(sh);
@@ -7281,7 +8207,10 @@ bool compute_and_serialize_node_style_ex(GravityPage* target,
            needs_used_box_dim(st->margin.bottom) || needs_used_box_dim(st->margin.left) ||
            needs_used_box_dim(st->padding.top) || needs_used_box_dim(st->padding.right) ||
            needs_used_box_dim(st->padding.bottom) || needs_used_box_dim(st->padding.left))));
-    if (st != nullptr && st->display != GRAVITY_DISPLAY_NONE &&
+    const bool node_connected =
+        (doc != nullptr && node != GRAVITY_NODE_INVALID &&
+         gravity_dom_tree_root(doc, node) == gravity_document_root(doc));
+    if (st != nullptr && st->display != GRAVITY_DISPLAY_NONE && node_connected &&
         !target->is_flushing_layout && doc != nullptr &&
         (target->layout == nullptr ||
          (needs_layout_for_computed &&
@@ -9614,6 +10543,170 @@ void ensure_page_script_coordinator(GravityPage* page) {
 
     gravity_script_coordinator_create(
         &page->config.script_port, &host, page->allocator, &page->scripts);
+    if (page->scripts != nullptr && page->config.has_deterministic_random_seed) {
+        /* Mulberry32 deterministic PRNG bootstrap seeded from 64-bit SplitMix64 of configured seed. */
+        constexpr uint64_t kSplitMixIncrement = 0x9E3779B97F4A7C15ULL;
+        constexpr uint64_t kSplitMixMul1 = 0xBF58476D1CE4E5B9ULL;
+        constexpr uint64_t kSplitMixMul2 = 0x94D049BB133111EBULL;
+        constexpr uint32_t kSplitMixShift1 = 30U;
+        constexpr uint32_t kSplitMixShift2 = 27U;
+        constexpr uint32_t kSplitMixShift3 = 31U;
+        constexpr uint64_t kLow32Mask = 0xFFFFFFFFULL;
+        constexpr size_t kPrngBootstrapBufCap = 384U;
+        const uint64_t z0 = page->config.deterministic_random_seed + kSplitMixIncrement;
+        const uint64_t z1 = (z0 ^ (z0 >> kSplitMixShift1)) * kSplitMixMul1;
+        const uint64_t z2 = (z1 ^ (z1 >> kSplitMixShift2)) * kSplitMixMul2;
+        const uint32_t s32 = static_cast<uint32_t>((z2 ^ (z2 >> kSplitMixShift3)) & kLow32Mask);
+        char prng_js[kPrngBootstrapBufCap]{};
+        std::snprintf(
+            prng_js, sizeof(prng_js),
+            "(function(){var a=%u>>>0;Math.random=function(){"
+            "a=(a+0x6D2B79F5)>>>0;var t=Math.imul(a^(a>>>15),1|a);"
+            "t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};})();",
+            s32);
+        (void)gravity_script_execute_typed(
+            page->scripts, prng_js, std::strlen(prng_js), "gravity:seed-random", false, false, false);
+    }
+}
+
+/* WHATWG HTML §4.12.1.1 & §4.2.4: parallel-prefetch and execute dynamically inserted <script>
+   elements and fetch newly inserted <link rel="stylesheet"> elements, dispatching 'load' events. */
+bool execute_dynamic_scripts_and_links(GravityPage* page) {
+    if (page == nullptr || page->document == nullptr) return false;
+    GravityDocument* doc = page->document;
+    page->last_dyn_script_scan_nodes = gravity_document_node_count(doc);
+    bool did_work = false;
+
+    /* 1. Scan connected <link rel="stylesheet"> and unstarted <script> elements in document order. */
+    std::vector<std::pair<GravityNodeId, std::string>> new_links;
+    std::vector<GravityNodeId> pending_scripts;
+    const std::string def_style_set = find_active_default_style_set(doc);
+    const GravityAtomTable* atoms_ro = gravity_document_atoms_const(doc);
+    const GravityAtom ma_ro = gravity_atom_lookup(atoms_ro, "media", 5U);
+    GravityCssResolveOptions mopts = gravity_css_default_resolve_options();
+    mopts.viewport_width_px = static_cast<float>(page->config.viewport_width);
+    mopts.viewport_height_px = static_cast<float>(page->config.viewport_height);
+    mopts.root_font_px = page->config.root_font_px;
+    mopts.prefers_dark_color_scheme = page->config.prefers_dark_color_scheme;
+
+    std::vector<GravityNodeId> stk;
+    const GravityNodeId root = gravity_document_root(doc);
+    if (root != GRAVITY_NODE_INVALID) stk.push_back(root);
+    while (!stk.empty()) {
+        const GravityNodeId nid = stk.back();
+        stk.pop_back();
+        if (gravity_dom_node_kind(doc, nid) == GRAVITY_NODE_ELEMENT) {
+            const GravityAtom ltag = gravity_dom_node_local_name(doc, nid);
+            if (ltag == GRAVITY_ATOM_LINK &&
+                page->fired_link_load_nodes.find(nid) == page->fired_link_load_nodes.end()) {
+                GravityStrSpan rel{}, href{};
+                if (gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_REL, &rel) &&
+                    gravity_dom_element_get_attr(doc, nid, GRAVITY_ATOM_ATTR_HREF, &href) &&
+                    link_stylesheet_is_active(doc, nid, rel, def_style_set) &&
+                    href.data != nullptr && href.length > 0U) {
+                    bool media_ok = true;
+                    GravityStrSpan msp{};
+                    if (ma_ro != GRAVITY_ATOM_INVALID &&
+                        gravity_dom_element_get_attr(doc, nid, ma_ro, &msp) &&
+                        msp.data != nullptr && msp.length > 0U) {
+                        media_ok = gravity_css_eval_media_query(msp.data, msp.length, &mopts);
+                    }
+                    if (media_ok) {
+                        new_links.emplace_back(nid, std::string(href.data, href.length));
+                    }
+                }
+            } else if (ltag == GRAVITY_ATOM_SCRIPT &&
+                       page->scripts != nullptr &&
+                       !gravity_dom_is_script_started(doc, nid)) {
+                pending_scripts.push_back(nid);
+            }
+        }
+        for (GravityNodeId ch = gravity_dom_node_last_child(doc, nid);
+             ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_prev_sibling(doc, ch)) {
+            stk.push_back(ch);
+        }
+    }
+
+    if (!new_links.empty()) {
+        std::vector<std::string> link_urls;
+        link_urls.reserve(new_links.size());
+        for (const auto& [lnid, lhref] : new_links) {
+            bool already_loaded = false;
+            for (const auto& e : page->external_sheet_entries) {
+                if (e.first == lhref) { already_loaded = true; break; }
+            }
+            if (!already_loaded) link_urls.push_back(lhref);
+            (void)lnid;
+        }
+        if (!link_urls.empty()) {
+            fetch_linked_stylesheets(page, link_urls);
+            gravity_dom_mark_dirty(doc, root, GRAVITY_DIRTY_STYLE | GRAVITY_DIRTY_LAYOUT);
+            did_work = true;
+        }
+        for (const auto& [lnid, lhref] : new_links) {
+            page->fired_link_load_nodes.insert(lnid);
+            if (page->scripts != nullptr) {
+                (void)gravity_script_dispatch_dom_event(page->scripts, "load", lnid);
+            }
+            (void)lhref;
+        }
+    }
+
+    if (!pending_scripts.empty() && page->scripts != nullptr) {
+        /* Parallel prefetch all uncached external script URLs in this wave. */
+        if (page->config.transport.execute != nullptr && !page_subresource_budget_exceeded(page)) {
+            std::vector<PrefetchJob> sjobs;
+            for (const GravityNodeId sn : pending_scripts) {
+                GravityStrSpan src{};
+                if (!gravity_dom_element_get_attr(doc, sn, GRAVITY_ATOM_ATTR_SRC, &src) ||
+                    src.data == nullptr || src.length == 0U) {
+                    continue;
+                }
+                const std::string_view sv(src.data, src.length);
+                if (sv.starts_with("data:") || sv.starts_with("javascript:") || sv.starts_with("blob:")) {
+                    continue;
+                }
+                GravityUrl* resolved = nullptr;
+                if (gravity_url_parse(sv.data(), sv.size(), page->url, page->allocator, &resolved) ==
+                        GRAVITY_OK &&
+                    resolved != nullptr) {
+                    const bool allowed =
+                        (page->csp == nullptr ||
+                         gravity_csp_allows_url(page->csp, GRAVITY_CSP_SCRIPT_SRC, resolved));
+                    if (allowed) {
+                        const GravityStrSpan href = gravity_url_href(resolved);
+                        if (href.data != nullptr && href.length > 0U) {
+                            sjobs.push_back(PrefetchJob{
+                                std::string(href.data, href.length),
+                                GRAVITY_FETCH_MODE_NO_CORS,
+                                GRAVITY_CREDENTIALS_SAME_ORIGIN,
+                                true});
+                        }
+                    }
+                    gravity_url_destroy(resolved);
+                }
+            }
+            if (!sjobs.empty()) {
+                prefetch_subresources_parallel(page, sjobs);
+            }
+        }
+        for (const GravityNodeId sn : pending_scripts) {
+            if (gravity_dom_is_script_started(doc, sn)) continue;
+            GravityStrSpan src{};
+            const bool has_src =
+                gravity_dom_element_get_attr(doc, sn, GRAVITY_ATOM_ATTR_SRC, &src) &&
+                src.data != nullptr && src.length > 0U;
+            page->script_state.handled_scripts.push_back(sn);
+            run_single_script_node(page, doc, sn, nullptr, 0U, nullptr);
+            did_work = true;
+            if (has_src && page->fired_script_load_nodes.insert(sn).second) {
+                (void)gravity_script_dispatch_dom_event(page->scripts, "load", sn);
+            }
+        }
+        gravity_script_pump_microtasks(page->scripts);
+    }
+    return did_work;
 }
 
 void on_page_element_created(GravityDocument* doc,
@@ -9679,6 +10772,46 @@ void run_page_scripts(GravityPage* page, const std::vector<GravityNodeId>& scrip
     }
     ensure_page_script_coordinator(page);
     if (page->scripts == nullptr) return;
+
+    /* Parallel prefetch any external <script src> not yet in subresource_cache. */
+    if (page->config.transport.execute != nullptr && !script_nodes.empty() &&
+        !page_subresource_budget_exceeded(page)) {
+        std::vector<PrefetchJob> sjobs;
+        for (const GravityNodeId sn : script_nodes) {
+            if (gravity_dom_is_script_started(page->document, sn)) continue;
+            GravityStrSpan src{};
+            if (!gravity_dom_element_get_attr(page->document, sn, GRAVITY_ATOM_ATTR_SRC, &src) ||
+                src.data == nullptr || src.length == 0U) {
+                continue;
+            }
+            const std::string_view sv(src.data, src.length);
+            if (sv.starts_with("data:") || sv.starts_with("javascript:") || sv.starts_with("blob:")) {
+                continue;
+            }
+            GravityUrl* resolved = nullptr;
+            if (gravity_url_parse(sv.data(), sv.size(), page->url, page->allocator, &resolved) ==
+                    GRAVITY_OK &&
+                resolved != nullptr) {
+                const bool allowed =
+                    (page->csp == nullptr ||
+                     gravity_csp_allows_url(page->csp, GRAVITY_CSP_SCRIPT_SRC, resolved));
+                if (allowed) {
+                    const GravityStrSpan href = gravity_url_href(resolved);
+                    if (href.data != nullptr && href.length > 0U) {
+                        sjobs.push_back(PrefetchJob{
+                            std::string(href.data, href.length),
+                            GRAVITY_FETCH_MODE_NO_CORS,
+                            GRAVITY_CREDENTIALS_SAME_ORIGIN,
+                            true});
+                    }
+                }
+                gravity_url_destroy(resolved);
+            }
+        }
+        if (!sjobs.empty()) {
+            prefetch_subresources_parallel(page, sjobs);
+        }
+    }
 
     for (const GravityNodeId sn : script_nodes) {
         if (gravity_dom_is_script_started(page->document, sn) ||
@@ -9750,6 +10883,12 @@ void run_page_scripts(GravityPage* page, const std::vector<GravityNodeId>& scrip
         }
         page->script_state.post_parse_document_write.clear();
     }
+
+    /* Execute dynamically injected <script> and <link rel="stylesheet"> waves (e.g. module loaders). */
+    for (size_t wave = 0U; wave < kMaxDynamicScriptWaves; ++wave) {
+        if (page_subresource_budget_exceeded(page)) break;
+        if (!execute_dynamic_scripts_and_links(page)) break;
+    }
 }
 
 } /* namespace */
@@ -9780,6 +10919,15 @@ GravityPage* gravity_page_create(const GravityPageConfig* config) {
     auto* page = new (mem) GravityPage();
     page->allocator = alloc;
     page->config = cfg;
+    if (cfg.snapshot_dir_utf8 != nullptr && cfg.snapshot_dir_utf8[0] != '\0') {
+        page->snapshot_dir.assign(cfg.snapshot_dir_utf8);
+        page->underlying_transport = cfg.transport;
+        page->snapshot_transport_active = true;
+        page->config.transport = GravityTransportPort{};
+        page->config.transport.execute = &snapshot_transport_execute;
+        page->config.transport.user_ctx = page;
+        page->config.snapshot_dir_utf8 = page->snapshot_dir.c_str();
+    }
     if (page->config.viewport_width == 0U) page->config.viewport_width = GRAVITY_DEFAULT_VIEWPORT_WIDTH;
     if (page->config.viewport_height == 0U) page->config.viewport_height = GRAVITY_DEFAULT_VIEWPORT_HEIGHT;
     if (page->config.root_font_px <= 0.0F) {
@@ -10158,9 +11306,9 @@ static GravityStatus load_page_html_impl(GravityPage* page,
     }
     page->load_clock_ms = current_clock_ms(page);
     gravity_dom_clear_dirty_subtree(page->document, gravity_document_root(page->document));
-    const GravityStatus rst = gravity_page_render(page);
-    if (rst != GRAVITY_OK) return rst;
-    return gravity_page_tick(page, 0U);
+    const GravityStatus tst = gravity_page_tick(page, 0U);
+    if (tst != GRAVITY_OK) return tst;
+    return gravity_page_render(page);
 }
 
 extern "C" {
@@ -10264,6 +11412,9 @@ GravityStatus gravity_page_resize(GravityPage* page, uint32_t width, uint32_t he
         page->framebuffer = next_fb;
         page->config.viewport_width = width;
         page->config.viewport_height = height;
+        page->fb_rendered_valid = false;
+        page->prev_dl_cmd_hashes.clear();
+        page->prev_dl_cmd_rects.clear();
     }
     if (page->document == nullptr) return GRAVITY_OK;
     const GravityStatus st = rebuild_style_and_layout(page);
@@ -10289,14 +11440,109 @@ GravityStatus gravity_page_render(GravityPage* page) {
         return GRAVITY_ERR_INVALID_STATE;
     }
     const uint8_t clr_ch = page->transparent_fb ? 0U : static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
-    gravity_framebuffer_clear(
-        page->framebuffer,
-        GravityCssColor{clr_ch, clr_ch, clr_ch, clr_ch});
+    const uint32_t clear_rgba =
+        (static_cast<uint32_t>(clr_ch) << 24U) | (static_cast<uint32_t>(clr_ch) << 16U) |
+        (static_cast<uint32_t>(clr_ch) << 8U) | static_cast<uint32_t>(clr_ch);
     GravityRasterizeOptions ropts{};
     ropts.glyph_port = !page->loaded_fonts.empty() ? page_composite_glyph_port(page)
                                                    : page->config.glyph_port;
     ropts.job_system = page->config.job_system;
-    return gravity_paint_rasterize_ex(page->display_list, nullptr, &ropts, page->framebuffer);
+    ropts.image_resample_filter = page->config.image_resample_filter;
+    ropts.enable_subpixel_glyphs = page->config.enable_subpixel_glyphs;
+
+    const size_t cmd_count = gravity_display_list_command_count(page->display_list);
+    std::vector<uint64_t> cur_hashes(cmd_count, 0ULL);
+    std::vector<GravityRect> cur_rects(cmd_count, GravityRect{});
+    uint64_t dl_sig = fnv1a_mix_val(kPageFnvOffset, page->image_content_epoch);
+    bool has_scope_ops = false;
+    bool has_opaque_root_bg = false;
+    const float vp_w = static_cast<float>(page->config.viewport_width);
+    const float vp_h = static_cast<float>(page->config.viewport_height);
+    for (size_t i = 0U; i < cmd_count; ++i) {
+        GravityPaintCommand cmd{};
+        if (!gravity_display_list_get_command(page->display_list, i, &cmd)) continue;
+        if (is_scope_stack_paint_op(cmd.kind)) has_scope_ops = true;
+        if (i == 0U && cmd.kind == GRAVITY_PAINT_FILL_RECT &&
+            cmd.color.a == static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX) &&
+            cmd.radii.top_left <= 0.0F && cmd.radii.top_right <= 0.0F &&
+            cmd.radii.bottom_right <= 0.0F && cmd.radii.bottom_left <= 0.0F &&
+            cmd.rect.x <= 0.0F && cmd.rect.y <= 0.0F &&
+            cmd.rect.x + cmd.rect.width >= vp_w && cmd.rect.y + cmd.rect.height >= vp_h) {
+            has_opaque_root_bg = true;
+        }
+        const uint64_t ch = hash_paint_command_full(cmd);
+        cur_hashes[i] = ch;
+        cur_rects[i] = cmd.rect;
+        dl_sig = fnv1a_mix_val(dl_sig, ch);
+    }
+
+    const bool incremental_ok =
+        !page->config.disable_incremental_layout && page->fb_rendered_valid &&
+        clear_rgba == page->rendered_clear_rgba &&
+        ropts.image_resample_filter == page->rendered_resample_filter &&
+        ropts.enable_subpixel_glyphs == page->rendered_subpixel_glyphs;
+
+    if (incremental_ok && dl_sig == page->rendered_dl_signature &&
+        cmd_count == page->prev_dl_cmd_hashes.size()) {
+        page->last_damage = GravityDamageRegion{GravityRect{0.0F, 0.0F, 0.0F, 0.0F}, true, 0U};
+        return GRAVITY_OK;
+    }
+
+    if (incremental_ok && !has_scope_ops && has_opaque_root_bg &&
+        cmd_count == page->prev_dl_cmd_hashes.size() && cmd_count > 0U) {
+        float min_x = vp_w, min_y = vp_h, max_x = 0.0F, max_y = 0.0F;
+        bool any_diff = false;
+        for (size_t i = 0U; i < cmd_count; ++i) {
+            if (cur_hashes[i] == page->prev_dl_cmd_hashes[i]) continue;
+            auto expand = [&](const GravityRect& r) {
+                if (r.width <= 0.0F || r.height <= 0.0F) return;
+                min_x = std::min(min_x, r.x - kIncrementalDamagePadPx);
+                min_y = std::min(min_y, r.y - kIncrementalDamagePadPx);
+                max_x = std::max(max_x, r.x + r.width + kIncrementalDamagePadPx);
+                max_y = std::max(max_y, r.y + r.height + kIncrementalDamagePadPx);
+                any_diff = true;
+            };
+            expand(cur_rects[i]);
+            expand(page->prev_dl_cmd_rects[i]);
+        }
+        if (any_diff) {
+            min_x = std::clamp(std::floor(min_x), 0.0F, vp_w);
+            min_y = std::clamp(std::floor(min_y), 0.0F, vp_h);
+            max_x = std::clamp(std::ceil(max_x), 0.0F, vp_w);
+            max_y = std::clamp(std::ceil(max_y), 0.0F, vp_h);
+            const float dw = std::max(0.0F, max_x - min_x);
+            const float dh = std::max(0.0F, max_y - min_y);
+            if (dw > 0.0F && dh > 0.0F &&
+                (dw * dh) < (vp_w * vp_h * kIncrementalPartialRepaintAreaRatio)) {
+                const GravityRect damage_clip{min_x, min_y, dw, dh};
+                const GravityStatus pst =
+                    gravity_paint_rasterize_ex(page->display_list, &damage_clip, &ropts, page->framebuffer);
+                if (pst == GRAVITY_OK) {
+                    page->rendered_dl_signature = dl_sig;
+                    page->prev_dl_cmd_hashes = std::move(cur_hashes);
+                    page->prev_dl_cmd_rects = std::move(cur_rects);
+                    page->last_damage = GravityDamageRegion{damage_clip, false, 1U};
+                }
+                return pst;
+            }
+        }
+    }
+
+    gravity_framebuffer_clear(
+        page->framebuffer,
+        GravityCssColor{clr_ch, clr_ch, clr_ch, clr_ch});
+    const GravityStatus rst =
+        gravity_paint_rasterize_ex(page->display_list, nullptr, &ropts, page->framebuffer);
+    if (rst == GRAVITY_OK) {
+        page->fb_rendered_valid = true;
+        page->rendered_dl_signature = dl_sig;
+        page->rendered_clear_rgba = clear_rgba;
+        page->rendered_resample_filter = ropts.image_resample_filter;
+        page->rendered_subpixel_glyphs = ropts.enable_subpixel_glyphs;
+        page->prev_dl_cmd_hashes = std::move(cur_hashes);
+        page->prev_dl_cmd_rects = std::move(cur_rects);
+    }
+    return rst;
 }
 
 GravityStatus gravity_page_invalidate_and_relayout(GravityPage* page) {
@@ -10629,10 +11875,14 @@ GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms) {
     page->virtual_clock_ms += advance_ms;
     const uint64_t now = current_clock_ms(page);
 
-    /* 1. Flush any queued async scripts */
+    /* 1. Flush any queued async scripts & execute dynamically inserted <script>/<link> elements */
     if (page->scripts != nullptr && gravity_script_pending_async_count(page->scripts) > 0U) {
         const GravityStatus ast = gravity_script_flush_async_queue(page->scripts);
         if (ast != GRAVITY_OK) return ast;
+    }
+    if (page->document != nullptr && !page_subresource_budget_exceeded(page) &&
+        gravity_document_node_count(page->document) != page->last_dyn_script_scan_nodes) {
+        (void)execute_dynamic_scripts_and_links(page);
     }
 
     /* 2. Complete any pending async fetches (parallelized across bounded workers, delivered in order) */
@@ -10828,11 +12078,14 @@ GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms) {
         if (n_workers == 1U) {
             for (size_t i = 0U; i < batch.size(); ++i) exec_one(i);
         } else {
+            std::atomic<size_t> next_fetch_idx{0U};
             std::vector<std::thread> workers;
             workers.reserve(n_workers);
             for (size_t w = 0U; w < n_workers; ++w) {
-                workers.emplace_back([&, w]() {
-                    for (size_t i = w; i < batch.size(); i += n_workers) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        const size_t i = next_fetch_idx.fetch_add(1U, std::memory_order_relaxed);
+                        if (i >= batch.size()) break;
                         exec_one(i);
                     }
                 });
@@ -11133,14 +12386,28 @@ GravityStatus gravity_page_tick(GravityPage* page, uint64_t advance_ms) {
             }
         }
         if (page->styles != nullptr) {
+            /* CSS Animations 1 §4.2: elements with display:none or already-finished finite
+               animations do not drive visual animation frames. */
             const size_t n_nodes = page->document != nullptr ? gravity_document_node_count(page->document) : 0U;
             for (size_t id = 1U; id <= n_nodes; ++id) {
-                const GravityComputedStyle* cs =
-                    gravity_css_style_for_node(page->styles, static_cast<GravityNodeId>(id));
-                if (cs != nullptr && cs->animation_duration_sec > 0.0F && cs->animation_name[0] != '\0') {
-                    visual_dirty = true;
-                    break;
+                const GravityNodeId nid = static_cast<GravityNodeId>(id);
+                const GravityComputedStyle* cs = gravity_css_style_for_node(page->styles, nid);
+                if (cs == nullptr || cs->display == GRAVITY_DISPLAY_NONE ||
+                    cs->animation_duration_sec <= 0.0F || cs->animation_name[0] == '\0') {
+                    continue;
                 }
+                if (std::isfinite(cs->animation_iteration_count) &&
+                    cs->animation_iteration_count > 0.0F) {
+                    const GravityComputedStyleExt* aex =
+                        gravity_css_style_ext_for_node(page->styles, nid);
+                    const float delay_s =
+                        (aex != nullptr && aex->animation_delay_s > 0.0F) ? aex->animation_delay_s : 0.0F;
+                    constexpr float kAnimEndEpsilonSec = 0.05F;
+                    const float end_s = delay_s + cs->animation_duration_sec * cs->animation_iteration_count;
+                    if (page->animation_time_sec > end_s + kAnimEndEpsilonSec) continue;
+                }
+                visual_dirty = true;
+                break;
             }
         }
     }

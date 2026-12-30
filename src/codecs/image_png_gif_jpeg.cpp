@@ -1767,4 +1767,237 @@ GravityStatus decode_ico_frame(const uint8_t* bytes,
     return GRAVITY_OK;
 }
 
+/* Separable premultiplied-alpha image resampling (Bilinear, Mitchell-Netravali B=1/3 C=1/3, Lanczos-3). */
+namespace {
+
+constexpr double kResamplePi = 3.14159265358979323846;
+constexpr double kResampleZeroEps = 1.0e-8;
+constexpr double kResampleAlphaEps = 1.0e-6;
+constexpr double kResampleBilinearRadius = 1.0;
+constexpr double kResampleMitchellRadius = 2.0;
+constexpr double kResampleLanczosRadius = static_cast<double>(GRAVITY_IMAGE_RESAMPLE_LANCZOS_A);
+constexpr double kMitchellB =
+    static_cast<double>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_B_NUM) /
+    static_cast<double>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_B_DEN);
+constexpr double kMitchellC =
+    static_cast<double>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_C_NUM) /
+    static_cast<double>(GRAVITY_IMAGE_RESAMPLE_MITCHELL_C_DEN);
+constexpr double kMitchellDivisor = 6.0;
+constexpr double kResampleHalf = 0.5;
+constexpr uint32_t kMaxResampleDim = static_cast<uint32_t>(GRAVITY_MAX_IMAGE_DIM);
+
+double eval_resample_kernel(double x, GravityImageResampleFilter filter) noexcept {
+    const double ax = std::fabs(x);
+    if (filter == GRAVITY_IMAGE_RESAMPLE_BILINEAR) {
+        return ax < kResampleBilinearRadius ? (1.0 - ax) : 0.0;
+    }
+    if (filter == GRAVITY_IMAGE_RESAMPLE_MITCHELL) {
+        if (ax < 1.0) {
+            return (((12.0 - 9.0 * kMitchellB - 6.0 * kMitchellC) * ax +
+                     (-18.0 + 12.0 * kMitchellB + 6.0 * kMitchellC)) *
+                        ax * ax +
+                    (6.0 - 2.0 * kMitchellB)) /
+                   kMitchellDivisor;
+        }
+        if (ax < kResampleMitchellRadius) {
+            return ((((-kMitchellB - 6.0 * kMitchellC) * ax +
+                      (6.0 * kMitchellB + 30.0 * kMitchellC)) *
+                         ax +
+                     (-12.0 * kMitchellB - 48.0 * kMitchellC)) *
+                        ax +
+                    (8.0 * kMitchellB + 24.0 * kMitchellC)) /
+                   kMitchellDivisor;
+        }
+        return 0.0;
+    }
+    /* GRAVITY_IMAGE_RESAMPLE_LANCZOS3 */
+    if (ax < kResampleZeroEps) return 1.0;
+    if (ax >= kResampleLanczosRadius) return 0.0;
+    const double pix = kResamplePi * ax;
+    const double pix_a = pix / kResampleLanczosRadius;
+    return (std::sin(pix) / pix) * (std::sin(pix_a) / pix_a);
+}
+
+double kernel_radius_for(GravityImageResampleFilter filter) noexcept {
+    if (filter == GRAVITY_IMAGE_RESAMPLE_BILINEAR) return kResampleBilinearRadius;
+    if (filter == GRAVITY_IMAGE_RESAMPLE_MITCHELL) return kResampleMitchellRadius;
+    return kResampleLanczosRadius;
+}
+
+struct ResampleTapRow {
+    int start_idx = 0;
+    uint32_t tap_count = 0U;
+    size_t weight_offset = 0U;
+};
+
+void build_1d_resample_table(uint32_t src_dim,
+                             uint32_t dst_dim,
+                             GravityImageResampleFilter filter,
+                             std::vector<ResampleTapRow>& out_rows,
+                             std::vector<float>& out_weights) {
+    out_rows.resize(dst_dim);
+    out_weights.clear();
+    const double scale = static_cast<double>(src_dim) / static_cast<double>(dst_dim);
+    const double filter_scale = (scale > 1.0) ? scale : 1.0;
+    const double inv_filter_scale = 1.0 / filter_scale;
+    const double support = kernel_radius_for(filter) * filter_scale;
+
+    for (uint32_t d = 0U; d < dst_dim; ++d) {
+        const double center = (static_cast<double>(d) + kResampleHalf) * scale - kResampleHalf;
+        const int left = std::max(0, static_cast<int>(std::floor(center - support)));
+        const int right = std::min(static_cast<int>(src_dim) - 1,
+                                   static_cast<int>(std::ceil(center + support)));
+        ResampleTapRow row{};
+        row.start_idx = left;
+        row.weight_offset = out_weights.size();
+        double wsum = 0.0;
+        for (int s = left; s <= right; ++s) {
+            const double w = eval_resample_kernel((static_cast<double>(s) - center) * inv_filter_scale, filter);
+            out_weights.push_back(static_cast<float>(w));
+            wsum += w;
+        }
+        row.tap_count = static_cast<uint32_t>(right - left + 1);
+        if (std::fabs(wsum) > kResampleZeroEps) {
+            const double inv_sum = 1.0 / wsum;
+            for (uint32_t t = 0U; t < row.tap_count; ++t) {
+                out_weights[row.weight_offset + t] =
+                    static_cast<float>(static_cast<double>(out_weights[row.weight_offset + t]) * inv_sum);
+            }
+        } else if (row.tap_count > 0U) {
+            const float uniform_w = 1.0F / static_cast<float>(row.tap_count);
+            for (uint32_t t = 0U; t < row.tap_count; ++t) {
+                out_weights[row.weight_offset + t] = uniform_w;
+            }
+        }
+        out_rows[d] = row;
+    }
+}
+
+} /* namespace */
+
+GravityStatus resample_rgba_image(const uint8_t* src_rgba,
+                                  uint32_t src_w,
+                                  uint32_t src_h,
+                                  uint32_t dst_w,
+                                  uint32_t dst_h,
+                                  GravityImageResampleFilter filter,
+                                  std::vector<uint8_t>& out_rgba) {
+    if (src_rgba == nullptr || src_w == 0U || src_h == 0U || dst_w == 0U || dst_h == 0U ||
+        src_w > kMaxResampleDim || src_h > kMaxResampleDim ||
+        dst_w > kMaxResampleDim || dst_h > kMaxResampleDim) {
+        return GRAVITY_ERR_INVALID_ARG;
+    }
+    size_t dst_pixels = 0U;
+    size_t dst_bytes = 0U;
+    if (!gravity_checked_mul_size(static_cast<size_t>(dst_w), static_cast<size_t>(dst_h), &dst_pixels) ||
+        !gravity_checked_mul_size(dst_pixels, kRgbaStride, &dst_bytes)) {
+        return GRAVITY_ERR_OVERFLOW;
+    }
+    if (src_w == dst_w && src_h == dst_h) {
+        out_rgba.assign(src_rgba, src_rgba + dst_bytes);
+        return GRAVITY_OK;
+    }
+
+    GravityImageResampleFilter eff_filter = filter;
+    if (eff_filter == GRAVITY_IMAGE_RESAMPLE_AUTO) {
+        const bool is_downscale = (dst_w < src_w || dst_h < src_h);
+        eff_filter = is_downscale ? GRAVITY_IMAGE_RESAMPLE_LANCZOS3 : GRAVITY_IMAGE_RESAMPLE_MITCHELL;
+    }
+
+    std::vector<ResampleTapRow> x_rows;
+    std::vector<float> x_weights;
+    build_1d_resample_table(src_w, dst_w, eff_filter, x_rows, x_weights);
+
+    std::vector<ResampleTapRow> y_rows;
+    std::vector<float> y_weights;
+    build_1d_resample_table(src_h, dst_h, eff_filter, y_rows, y_weights);
+
+    const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
+    const float inv_max_c = 1.0F / max_c;
+
+    /* Pass 1: Horizontal premultiplied-alpha pass (src_w x src_h -> dst_w x src_h). */
+    size_t tmp_floats = 0U;
+    size_t tmp_pixels = 0U;
+    if (!gravity_checked_mul_size(static_cast<size_t>(dst_w), static_cast<size_t>(src_h), &tmp_pixels) ||
+        !gravity_checked_mul_size(tmp_pixels, kRgbaStride, &tmp_floats)) {
+        return GRAVITY_ERR_OVERFLOW;
+    }
+    std::vector<float> tmp(tmp_floats, 0.0F);
+    for (uint32_t y = 0U; y < src_h; ++y) {
+        const uint8_t* srow = src_rgba + static_cast<size_t>(y) * src_w * kRgbaStride;
+        float* drow = tmp.data() + static_cast<size_t>(y) * dst_w * kRgbaStride;
+        for (uint32_t dx = 0U; dx < dst_w; ++dx) {
+            const ResampleTapRow& tr = x_rows[dx];
+            const float* wptr = x_weights.data() + tr.weight_offset;
+            float pr = 0.0F;
+            float pg = 0.0F;
+            float pb = 0.0F;
+            float pa = 0.0F;
+            for (uint32_t t = 0U; t < tr.tap_count; ++t) {
+                const float w = wptr[t];
+                const uint8_t* sp = srow + static_cast<size_t>(tr.start_idx + static_cast<int>(t)) * kRgbaStride;
+                const float a = static_cast<float>(sp[3]) * inv_max_c;
+                const float wa = w * a;
+                pr += (static_cast<float>(sp[0]) * inv_max_c) * wa;
+                pg += (static_cast<float>(sp[1]) * inv_max_c) * wa;
+                pb += (static_cast<float>(sp[2]) * inv_max_c) * wa;
+                pa += wa;
+            }
+            const size_t di = static_cast<size_t>(dx) * kRgbaStride;
+            drow[di + 0U] = pr;
+            drow[di + 1U] = pg;
+            drow[di + 2U] = pb;
+            drow[di + 3U] = pa;
+        }
+    }
+
+    /* Pass 2: Vertical premultiplied-alpha pass & un-premultiply (dst_w x src_h -> dst_w x dst_h). */
+    out_rgba.resize(dst_bytes);
+    for (uint32_t dy = 0U; dy < dst_h; ++dy) {
+        const ResampleTapRow& tr = y_rows[dy];
+        const float* wptr = y_weights.data() + tr.weight_offset;
+        uint8_t* orow = out_rgba.data() + static_cast<size_t>(dy) * dst_w * kRgbaStride;
+        for (uint32_t dx = 0U; dx < dst_w; ++dx) {
+            float pr = 0.0F;
+            float pg = 0.0F;
+            float pb = 0.0F;
+            float pa = 0.0F;
+            for (uint32_t t = 0U; t < tr.tap_count; ++t) {
+                const float w = wptr[t];
+                const float* tp =
+                    tmp.data() +
+                    (static_cast<size_t>(tr.start_idx + static_cast<int>(t)) * dst_w + dx) * kRgbaStride;
+                pr += tp[0] * w;
+                pg += tp[1] * w;
+                pb += tp[2] * w;
+                pa += tp[3] * w;
+            }
+            const float ca = std::clamp(pa, 0.0F, 1.0F);
+            uint8_t r8 = 0U;
+            uint8_t g8 = 0U;
+            uint8_t b8 = 0U;
+            const uint8_t a8 = static_cast<uint8_t>(std::clamp(
+                std::lround(ca * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+            if (static_cast<double>(ca) > kResampleAlphaEps) {
+                const float inv_a = 1.0F / ca;
+                const float cr = std::clamp(pr * inv_a, 0.0F, 1.0F);
+                const float cg = std::clamp(pg * inv_a, 0.0F, 1.0F);
+                const float cb = std::clamp(pb * inv_a, 0.0F, 1.0F);
+                r8 = static_cast<uint8_t>(std::clamp(
+                    std::lround(cr * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                g8 = static_cast<uint8_t>(std::clamp(
+                    std::lround(cg * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+                b8 = static_cast<uint8_t>(std::clamp(
+                    std::lround(cb * max_c), 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+            }
+            const size_t oi = static_cast<size_t>(dx) * kRgbaStride;
+            orow[oi + 0U] = r8;
+            orow[oi + 1U] = g8;
+            orow[oi + 2U] = b8;
+            orow[oi + 3U] = a8;
+        }
+    }
+    return GRAVITY_OK;
+}
+
 } /* namespace gravity::codecs_internal */
