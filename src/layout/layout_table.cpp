@@ -2835,7 +2835,7 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
                 const float avail_b = cb.content_box.width;
                 if (avail_b > used_b + kTableEps) {
                     float target_min_x = min_cx;
-                    if (valign == 2U) {
+                    if (valign == kCellVerticalAlignMiddle) {
                         target_min_x = cb.content_box.x + (avail_b - used_b) * kHalfBorder;
                     } else {
                         target_min_x = row_rev ? cb.content_box.x

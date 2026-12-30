@@ -1210,9 +1210,13 @@ bool is_unicode_punct_open_or_dash_cp(uint32_t cp) noexcept {
     }
     if (cp >= kCjkOpenMin && cp <= kCjkOpenMax) {
         /* Odd/even CJK opening brackets: U+3008,300A,300C,300E,3010,3014,3016,3018,301A,301D */
-        return cp == 0x3008U || cp == 0x300AU || cp == 0x300CU || cp == 0x300EU ||
-               cp == 0x3010U || cp == 0x3014U || cp == 0x3016U || cp == 0x3018U ||
-               cp == 0x301AU || cp == 0x301DU;
+        static constexpr uint32_t kCjkOpenBrackets[] = {
+            0x3008U, 0x300AU, 0x300CU, 0x300EU, 0x3010U,
+            0x3014U, 0x3016U, 0x3018U, 0x301AU, 0x301DU};
+        for (const uint32_t b : kCjkOpenBrackets) {
+            if (cp == b) return true;
+        }
+        return false;
     }
     return false;
 }
@@ -1227,9 +1231,10 @@ bool is_unicode_punct_general_cp(uint32_t cp) noexcept {
         return true;
     }
     /* Latin-1 punctuation: ¡ § « ¶ · » ¿ */
-    if (cp == 0x00A1U || cp == 0x00A7U || cp == 0x00ABU || cp == 0x00B6U ||
-        cp == 0x00B7U || cp == 0x00BBU || cp == 0x00BFU) {
-        return true;
+    static constexpr uint32_t kLatin1PunctChars[] = {
+        0x00A1U, 0x00A7U, 0x00ABU, 0x00B6U, 0x00B7U, 0x00BBU, 0x00BFU};
+    for (const uint32_t lp : kLatin1PunctChars) {
+        if (cp == lp) return true;
     }
     /* Myanmar punctuation (e.g. U+104A..U+104F, including U+104E) */
     static constexpr uint32_t kMyanmarPunctMin = 0x104AU;
@@ -1248,15 +1253,30 @@ bool is_unicode_punct_general_cp(uint32_t cp) noexcept {
     static constexpr uint32_t kFullwidthPunctMax = 0xFF0FU;
     static constexpr uint32_t kFullwidthColonMin = 0xFF1AU;
     static constexpr uint32_t kFullwidthColonMax = 0xFF1FU;
+    /* Excluded non-punctuation code points inside contiguous Unicode blocks */
+    static constexpr uint32_t kUnicodeLineSep = 0x2028U;
+    static constexpr uint32_t kUnicodeParaSep = 0x2029U;
+    static constexpr uint32_t kBidiEmbedMin = 0x202AU;
+    static constexpr uint32_t kBidiEmbedMax = 0x202EU;
+    static constexpr uint32_t kNarrowNbsp = 0x202FU;
+    static constexpr uint32_t kCjkIdeogSymMin = 0x3004U;
+    static constexpr uint32_t kCjkIdeogSymMax = 0x3007U;
+    static constexpr uint32_t kFullwidthDollar = 0xFF04U;
+    static constexpr uint32_t kFullwidthPlus = 0xFF0BU;
+    static constexpr uint32_t kFullwidthLt = 0xFF1CU;
+    static constexpr uint32_t kFullwidthEq = 0xFF1DU;
+    static constexpr uint32_t kFullwidthGt = 0xFF1EU;
     if ((cp >= kMyanmarPunctMin && cp <= kMyanmarPunctMax) ||
-        (cp >= kGenPunctMin && cp <= kGenPunctMax && cp != 0x2028U && cp != 0x2029U &&
-         cp != 0x202FU && !(cp >= 0x202AU && cp <= 0x202EU)) ||
-        (cp >= kCjkPunctMin && cp <= kCjkPunctMax && cp != 0x3004U && cp != 0x3005U &&
-         cp != 0x3006U && cp != 0x3007U) ||
+        (cp >= kGenPunctMin && cp <= kGenPunctMax && cp != kUnicodeLineSep &&
+         cp != kUnicodeParaSep && cp != kNarrowNbsp &&
+         !(cp >= kBidiEmbedMin && cp <= kBidiEmbedMax)) ||
+        (cp >= kCjkPunctMin && cp <= kCjkPunctMax &&
+         !(cp >= kCjkIdeogSymMin && cp <= kCjkIdeogSymMax)) ||
         (cp >= kAegeanPunctMin && cp <= kAegeanPunctMax) ||
-        (cp >= kFullwidthPunctMin && cp <= kFullwidthPunctMax && cp != 0xFF04U && cp != 0xFF0BU) ||
-        (cp >= kFullwidthColonMin && cp <= kFullwidthColonMax && cp != 0xFF1CU && cp != 0xFF1DU &&
-         cp != 0xFF1EU)) {
+        (cp >= kFullwidthPunctMin && cp <= kFullwidthPunctMax &&
+         cp != kFullwidthDollar && cp != kFullwidthPlus) ||
+        (cp >= kFullwidthColonMin && cp <= kFullwidthColonMax &&
+         cp != kFullwidthLt && cp != kFullwidthEq && cp != kFullwidthGt)) {
         return true;
     }
     return false;
@@ -2044,9 +2064,11 @@ void build_boxes_from_dom(GravityLayoutTree* tree,
         }
         const GravityBoxId b = create_box(tree, GRAVITY_BOX_TEXT, dom_node);
         tree->boxes[b].style = *st;
+        const GravityComputedStyle* dp_st =
+            (dom_parent != GRAVITY_NODE_INVALID) ? gravity_css_style_for_node(styles, dom_parent)
+                                                 : nullptr;
         const bool dom_parent_is_contents =
-            (dom_parent != GRAVITY_NODE_INVALID &&
-             gravity_css_style_for_node(styles, dom_parent)->display == GRAVITY_DISPLAY_CONTENTS);
+            (dp_st != nullptr && dp_st->display == GRAVITY_DISPLAY_CONTENTS);
         if (tex != nullptr &&
             (dom_parent_is_contents ||
              tex->white_space_collapse != GRAVITY_WS_COLLAPSE_INHERIT_SHORTHAND ||
@@ -5976,12 +5998,23 @@ GravityStatus gravity_layout_compute(const GravityDocument* doc,
                 GRAVITY_CONTAIN_SIZE | GRAVITY_CONTAIN_INLINE_SIZE | GRAVITY_CONTAIN_STYLE);
             auto mark_root_or_body_bg_block = [&](GravityBoxId bid) {
                 if (bid == GRAVITY_BOX_INVALID || bid >= tree->boxes.size()) return;
+                const auto syn_it = tree->synthetic_exts.find(bid);
+                if (syn_it != tree->synthetic_exts.end()) {
+                    if ((syn_it->second.contain_flags & kContainNonLayoutBgBlockMask) != 0U &&
+                        (syn_it->second.contain_flags & GRAVITY_CONTAIN_LAYOUT) == 0U) {
+                        syn_it->second.contain_flags =
+                            static_cast<uint8_t>(syn_it->second.contain_flags | GRAVITY_CONTAIN_LAYOUT);
+                    }
+                    return;
+                }
                 const GravityComputedStyleExt* cur_ex = gravity::layout_internal::box_ext(tree, bid);
                 if (cur_ex != nullptr && (cur_ex->contain_flags & kContainNonLayoutBgBlockMask) != 0U &&
                     (cur_ex->contain_flags & GRAVITY_CONTAIN_LAYOUT) == 0U) {
-                    GravityComputedStyleExt ov = *cur_ex;
-                    ov.contain_flags = static_cast<uint8_t>(ov.contain_flags | GRAVITY_CONTAIN_LAYOUT);
-                    tree->synthetic_exts[bid] = ov;
+                    /* cur_ex comes from tree->styles (disjoint from synthetic_exts), so in-place
+                     * map entry assignment avoids an ~18 KiB GravityComputedStyleExt stack copy. */
+                    GravityComputedStyleExt& dst = tree->synthetic_exts[bid];
+                    dst = *cur_ex;
+                    dst.contain_flags = static_cast<uint8_t>(dst.contain_flags | GRAVITY_CONTAIN_LAYOUT);
                 }
             };
             mark_root_or_body_bg_block(tree->root_box);

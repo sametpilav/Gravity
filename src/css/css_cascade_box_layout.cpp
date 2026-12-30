@@ -12,6 +12,14 @@
 #include <unordered_map>
 #include <vector>
 
+namespace {
+
+constexpr std::string_view kDeferredElemDeclPrefix = "@el:";
+constexpr std::string_view kDeferredBeforeDeclPrefix = "@pb:";
+constexpr std::string_view kDeferredAfterDeclPrefix = "@pa:";
+
+} /* namespace */
+
 namespace gravity::css_internal {
 
 namespace {
@@ -3907,6 +3915,223 @@ void apply_box_layout_position_area(CascadeApplyContext& ctx) {
             }
         }
     }
+
+    /* Persist cascade-winning element counter declarations and ::before/::after special
+     * declarations into out_tree->deferred_calcs while ctx.sheets is live so post-cascade
+     * layout never dereferences transient stylesheet pointers freed by resolve_document_styles. */
+    if (ctx.out_tree != nullptr && ctx.node != GRAVITY_NODE_INVALID) {
+        static constexpr std::string_view kElemCounterProps[] = {
+            "counter-reset", "counter-set", "counter-increment"};
+        for (const std::string_view cp : kElemCounterProps) {
+            if (const auto cit = prop_map.find(std::string(cp)); cit != prop_map.end()) {
+                if (const CandidateDecl* w = select_winning_candidate(cit->second); w != nullptr) {
+                    std::vector<Token> trimmed = trim_ws_token_edges(w->tokens);
+                    if (!trimmed.empty()) {
+                        DeferredCalcEntry dce{};
+                        dce.tokens = std::move(trimmed);
+                        std::string dkey(kDeferredElemDeclPrefix);
+                        dkey.append(cp);
+                        ctx.out_tree->deferred_calcs[ctx.node][std::move(dkey)] = std::move(dce);
+                    }
+                }
+            }
+        }
+
+        auto is_pseudo_inset_prop = [](std::string_view p) noexcept -> bool {
+            return p == "top" || p == "right" || p == "bottom" || p == "left";
+        };
+        auto is_pseudo_size_prop = [](std::string_view p) noexcept -> bool {
+            return p == "width" || p == "height" || p == "min-width" || p == "max-width" ||
+                   p == "min-height" || p == "max-height";
+        };
+        auto is_pseudo_direct_prop = [](std::string_view p) noexcept -> bool {
+            return p == "position-anchor" || p == "anchor-name" || p == "position-visibility" ||
+                   p == "position-area" || p == "counter-reset" || p == "counter-set" ||
+                   p == "counter-increment";
+        };
+        auto content_needs_deferred = [](const std::vector<Token>& toks) -> bool {
+            if (is_keyword_token(toks, "none") || is_keyword_token(toks, "normal")) return true;
+            for (const Token& tk : toks) {
+                if (tk.kind == TokenKind::Function) {
+                    const std::string fn = ascii_lower(tk.text);
+                    if (fn == "counter" || fn == "counters") return true;
+                } else if (tk.kind == TokenKind::Ident) {
+                    const std::string lw = ascii_lower(tk.text);
+                    if (lw == "open-quote" || lw == "close-quote" ||
+                        lw == "no-open-quote" || lw == "no-close-quote") {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        bool any_relevant_pseudo_rule = false;
+        if (ctx.doc != nullptr) {
+            for (const GravityCssStylesheet* sh : ctx.sheets) {
+                if (sh == nullptr || sh->origin == GRAVITY_CSS_ORIGIN_USER_AGENT) continue;
+                for (const StyleRule& rule : sh->rules) {
+                    bool has_ba = false;
+                    for (const ComplexSelector& sel : rule.selectors) {
+                        if (sel.pseudo_element == PseudoElementKind::Before ||
+                            sel.pseudo_element == PseudoElementKind::After) {
+                            has_ba = true;
+                            break;
+                        }
+                    }
+                    if (!has_ba) continue;
+                    for (const Declaration& d : rule.declarations) {
+                        if (is_pseudo_direct_prop(d.name_lower) ||
+                            (d.name_lower == "content" && content_needs_deferred(d.value_tokens)) ||
+                            ((is_pseudo_inset_prop(d.name_lower) || d.name_lower == "inset") &&
+                             tokens_contain_anchor_fn(d.value_tokens, true, false)) ||
+                            (is_pseudo_size_prop(d.name_lower) &&
+                             tokens_contain_anchor_fn(d.value_tokens, false, true))) {
+                            any_relevant_pseudo_rule = true;
+                            break;
+                        }
+                    }
+                    if (any_relevant_pseudo_rule) break;
+                }
+                if (any_relevant_pseudo_rule) break;
+            }
+        }
+
+        if (any_relevant_pseudo_rule && ctx.doc != nullptr) {
+            struct PseudoDeclWinner {
+                bool important = false;
+                uint64_t spec = 0ULL;
+                size_t sheet_idx = 0U;
+                uint32_t order = 0U;
+                uint32_t decl_idx = 0U;
+                std::vector<Token> tokens;
+            };
+            static constexpr size_t kPseudoSlotCount = 2U;
+            static constexpr size_t kPseudoSlotBefore = 0U;
+            static constexpr size_t kPseudoSlotAfter = 1U;
+            static constexpr size_t kInsetMaxShorthandParts = 4U;
+            static constexpr size_t kInsetThreeParts = 3U;
+            static constexpr size_t kInsetLeftFourPartIdx = 3U;
+            static constexpr std::string_view kInsetSides[kInsetMaxShorthandParts] = {
+                "top", "right", "bottom", "left"};
+
+            std::array<std::unordered_map<std::string, PseudoDeclWinner>, kPseudoSlotCount> winners;
+            const uint64_t bloom = compute_ancestor_bloom(ctx.doc, ctx.node);
+            const GravityNodeId node_tr = gravity_dom_tree_root(ctx.doc, ctx.node);
+            const GravityNodeId enc_sr =
+                (node_tr != GRAVITY_NODE_INVALID &&
+                 gravity_dom_node_kind(ctx.doc, node_tr) == GRAVITY_NODE_SHADOW_ROOT)
+                    ? node_tr
+                    : GRAVITY_NODE_INVALID;
+            const GravityNodeId own_sr = gravity_dom_shadow_root(ctx.doc, ctx.node);
+            auto record_winner = [&](size_t slot, const std::string& prop, bool imp, uint64_t spec,
+                                     size_t si, uint32_t ord, uint32_t di, std::vector<Token> toks) {
+                auto& wm = winners[slot];
+                auto it = wm.find(prop);
+                bool take = (it == wm.end());
+                if (!take) {
+                    const PseudoDeclWinner& cur = it->second;
+                    if (imp != cur.important) take = imp;
+                    else if (spec != cur.spec) take = (spec > cur.spec);
+                    else if (si != cur.sheet_idx) take = (si > cur.sheet_idx);
+                    else if (ord != cur.order) take = (ord > cur.order);
+                    else take = (di >= cur.decl_idx);
+                }
+                if (take) {
+                    wm[prop] = PseudoDeclWinner{imp, spec, si, ord, di, std::move(toks)};
+                }
+            };
+
+            for (size_t si = 0U; si < ctx.sheets.size(); ++si) {
+                const GravityCssStylesheet* sh = ctx.sheets[si];
+                if (sh == nullptr || sh->origin == GRAVITY_CSS_ORIGIN_USER_AGENT) continue;
+                for (const StyleRule& rule : sh->rules) {
+                    bool slot_matched[kPseudoSlotCount] = {false, false};
+                    uint64_t slot_spec[kPseudoSlotCount] = {0ULL, 0ULL};
+                    for (const ComplexSelector& sel : rule.selectors) {
+                        size_t slot = kPseudoSlotCount;
+                        if (sel.pseudo_element == PseudoElementKind::Before) slot = kPseudoSlotBefore;
+                        else if (sel.pseudo_element == PseudoElementKind::After) slot = kPseudoSlotAfter;
+                        else continue;
+                        const GravityNodeId eff_sr =
+                            (own_sr != GRAVITY_NODE_INVALID && sel.has_shadow_scoping_pseudo)
+                                ? own_sr
+                                : enc_sr;
+                        if (selector_matches_element_with_state(sel, ctx.doc, ctx.node, bloom,
+                                                                sel.pseudo_element, nullptr, 0U, {},
+                                                                GRAVITY_NODE_INVALID, eff_sr)) {
+                            const uint64_t sp = gravity_css_specificity_pack(sel.specificity);
+                            if (!slot_matched[slot] || sp > slot_spec[slot]) {
+                                slot_matched[slot] = true;
+                                slot_spec[slot] = sp;
+                            }
+                        }
+                    }
+                    if (!slot_matched[kPseudoSlotBefore] && !slot_matched[kPseudoSlotAfter]) continue;
+                    for (uint32_t di = 0U; di < rule.declarations.size(); ++di) {
+                        const Declaration& d = rule.declarations[di];
+                        const bool direct_or_content =
+                            is_pseudo_direct_prop(d.name_lower) || d.name_lower == "content";
+                        const bool inset_or_size =
+                            is_pseudo_inset_prop(d.name_lower) || is_pseudo_size_prop(d.name_lower);
+                        if (direct_or_content || inset_or_size) {
+                            const std::vector<Token> trimmed = trim_ws_token_edges(d.value_tokens);
+                            for (size_t slot = 0U; slot < kPseudoSlotCount; ++slot) {
+                                if (!slot_matched[slot]) continue;
+                                record_winner(slot, d.name_lower, d.important, slot_spec[slot], si,
+                                              rule.source_order, di, trimmed);
+                            }
+                        } else if (d.name_lower == "inset") {
+                            const auto parts = split_tokens_by_space(d.value_tokens);
+                            const size_t n = parts.size();
+                            if (n > 0U && n <= kInsetMaxShorthandParts) {
+                                const size_t idxs[kInsetMaxShorthandParts] = {
+                                    0U,
+                                    (n >= 2U) ? 1U : 0U,
+                                    (n >= kInsetThreeParts) ? 2U : 0U,
+                                    (n == kInsetMaxShorthandParts) ? kInsetLeftFourPartIdx
+                                                                   : ((n >= 2U) ? 1U : 0U)};
+                                for (size_t slot = 0U; slot < kPseudoSlotCount; ++slot) {
+                                    if (!slot_matched[slot]) continue;
+                                    for (size_t side_i = 0U; side_i < kInsetMaxShorthandParts; ++side_i) {
+                                        record_winner(slot, std::string(kInsetSides[side_i]),
+                                                      d.important, slot_spec[slot], si,
+                                                      rule.source_order, di,
+                                                      trim_ws_token_edges(parts[idxs[side_i]]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (size_t slot = 0U; slot < kPseudoSlotCount; ++slot) {
+                if (winners[slot].empty()) continue;
+                const std::string_view pfx =
+                    (slot == kPseudoSlotBefore) ? kDeferredBeforeDeclPrefix : kDeferredAfterDeclPrefix;
+                for (auto& [prop, w] : winners[slot]) {
+                    if (w.tokens.empty()) continue;
+                    bool keep = is_pseudo_direct_prop(prop);
+                    if (!keep && prop == "content") {
+                        keep = content_needs_deferred(w.tokens);
+                    } else if (!keep && is_pseudo_inset_prop(prop)) {
+                        keep = tokens_contain_anchor_fn(w.tokens, true, false);
+                    } else if (!keep && is_pseudo_size_prop(prop)) {
+                        keep = tokens_contain_anchor_fn(w.tokens, false, true);
+                    }
+                    if (!keep) continue;
+                    DeferredCalcEntry dce{};
+                    dce.tokens = std::move(w.tokens);
+                    dce.ctx = ctx.elem_ctx;
+                    dce.metric_hint = ctx.font_metric_hint;
+                    std::string dkey(pfx);
+                    dkey.append(prop);
+                    ctx.out_tree->deferred_calcs[ctx.node][std::move(dkey)] = std::move(dce);
+                }
+            }
+        }
+    }
 }
 
 void serialize_box_layout_display_and_flow(const ComputedStyleSerializeContext& sctx,
@@ -6019,95 +6244,20 @@ bool find_pseudo_winning_decl_tokens(const GravityStyleTree* tree,
                                      uint8_t pseudo_kind,
                                      std::string_view prop_name,
                                      std::vector<gravity::css_internal::Token>& out_tokens) {
-    using namespace gravity::css_internal;
     out_tokens.clear();
-    if (tree == nullptr || tree->cached_doc == nullptr || host_node == GRAVITY_NODE_INVALID) return false;
-    const PseudoElementKind pk = (pseudo_kind == kAnchorPseudoBeforeKind)
-                                     ? PseudoElementKind::Before
-                                     : (pseudo_kind == kAnchorPseudoAfterKind)
-                                           ? PseudoElementKind::After
-                                           : PseudoElementKind::None;
-    if (pk == PseudoElementKind::None) return false;
-    const uint64_t bloom = compute_ancestor_bloom(tree->cached_doc, host_node);
-    bool found = false;
-    bool best_imp = false;
-    uint64_t best_spec = 0ULL;
-    size_t best_si = 0U;
-    uint32_t best_order = 0U;
-    uint32_t best_di = 0U;
-
-    auto better = [&](bool imp, uint64_t spec, size_t si, uint32_t ord, uint32_t di) noexcept -> bool {
-        if (!found) return true;
-        if (imp != best_imp) return imp;
-        if (spec != best_spec) return spec > best_spec;
-        if (si != best_si) return si > best_si;
-        if (ord != best_order) return ord > best_order;
-        return di >= best_di;
-    };
-
-    const bool is_inset_side =
-        (prop_name == "top" || prop_name == "right" || prop_name == "bottom" || prop_name == "left");
-
-    for (size_t si = 0U; si < tree->cached_sheets.size(); ++si) {
-        const GravityCssStylesheet* sh = tree->cached_sheets[si];
-        if (sh == nullptr) continue;
-        const GravityNodeId sheet_scope =
-            (si < tree->cached_scopes.size()) ? tree->cached_scopes[si] : GRAVITY_NODE_INVALID;
-        for (const StyleRule& rule : sh->rules) {
-            uint64_t rule_spec = 0ULL;
-            bool matched = false;
-            for (const ComplexSelector& sel : rule.selectors) {
-                if (sel.pseudo_element != pk) continue;
-                if (selector_matches_element_with_state(sel, tree->cached_doc, host_node, bloom, pk,
-                                                        nullptr, 0U, {}, GRAVITY_NODE_INVALID,
-                                                        sheet_scope)) {
-                    const uint64_t sp = gravity_css_specificity_pack(sel.specificity);
-                    if (!matched || sp > rule_spec) {
-                        matched = true;
-                        rule_spec = sp;
-                    }
-                }
-            }
-            if (!matched) continue;
-            for (uint32_t di = 0U; di < rule.declarations.size(); ++di) {
-                const Declaration& d = rule.declarations[di];
-                if (d.name_lower == prop_name) {
-                    if (better(d.important, rule_spec, si, rule.source_order, di)) {
-                        found = true;
-                        best_imp = d.important;
-                        best_spec = rule_spec;
-                        best_si = si;
-                        best_order = rule.source_order;
-                        best_di = di;
-                        out_tokens = trim_ws_token_edges(d.value_tokens);
-                    }
-                } else if (is_inset_side && d.name_lower == "inset") {
-                    static constexpr size_t kInsetMaxShorthandParts = 4U;
-                    static constexpr size_t kInsetThreeParts = 3U;
-                    static constexpr size_t kInsetLeftFourPartIdx = 3U;
-                    const auto parts = split_tokens_by_space(d.value_tokens);
-                    if (!parts.empty() && parts.size() <= kInsetMaxShorthandParts &&
-                        better(d.important, rule_spec, si, rule.source_order, di)) {
-                        const size_t n = parts.size();
-                        size_t idx = 0U;
-                        if (prop_name == "right") idx = (n >= 2U) ? 1U : 0U;
-                        else if (prop_name == "bottom") idx = (n >= kInsetThreeParts) ? 2U : 0U;
-                        else if (prop_name == "left") {
-                            idx = (n == kInsetMaxShorthandParts) ? kInsetLeftFourPartIdx : ((n >= 2U) ? 1U : 0U);
-                        }
-                        found = true;
-                        best_imp = d.important;
-                        best_spec = rule_spec;
-                        best_si = si;
-                        best_order = rule.source_order;
-                        best_di = di;
-                        out_tokens = trim_ws_token_edges(parts[idx]);
-                    }
-                }
-            }
-        }
-    }
-    return found && !out_tokens.empty();
+    if (tree == nullptr || host_node == GRAVITY_NODE_INVALID) return false;
+    std::string_view pfx;
+    if (pseudo_kind == kAnchorPseudoBeforeKind) pfx = kDeferredBeforeDeclPrefix;
+    else if (pseudo_kind == kAnchorPseudoAfterKind) pfx = kDeferredAfterDeclPrefix;
+    else return false;
+    const auto dit = tree->deferred_calcs.find(host_node);
+    if (dit == tree->deferred_calcs.end()) return false;
+    std::string key(pfx);
+    key.append(prop_name);
+    const auto pit = dit->second.find(key);
+    if (pit == dit->second.end() || pit->second.tokens.empty()) return false;
+    out_tokens = pit->second.tokens;
+    return true;
 }
 
 bool comma_list_contains_ident(std::string_view list_sv, std::string_view needle) noexcept {
@@ -6575,7 +6725,7 @@ void gravity_css_eval_scoped_counters_for_doc(
     void (*emit_cb)(void* ctx, GravityNodeId node, uint8_t pseudo_kind, const char* text, size_t len),
     void* user_ctx) {
     using namespace gravity::css_internal;
-    if (tree == nullptr || doc == nullptr || emit_cb == nullptr || tree->cached_doc == nullptr) {
+    if (tree == nullptr || doc == nullptr || emit_cb == nullptr) {
         return;
     }
 
@@ -6671,91 +6821,19 @@ void gravity_css_eval_scoped_counters_for_doc(
                              std::string_view prop_name,
                              std::vector<Token>& out_toks) -> bool {
         out_toks.clear();
-        const uint64_t bloom = compute_ancestor_bloom(doc, node);
-        bool found = false;
-        bool best_imp = false;
-        bool best_inline = false;
-        uint64_t best_spec = 0ULL;
-        size_t best_si = 0U;
-        uint32_t best_ord = 0U;
-        uint32_t best_di = 0U;
-        auto better = [&](bool imp, bool is_inl, uint64_t spec, size_t si, uint32_t ord, uint32_t di) noexcept {
-            if (!found) return true;
-            if (imp != best_imp) return imp;
-            if (is_inl != best_inline) return is_inl;
-            if (spec != best_spec) return spec > best_spec;
-            if (si != best_si) return si > best_si;
-            if (ord != best_ord) return ord > best_ord;
-            return di >= best_di;
-        };
-        for (size_t si = 0U; si < tree->cached_sheets.size(); ++si) {
-            const GravityCssStylesheet* sh = tree->cached_sheets[si];
-            if (sh == nullptr) continue;
-            const GravityNodeId scope_n =
-                (si < tree->cached_scopes.size()) ? tree->cached_scopes[si] : GRAVITY_NODE_INVALID;
-            for (const StyleRule& rule : sh->rules) {
-                uint64_t rspec = 0ULL;
-                bool matched = false;
-                for (const ComplexSelector& sel : rule.selectors) {
-                    if (sel.pseudo_element != pk) continue;
-                    if (selector_matches_element_with_state(sel, doc, node, bloom, pk,
-                                                            nullptr, 0U, {}, GRAVITY_NODE_INVALID,
-                                                            scope_n)) {
-                        const uint64_t sp = gravity_css_specificity_pack(sel.specificity);
-                        if (!matched || sp > rspec) {
-                            matched = true;
-                            rspec = sp;
-                        }
-                    }
-                }
-                if (!matched) continue;
-                for (uint32_t di = 0U; di < rule.declarations.size(); ++di) {
-                    const Declaration& d = rule.declarations[di];
-                    if (d.name_lower == prop_name &&
-                        better(d.important, false, rspec, si, rule.source_order, di)) {
-                        found = true;
-                        best_imp = d.important;
-                        best_inline = false;
-                        best_spec = rspec;
-                        best_si = si;
-                        best_ord = rule.source_order;
-                        best_di = di;
-                        out_toks = trim_ws_token_edges(d.value_tokens);
-                    }
-                }
-            }
-        }
-        if (pk == PseudoElementKind::None) {
-            static constexpr std::string_view kInlineStyleAttrName = "style";
-            const size_t acnt = gravity_dom_element_attr_count(doc, node);
-            for (size_t ai = 0U; ai < acnt; ++ai) {
-                GravityAttrView av{};
-                if (gravity_dom_element_attr_at(doc, node, ai, &av) && av.name_str.data != nullptr &&
-                    av.value.data != nullptr && av.name_str.length == kInlineStyleAttrName.size() &&
-                    ascii_lower(std::string_view(av.name_str.data, av.name_str.length)) ==
-                        kInlineStyleAttrName) {
-                    std::vector<Token> itoks;
-                    tokenize_css(std::string_view(av.value.data, av.value.length), itoks);
-                    std::vector<Declaration> idecls;
-                    parse_declaration_tokens(itoks, idecls);
-                    for (uint32_t di = 0U; di < idecls.size(); ++di) {
-                        if (idecls[di].name_lower == prop_name &&
-                            better(idecls[di].important, true, 0ULL, tree->cached_sheets.size(), 0U, di)) {
-                            found = true;
-                            best_imp = idecls[di].important;
-                            best_inline = true;
-                            best_spec = 0ULL;
-                            best_si = tree->cached_sheets.size();
-                            best_ord = 0U;
-                            best_di = di;
-                            out_toks = trim_ws_token_edges(idecls[di].value_tokens);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        return found && !out_toks.empty();
+        std::string_view pfx;
+        if (pk == PseudoElementKind::None) pfx = kDeferredElemDeclPrefix;
+        else if (pk == PseudoElementKind::Before) pfx = kDeferredBeforeDeclPrefix;
+        else if (pk == PseudoElementKind::After) pfx = kDeferredAfterDeclPrefix;
+        else return false;
+        const auto dit = tree->deferred_calcs.find(node);
+        if (dit == tree->deferred_calcs.end()) return false;
+        std::string key(pfx);
+        key.append(prop_name);
+        const auto pit = dit->second.find(key);
+        if (pit == dit->second.end() || pit->second.tokens.empty()) return false;
+        out_toks = pit->second.tokens;
+        return true;
     };
 
     auto apply_ctr_reset = [](ScopedCounterMap& ctrs, const std::string& nm, int32_t val,
@@ -6781,7 +6859,10 @@ void gravity_css_eval_scoped_counters_for_doc(
                             size_t p_depth, size_t barrier) {
         auto& vec = ctrs[nm];
         if (!vec.empty() && vec.back().owner_parent_depth >= barrier) {
-            vec.back().value += inc;
+            const int64_t sum =
+                static_cast<int64_t>(vec.back().value) + static_cast<int64_t>(inc);
+            vec.back().value = static_cast<int32_t>(std::clamp(
+                sum, static_cast<int64_t>(INT32_MIN), static_cast<int64_t>(INT32_MAX)));
         } else {
             vec.push_back(ScopedCounterEntry{inc, p_depth, 1});
         }

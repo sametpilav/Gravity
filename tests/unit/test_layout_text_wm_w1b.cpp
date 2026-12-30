@@ -951,6 +951,79 @@ int test_w2_align_pseudo_wm_valign_line_clamp_and_hanging() {
         GRAVITY_TEST_CHECK(v_sp.border_box.x >= v_hp.content_box.x - kGeomEpsPx);
     }
 
+    /* 5. Audit regression guards: vertical block align-content positive free space,
+     *    ::first-line border-left restore on wrap, empty inline box geometry preservation,
+     *    0-height float clearance, and saturating counter-increment near INT32_MAX. */
+    {
+        constexpr std::string_view kAuditGuardsHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "body{margin:0;font-size:16px;line-height:20px;}"
+            "#fl_wrap::first-line{font-size:40px;}"
+            ".ctr_sat{counter-reset:c 2147483640;}"
+            ".ctr_sat_inc{counter-increment:c 100;}"
+            ".ctr_sat_inc::before{content:counter(c);}"
+            "</style></head><body>"
+            "<div id='vac_lr' style='writing-mode:vertical-lr;width:200px;height:80px;align-content:center'>"
+            "  <div id='vac_lr_ch' style='width:40px;height:40px'></div>"
+            "</div>"
+            "<div id='vac_rl' style='writing-mode:vertical-rl;width:200px;height:80px;align-content:center'>"
+            "  <div id='vac_rl_ch' style='width:40px;height:40px'></div>"
+            "</div>"
+            "<div id='fl_wrap' style='width:120px'>"
+            "  <span style='display:inline-block;width:100px;height:10px'></span>"
+            "  <span id='fl_wrap_sp' style='border-left:1em solid green'>WORD</span>"
+            "</div>"
+            "<div id='ep_box' style='width:200px'>"
+            "  <span style='display:inline-block;width:30px;height:20px'></span>"
+            "  <span id='ep_sp' style='padding-left:10px;padding-right:6px'></span>"
+            "</div>"
+            "<div id='zf_box' style='width:100px;display:flow-root'>"
+            "  <div style='float:left;width:60px;height:50px'></div>"
+            "  <div id='zf_zero' style='float:left;width:60px;height:0px'></div>"
+            "</div>"
+            "<div style='contain:style'><div class='ctr_sat'><div id='ctr_node' class='ctr_sat_inc'></div></div></div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kAuditGuardsHtml));
+        GravityLayoutBoxView v_lr{}, v_lr_ch{}, v_rl{}, v_rl_ch{};
+        GravityLayoutBoxView v_fl_sp{}, v_ep_box{}, v_ep_sp{}, v_zf_box{}, v_zf_zero{}, v_ctr{};
+        GRAVITY_TEST_CHECK(fx.query_box("#vac_lr", v_lr));
+        GRAVITY_TEST_CHECK(fx.query_box("#vac_lr_ch", v_lr_ch));
+        GRAVITY_TEST_CHECK(fx.query_box("#vac_rl", v_rl));
+        GRAVITY_TEST_CHECK(fx.query_box("#vac_rl_ch", v_rl_ch));
+        GRAVITY_TEST_CHECK(fx.query_box("#fl_wrap_sp", v_fl_sp));
+        GRAVITY_TEST_CHECK(fx.query_box("#ep_box", v_ep_box));
+        GRAVITY_TEST_CHECK(fx.query_box("#ep_sp", v_ep_sp));
+        GRAVITY_TEST_CHECK(fx.query_box("#zf_box", v_zf_box));
+        GRAVITY_TEST_CHECK(fx.query_box("#zf_zero", v_zf_zero));
+        GRAVITY_TEST_CHECK(fx.query_box("#ctr_node", v_ctr));
+
+        /* Vertical block align-content: center shifts 40px child by (200 - 40) / 2 = 80px. */
+        constexpr float kVertCenterOffsetPx = 80.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_lr_ch.border_box.x - v_lr.content_box.x, kVertCenterOffsetPx));
+        GRAVITY_TEST_CHECK(approx_px(v_rl_ch.border_box.x - v_rl.content_box.x, kVertCenterOffsetPx));
+
+        /* Wrapped ::first-line inline span restores its 1em (= 16px) border-left on line 1. */
+        constexpr float kRestoredBorderLeftPx = 16.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_fl_sp.border.left, kRestoredBorderLeftPx));
+
+        /* Empty inline span retains its committed inline x (>= 30px) and line-height (20px). */
+        constexpr float kEmptyInlineMinX = 30.0F;
+        constexpr float kEmptyInlineLineH = 20.0F;
+        constexpr float kEmptyInlineBorderW = 16.0F;
+        GRAVITY_TEST_CHECK(v_ep_sp.border_box.x - v_ep_box.content_box.x >= kEmptyInlineMinX - kGeomEpsPx);
+        GRAVITY_TEST_CHECK(approx_px(v_ep_sp.content_box.height, kEmptyInlineLineH));
+        GRAVITY_TEST_CHECK(approx_px(v_ep_sp.border_box.width, kEmptyInlineBorderW));
+
+        /* 0-height float clears the 50px-tall preceding float instead of overlapping at y=0. */
+        constexpr float kZeroFloatClearY = 50.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_zf_zero.border_box.y - v_zf_box.content_box.y, kZeroFloatClearY));
+
+        /* Counter saturation near INT32_MAX produces INT32_MAX without signed-integer-overflow. */
+        std::string ctr_txt;
+        (void)fx.count_text_frags_under(fx.query_box_id("#ctr_node"), &ctr_txt);
+        GRAVITY_TEST_CHECK(ctr_txt.find("2147483647") != std::string::npos);
+    }
+
     return 0;
 }
 
