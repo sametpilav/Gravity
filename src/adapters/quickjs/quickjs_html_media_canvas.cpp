@@ -1238,8 +1238,8 @@ enum class CssTokKind : uint8_t {
 
 struct CssTok {
     CssTokKind kind = CssTokKind::Eof;
-    std::string text;
-    std::string unit;
+    std::string text{};
+    std::string unit{};
     double num = 0.0;
     bool has_sign = false;
     char delim = '\0';
@@ -5562,12 +5562,13 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    }\n"
         "    return rects;\n"
         "  };\n"
+        "  const _prevDocEfp = (globalThis.Document && globalThis.Document.prototype && typeof globalThis.Document.prototype.elementFromPoint === 'function') ? globalThis.Document.prototype.elementFromPoint : ((globalThis.document && typeof globalThis.document.elementFromPoint === 'function') ? globalThis.document.elementFromPoint : null);\n"
         "  const _elementFromPointSpec = function(x, y){\n"
         "    const px = Number(x), py = Number(y);\n"
         "    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;\n"
         "    let hit = null;\n"
-        "    if (this === globalThis.document && globalThis._gravityHitTest) {\n"
-        "      hit = globalThis._gravityHitTest(px, py);\n"
+        "    if (this === globalThis.document) {\n"
+        "      hit = _prevDocEfp ? _prevDocEfp.call(this, px, py) : (globalThis._gravityHitTest ? globalThis._gravityHitTest(px, py) : null);\n"
         "    } else {\n"
         "      const rects = _computeFrameRects(this);\n"
         "      for (const [el, r] of rects) {\n"
@@ -6349,11 +6350,18 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        });\n"
         "      }\n"
         "    };\n"
+        "    const _MEDIA_TREE_TAGS = new Set(['video','audio','source','track','img','picture','iframe']);\n"
+        "    const _isPlainNonMediaLeaf = (parent, ch) => {\n"
+        "      if (!ch || ch.nodeType !== 1 || ch.firstChild) return false;\n"
+        "      if (parent && (parent.localName === 'video' || parent.localName === 'audio' || parent.localName === 'picture')) return false;\n"
+        "      return !_MEDIA_TREE_TAGS.has(ch.localName);\n"
+        "    };\n"
         "    const _wrapTreeProto = proto => {\n"
         "      if (!proto || proto._gravityMediaTreeWrapped) return;\n"
         "      proto._gravityMediaTreeWrapped = true;\n"
         "      const _oAC = proto.appendChild, _oIB = proto.insertBefore, _oRC = proto.removeChild, _oMB = proto.moveBefore;\n"
         "      if (_oAC) proto.appendChild = function(ch){\n"
+        "        if (_isPlainNonMediaLeaf(this, ch)) return _oAC.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
         "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
         "        const r = _oAC.apply(this, arguments);\n"
@@ -6361,6 +6369,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        _onNodeIns(this, ch); return r;\n"
         "      };\n"
         "      if (_oIB) proto.insertBefore = function(ch, ref){\n"
+        "        if (_isPlainNonMediaLeaf(this, ch)) return _oIB.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
         "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
         "        const r = _oIB.apply(this, arguments);\n"
@@ -6368,6 +6377,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        _onNodeIns(this, ch); return r;\n"
         "      };\n"
         "      if (_oMB) proto.moveBefore = function(ch, ref){\n"
+        "        if (_isPlainNonMediaLeaf(this, ch)) return _oMB.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
         "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
         "        const r = _oMB.apply(this, arguments);\n"
@@ -6375,6 +6385,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "        _onNodeIns(this, ch); return r;\n"
         "      };\n"
         "      if (_oRC) proto.removeChild = function(ch){\n"
+        "        if (_isPlainNonMediaLeaf(this, ch)) return _oRC.apply(this, arguments);\n"
         "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
         "        const prevN = ch && ch.nextSibling;\n"
         "        const r = _oRC.apply(this, arguments);\n"

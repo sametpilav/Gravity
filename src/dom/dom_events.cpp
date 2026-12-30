@@ -715,9 +715,20 @@ bool gravity_dom_dispatch_event_ex(GravityDocument* doc,
 
     /* 3. Bubbling phase */
     if (event->bubbles && !event->propagation_stopped && !event->stop_immediate_propagation) {
+        const bool is_form_scoped_ev = (ev_type == "submit" || ev_type == "reset");
         for (size_t i = 1U;
              i < path.size() && !event->propagation_stopped && !event->stop_immediate_propagation;
              ++i) {
+            /* Match Blink HTMLFormElement::HandleLocalEvents & Gecko: a bubbling submit/reset
+               event stops propagation upon reaching an ancestor HTML <form> before its local
+               bubbling listeners run. */
+            if (is_form_scoped_ev &&
+                gravity_dom_node_kind(doc, path[i].item) == GRAVITY_NODE_ELEMENT &&
+                gravity_dom_node_namespace(doc, path[i].item) == GRAVITY_NS_HTML &&
+                gravity_dom_node_local_name(doc, path[i].item) == GRAVITY_ATOM_FORM) {
+                event->propagation_stopped = true;
+                break;
+            }
             invoke_for_node(path[i].item, GRAVITY_EVENT_BUBBLING, false, false);
         }
         if (has_window_target && !event->propagation_stopped && !event->stop_immediate_propagation) {

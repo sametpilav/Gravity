@@ -5867,9 +5867,6 @@ void serialize_visual_fx_borders_and_outline(const ComputedStyleSerializeContext
     auto format_len_str = [&](GravityCssLength l, const char* none_str) {
         return sctx.format_len_str(l, none_str);
     };
-    auto format_prop_len_str = [&](const char* prop_name, GravityCssLength l, const char* none_str) {
-        return sctx.format_prop_len_str(prop_name, l, none_str);
-    };
 
     /* Borders & corner radii */
     auto collapse_four_edges = [](std::string_view t, std::string_view r,

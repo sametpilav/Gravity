@@ -655,7 +655,7 @@ std::vector<std::vector<Token>> split_space_groups(const std::vector<Token>& tok
                 in_group = false;
             }
         } else if (depth == 0U) {
-            /* CSS Syntax 3: atomic component values at depth 0 (e.g., 10/*comment* /175) are distinct groups. */
+            /* CSS Syntax 3: atomic component values at depth 0 (e.g., comment-separated tokens) are distinct groups. */
             in_group = false;
         }
     }

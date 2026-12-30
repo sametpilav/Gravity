@@ -677,9 +677,63 @@ void append_core_boot_p24_workers_observers_js(std::string& out) {
         "      else if (kind===2) { if(payload && typeof payload==='object' && payload.__gw_fetch_res){ const fr=payload.__gw_fetch_res; const cb=wfPending.get(fr.id); if(cb){ wfPending.delete(fr.id); if(fr.ok) cb.resolve(new Response(fr.body||'', {status:fr.status||200})); else cb.reject(new Error('Fetch blocked/failed')); } return; } const ev=new MessageEvent('message', {data:payload}); if(typeof globalThis.onmessage==='function') globalThis.onmessage(ev); const mls=globalThis._gravityWinChLs&&globalThis._gravityWinChLs.message?globalThis._gravityWinChLs.message:(globalThis._workerMsgLs||[]); for(const fn of mls.slice()) fn(ev); }\n"
         "      else if (kind===3) { if(originStr) syncLoc(originStr); const ev=new PopStateEvent('popstate', {state:payload}); if(typeof globalThis.onpopstate==='function') globalThis.onpopstate(ev); const cls=globalThis._gravityWinChLs&&globalThis._gravityWinChLs.popstate?globalThis._gravityWinChLs.popstate:[]; for(const fn of cls.slice()) fn(ev); }\n"
         "    }\n"
-        "  );\n"
+        "  );\n";
+    static constexpr std::string_view kPerfChunk =
+        "  /* W3C Performance Timeline Level 2 & Resource Timing Level 2 */\n"
+        "  class PerformanceEntry {\n"
+        "    constructor(name, entryType, startTime, duration){\n"
+        "      this.name = String(name || '');\n"
+        "      this.entryType = String(entryType || '');\n"
+        "      this.startTime = Number(startTime) || 0;\n"
+        "      this.duration = Number(duration) || 0;\n"
+        "    }\n"
+        "    toJSON(){ return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; }\n"
+        "  }\n"
+        "  class PerformanceResourceTiming extends PerformanceEntry {\n"
+        "    constructor(name, startTime, duration, initiatorType){\n"
+        "      super(name, 'resource', startTime, duration);\n"
+        "      this.initiatorType = String(initiatorType || 'other');\n"
+        "      this.nextHopProtocol = '';\n"
+        "      this.fetchStart = this.startTime;\n"
+        "      this.responseStart = this.startTime;\n"
+        "      this.responseEnd = this.startTime + this.duration;\n"
+        "      this.transferSize = 0;\n"
+        "      this.encodedBodySize = 0;\n"
+        "      this.decodedBodySize = 0;\n"
+        "    }\n"
+        "  }\n"
+        "  class PerformanceMark extends PerformanceEntry {\n"
+        "    constructor(name, startTime, detail){ super(name, 'mark', startTime, 0); this.detail = detail === undefined ? null : detail; }\n"
+        "  }\n"
+        "  class PerformanceMeasure extends PerformanceEntry {\n"
+        "    constructor(name, startTime, duration, detail){ super(name, 'measure', startTime, duration); this.detail = detail === undefined ? null : detail; }\n"
+        "  }\n"
+        "  globalThis.PerformanceEntry = PerformanceEntry;\n"
+        "  globalThis.PerformanceResourceTiming = PerformanceResourceTiming;\n"
+        "  globalThis.PerformanceMark = PerformanceMark;\n"
+        "  globalThis.PerformanceMeasure = PerformanceMeasure;\n"
+        "  const _perfEntries = [];\n"
+        "  const _perfObj = globalThis.performance;\n"
+        "  if (_perfObj) {\n"
+        "    const _now = () => (typeof _perfObj.now === 'function' ? Number(_perfObj.now()) : 0);\n"
+        "    _perfObj.getEntries = () => _perfEntries.slice();\n"
+        "    _perfObj.getEntriesByType = (t) => { const k = String(t); return _perfEntries.filter(e => e.entryType === k); };\n"
+        "    _perfObj.getEntriesByName = (nm, t) => { const n = String(nm); const hasT = t !== undefined && t !== null; const k = hasT ? String(t) : ''; return _perfEntries.filter(e => e.name === n && (!hasT || e.entryType === k)); };\n"
+        "    _perfObj.clearResourceTimings = () => { for (let i = _perfEntries.length - 1; i >= 0; i--) if (_perfEntries[i].entryType === 'resource') _perfEntries.splice(i, 1); };\n"
+        "    _perfObj.mark = (nm, opts) => { const st = (opts && typeof opts === 'object' && opts.startTime !== undefined) ? Number(opts.startTime) : _now(); const m = new PerformanceMark(nm, st, opts && typeof opts === 'object' ? opts.detail : null); _perfEntries.push(m); return m; };\n"
+        "    _perfObj.clearMarks = (nm) => { const has = nm !== undefined; const s = has ? String(nm) : ''; for (let i = _perfEntries.length - 1; i >= 0; i--) if (_perfEntries[i].entryType === 'mark' && (!has || _perfEntries[i].name === s)) _perfEntries.splice(i, 1); };\n"
+        "    _perfObj.measure = (nm, stOpt, enOpt) => { const nowT = _now(); const st = (typeof stOpt === 'number') ? stOpt : 0; const en = (typeof enOpt === 'number') ? enOpt : nowT; const ms = new PerformanceMeasure(nm, st, Math.max(0, en - st), null); _perfEntries.push(ms); return ms; };\n"
+        "    _perfObj.clearMeasures = (nm) => { const has = nm !== undefined; const s = has ? String(nm) : ''; for (let i = _perfEntries.length - 1; i >= 0; i--) if (_perfEntries[i].entryType === 'measure' && (!has || _perfEntries[i].name === s)) _perfEntries.splice(i, 1); };\n"
+        "    globalThis._gravityRecordResourceTiming = (rawUrl, initiator) => {\n"
+        "      if (!rawUrl) return;\n"
+        "      let abs = String(rawUrl);\n"
+        "      try { const base = (globalThis.document && globalThis.document.baseURI) || 'about:blank'; abs = new URL(abs, base).href; } catch(_) {}\n"
+        "      _perfEntries.push(new PerformanceResourceTiming(abs, _now(), 0, initiator || 'other'));\n"
+        "    };\n"
+        "  }\n"
         "})(_gravityElProto);";
     out.append(kChunk);
+    out.append(kPerfChunk);
 }
 
 /* Observable, Subscriber, Navigation API, window.postMessage */
@@ -2579,6 +2633,48 @@ GravityStatus port_dispatch_event(void* raw_vm,
         JSValue glob = JS_GetGlobalObject(ctx);
         JSValue el = make_element_js(ctx, target);
         if (JS_IsObject(el)) {
+            /* W3C Resource Timing Level 2: record host-loaded resource URL before 'load' fires. */
+            const GravityDocument* hdoc = get_host_doc(vm);
+            if (hdoc != nullptr && gravity_dom_node_kind(hdoc, target) == GRAVITY_NODE_ELEMENT) {
+                const GravityAtom ttag = gravity_dom_node_local_name(hdoc, target);
+                const char* url_prop = nullptr;
+                const char* init_type = nullptr;
+                if (ttag == GRAVITY_ATOM_LINK) { url_prop = "href"; init_type = "link"; }
+                else if (ttag == GRAVITY_ATOM_SCRIPT) { url_prop = "src"; init_type = "script"; }
+                else if (ttag == GRAVITY_ATOM_IMG) { url_prop = "src"; init_type = "img"; }
+                else if (ttag == GRAVITY_ATOM_IFRAME) { url_prop = "src"; init_type = "iframe"; }
+                if (url_prop != nullptr) {
+                    JSValue uv = JS_GetPropertyStr(ctx, el, url_prop);
+                    if (JS_IsString(uv)) {
+                        const std::string res_url = js_to_std_string(ctx, uv);
+                        if (!res_url.empty()) {
+                            JSValue prev_rec = JS_GetPropertyStr(ctx, el, "_gravityPerfRecorded");
+                            const std::string prev_s = JS_IsString(prev_rec) ? js_to_std_string(ctx, prev_rec) : std::string{};
+                            JS_FreeValue(ctx, prev_rec);
+                            if (prev_s != res_url) {
+                                JS_SetPropertyStr(ctx, el, "_gravityPerfRecorded",
+                                                  JS_NewStringLen(ctx, res_url.data(), res_url.size()));
+                                if (ttag == GRAVITY_ATOM_LINK) {
+                                    JS_SetPropertyStr(ctx, el, "_gravityLinkLoadedHref",
+                                                      JS_NewStringLen(ctx, res_url.data(), res_url.size()));
+                                }
+                                JSValue rfn = JS_GetPropertyStr(ctx, glob, "_gravityRecordResourceTiming");
+                                if (JS_IsFunction(ctx, rfn)) {
+                                    JSValueConst rargs[2] = {
+                                        JS_NewStringLen(ctx, res_url.data(), res_url.size()),
+                                        JS_NewString(ctx, init_type)};
+                                    JSValue rr = JS_Call(ctx, rfn, glob, 2, const_cast<JSValue*>(rargs));
+                                    JS_FreeValue(ctx, rr);
+                                    JS_FreeValue(ctx, const_cast<JSValue&>(rargs[0]));
+                                    JS_FreeValue(ctx, const_cast<JSValue&>(rargs[1]));
+                                }
+                                JS_FreeValue(ctx, rfn);
+                            }
+                        }
+                    }
+                    JS_FreeValue(ctx, uv);
+                }
+            }
             JSValue ctor = JS_GetPropertyStr(ctx, glob, "Event");
             if (JS_IsFunction(ctx, ctor)) {
                 JSValue init_obj = JS_NewObject(ctx);

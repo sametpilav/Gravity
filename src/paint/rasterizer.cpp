@@ -470,7 +470,6 @@ struct ClipMaskView {
 };
 
 constexpr uint8_t kClipExtParamsTag = 0xFFU;
-constexpr float kClipRadModeExplicit = 0.0F;
 constexpr float kClipRadModeClosestSide = 1.0F;
 constexpr float kClipRadModeFarthestSide = 2.0F;
 constexpr float kClipRadModeClosestCorner = 3.0F;
