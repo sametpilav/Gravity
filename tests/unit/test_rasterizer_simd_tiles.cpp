@@ -7,6 +7,31 @@
 #include <string_view>
 #include <vector>
 
+namespace gravity::paint_internal {
+void projective_sample_blend_span_scalar(uint8_t* dst_rgba,
+                                         const uint8_t* src_rgba,
+                                         uint32_t src_w,
+                                         uint32_t src_h,
+                                         uint32_t src_stride,
+                                         size_t count,
+                                         float u0, float du,
+                                         float v0, float dv,
+                                         float w0, float dw,
+                                         float src_off_x,
+                                         float src_off_y) noexcept;
+void projective_sample_blend_span_simd(uint8_t* dst_rgba,
+                                       const uint8_t* src_rgba,
+                                       uint32_t src_w,
+                                       uint32_t src_h,
+                                       uint32_t src_stride,
+                                       size_t count,
+                                       float u0, float du,
+                                       float v0, float dv,
+                                       float w0, float dw,
+                                       float src_off_x,
+                                       float src_off_y) noexcept;
+} /* namespace gravity::paint_internal */
+
 namespace {
 
 int g_failures = 0;
@@ -260,6 +285,102 @@ int main() {
         std::printf("[tile-simd] phase18_fx_max_diff=%d\n", p18_diff);
         check(p18_diff <= 1, "phase18_simd_parallel_matches_scalar");
         gravity_document_destroy(p18doc);
+    }
+
+    /* Track 1A: Direct scalar-vs-SIMD differential test for projective scanline kernel across tail lengths */
+    {
+        constexpr uint32_t kSrcW = 32U;
+        constexpr uint32_t kSrcH = 24U;
+        constexpr size_t kRgbaBpp = static_cast<size_t>(GRAVITY_PAINT_RGBA_BYTES_PER_PIXEL);
+        std::vector<uint8_t> src(static_cast<size_t>(kSrcW) * static_cast<size_t>(kSrcH) * kRgbaBpp, 0U);
+        for (uint32_t y = 0U; y < kSrcH; ++y) {
+            for (uint32_t x = 0U; x < kSrcW; ++x) {
+                const size_t i = (static_cast<size_t>(y) * kSrcW + x) * kRgbaBpp;
+                src[i + 0U] = static_cast<uint8_t>((x * 7U + y * 3U) & 0xFFU);
+                src[i + 1U] = static_cast<uint8_t>((255U - x * 6U) & 0xFFU);
+                src[i + 2U] = static_cast<uint8_t>((y * 10U + 20U) & 0xFFU);
+                src[i + 3U] = static_cast<uint8_t>((x == 0U || y == 0U) ? 0U : (140U + ((x + y) * 3U) % 115U));
+            }
+        }
+        constexpr size_t kSpanLens[] = {1U, 7U, 8U, 15U, 16U, 37U, 64U};
+        int max_proj_diff = 0;
+        bool any_drawn = false;
+        for (const size_t n : kSpanLens) {
+            std::vector<uint8_t> dst_s(n * kRgbaBpp, 220U);
+            std::vector<uint8_t> dst_v = dst_s;
+            gravity::paint_internal::projective_sample_blend_span_scalar(
+                dst_s.data(), src.data(), kSrcW, kSrcH, kSrcW, n,
+                2.5F, 0.42F, 3.0F, 0.18F, 1.15F, -0.015F, 0.0F, 0.0F);
+            gravity::paint_internal::projective_sample_blend_span_simd(
+                dst_v.data(), src.data(), kSrcW, kSrcH, kSrcW, n,
+                2.5F, 0.42F, 3.0F, 0.18F, 1.15F, -0.015F, 0.0F, 0.0F);
+            const int d = max_pixel_diff(dst_s, dst_v);
+            if (d > max_proj_diff) max_proj_diff = d;
+            for (const uint8_t b : dst_v) {
+                if (b != 220U) { any_drawn = true; break; }
+            }
+        }
+        /* Also test w <= 0 behind-viewer clipping parity */
+        constexpr size_t kClipSpan = 21U;
+        std::vector<uint8_t> clip_s(kClipSpan * kRgbaBpp, 200U);
+        std::vector<uint8_t> clip_v = clip_s;
+        gravity::paint_internal::projective_sample_blend_span_scalar(
+            clip_s.data(), src.data(), kSrcW, kSrcH, kSrcW, kClipSpan,
+            8.0F, 0.5F, 8.0F, 0.2F, 0.5F, -0.06F, 0.0F, 0.0F);
+        gravity::paint_internal::projective_sample_blend_span_simd(
+            clip_v.data(), src.data(), kSrcW, kSrcH, kSrcW, kClipSpan,
+            8.0F, 0.5F, 8.0F, 0.2F, 0.5F, -0.06F, 0.0F, 0.0F);
+        const int clip_diff = max_pixel_diff(clip_s, clip_v);
+        if (clip_diff > max_proj_diff) max_proj_diff = clip_diff;
+        std::printf("[tile-simd] projective_span_max_diff=%d\n", max_proj_diff);
+        check(any_drawn, "projective_span_actually_blends");
+        check(max_proj_diff <= 1, "projective_span_simd_matches_scalar");
+    }
+
+    /* Track 1A: Full-pipeline SIMD + 28-thread parity for 3D preserve-3d, border-image, masking & oklch */
+    {
+        constexpr uint32_t kW1aW = 211U;
+        constexpr uint32_t kW1aH = 173U;
+        constexpr std::string_view kW1aHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#f8fafc'>"
+            "<div style='width:140px;height:60px;border:12px solid transparent;"
+            "border-image:linear-gradient(45deg, oklch(0.65 0.22 30), oklch(0.65 0.22 250)) 10 fill / 12px stretch;"
+            "clip-path:polygon(evenodd, 0% 0%, 100% 0%, 100% 100%, 0% 100%)'></div>"
+            "<div style='perspective:400px;width:160px;height:90px'>"
+            "<div style='transform-style:preserve-3d;width:160px;height:90px;transform:rotateY(22deg)'>"
+            "<div style='position:absolute;left:20px;top:10px;width:90px;height:60px;"
+            "background:conic-gradient(from 30deg, #ff3344, #22cc66, #3366ff);transform:rotateX(18deg) translateZ(15px)'></div>"
+            "<div style='position:absolute;left:50px;top:15px;width:90px;height:60px;"
+            "background:rgba(20,160,220,0.8);transform:rotateY(-30deg) translateZ(-10px)'></div>"
+            "</div></div></body></html>";
+        GravityDocument* w1doc = nullptr;
+        check(gravity_html_parse_utf8(kW1aHtml.data(), kW1aHtml.size(), nullptr, &w1doc) == GRAVITY_OK &&
+                  w1doc != nullptr,
+              "parse_w1a_3d_parity");
+        auto wst = gravity::StyleTree::resolve_document(w1doc);
+        GravityLayoutOptions wlo = gravity_layout_default_options();
+        wlo.viewport_width_px = static_cast<float>(kW1aW);
+        wlo.viewport_height_px = static_cast<float>(kW1aH);
+        auto wlay = gravity::LayoutTree::compute(w1doc, wst.handle(), &wlo);
+        auto wdl = gravity::DisplayList::build(wlay.handle());
+
+        GravityRasterizeOptions w_s1{};
+        w_s1.disable_simd = true;
+        GravityRasterizeOptions w_v1{};
+        w_v1.disable_simd = false;
+        GravityRasterizeOptions w_vn{};
+        w_vn.disable_simd = false;
+        w_vn.job_system = pool.port();
+
+        const auto ws1 = rasterize_to_vec(wdl.handle(), kW1aW, kW1aH, w_s1);
+        const auto wv1 = rasterize_to_vec(wdl.handle(), kW1aW, kW1aH, w_v1);
+        const auto wvn = rasterize_to_vec(wdl.handle(), kW1aW, kW1aH, w_vn);
+        const int d_vs = max_pixel_diff(ws1, wv1);
+        const int d_nt = max_pixel_diff(wv1, wvn);
+        std::printf("[tile-simd] w1a_3d_fx_max_diff(scalar vs simd)=%d, (1t vs nt)=%d\n", d_vs, d_nt);
+        check(d_vs <= 1, "w1a_3d_fx_simd_matches_scalar");
+        check(d_nt == 0, "w1a_3d_fx_parallel_bitexact");
+        gravity_document_destroy(w1doc);
     }
 
     gravity_document_destroy(doc);

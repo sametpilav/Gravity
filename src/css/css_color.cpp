@@ -1,5 +1,6 @@
 #include "css_color.hpp"
 #include "css_internal.hpp"
+#include "gravity/core/spec_constants.h"
 
 #include <algorithm>
 #include <array>
@@ -30,9 +31,10 @@ constexpr double kLabEpsilon = 216.0 / 24389.0;
 constexpr double kLabWhiteX = 0.3457 / 0.3585;
 constexpr double kLabWhiteY = 1.0;
 constexpr double kLabWhiteZ = (1.0 - 0.3457 - 0.3585) / 0.3585;
-constexpr double kLabAbPctScale = 125.0;
-constexpr double kLchChromaPctScale = 150.0;
-constexpr double kOklabAbPctScale = 0.4;
+constexpr double kLabAbPctScale = static_cast<double>(GRAVITY_CSS_COLOR_LAB_AB_REF);
+constexpr double kLchChromaPctScale = static_cast<double>(GRAVITY_CSS_COLOR_LCH_C_REF);
+constexpr double kOklabAbPctScale = GRAVITY_CSS_COLOR_OKLAB_AB_REF;
+constexpr double kLabLightnessMax = static_cast<double>(GRAVITY_CSS_COLOR_LAB_L_MAX);
 
 /* CSS Color 4 §17: Transfer function constants. */
 constexpr double kSrgbLinearThreshold = 0.04045;
@@ -648,6 +650,13 @@ std::vector<std::vector<Token>> split_space_groups(const std::vector<Token>& tok
             ++depth;
         } else if (t.kind == TokenKind::RightParen && depth > 0U) {
             --depth;
+            if (depth == 0U) {
+                /* CSS Syntax 3: close group at top-level ')' so adjacent tokens separated by comments split cleanly. */
+                in_group = false;
+            }
+        } else if (depth == 0U) {
+            /* CSS Syntax 3: atomic component values at depth 0 (e.g., 10/*comment* /175) are distinct groups. */
+            in_group = false;
         }
     }
     return out;
@@ -1022,27 +1031,18 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
             return true;
         }
         if (tk.kind == TokenKind::Ident) {
-            static constexpr std::string_view kSystemColors[] = {
-                "canvas", "canvastext", "linktext", "visitedtext", "activetext",
-                "buttonface", "buttontext", "buttonborder", "field", "fieldtext",
-                "highlight", "highlighttext", "selecteditem", "selecteditemtext",
-                "mark", "marktext", "graytext", "accentcolor", "accentcolortext",
-            };
             const std::string lw = lower_ascii(tk.text);
-            for (const std::string_view sc : kSystemColors) {
-                if (lw == sc) {
-                    /* CSS Color 4 §7.1 / §14: system colors compute to legacy sRGB rgb(...) values. */
-                    GravityCssColor c8{};
-                    (void)resolve_css_system_color(lw, prefers_dark, c8);
-                    out = CssColorValue{};
-                    out.space = CssColorSpace::Srgb;
-                    out.is_legacy_srgb = true;
-                    out.alpha = 1.0;
-                    out.c = {static_cast<double>(c8.r) / kRgbChannelMax,
-                             static_cast<double>(c8.g) / kRgbChannelMax,
-                             static_cast<double>(c8.b) / kRgbChannelMax};
-                    return true;
-                }
+            GravityCssColor c8{};
+            if (resolve_css_system_color(lw, prefers_dark, c8)) {
+                /* CSS Color 4 §7.1 / §7.2 / §14: system & deprecated system colors compute to legacy sRGB. */
+                out = CssColorValue{};
+                out.space = CssColorSpace::Srgb;
+                out.is_legacy_srgb = true;
+                out.alpha = 1.0;
+                out.c = {static_cast<double>(c8.r) / kRgbChannelMax,
+                         static_cast<double>(c8.g) / kRgbChannelMax,
+                         static_cast<double>(c8.b) / kRgbChannelMax};
+                return true;
             }
         }
         if (tk.kind == TokenKind::Ident || tk.kind == TokenKind::Hash) {
@@ -1539,8 +1539,8 @@ bool parse_color_value_impl(const std::vector<Token>& tokens,
                 return false;
             }
             if (out.missing[k]) any_missing = true;
+            /* CSS Color 4 §7: clamp negative saturation to 0%, leave lightness unclamped for wide gamut. */
             else if (k == 1U) out.c[k] = std::max(0.0, out.c[k]);
-            else out.c[k] = std::clamp(out.c[k], 0.0, kPercentScale);
         }
         if (has_alpha) {
             if (!parse_component_num_or_pct(
@@ -1674,16 +1674,11 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
         if (tk.kind == TokenKind::Ident) {
             const std::string lw = lower_ascii(tk.text);
             if (lw == "currentcolor") { out_canon = "currentcolor"; return true; }
-            static constexpr std::string_view kSystemColors[] = {
-                "canvas", "canvastext", "linktext", "visitedtext", "activetext",
-                "buttonface", "buttontext", "buttonborder", "field", "fieldtext",
-                "highlight", "highlighttext", "selecteditem", "selecteditemtext",
-                "mark", "marktext", "graytext", "accentcolor", "accentcolortext",
-            };
-            for (const std::string_view sc : kSystemColors) {
-                if (lw == sc) { out_canon = lw; return true; }
-            }
             GravityCssColor c8{};
+            if (resolve_css_system_color(lw, false, c8)) {
+                out_canon = lw;
+                return true;
+            }
             if (!parse_color_with_scheme({tk}, GravityCssColor{0, 0, 0, 255}, false, c8)) return false;
             out_canon = lw;
             return true;
@@ -2160,26 +2155,61 @@ bool format_specified_color_impl(const std::vector<Token>& tokens,
     return true;
 }
 
-} // namespace
-
-bool resolve_css_system_color(std::string_view lower_name,
-                              bool prefers_dark,
-                              GravityCssColor& out_color) noexcept {
+std::string_view canonicalize_system_color_name(std::string_view lower_name) noexcept {
+    /* CSS Color 4 §7.1: Active system colors */
     static constexpr std::array<std::string_view, 19> kSystemColors = {{
         "canvas", "canvastext", "linktext", "visitedtext", "activetext",
         "buttonface", "buttontext", "buttonborder", "field", "fieldtext",
         "highlight", "highlighttext", "selecteditem", "selecteditemtext",
         "mark", "marktext", "graytext", "accentcolor", "accentcolortext",
     }};
-    bool found = false;
     for (const std::string_view sc : kSystemColors) {
-        if (lower_name == sc) {
-            found = true;
-            break;
-        }
+        if (lower_name == sc) return sc;
     }
-    if (!found) return false;
-    constexpr uint8_t kOpaque = 255U;
+    /* CSS Color 4 §7.2: Deprecated system colors mapped to canonical §7.1 equivalents */
+    struct DeprecatedMap {
+        std::string_view deprecated;
+        std::string_view canonical;
+    };
+    static constexpr std::array<DeprecatedMap, 23> kDeprecatedSystemColors = {{
+        {"activeborder", "buttonborder"},
+        {"activecaption", "canvas"},
+        {"appworkspace", "canvas"},
+        {"background", "canvas"},
+        {"buttonhighlight", "buttonface"},
+        {"buttonshadow", "buttonface"},
+        {"captiontext", "canvastext"},
+        {"inactiveborder", "buttonborder"},
+        {"inactivecaption", "canvas"},
+        {"inactivecaptiontext", "graytext"},
+        {"infobackground", "canvas"},
+        {"infotext", "canvastext"},
+        {"menu", "canvas"},
+        {"menutext", "canvastext"},
+        {"scrollbar", "canvas"},
+        {"threeddarkshadow", "buttonborder"},
+        {"threedface", "buttonface"},
+        {"threedhighlight", "buttonborder"},
+        {"threedlightshadow", "buttonborder"},
+        {"threedshadow", "buttonborder"},
+        {"window", "canvas"},
+        {"windowframe", "buttonborder"},
+        {"windowtext", "canvastext"},
+    }};
+    for (const auto& entry : kDeprecatedSystemColors) {
+        if (lower_name == entry.deprecated) return entry.canonical;
+    }
+    return {};
+}
+
+} // namespace
+
+bool resolve_css_system_color(std::string_view lower_name,
+                              bool prefers_dark,
+                              GravityCssColor& out_color) noexcept {
+    const std::string_view canonical = canonicalize_system_color_name(lower_name);
+    if (canonical.empty()) return false;
+    constexpr uint8_t kOpaque = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
     constexpr uint8_t kLinkLightB = 238U;
     constexpr uint8_t kLinkDarkRg = 158U;
     constexpr uint8_t kVisitedLightR = 85U;
@@ -2190,20 +2220,20 @@ bool resolve_css_system_color(std::string_view lower_name,
     constexpr uint8_t kVisitedDarkB = 240U;
     constexpr uint8_t kActiveLightR = 238U;
     constexpr uint8_t kActiveDarkGb = 102U;
-    if (lower_name == "linktext") {
+    if (canonical == "linktext") {
         out_color = prefers_dark ? GravityCssColor{kLinkDarkRg, kLinkDarkRg, kOpaque, kOpaque}
                                  : GravityCssColor{0U, 0U, kLinkLightB, kOpaque};
-    } else if (lower_name == "visitedtext") {
+    } else if (canonical == "visitedtext") {
         out_color = prefers_dark ? GravityCssColor{kVisitedDarkR, kVisitedDarkG, kVisitedDarkB, kOpaque}
                                  : GravityCssColor{kVisitedLightR, kVisitedLightG, kVisitedLightB, kOpaque};
-    } else if (lower_name == "activetext") {
+    } else if (canonical == "activetext") {
         out_color = prefers_dark ? GravityCssColor{kOpaque, kActiveDarkGb, kActiveDarkGb, kOpaque}
                                  : GravityCssColor{kActiveLightR, 0U, 0U, kOpaque};
-    } else if (lower_name == "mark") {
+    } else if (canonical == "mark") {
         out_color = GravityCssColor{kOpaque, kOpaque, 0U, kOpaque};
-    } else if (lower_name == "marktext") {
+    } else if (canonical == "marktext") {
         out_color = GravityCssColor{0U, 0U, 0U, kOpaque};
-    } else if (lower_name == "canvas" || lower_name == "buttonface" || lower_name == "field") {
+    } else if (canonical == "canvas" || canonical == "buttonface" || canonical == "field") {
         const uint8_t v = prefers_dark ? 0U : kOpaque;
         out_color = GravityCssColor{v, v, v, kOpaque};
     } else {
@@ -2366,15 +2396,117 @@ CssColorValue convert_css_color(const CssColorValue& src,
 }
 
 GravityCssColor css_color_to_u8(const CssColorValue& c) noexcept {
+    const uint8_t a8 = c.missing_alpha ? uint8_t{0} : to_u8(c.alpha);
+    constexpr uint8_t kMaxCh = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+
+    /* CSS Color 4 §9.1 / §9.2: Lab/LCH and OKLab/OKLCH lightness boundaries map directly to black/white. */
+    if ((c.space == CssColorSpace::Lab || c.space == CssColorSpace::Lch) && !c.missing[0]) {
+        if (!std::isfinite(c.c[0]) || c.c[0] <= 0.0) {
+            return GravityCssColor{0U, 0U, 0U, a8};
+        }
+        if (c.c[0] >= kLabLightnessMax) {
+            return GravityCssColor{kMaxCh, kMaxCh, kMaxCh, a8};
+        }
+    }
+    if ((c.space == CssColorSpace::Oklab || c.space == CssColorSpace::Oklch) && !c.missing[0]) {
+        if (!std::isfinite(c.c[0]) ||
+            c.c[0] <= GRAVITY_CSS_COLOR_OKLAB_L_MIN + GRAVITY_CSS_COLOR_GAMUT_EPSILON) {
+            return GravityCssColor{0U, 0U, 0U, a8};
+        }
+        if (c.c[0] >= GRAVITY_CSS_COLOR_OKLAB_L_MAX - GRAVITY_CSS_COLOR_GAMUT_EPSILON) {
+            return GravityCssColor{kMaxCh, kMaxCh, kMaxCh, a8};
+        }
+    }
+
     const CssColorValue srgb = (c.space == CssColorSpace::Srgb)
                                    ? c
                                    : convert_css_color(c, CssColorSpace::Srgb, false);
-    return GravityCssColor{
-        srgb.missing[0] ? uint8_t{0} : to_u8(srgb.c[0]),
-        srgb.missing[1] ? uint8_t{0} : to_u8(srgb.c[1]),
-        srgb.missing[2] ? uint8_t{0} : to_u8(srgb.c[2]),
-        srgb.missing_alpha ? uint8_t{0} : to_u8(srgb.alpha)
+    const double r = srgb.missing[0] ? 0.0 : srgb.c[0];
+    const double g = srgb.missing[1] ? 0.0 : srgb.c[1];
+    const double b = srgb.missing[2] ? 0.0 : srgb.c[2];
+
+    /* Fast path: color is already within the sRGB [0, 1] gamut. */
+    if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
+        r >= 0.0 && r <= 1.0 && g >= 0.0 && g <= 1.0 && b >= 0.0 && b <= 1.0) {
+        return GravityCssColor{to_u8(r), to_u8(g), to_u8(b), a8};
+    }
+
+    /* CSS Color 4 §13.2: Binary-search chroma reduction in OKLCH to map wide-gamut colors into sRGB. */
+    const CssColorValue oklch_val = (c.space == CssColorSpace::Oklch)
+                                        ? c
+                                        : convert_css_color(c, CssColorSpace::Oklch, false);
+    const double L = oklch_val.missing[0] ? 0.0 : oklch_val.c[0];
+    const double C = oklch_val.missing[1] ? 0.0 : std::max(0.0, oklch_val.c[1]);
+    const double H = oklch_val.missing[2] ? 0.0 : oklch_val.c[2];
+    if (!std::isfinite(L) || L <= GRAVITY_CSS_COLOR_OKLAB_L_MIN + GRAVITY_CSS_COLOR_GAMUT_EPSILON) {
+        return GravityCssColor{0U, 0U, 0U, a8};
+    }
+    if (L >= GRAVITY_CSS_COLOR_OKLAB_L_MAX - GRAVITY_CSS_COLOR_GAMUT_EPSILON) {
+        return GravityCssColor{kMaxCh, kMaxCh, kMaxCh, a8};
+    }
+
+    auto oklch_to_srgb_arr = [](double l_v, double c_v, double h_v) noexcept -> std::array<double, 3> {
+        const auto xyz = oklab_to_xyz_d65(lch_to_lab({l_v, c_v, h_v}));
+        const auto lin = mul_mat3(kXyzD65ToLinSrgb, xyz);
+        return {lin_to_srgb(lin[0]), lin_to_srgb(lin[1]), lin_to_srgb(lin[2])};
     };
+    auto srgb_in_gamut = [](const std::array<double, 3>& rgb) noexcept -> bool {
+        return rgb[0] >= 0.0 && rgb[0] <= 1.0 &&
+               rgb[1] >= 0.0 && rgb[1] <= 1.0 &&
+               rgb[2] >= 0.0 && rgb[2] <= 1.0;
+    };
+    auto clip_srgb = [](const std::array<double, 3>& rgb) noexcept -> std::array<double, 3> {
+        return {clamp01(rgb[0]), clamp01(rgb[1]), clamp01(rgb[2])};
+    };
+    auto srgb_to_oklab_arr = [](const std::array<double, 3>& rgb) noexcept -> std::array<double, 3> {
+        const auto xyz = mul_mat3(kLinSrgbToXyzD65,
+                                  {srgb_to_lin(rgb[0]), srgb_to_lin(rgb[1]), srgb_to_lin(rgb[2])});
+        return xyz_d65_to_oklab(xyz);
+    };
+    auto delta_e_ok = [](const std::array<double, 3>& p, const std::array<double, 3>& q) noexcept -> double {
+        const double dl = p[0] - q[0];
+        const double da = p[1] - q[1];
+        const double db = p[2] - q[2];
+        return std::sqrt(dl * dl + da * da + db * db);
+    };
+
+    const std::array<double, 3> origin_oklab = lch_to_lab({L, C, H});
+    const std::array<double, 3> direct_clip = clip_srgb({r, g, b});
+    if (delta_e_ok(srgb_to_oklab_arr(direct_clip), origin_oklab) < GRAVITY_CSS_COLOR_GAMUT_JND) {
+        return GravityCssColor{to_u8(direct_clip[0]), to_u8(direct_clip[1]), to_u8(direct_clip[2]), a8};
+    }
+
+    double lo = 0.0;
+    double hi = C;
+    bool min_in_gamut = true;
+    std::array<double, 3> best = direct_clip;
+    for (int iter = 0; iter < GRAVITY_CSS_COLOR_GAMUT_MAX_ITER &&
+                       (hi - lo) > GRAVITY_CSS_COLOR_GAMUT_EPSILON; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        const std::array<double, 3> cur_srgb = oklch_to_srgb_arr(L, mid, H);
+        if (min_in_gamut && srgb_in_gamut(cur_srgb)) {
+            lo = mid;
+            best = cur_srgb;
+            continue;
+        }
+        const std::array<double, 3> clipped = clip_srgb(cur_srgb);
+        const std::array<double, 3> cur_oklab = lch_to_lab({L, mid, H});
+        const double dist = delta_e_ok(srgb_to_oklab_arr(clipped), cur_oklab);
+        if (dist < GRAVITY_CSS_COLOR_GAMUT_JND) {
+            best = clipped;
+            if ((GRAVITY_CSS_COLOR_GAMUT_JND - dist) < GRAVITY_CSS_COLOR_GAMUT_EPSILON) {
+                break;
+            }
+            min_in_gamut = false;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if (min_in_gamut) {
+        best = clip_srgb(oklch_to_srgb_arr(L, lo, H));
+    }
+    return GravityCssColor{to_u8(best[0]), to_u8(best[1]), to_u8(best[2]), a8};
 }
 
 CssColorValue css_color_from_u8(GravityCssColor c) noexcept {

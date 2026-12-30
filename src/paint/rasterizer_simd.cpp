@@ -2,6 +2,7 @@
 #include "gravity/core/spec_constants.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -562,5 +563,171 @@ void neon_blend_alpha_mask_span(uint8_t* dst_rgba,
 }
 
 #endif /* arch */
+
+/* CSS Transforms 2: Projective scanline bilinear sampler + Porter-Duff blender (scalar + AVX2 parity). */
+namespace {
+
+constexpr float kProjHalf = 0.5F;
+constexpr float kProjWMin = 1e-4F;
+constexpr size_t kProjBytesPerPx = static_cast<size_t>(GRAVITY_PAINT_RGBA_BYTES_PER_PIXEL);
+
+inline void sample_bilinear_rgba_premul(const uint8_t* src_rgba,
+                                        uint32_t src_w,
+                                        uint32_t src_h,
+                                        uint32_t src_stride,
+                                        float lsx,
+                                        float lsy,
+                                        uint8_t out[4]) noexcept {
+    const float max_x = static_cast<float>(src_w - 1U);
+    const float max_y = static_cast<float>(src_h - 1U);
+    if (lsx < 0.0F || lsy < 0.0F || lsx > max_x || lsy > max_y) {
+        out[0] = out[1] = out[2] = out[3] = 0U;
+        return;
+    }
+    const uint32_t ix0 = static_cast<uint32_t>(std::floor(lsx));
+    const uint32_t iy0 = static_cast<uint32_t>(std::floor(lsy));
+    const uint32_t ix1 = std::min(src_w - 1U, ix0 + 1U);
+    const uint32_t iy1 = std::min(src_h - 1U, iy0 + 1U);
+    const float fx = lsx - static_cast<float>(ix0);
+    const float fy = lsy - static_cast<float>(iy0);
+    const float w00 = (1.0F - fx) * (1.0F - fy);
+    const float w10 = fx * (1.0F - fy);
+    const float w01 = (1.0F - fx) * fy;
+    const float w11 = fx * fy;
+    const uint8_t* p00 = src_rgba + (static_cast<size_t>(iy0) * src_stride + ix0) * kProjBytesPerPx;
+    const uint8_t* p10 = src_rgba + (static_cast<size_t>(iy0) * src_stride + ix1) * kProjBytesPerPx;
+    const uint8_t* p01 = src_rgba + (static_cast<size_t>(iy1) * src_stride + ix0) * kProjBytesPerPx;
+    const uint8_t* p11 = src_rgba + (static_cast<size_t>(iy1) * src_stride + ix1) * kProjBytesPerPx;
+    if ((p00[3] | p10[3] | p01[3] | p11[3]) == 0U) {
+        out[0] = out[1] = out[2] = out[3] = 0U;
+        return;
+    }
+    const float a00 = static_cast<float>(p00[3]) * w00;
+    const float a10 = static_cast<float>(p10[3]) * w10;
+    const float a01 = static_cast<float>(p01[3]) * w01;
+    const float a11 = static_cast<float>(p11[3]) * w11;
+    const float fa = a00 + a10 + a01 + a11;
+    if (fa <= kProjHalf) {
+        out[0] = out[1] = out[2] = out[3] = 0U;
+        return;
+    }
+    const float inv_a = 1.0F / fa;
+    const long ch_max = static_cast<long>(GRAVITY_CSS_CHANNEL_MAX);
+    const float fr = (static_cast<float>(p00[0]) * a00 + static_cast<float>(p10[0]) * a10 +
+                      static_cast<float>(p01[0]) * a01 + static_cast<float>(p11[0]) * a11) * inv_a;
+    const float fg = (static_cast<float>(p00[1]) * a00 + static_cast<float>(p10[1]) * a10 +
+                      static_cast<float>(p01[1]) * a01 + static_cast<float>(p11[1]) * a11) * inv_a;
+    const float fb = (static_cast<float>(p00[2]) * a00 + static_cast<float>(p10[2]) * a10 +
+                      static_cast<float>(p01[2]) * a01 + static_cast<float>(p11[2]) * a11) * inv_a;
+    out[0] = static_cast<uint8_t>(std::clamp(std::lround(fr), 0L, ch_max));
+    out[1] = static_cast<uint8_t>(std::clamp(std::lround(fg), 0L, ch_max));
+    out[2] = static_cast<uint8_t>(std::clamp(std::lround(fb), 0L, ch_max));
+    out[3] = static_cast<uint8_t>(std::clamp(std::lround(fa), 0L, ch_max));
+}
+
+} /* namespace */
+
+void projective_sample_blend_span_scalar(uint8_t* dst_rgba,
+                                         const uint8_t* src_rgba,
+                                         uint32_t src_w,
+                                         uint32_t src_h,
+                                         uint32_t src_stride,
+                                         size_t count,
+                                         float u0, float du,
+                                         float v0, float dv,
+                                         float w0, float dw,
+                                         float src_off_x,
+                                         float src_off_y) noexcept {
+    if (dst_rgba == nullptr || src_rgba == nullptr || src_w == 0U || src_h == 0U || count == 0U) {
+        return;
+    }
+    for (size_t k = 0U; k < count; ++k) {
+        const float fk = static_cast<float>(k);
+        const float w = w0 + fk * dw;
+        if (w <= kProjWMin) continue;
+        const float lsx = (u0 + fk * du) / w - kProjHalf - src_off_x;
+        const float lsy = (v0 + fk * dv) / w - kProjHalf - src_off_y;
+        uint8_t px[4]{};
+        sample_bilinear_rgba_premul(src_rgba, src_w, src_h, src_stride, lsx, lsy, px);
+        if (px[3] > 0U) {
+            blend_pixel_scalar(dst_rgba + k * kProjBytesPerPx,
+                               GravityCssColor{px[0], px[1], px[2], px[3]}, 1.0F);
+        }
+    }
+}
+
+void projective_sample_blend_span_simd(uint8_t* dst_rgba,
+                                       const uint8_t* src_rgba,
+                                       uint32_t src_w,
+                                       uint32_t src_h,
+                                       uint32_t src_stride,
+                                       size_t count,
+                                       float u0, float du,
+                                       float v0, float dv,
+                                       float w0, float dw,
+                                       float src_off_x,
+                                       float src_off_y) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dst_rgba == nullptr || src_rgba == nullptr || src_w == 0U || src_h == 0U || count == 0U) {
+        return;
+    }
+    constexpr size_t kLanes = static_cast<size_t>(GRAVITY_RASTER_SIMD_LANES_AVX2);
+    const __m256 v_idx = _mm256_setr_ps(0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F);
+    const __m256 v_u0 = _mm256_set1_ps(u0);
+    const __m256 v_du = _mm256_set1_ps(du);
+    const __m256 v_v0 = _mm256_set1_ps(v0);
+    const __m256 v_dv = _mm256_set1_ps(dv);
+    const __m256 v_w0 = _mm256_set1_ps(w0);
+    const __m256 v_dw = _mm256_set1_ps(dw);
+    const __m256 v_off_x = _mm256_set1_ps(kProjHalf + src_off_x);
+    const __m256 v_off_y = _mm256_set1_ps(kProjHalf + src_off_y);
+    const __m256 v_wmin = _mm256_set1_ps(kProjWMin);
+
+    constexpr size_t kAvx2AlignBytes = 32U; /* AVX2 256-bit vector register alignment */
+    alignas(kAvx2AlignBytes) float sx_arr[kLanes]{};
+    alignas(kAvx2AlignBytes) float sy_arr[kLanes]{};
+    alignas(kAvx2AlignBytes) float w_arr[kLanes]{};
+    alignas(kAvx2AlignBytes) uint8_t tmp_rgba[kLanes * kProjBytesPerPx]{};
+
+    size_t k = 0U;
+    for (; k + kLanes <= count; k += kLanes) {
+        const __m256 v_k = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(k)), v_idx);
+        const __m256 v_u = _mm256_add_ps(v_u0, _mm256_mul_ps(v_k, v_du));
+        const __m256 v_v = _mm256_add_ps(v_v0, _mm256_mul_ps(v_k, v_dv));
+        const __m256 v_w = _mm256_add_ps(v_w0, _mm256_mul_ps(v_k, v_dw));
+        const __m256 v_w_safe = _mm256_max_ps(v_w, v_wmin);
+        const __m256 v_sx = _mm256_sub_ps(_mm256_div_ps(v_u, v_w_safe), v_off_x);
+        const __m256 v_sy = _mm256_sub_ps(_mm256_div_ps(v_v, v_w_safe), v_off_y);
+        _mm256_store_ps(sx_arr, v_sx);
+        _mm256_store_ps(sy_arr, v_sy);
+        _mm256_store_ps(w_arr, v_w);
+
+        bool any_visible = false;
+        for (size_t lane = 0U; lane < kLanes; ++lane) {
+            uint8_t* out = tmp_rgba + lane * kProjBytesPerPx;
+            if (w_arr[lane] <= kProjWMin) {
+                out[0] = out[1] = out[2] = out[3] = 0U;
+                continue;
+            }
+            sample_bilinear_rgba_premul(src_rgba, src_w, src_h, src_stride,
+                                        sx_arr[lane], sy_arr[lane], out);
+            if (out[3] > 0U) any_visible = true;
+        }
+        if (any_visible) {
+            avx2_blend_rgba_span(dst_rgba + k * kProjBytesPerPx, tmp_rgba, kLanes, 1.0F);
+        }
+    }
+    if (k < count) {
+        const float fk = static_cast<float>(k);
+        projective_sample_blend_span_scalar(
+            dst_rgba + k * kProjBytesPerPx, src_rgba, src_w, src_h, src_stride,
+            count - k, u0 + fk * du, du, v0 + fk * dv, dv, w0 + fk * dw, dw,
+            src_off_x, src_off_y);
+    }
+#else
+    projective_sample_blend_span_scalar(dst_rgba, src_rgba, src_w, src_h, src_stride,
+                                        count, u0, du, v0, dv, w0, dw, src_off_x, src_off_y);
+#endif
+}
 
 } /* namespace gravity::paint_internal */
