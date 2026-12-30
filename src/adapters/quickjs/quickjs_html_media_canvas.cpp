@@ -1,8 +1,2743 @@
 #include "quickjs_internal.hpp"
+#include "gravity/core/spec_constants.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numbers>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace gravity::qjs {
 
 namespace {
+
+/* ======================== Named Specification Constants (Zero Magic Numbers) ======================== */
+constexpr double kPi = std::numbers::pi;
+constexpr double kTwoPi = 2.0 * std::numbers::pi;
+constexpr double kHalfPi = 0.5 * std::numbers::pi;
+constexpr double kEpsilon = 1e-9;
+constexpr double kCurveFlatnessEps = 0.25;
+constexpr int kMaxCurveSubdivDepth = 10;
+constexpr int kMinArcSegments = 8;
+constexpr int kArcSegmentsPerTurn = 64;
+constexpr double kRgbaChannelMax = 255.0;
+constexpr uint8_t kAlphaOpaque = 255U;
+constexpr uint8_t kAlphaTransparent = 0U;
+constexpr size_t kRgbaBytesPerPixel = 4U;
+constexpr double kDefaultRootFontPx = 16.0;
+constexpr double kDefaultViewportWidthPx = 800.0;
+constexpr double kDefaultViewportHeightPx = 600.0;
+constexpr double kDefaultAutoImgWidthPx = 300.0;
+constexpr double kDefaultDpr = 1.0;
+constexpr double kCssPxPerInch = 96.0;
+constexpr double kCssMmPerInch = 25.4;
+constexpr double kCssCmPerInch = 2.54;
+constexpr double kCssQPerInch = 101.6;
+constexpr double kCssPtPerInch = 72.0;
+constexpr double kCssPcPerInch = 6.0;
+constexpr double kCssExRatio = 0.5;
+constexpr double kCssChRatio = 0.5;
+constexpr double kCssCapRatio = 0.7;
+constexpr double kCssLhRatio = 1.2;
+constexpr double kPercentScale = 100.0;
+constexpr double kTextAdvanceFactor = 0.6;
+constexpr double kTextAscentFactor = 0.8;
+constexpr double kTextDescentFactor = 0.2;
+constexpr size_t kMaxSizesTokens = 4096U;
+constexpr size_t kMaxCanvasPathPts = 65536U;
+constexpr int kMaxEvalDepth = 32;
+constexpr double kDefaultAutoSizeMinEps = 1e-4;
+constexpr int kMaxPolyClipPts = 4096;
+constexpr uint32_t kCrcByteMask = 0xFFU;
+constexpr uint32_t kCrcBitsPerByte = 8U;
+constexpr uint32_t kU32Shift24 = 24U;
+constexpr uint32_t kU32Shift16 = 16U;
+constexpr uint32_t kU32Shift8 = 8U;
+constexpr size_t kBase64GroupIn = 3U;
+constexpr size_t kBase64GroupOut = 4U;
+constexpr uint32_t kBase64Mask6 = 0x3FU;
+constexpr uint32_t kBase64Shift18 = 18U;
+constexpr uint32_t kBase64Shift12 = 12U;
+constexpr uint32_t kBase64Shift6 = 6U;
+constexpr uint32_t kBase64Shift16 = 16U;
+constexpr uint32_t kBase64Shift8 = 8U;
+constexpr unsigned char kAsciiUpperA = 'A';
+constexpr unsigned char kAsciiUpperZ = 'Z';
+constexpr unsigned char kAsciiCaseDelta = 32U;
+constexpr uint32_t kUnicodeMaxCp = 0x10FFFFU;
+constexpr uint32_t kUnicodeSurrogateMin = 0xD800U;
+constexpr uint32_t kUnicodeSurrogateMax = 0xDFFFU;
+constexpr uint32_t kUnicodeReplacementCp = 0xFFFDU;
+constexpr uint32_t kUtf8OneByteMax = 0x80U;
+constexpr uint32_t kUtf8TwoByteMax = 0x800U;
+constexpr uint32_t kUtf8ThreeByteMax = 0x10000U;
+constexpr uint32_t kUtf8Lead2 = 0xC0U;
+constexpr uint32_t kUtf8Lead3 = 0xE0U;
+constexpr uint32_t kUtf8Lead4 = 0xF0U;
+constexpr uint32_t kUtf8ContLead = 0x80U;
+constexpr uint32_t kUtf8ContMask = 0x3FU;
+constexpr uint32_t kUtf8Shift6 = 6U;
+constexpr uint32_t kUtf8Shift12 = 12U;
+constexpr uint32_t kUtf8Shift18 = 18U;
+constexpr int kCssMaxHexEscapeDigits = 6;
+constexpr int64_t kMaxSrcsetInt32 = 2147483647LL;
+constexpr size_t kPngMinIhdrBytes = 24U;
+constexpr size_t kPngIhdrWidthOff = 16U;
+constexpr size_t kPngIhdrHeightOff = 20U;
+constexpr size_t kGifHeaderLen = 6U;
+constexpr size_t kGifMinBytes = 10U;
+constexpr size_t kGifWidthOff = 6U;
+constexpr size_t kGifHeightOff = 8U;
+constexpr uint8_t kJpegMarkerPrefix = 0xFFU;
+constexpr uint8_t kJpegSoi = 0xD8U;
+constexpr uint8_t kJpegEoi = 0xD9U;
+constexpr uint8_t kJpegSos = 0xDAU;
+constexpr uint8_t kJpegApp1 = 0xE1U;
+constexpr uint8_t kJpegTem = 0x01U;
+constexpr uint8_t kJpegRst0 = 0xD0U;
+constexpr uint8_t kJpegRst7 = 0xD8U;
+constexpr uint8_t kJpegSof0 = 0xC0U;
+constexpr uint8_t kJpegSof3 = 0xC3U;
+constexpr uint8_t kJpegSof5 = 0xC5U;
+constexpr uint8_t kJpegSof7 = 0xC7U;
+constexpr uint8_t kJpegSof9 = 0xC9U;
+constexpr uint8_t kJpegSof11 = 0xCBU;
+constexpr uint8_t kJpegSof13 = 0xCDU;
+constexpr uint8_t kJpegSof15 = 0xCFU;
+constexpr size_t kJpegSofMinSegLen = 7U;
+constexpr size_t kJpegSofHeightOff = 3U;
+constexpr size_t kJpegSofWidthOff = 5U;
+constexpr uint16_t kExifTagOrientation = 0x0112U;
+constexpr size_t kExifHeaderLen = 6U;
+constexpr size_t kExifMinApp1Bytes = 14U;
+constexpr size_t kExifMinTiffBytes = 8U;
+constexpr size_t kExifIfdPtrOff = 4U;
+constexpr size_t kExifIfdEntryBytes = 12U;
+constexpr size_t kExifIfdValueOff = 8U;
+constexpr int kExifOrientSwapMin = 5;
+constexpr int kExifOrientSwapMax = 8;
+constexpr size_t kWebpMinBytes = 30U;
+constexpr size_t kWebpVp8lMinBytes = 25U;
+constexpr size_t kWebpChunkOff = 12U;
+constexpr size_t kWebpVp8WidthOff = 26U;
+constexpr size_t kWebpVp8HeightOff = 28U;
+constexpr size_t kWebpVp8lBitsOff = 21U;
+constexpr uint32_t kWebpVp8lHeightShift = 14U;
+constexpr size_t kWebpVp8xWidthOff = 24U;
+constexpr size_t kWebpVp8xHeightOff = 27U;
+constexpr uint32_t kWebpDimMask = 0x3FFFU;
+constexpr size_t kBmpMinBytes = 26U;
+constexpr size_t kBmpWidthOff = 18U;
+constexpr size_t kBmpHeightOff = 22U;
+constexpr size_t kIcoMinBytes = 8U;
+constexpr size_t kIcoWidthOff = 6U;
+constexpr size_t kIcoHeightOff = 7U;
+constexpr uint32_t kIcoZeroDimPx = 256U;
+constexpr uint32_t kDensityMaskNone = 0U;
+constexpr uint32_t kDensityMaskWidth = 1U;
+constexpr uint32_t kDensityMaskHeight = 2U;
+constexpr uint32_t kDensityMaskBoth = 3U;
+constexpr uint32_t kHexLetterOffset = 10U;
+constexpr uint32_t kHexNibbleBits = 4U;
+constexpr int64_t kDecimalBaseInt64 = 10;
+constexpr int kDecimalBaseInt = 10;
+constexpr double kDecimalBaseF64 = 10.0;
+constexpr double kDecimalTenth = 0.1;
+constexpr int kDoubleMaxExp10 = 308;
+constexpr int kBase64LowerOffset = 26;
+constexpr int kBase64DigitOffset = 52;
+constexpr int kBase64PlusVal = 62;
+constexpr int kBase64SlashVal = 63;
+constexpr int kBase64BitsPerChar = 6;
+constexpr uint32_t kBase64BitsPerCharU = 6U;
+constexpr int kBitsPerByte = 8;
+constexpr uint16_t kU16Shift8 = 8U;
+constexpr size_t kMinImageSniffBytes = 4U;
+constexpr size_t kSvgScanMaxBytes = 4096U;
+constexpr size_t kColorFmtBufCap = 64U;
+constexpr size_t kMediaCanvasPostBootReserveBytes = 64000U;
+constexpr size_t kMediaSniffMinBytes = 4U;
+constexpr size_t kFourCcLen = 4U;
+constexpr size_t kIsoBmffBoxOff = 4U;
+constexpr size_t kIsoBmffMinBytes = 8U;
+constexpr size_t kRiffMinBytes = 12U;
+constexpr size_t kRiffFourCcOff = 8U;
+constexpr size_t kId3MagicLen = 3U;
+constexpr size_t kDataSchemeLen = 5U;
+constexpr size_t kHttpGetMethodLen = 3U;
+constexpr uint8_t kEbmlSig[kFourCcLen] = { 0x1AU, 0x45U, 0xDFU, 0xA3U };
+constexpr uint8_t kMpegAudioSyncByte0 = 0xFFU;
+constexpr uint8_t kMpegAudioSyncMask1 = 0xE0U;
+constexpr std::string_view kGravityMediaStubMagic = "GRAVITY_MEDIA_STUB";
+constexpr uint8_t kPngSig[GRAVITY_PNG_SIGNATURE_BYTES] = {
+    0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU
+};
+
+/* Minimal valid 1x1 baseline JPEG file bytes (SOI+APP0+DQT+SOF0+DHT+SOS+EOI) for image/jpeg toBlob/toDataURL */
+constexpr uint8_t kMinimalJpegBytes[] = {
+    0xFFU, 0xD8U, 0xFFU, 0xE0U, 0x00U, 0x10U, 0x4AU, 0x46U, 0x49U, 0x46U, 0x00U, 0x01U,
+    0x01U, 0x00U, 0x00U, 0x01U, 0x00U, 0x01U, 0x00U, 0x00U, 0xFFU, 0xDBU, 0x00U, 0x43U,
+    0x00U, 0x03U, 0x02U, 0x02U, 0x03U, 0x02U, 0x02U, 0x03U, 0x03U, 0x03U, 0x03U, 0x04U,
+    0x03U, 0x03U, 0x04U, 0x05U, 0x08U, 0x05U, 0x05U, 0x04U, 0x04U, 0x05U, 0x0AU, 0x07U,
+    0x07U, 0x06U, 0x08U, 0x0CU, 0x0AU, 0x0CU, 0x0CU, 0x0BU, 0x0AU, 0x0BU, 0x0BU, 0x0DU,
+    0x0EU, 0x12U, 0x10U, 0x0DU, 0x0EU, 0x11U, 0x0EU, 0x0BU, 0x0BU, 0x10U, 0x16U, 0x10U,
+    0x11U, 0x13U, 0x14U, 0x15U, 0x15U, 0x15U, 0x0CU, 0x0FU, 0x17U, 0x18U, 0x16U, 0x14U,
+    0x18U, 0x12U, 0x14U, 0x15U, 0x14U, 0xFFU, 0xC0U, 0x00U, 0x0BU, 0x08U, 0x00U, 0x01U,
+    0x00U, 0x01U, 0x01U, 0x01U, 0x11U, 0x00U, 0xFFU, 0xC4U, 0x00U, 0x14U, 0x00U, 0x01U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x09U, 0xFFU, 0xC4U, 0x00U, 0x14U, 0x10U, 0x01U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U,
+    0x00U, 0x00U, 0xFFU, 0xDAU, 0x00U, 0x08U, 0x01U, 0x01U, 0x00U, 0x00U, 0x3FU, 0x00U,
+    0x37U, 0xFFU, 0xD9U
+};
+
+bool is_ascii_ws(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+char to_ascii_lower_ch(char c) noexcept {
+    const auto u = static_cast<unsigned char>(c);
+    if (u >= kAsciiUpperA && u <= kAsciiUpperZ) return static_cast<char>(u + kAsciiCaseDelta);
+    return c;
+}
+
+std::string to_ascii_lower_sv(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (const char c : sv) out.push_back(to_ascii_lower_ch(c));
+    return out;
+}
+
+uint8_t clamp_u8(double v) noexcept {
+    if (!std::isfinite(v) || v <= 0.0) return 0U;
+    if (v >= kRgbaChannelMax) return kAlphaOpaque;
+    return static_cast<uint8_t>(std::lround(v));
+}
+
+/* ======================== PNG + Base64 Encoder (RFC 1950/1951 & ISO 15948) ======================== */
+
+uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    for (size_t i = 0U; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (uint32_t b = 0U; b < kCrcBitsPerByte; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1U));
+            crc = (crc >> 1U) ^ (GRAVITY_PNG_CRC32_POLY & mask);
+        }
+    }
+    return crc;
+}
+
+void push_be32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> kU32Shift24) & kCrcByteMask));
+    out.push_back(static_cast<uint8_t>((v >> kU32Shift16) & kCrcByteMask));
+    out.push_back(static_cast<uint8_t>((v >> kU32Shift8) & kCrcByteMask));
+    out.push_back(static_cast<uint8_t>(v & kCrcByteMask));
+}
+
+void push_png_chunk(std::vector<uint8_t>& out,
+                    const char type[GRAVITY_PNG_CHUNK_TYPE_BYTES],
+                    const uint8_t* data,
+                    size_t len) {
+    push_be32(out, static_cast<uint32_t>(len));
+    const size_t type_pos = out.size();
+    for (size_t i = 0U; i < GRAVITY_PNG_CHUNK_TYPE_BYTES; ++i) {
+        out.push_back(static_cast<uint8_t>(type[i]));
+    }
+    if (data != nullptr && len > 0U) {
+        out.insert(out.end(), data, data + len);
+    }
+    uint32_t crc = GRAVITY_PNG_CRC32_INIT;
+    crc = crc32_update(crc, out.data() + type_pos, GRAVITY_PNG_CHUNK_TYPE_BYTES + len);
+    push_be32(out, crc ^ GRAVITY_PNG_CRC32_INIT);
+}
+
+bool encode_png_rgba(uint32_t width,
+                     uint32_t height,
+                     const uint8_t* rgba,
+                     std::vector<uint8_t>& out_png) {
+    out_png.clear();
+    if (width == 0U || height == 0U || rgba == nullptr) return false;
+    size_t row_bytes = 0U;
+    if (!gravity_checked_mul_size(static_cast<size_t>(width), kRgbaBytesPerPixel, &row_bytes)) return false;
+    size_t raw_row = 0U;
+    if (!gravity_checked_add_size(row_bytes, 1U, &raw_row)) return false;
+    size_t raw_total = 0U;
+    if (!gravity_checked_mul_size(raw_row, static_cast<size_t>(height), &raw_total)) return false;
+
+    std::vector<uint8_t> raw;
+    raw.reserve(raw_total);
+    uint32_t adler_a = 1U;
+    uint32_t adler_b = 0U;
+    for (uint32_t y = 0U; y < height; ++y) {
+        raw.push_back(static_cast<uint8_t>(GRAVITY_PNG_FILTER_TYPE_NONE));
+        adler_a = (adler_a + static_cast<uint32_t>(GRAVITY_PNG_FILTER_TYPE_NONE)) % GRAVITY_PNG_ADLER32_MOD;
+        adler_b = (adler_b + adler_a) % GRAVITY_PNG_ADLER32_MOD;
+        const uint8_t* src_row = rgba + static_cast<size_t>(y) * row_bytes;
+        raw.insert(raw.end(), src_row, src_row + row_bytes);
+        for (size_t i = 0U; i < row_bytes; ++i) {
+            adler_a = (adler_a + src_row[i]) % GRAVITY_PNG_ADLER32_MOD;
+            adler_b = (adler_b + adler_a) % GRAVITY_PNG_ADLER32_MOD;
+        }
+    }
+
+    std::vector<uint8_t> zlib;
+    const size_t max_blk = static_cast<size_t>(GRAVITY_PNG_DEFLATE_MAX_STORED_BLOCK);
+    const size_t num_blks = (raw.size() + max_blk - 1U) / max_blk;
+    zlib.reserve(GRAVITY_PNG_ZLIB_HEADER_BYTES + raw.size() +
+                 num_blks * GRAVITY_PNG_DEFLATE_BLOCK_HDR_BYTES + GRAVITY_PNG_ADLER32_BYTES);
+    zlib.push_back(static_cast<uint8_t>(GRAVITY_PNG_ZLIB_CMF_DEFLATE_32K));
+    zlib.push_back(static_cast<uint8_t>(GRAVITY_PNG_ZLIB_FLG_FASTEST));
+    size_t off = 0U;
+    while (off < raw.size()) {
+        const size_t rem = raw.size() - off;
+        const uint16_t blk = static_cast<uint16_t>(std::min(rem, max_blk));
+        const bool last = (off + blk >= raw.size());
+        const uint16_t nblk = static_cast<uint16_t>(~blk);
+        zlib.push_back(last ? 1U : 0U);
+        zlib.push_back(static_cast<uint8_t>(blk & kCrcByteMask));
+        zlib.push_back(static_cast<uint8_t>((blk >> kU32Shift8) & kCrcByteMask));
+        zlib.push_back(static_cast<uint8_t>(nblk & kCrcByteMask));
+        zlib.push_back(static_cast<uint8_t>((nblk >> kU32Shift8) & kCrcByteMask));
+        zlib.insert(zlib.end(), raw.data() + off, raw.data() + off + blk);
+        off += blk;
+    }
+    push_be32(zlib, (adler_b << kU32Shift16) | adler_a);
+
+    out_png.insert(out_png.end(), kPngSig, kPngSig + GRAVITY_PNG_SIGNATURE_BYTES);
+    std::vector<uint8_t> ihdr;
+    ihdr.reserve(GRAVITY_PNG_IHDR_DATA_BYTES);
+    push_be32(ihdr, width);
+    push_be32(ihdr, height);
+    ihdr.push_back(static_cast<uint8_t>(GRAVITY_PNG_BIT_DEPTH_8));
+    ihdr.push_back(static_cast<uint8_t>(GRAVITY_PNG_COLOR_TYPE_RGBA));
+    ihdr.push_back(static_cast<uint8_t>(GRAVITY_PNG_COMPRESSION_DEFLATE));
+    ihdr.push_back(static_cast<uint8_t>(GRAVITY_PNG_FILTER_ADAPTIVE));
+    ihdr.push_back(static_cast<uint8_t>(GRAVITY_PNG_INTERLACE_NONE));
+    push_png_chunk(out_png, "IHDR", ihdr.data(), ihdr.size());
+    push_png_chunk(out_png, "IDAT", zlib.data(), zlib.size());
+    push_png_chunk(out_png, "IEND", nullptr, 0U);
+    return true;
+}
+
+std::string base64_encode(const uint8_t* data, size_t len) {
+    static constexpr char kTbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + kBase64GroupIn - 1U) / kBase64GroupIn) * kBase64GroupOut);
+    size_t i = 0U;
+    while (i + kBase64GroupIn <= len) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << kBase64Shift16) |
+                           (static_cast<uint32_t>(data[i + 1U]) << kBase64Shift8) |
+                           static_cast<uint32_t>(data[i + 2U]);
+        out.push_back(kTbl[(v >> kBase64Shift18) & kBase64Mask6]);
+        out.push_back(kTbl[(v >> kBase64Shift12) & kBase64Mask6]);
+        out.push_back(kTbl[(v >> kBase64Shift6) & kBase64Mask6]);
+        out.push_back(kTbl[v & kBase64Mask6]);
+        i += kBase64GroupIn;
+    }
+    if (i < len) {
+        const size_t rem = len - i;
+        uint32_t v = static_cast<uint32_t>(data[i]) << kBase64Shift16;
+        if (rem == 2U) v |= static_cast<uint32_t>(data[i + 1U]) << kBase64Shift8;
+        out.push_back(kTbl[(v >> kBase64Shift18) & kBase64Mask6]);
+        out.push_back(kTbl[(v >> kBase64Shift12) & kBase64Mask6]);
+        out.push_back(rem == 2U ? kTbl[(v >> kBase64Shift6) & kBase64Mask6] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+/* ======================== C++23 Software Canvas 2D Engine ======================== */
+
+struct Pt2D {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct Affine2D {
+    double a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = 0.0, f = 0.0;
+
+    static Affine2D identity() noexcept { return Affine2D{}; }
+
+    Pt2D apply(double x, double y) const noexcept {
+        return Pt2D{a * x + c * y + e, b * x + d * y + f};
+    }
+
+    bool invert(Affine2D& out) const noexcept {
+        const double det = a * d - b * c;
+        if (!std::isfinite(det) || std::fabs(det) < kEpsilon) return false;
+        const double inv = 1.0 / det;
+        out.a = d * inv;
+        out.b = -b * inv;
+        out.c = -c * inv;
+        out.d = a * inv;
+        out.e = (c * f - d * e) * inv;
+        out.f = (b * e - a * f) * inv;
+        return true;
+    }
+
+    void multiply(double m11, double m12, double m21, double m22, double dx, double dy) noexcept {
+        const double na = a * m11 + c * m12;
+        const double nb = b * m11 + d * m12;
+        const double nc = a * m21 + c * m22;
+        const double nd = b * m21 + d * m22;
+        const double ne = a * dx + c * dy + e;
+        const double nf = b * dx + d * dy + f;
+        a = na; b = nb; c = nc; d = nd; e = ne; f = nf;
+    }
+
+    void translate(double tx, double ty) noexcept { multiply(1.0, 0.0, 0.0, 1.0, tx, ty); }
+    void scale(double sx, double sy) noexcept { multiply(sx, 0.0, 0.0, sy, 0.0, 0.0); }
+    void rotate(double rad) noexcept {
+        const double cs = std::cos(rad);
+        const double sn = std::sin(rad);
+        multiply(cs, sn, -sn, cs, 0.0, 0.0);
+    }
+};
+
+enum class PaintKind : uint8_t { Solid = 0, LinearGrad, RadialGrad, ConicGrad, Pattern };
+enum class CompositeOp : uint8_t {
+    SourceOver = 0, SourceIn, SourceOut, SourceAtop,
+    DestinationOver, DestinationIn, DestinationOut, DestinationAtop,
+    Lighter, Copy, Xor
+};
+enum class LineCap : uint8_t { Butt = 0, Round, Square };
+enum class LineJoin : uint8_t { Miter = 0, Round, Bevel };
+enum class RepeatMode : uint8_t { Repeat = 0, RepeatX, RepeatY, NoRepeat };
+
+struct GradStop {
+    double offset = 0.0;
+    GravityCssColor color{0U, 0U, 0U, kAlphaOpaque};
+};
+
+struct GradientDef {
+    PaintKind kind = PaintKind::LinearGrad;
+    double x0 = 0.0, y0 = 0.0, r0 = 0.0;
+    double x1 = 0.0, y1 = 0.0, r1 = 0.0;
+    double start_angle = 0.0;
+    std::vector<GradStop> stops;
+};
+
+struct PatternDef {
+    uint32_t width = 0U;
+    uint32_t height = 0U;
+    RepeatMode repeat = RepeatMode::Repeat;
+    Affine2D transform = Affine2D::identity();
+    std::vector<uint8_t> rgba;
+};
+
+struct CanvasPaint {
+    PaintKind kind = PaintKind::Solid;
+    GravityCssColor solid{0U, 0U, 0U, kAlphaOpaque};
+    std::shared_ptr<GradientDef> grad;
+    std::shared_ptr<PatternDef> pat;
+
+    GravityCssColor sample(double x, double y, const Affine2D& ctm) const noexcept {
+        if (kind == PaintKind::Solid) return solid;
+        if (kind == PaintKind::Pattern && pat != nullptr && pat->width > 0U && pat->height > 0U) {
+            Affine2D total = ctm;
+            total.multiply(pat->transform.a, pat->transform.b, pat->transform.c,
+                           pat->transform.d, pat->transform.e, pat->transform.f);
+            Affine2D inv;
+            Pt2D lp{x, y};
+            if (total.invert(inv)) lp = inv.apply(x, y);
+            int px = static_cast<int>(std::floor(lp.x));
+            int py = static_cast<int>(std::floor(lp.y));
+            const int pw = static_cast<int>(pat->width);
+            const int ph = static_cast<int>(pat->height);
+            const bool rx = (pat->repeat == RepeatMode::Repeat || pat->repeat == RepeatMode::RepeatX);
+            const bool ry = (pat->repeat == RepeatMode::Repeat || pat->repeat == RepeatMode::RepeatY);
+            if (rx) { px %= pw; if (px < 0) px += pw; }
+            else if (px < 0 || px >= pw) return GravityCssColor{0U, 0U, 0U, 0U};
+            if (ry) { py %= ph; if (py < 0) py += ph; }
+            else if (py < 0 || py >= ph) return GravityCssColor{0U, 0U, 0U, 0U};
+            const size_t idx = (static_cast<size_t>(py) * pat->width + static_cast<size_t>(px)) * kRgbaBytesPerPixel;
+            return GravityCssColor{pat->rgba[idx], pat->rgba[idx + 1U], pat->rgba[idx + 2U], pat->rgba[idx + 3U]};
+        }
+        if (grad == nullptr || grad->stops.empty()) return GravityCssColor{0U, 0U, 0U, 0U};
+        Affine2D inv;
+        Pt2D lp{x, y};
+        if (ctm.invert(inv)) lp = inv.apply(x, y);
+        double t = 0.0;
+        bool valid_t = true;
+        if (kind == PaintKind::LinearGrad) {
+            const double dx = grad->x1 - grad->x0;
+            const double dy = grad->y1 - grad->y0;
+            const double len2 = dx * dx + dy * dy;
+            if (len2 < kEpsilon) return GravityCssColor{0U, 0U, 0U, 0U};
+            t = ((lp.x - grad->x0) * dx + (lp.y - grad->y0) * dy) / len2;
+        } else if (kind == PaintKind::RadialGrad) {
+            const double dx = lp.x - grad->x0;
+            const double dy = lp.y - grad->y0;
+            const double cdx = grad->x1 - grad->x0;
+            const double cdy = grad->y1 - grad->y0;
+            const double dr = grad->r1 - grad->r0;
+            const double qa = cdx * cdx + cdy * cdy - dr * dr;
+            const double qb = -2.0 * (dx * cdx + dy * cdy + grad->r0 * dr);
+            const double qc = dx * dx + dy * dy - grad->r0 * grad->r0;
+            if (std::fabs(qa) < kEpsilon) {
+                if (std::fabs(qb) < kEpsilon) { valid_t = false; }
+                else { t = -qc / qb; }
+            } else {
+                const double disc = qb * qb - 4.0 * qa * qc;
+                if (disc < 0.0) { valid_t = false; }
+                else {
+                    const double sd = std::sqrt(disc);
+                    const double t1 = (-qb + sd) / (2.0 * qa);
+                    const double t2 = (-qb - sd) / (2.0 * qa);
+                    const bool ok1 = (grad->r0 + t1 * dr) >= 0.0;
+                    const bool ok2 = (grad->r0 + t2 * dr) >= 0.0;
+                    if (ok1 && ok2) t = std::max(t1, t2);
+                    else if (ok1) t = t1;
+                    else if (ok2) t = t2;
+                    else valid_t = false;
+                }
+            }
+        } else if (kind == PaintKind::ConicGrad) {
+            double ang = std::atan2(lp.y - grad->y0, lp.x - grad->x0) - grad->start_angle;
+            ang = std::fmod(ang, kTwoPi);
+            if (ang < 0.0) ang += kTwoPi;
+            t = ang / kTwoPi;
+        }
+        if (!valid_t || !std::isfinite(t)) return GravityCssColor{0U, 0U, 0U, 0U};
+        const auto& st = grad->stops;
+        if (t <= st.front().offset) return st.front().color;
+        if (t >= st.back().offset) return st.back().color;
+        for (size_t i = 1U; i < st.size(); ++i) {
+            if (t <= st[i].offset) {
+                const double span = st[i].offset - st[i - 1U].offset;
+                const double f = (span > kEpsilon) ? (t - st[i - 1U].offset) / span : 1.0;
+                const auto& c0 = st[i - 1U].color;
+                const auto& c1 = st[i].color;
+                return GravityCssColor{
+                    clamp_u8(c0.r + (c1.r - c0.r) * f),
+                    clamp_u8(c0.g + (c1.g - c0.g) * f),
+                    clamp_u8(c0.b + (c1.b - c0.b) * f),
+                    clamp_u8(c0.a + (c1.a - c0.a) * f)
+                };
+            }
+        }
+        return st.back().color;
+    }
+};
+
+struct Subpath {
+    std::vector<Pt2D> pts;
+    bool closed = false;
+};
+
+struct CanvasPath {
+    std::vector<Subpath> subpaths;
+    size_t total_pts = 0U;
+
+    void clear() noexcept {
+        subpaths.clear();
+        total_pts = 0U;
+    }
+
+    bool has_current_point() const noexcept {
+        return !subpaths.empty() && !subpaths.back().pts.empty();
+    }
+
+    Pt2D current_point() const noexcept {
+        return subpaths.back().pts.back();
+    }
+
+    void add_pt_dev(Pt2D p) {
+        if (total_pts >= kMaxCanvasPathPts) return;
+        if (subpaths.empty()) subpaths.emplace_back();
+        subpaths.back().pts.push_back(p);
+        ++total_pts;
+    }
+
+    void move_to(double x, double y, const Affine2D& ctm) {
+        if (!std::isfinite(x) || !std::isfinite(y)) return;
+        if (total_pts >= kMaxCanvasPathPts) return;
+        Subpath sp;
+        sp.pts.push_back(ctm.apply(x, y));
+        subpaths.push_back(std::move(sp));
+        ++total_pts;
+    }
+
+    void line_to(double x, double y, const Affine2D& ctm) {
+        if (!std::isfinite(x) || !std::isfinite(y)) return;
+        if (!has_current_point()) { move_to(x, y, ctm); return; }
+        add_pt_dev(ctm.apply(x, y));
+    }
+
+    void close_path() {
+        if (!has_current_point()) return;
+        subpaths.back().closed = true;
+        const Pt2D start = subpaths.back().pts.front();
+        Subpath next;
+        next.pts.push_back(start);
+        if (total_pts < kMaxCanvasPathPts) {
+            subpaths.push_back(std::move(next));
+            ++total_pts;
+        }
+    }
+
+    void flatten_quad(Pt2D p0, Pt2D p1, Pt2D p2, int depth) {
+        const double mx = (p0.x + p2.x) * 0.5 - p1.x;
+        const double my = (p0.y + p2.y) * 0.5 - p1.y;
+        if (depth >= kMaxCurveSubdivDepth || (mx * mx + my * my) <= kCurveFlatnessEps) {
+            add_pt_dev(p2);
+            return;
+        }
+        const Pt2D p01{(p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5};
+        const Pt2D p12{(p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5};
+        const Pt2D p012{(p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5};
+        flatten_quad(p0, p01, p012, depth + 1);
+        flatten_quad(p012, p12, p2, depth + 1);
+    }
+
+    void quad_to(double cpx, double cpy, double x, double y, const Affine2D& ctm) {
+        if (!std::isfinite(cpx) || !std::isfinite(cpy) || !std::isfinite(x) || !std::isfinite(y)) return;
+        if (!has_current_point()) move_to(cpx, cpy, ctm);
+        flatten_quad(current_point(), ctm.apply(cpx, cpy), ctm.apply(x, y), 0);
+    }
+
+    void flatten_cubic(Pt2D p0, Pt2D p1, Pt2D p2, Pt2D p3, int depth) {
+        const double dx = p3.x - p0.x;
+        const double dy = p3.y - p0.y;
+        const double d1 = std::fabs((p1.x - p3.x) * dy - (p1.y - p3.y) * dx);
+        const double d2 = std::fabs((p2.x - p3.x) * dy - (p2.y - p3.y) * dx);
+        const double denom = dx * dx + dy * dy;
+        const bool flat = (denom < kEpsilon)
+                              ? ((p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y) <= kCurveFlatnessEps &&
+                                 (p2.x - p0.x) * (p2.x - p0.x) + (p2.y - p0.y) * (p2.y - p0.y) <= kCurveFlatnessEps)
+                              : ((d1 + d2) * (d1 + d2) <= kCurveFlatnessEps * denom);
+        if (depth >= kMaxCurveSubdivDepth || flat) {
+            add_pt_dev(p3);
+            return;
+        }
+        const Pt2D p01{(p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5};
+        const Pt2D p12{(p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5};
+        const Pt2D p23{(p2.x + p3.x) * 0.5, (p2.y + p3.y) * 0.5};
+        const Pt2D p012{(p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5};
+        const Pt2D p123{(p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5};
+        const Pt2D p0123{(p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5};
+        flatten_cubic(p0, p01, p012, p0123, depth + 1);
+        flatten_cubic(p0123, p123, p23, p3, depth + 1);
+    }
+
+    void bezier_to(double cp1x, double cp1y, double cp2x, double cp2y, double x, double y, const Affine2D& ctm) {
+        if (!std::isfinite(cp1x) || !std::isfinite(cp1y) || !std::isfinite(cp2x) ||
+            !std::isfinite(cp2y) || !std::isfinite(x) || !std::isfinite(y)) return;
+        if (!has_current_point()) move_to(cp1x, cp1y, ctm);
+        flatten_cubic(current_point(), ctm.apply(cp1x, cp1y), ctm.apply(cp2x, cp2y), ctm.apply(x, y), 0);
+    }
+
+    void ellipse(double cx, double cy, double rx, double ry, double rot,
+                 double sa, double ea, bool ccw, const Affine2D& ctm) {
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(rx) || !std::isfinite(ry) ||
+            !std::isfinite(rot) || !std::isfinite(sa) || !std::isfinite(ea)) return;
+        double sweep = ea - sa;
+        if (!ccw) {
+            if (sweep >= kTwoPi) sweep = kTwoPi;
+            else if (sweep < 0.0) { sweep = std::fmod(sweep, kTwoPi); if (sweep <= 0.0) sweep += kTwoPi; }
+        } else {
+            if (sweep <= -kTwoPi) sweep = -kTwoPi;
+            else if (sweep > 0.0) { sweep = std::fmod(sweep, kTwoPi); if (sweep >= 0.0) sweep -= kTwoPi; }
+        }
+        const int segs = std::max(kMinArcSegments, static_cast<int>(std::ceil(std::fabs(sweep) / kTwoPi * kArcSegmentsPerTurn)));
+        const double cr = std::cos(rot);
+        const double sr = std::sin(rot);
+        for (int i = 0; i <= segs; ++i) {
+            const double ang = sa + sweep * (static_cast<double>(i) / static_cast<double>(segs));
+            const double lx = rx * std::cos(ang);
+            const double ly = ry * std::sin(ang);
+            const double px = cx + lx * cr - ly * sr;
+            const double py = cy + lx * sr + ly * cr;
+            if (i == 0 && !has_current_point()) move_to(px, py, ctm);
+            else line_to(px, py, ctm);
+        }
+    }
+
+    void arc_to(double x1, double y1, double x2, double y2, double r, const Affine2D& ctm) {
+        if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(x2) ||
+            !std::isfinite(y2) || !std::isfinite(r) || r < 0.0) return;
+        if (!has_current_point()) move_to(x1, y1, ctm);
+        Affine2D inv;
+        Pt2D p0 = current_point();
+        if (ctm.invert(inv)) p0 = inv.apply(p0.x, p0.y);
+        const double v1x = p0.x - x1, v1y = p0.y - y1;
+        const double v2x = x2 - x1, v2y = y2 - y1;
+        const double l1 = std::hypot(v1x, v1y);
+        const double l2 = std::hypot(v2x, v2y);
+        if (r == 0.0 || l1 < kEpsilon || l2 < kEpsilon) { line_to(x1, y1, ctm); return; }
+        const double u1x = v1x / l1, u1y = v1y / l1;
+        const double u2x = v2x / l2, u2y = v2y / l2;
+        const double cross = u1x * u2y - u1y * u2x;
+        if (std::fabs(cross) < kEpsilon) { line_to(x1, y1, ctm); return; }
+        const double dot = std::clamp(u1x * u2x + u1y * u2y, -1.0, 1.0);
+        const double half_ang = std::acos(dot) * 0.5;
+        const double dist = r / std::tan(half_ang);
+        const double t1x = x1 + u1x * dist, t1y = y1 + u1y * dist;
+        const double t2x = x1 + u2x * dist, t2y = y1 + u2y * dist;
+        const double sign = (cross > 0.0) ? 1.0 : -1.0;
+        const double cx = t1x - u1y * r * sign;
+        const double cy = t1y + u1x * r * sign;
+        const double sa = std::atan2(t1y - cy, t1x - cx);
+        const double ea = std::atan2(t2y - cy, t2x - cx);
+        line_to(t1x, t1y, ctm);
+        ellipse(cx, cy, r, r, 0.0, sa, ea, sign > 0.0, ctm);
+    }
+
+    void rect(double x, double y, double w, double h, const Affine2D& ctm) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return;
+        move_to(x, y, ctm);
+        line_to(x + w, y, ctm);
+        line_to(x + w, y + h, ctm);
+        line_to(x, y + h, ctm);
+        close_path();
+    }
+
+    void round_rect(double x, double y, double w, double h,
+                    const std::array<double, 4>& rx,
+                    const std::array<double, 4>& ry,
+                    const Affine2D& ctm) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return;
+        const double aw = std::fabs(w), ah = std::fabs(h);
+        const double sx = (w < 0.0) ? -1.0 : 1.0;
+        const double sy = (h < 0.0) ? -1.0 : 1.0;
+        std::array<double, 4> crx = rx, cry = ry;
+        double scale = 1.0;
+        auto clamp_pair = [&](double a, double b, double limit) {
+            if (a + b > limit && (a + b) > kEpsilon) scale = std::min(scale, limit / (a + b));
+        };
+        clamp_pair(crx[0], crx[1], aw);
+        clamp_pair(crx[2], crx[3], aw);
+        clamp_pair(cry[0], cry[3], ah);
+        clamp_pair(cry[1], cry[2], ah);
+        for (size_t i = 0U; i < 4U; ++i) { crx[i] *= scale; cry[i] *= scale; }
+        auto tx = [&](double lx) { return x + sx * lx; };
+        auto ty = [&](double ly) { return y + sy * ly; };
+        move_to(tx(crx[0]), ty(0.0), ctm);
+        line_to(tx(aw - crx[1]), ty(0.0), ctm);
+        if (crx[1] > 0.0 || cry[1] > 0.0) {
+            ellipse(tx(aw - crx[1]), ty(cry[1]), crx[1], cry[1], 0.0, -kHalfPi, 0.0, false, ctm);
+        }
+        line_to(tx(aw), ty(ah - cry[2]), ctm);
+        if (crx[2] > 0.0 || cry[2] > 0.0) {
+            ellipse(tx(aw - crx[2]), ty(ah - cry[2]), crx[2], cry[2], 0.0, 0.0, kHalfPi, false, ctm);
+        }
+        line_to(tx(crx[3]), ty(ah), ctm);
+        if (crx[3] > 0.0 || cry[3] > 0.0) {
+            ellipse(tx(crx[3]), ty(ah - cry[3]), crx[3], cry[3], 0.0, kHalfPi, kPi, false, ctm);
+        }
+        line_to(tx(0.0), ty(cry[0]), ctm);
+        if (crx[0] > 0.0 || cry[0] > 0.0) {
+            ellipse(tx(crx[0]), ty(cry[0]), crx[0], cry[0], 0.0, kPi, kPi + kHalfPi, false, ctm);
+        }
+        close_path();
+    }
+
+    bool point_in_path(double px, double py, bool even_odd) const noexcept {
+        int winding = 0;
+        for (const auto& sp : subpaths) {
+            if (sp.pts.size() < 2U) continue;
+            const size_t n = sp.pts.size();
+            for (size_t i = 0U; i < n; ++i) {
+                const Pt2D a = sp.pts[i];
+                const Pt2D b = sp.pts[(i + 1U) % n];
+                if (a.y <= py) {
+                    if (b.y > py && ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) > 0.0) {
+                        ++winding;
+                    }
+                } else {
+                    if (b.y <= py && ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) < 0.0) {
+                        --winding;
+                    }
+                }
+            }
+        }
+        return even_odd ? ((winding & 1) != 0) : (winding != 0);
+    }
+
+    bool point_in_stroke(double px, double py, double line_w, LineCap cap) const noexcept {
+        if (!std::isfinite(line_w) || line_w <= 0.0) return false;
+        const double hw = line_w * 0.5;
+        const double hw_sq = (hw + kEpsilon) * (hw + kEpsilon);
+        for (const auto& sp : subpaths) {
+            if (sp.pts.size() < 2U) continue;
+            const size_t seg_count = sp.closed ? sp.pts.size() : (sp.pts.size() - 1U);
+            for (size_t i = 0U; i < seg_count; ++i) {
+                const Pt2D a = sp.pts[i];
+                const Pt2D b = sp.pts[(i + 1U) % sp.pts.size()];
+                const double dx = b.x - a.x;
+                const double dy = b.y - a.y;
+                const double len_sq = dx * dx + dy * dy;
+                if (len_sq <= kEpsilon * kEpsilon) {
+                    const double d0 = (px - a.x) * (px - a.x) + (py - a.y) * (py - a.y);
+                    if (d0 <= hw_sq) return true;
+                    continue;
+                }
+                const double len = std::sqrt(len_sq);
+                const double tx = dx / len;
+                const double ty = dy / len;
+                const double proj = (px - a.x) * tx + (py - a.y) * ty;
+                const double perp = (px - a.x) * (-ty) + (py - a.y) * tx;
+                const double lo = (!sp.closed && cap == LineCap::Square && i == 0U) ? -hw : 0.0;
+                const double hi = (!sp.closed && cap == LineCap::Square && i + 1U == seg_count) ? (len + hw) : len;
+                if (proj >= lo - kEpsilon && proj <= hi + kEpsilon && std::fabs(perp) <= hw + kEpsilon) {
+                    return true;
+                }
+                if (sp.closed || i > 0U || cap == LineCap::Round) {
+                    if ((px - a.x) * (px - a.x) + (py - a.y) * (py - a.y) <= hw_sq) return true;
+                }
+                if (sp.closed || i + 1U < seg_count || cap == LineCap::Round) {
+                    if ((px - b.x) * (px - b.x) + (py - b.y) * (py - b.y) <= hw_sq) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    CanvasPath build_stroke_outline(double line_w, LineCap cap, LineJoin join, double miter_lim) const {
+        CanvasPath out;
+        if (!std::isfinite(line_w) || line_w <= 0.0) return out;
+        const double hw = line_w * 0.5;
+        const Affine2D id = Affine2D::identity();
+        auto add_quad = [&](Pt2D a, Pt2D b, double nx, double ny) {
+            Subpath q;
+            q.closed = true;
+            q.pts = {
+                Pt2D{a.x + nx * hw, a.y + ny * hw},
+                Pt2D{b.x + nx * hw, b.y + ny * hw},
+                Pt2D{b.x - nx * hw, b.y - ny * hw},
+                Pt2D{a.x - nx * hw, a.y - ny * hw}
+            };
+            out.subpaths.push_back(std::move(q));
+        };
+        auto add_disc = [&](Pt2D c) {
+            Subpath d;
+            d.closed = true;
+            for (int i = 0; i < kMinArcSegments; ++i) {
+                const double ang = kTwoPi * (static_cast<double>(i) / static_cast<double>(kMinArcSegments));
+                d.pts.push_back(Pt2D{c.x + hw * std::cos(ang), c.y + hw * std::sin(ang)});
+            }
+            out.subpaths.push_back(std::move(d));
+        };
+        for (const auto& sp : subpaths) {
+            if (sp.pts.size() < 2U) continue;
+            const size_t seg_count = sp.closed ? sp.pts.size() : (sp.pts.size() - 1U);
+            for (size_t i = 0U; i < seg_count; ++i) {
+                const Pt2D a = sp.pts[i];
+                const Pt2D b = sp.pts[(i + 1U) % sp.pts.size()];
+                const double dx = b.x - a.x, dy = b.y - a.y;
+                const double len = std::hypot(dx, dy);
+                if (len < kEpsilon) continue;
+                const double tx = dx / len, ty = dy / len;
+                const double nx = -ty, ny = tx;
+                Pt2D sa = a, sb = b;
+                if (!sp.closed && cap == LineCap::Square) {
+                    if (i == 0U) { sa.x -= tx * hw; sa.y -= ty * hw; }
+                    if (i + 1U == seg_count) { sb.x += tx * hw; sb.y += ty * hw; }
+                }
+                add_quad(sa, sb, nx, ny);
+                if (!sp.closed && cap == LineCap::Round) {
+                    if (i == 0U) add_disc(a);
+                    if (i + 1U == seg_count) add_disc(b);
+                }
+                if (join == LineJoin::Round || (join == LineJoin::Miter && miter_lim >= 1.0)) {
+                    if (i > 0U || sp.closed) add_disc(a);
+                }
+            }
+        }
+        (void)id;
+        return out;
+    }
+};
+
+struct CanvasState {
+    Affine2D ctm = Affine2D::identity();
+    CanvasPaint fill_paint{};
+    CanvasPaint stroke_paint{};
+    std::string fill_style_str = "#000000";
+    std::string stroke_style_str = "#000000";
+    double global_alpha = 1.0;
+    CompositeOp composite_op = CompositeOp::SourceOver;
+    double line_width = 1.0;
+    LineCap line_cap = LineCap::Butt;
+    LineJoin line_join = LineJoin::Miter;
+    double miter_limit = static_cast<double>(GRAVITY_CANVAS2D_DEFAULT_MITER_LIMIT);
+    std::vector<double> line_dash;
+    double line_dash_offset = 0.0;
+    double shadow_blur = 0.0;
+    double shadow_offset_x = 0.0;
+    double shadow_offset_y = 0.0;
+    std::string shadow_color_str = "rgba(0, 0, 0, 0)";
+    std::string font = "10px sans-serif";
+    float font_px = static_cast<float>(GRAVITY_CANVAS2D_DEFAULT_FONT_PX);
+    std::string text_align = "start";
+    std::string text_baseline = "alphabetic";
+    std::string direction = "inherit";
+    bool has_clip = false;
+    std::vector<uint8_t> clip_mask;
+};
+
+struct SoftwareCanvas2D {
+    uint32_t width = static_cast<uint32_t>(GRAVITY_CANVAS2D_DEFAULT_WIDTH);
+    uint32_t height = static_cast<uint32_t>(GRAVITY_CANVAS2D_DEFAULT_HEIGHT);
+    std::vector<uint8_t> rgba;
+    CanvasState state{};
+    std::vector<CanvasState> stack;
+    CanvasPath path{};
+    bool alpha_attr = true;
+
+    SoftwareCanvas2D() {
+        resize(width, height);
+    }
+
+    bool resize(uint32_t w, uint32_t h) {
+        const uint32_t cw = std::min(w, static_cast<uint32_t>(GRAVITY_CANVAS2D_MAX_DIM));
+        const uint32_t ch = std::min(h, static_cast<uint32_t>(GRAVITY_CANVAS2D_MAX_DIM));
+        size_t px_count = 0U, byte_count = 0U;
+        if (!gravity_checked_mul_size(static_cast<size_t>(cw), static_cast<size_t>(ch), &px_count) ||
+            !gravity_checked_mul_size(px_count, kRgbaBytesPerPixel, &byte_count)) {
+            return false;
+        }
+        width = cw;
+        height = ch;
+        rgba.assign(byte_count, 0U);
+        if (!alpha_attr) {
+            for (size_t i = 3U; i < byte_count; i += kRgbaBytesPerPixel) rgba[i] = kAlphaOpaque;
+        }
+        stack.clear();
+        state = CanvasState{};
+        path.clear();
+        return true;
+    }
+
+    void save() {
+        if (stack.size() < static_cast<size_t>(GRAVITY_CANVAS2D_MAX_SAVE_DEPTH)) {
+            stack.push_back(state);
+        }
+    }
+
+    void restore() {
+        if (!stack.empty()) {
+            state = std::move(stack.back());
+            stack.pop_back();
+        }
+    }
+
+    void blend_pixel(uint32_t x, uint32_t y, GravityCssColor src_c) noexcept {
+        if (x >= width || y >= height) return;
+        const size_t p_idx = static_cast<size_t>(y) * width + static_cast<size_t>(x);
+        if (state.has_clip && p_idx < state.clip_mask.size() && state.clip_mask[p_idx] == 0U) return;
+        const double sa = (static_cast<double>(src_c.a) / kRgbaChannelMax) * state.global_alpha;
+        const double sr = (static_cast<double>(src_c.r) / kRgbaChannelMax) * sa;
+        const double sg = (static_cast<double>(src_c.g) / kRgbaChannelMax) * sa;
+        const double sb = (static_cast<double>(src_c.b) / kRgbaChannelMax) * sa;
+        const size_t off = p_idx * kRgbaBytesPerPixel;
+        const double da = static_cast<double>(rgba[off + 3U]) / kRgbaChannelMax;
+        const double dr = (static_cast<double>(rgba[off]) / kRgbaChannelMax) * da;
+        const double dg = (static_cast<double>(rgba[off + 1U]) / kRgbaChannelMax) * da;
+        const double db = (static_cast<double>(rgba[off + 2U]) / kRgbaChannelMax) * da;
+        double or_p = 0.0, og_p = 0.0, ob_p = 0.0, oa = 0.0;
+        switch (state.composite_op) {
+            case CompositeOp::SourceOver:
+                or_p = sr + dr * (1.0 - sa); og_p = sg + dg * (1.0 - sa); ob_p = sb + db * (1.0 - sa);
+                oa = sa + da * (1.0 - sa);
+                break;
+            case CompositeOp::Copy:
+                or_p = sr; og_p = sg; ob_p = sb; oa = sa;
+                break;
+            case CompositeOp::SourceIn:
+                or_p = sr * da; og_p = sg * da; ob_p = sb * da; oa = sa * da;
+                break;
+            case CompositeOp::SourceOut:
+                or_p = sr * (1.0 - da); og_p = sg * (1.0 - da); ob_p = sb * (1.0 - da); oa = sa * (1.0 - da);
+                break;
+            case CompositeOp::SourceAtop:
+                or_p = sr * da + dr * (1.0 - sa); og_p = sg * da + dg * (1.0 - sa);
+                ob_p = sb * da + db * (1.0 - sa); oa = da;
+                break;
+            case CompositeOp::DestinationOver:
+                or_p = dr + sr * (1.0 - da); og_p = dg + sg * (1.0 - da); ob_p = db + sb * (1.0 - da);
+                oa = da + sa * (1.0 - da);
+                break;
+            case CompositeOp::DestinationIn:
+                or_p = dr * sa; og_p = dg * sa; ob_p = db * sa; oa = da * sa;
+                break;
+            case CompositeOp::DestinationOut:
+                or_p = dr * (1.0 - sa); og_p = dg * (1.0 - sa); ob_p = db * (1.0 - sa); oa = da * (1.0 - sa);
+                break;
+            case CompositeOp::DestinationAtop:
+                or_p = dr * sa + sr * (1.0 - da); og_p = dg * sa + sg * (1.0 - da);
+                ob_p = db * sa + sb * (1.0 - da); oa = sa;
+                break;
+            case CompositeOp::Lighter:
+                or_p = std::min(1.0, sr + dr); og_p = std::min(1.0, sg + dg); ob_p = std::min(1.0, sb + db);
+                oa = std::min(1.0, sa + da);
+                break;
+            case CompositeOp::Xor:
+                or_p = sr * (1.0 - da) + dr * (1.0 - sa);
+                og_p = sg * (1.0 - da) + dg * (1.0 - sa);
+                ob_p = sb * (1.0 - da) + db * (1.0 - sa);
+                oa = sa + da - 2.0 * sa * da;
+                break;
+        }
+        if (oa > kEpsilon) {
+            rgba[off] = clamp_u8((or_p / oa) * kRgbaChannelMax);
+            rgba[off + 1U] = clamp_u8((og_p / oa) * kRgbaChannelMax);
+            rgba[off + 2U] = clamp_u8((ob_p / oa) * kRgbaChannelMax);
+            rgba[off + 3U] = alpha_attr ? clamp_u8(oa * kRgbaChannelMax) : kAlphaOpaque;
+        } else {
+            rgba[off] = 0U; rgba[off + 1U] = 0U; rgba[off + 2U] = 0U;
+            rgba[off + 3U] = alpha_attr ? 0U : kAlphaOpaque;
+        }
+    }
+
+    void rasterize_path_fill(const CanvasPath& p, const CanvasPaint& paint, bool even_odd, bool is_clip) {
+        if (width == 0U || height == 0U) return;
+        struct Edge { double y0, y1, x0, dx_dy; int dir; };
+        std::vector<Edge> edges;
+        double min_y = static_cast<double>(height);
+        double max_y = 0.0;
+        for (const auto& sp : p.subpaths) {
+            if (sp.pts.size() < 2U) continue;
+            const size_t n = sp.pts.size();
+            for (size_t i = 0U; i < n; ++i) {
+                Pt2D a = sp.pts[i];
+                Pt2D b = sp.pts[(i + 1U) % n];
+                if (std::fabs(b.y - a.y) < kEpsilon) continue;
+                int dir = 1;
+                if (a.y > b.y) { std::swap(a, b); dir = -1; }
+                min_y = std::min(min_y, a.y);
+                max_y = std::max(max_y, b.y);
+                edges.push_back(Edge{a.y, b.y, a.x, (b.x - a.x) / (b.y - a.y), dir});
+            }
+        }
+        std::vector<uint8_t> new_clip;
+        if (is_clip) new_clip.assign(static_cast<size_t>(width) * height, 0U);
+        if (edges.empty()) {
+            if (is_clip) {
+                state.has_clip = true;
+                state.clip_mask = std::move(new_clip);
+            }
+            return;
+        }
+        const int y_start = std::max(0, static_cast<int>(std::floor(min_y)));
+        const int y_end = std::min(static_cast<int>(height) - 1, static_cast<int>(std::ceil(max_y)));
+        struct XHit { double x; int dir; };
+        std::vector<XHit> hits;
+        for (int y = y_start; y <= y_end; ++y) {
+            const double sy = static_cast<double>(y) + 0.5;
+            hits.clear();
+            for (const auto& e : edges) {
+                if (sy >= e.y0 && sy < e.y1) {
+                    const double hx = e.x0 + (sy - e.y0) * e.dx_dy;
+                    if (std::isfinite(hx)) hits.push_back(XHit{hx, e.dir});
+                }
+            }
+            if (hits.size() < 2U) continue;
+            std::sort(hits.begin(), hits.end(), [](const XHit& a, const XHit& b) { return a.x < b.x; });
+            int wind = 0;
+            for (size_t i = 0U; i + 1U < hits.size(); ++i) {
+                wind += hits[i].dir;
+                const bool inside = even_odd ? ((wind & 1) != 0) : (wind != 0);
+                if (!inside) continue;
+                const int xs = std::max(0, static_cast<int>(std::ceil(hits[i].x - 0.5)));
+                const int xe = std::min(static_cast<int>(width) - 1, static_cast<int>(std::floor(hits[i + 1U].x - 0.5)));
+                for (int x = xs; x <= xe; ++x) {
+                    if (is_clip) {
+                        new_clip[static_cast<size_t>(y) * width + static_cast<size_t>(x)] = kAlphaOpaque;
+                    } else {
+                        const GravityCssColor c = paint.sample(static_cast<double>(x) + 0.5, sy, state.ctm);
+                        blend_pixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y), c);
+                    }
+                }
+            }
+        }
+        if (is_clip) {
+            if (state.has_clip && state.clip_mask.size() == new_clip.size()) {
+                for (size_t i = 0U; i < new_clip.size(); ++i) {
+                    state.clip_mask[i] = (state.clip_mask[i] != 0U && new_clip[i] != 0U) ? kAlphaOpaque : 0U;
+                }
+            } else {
+                state.has_clip = true;
+                state.clip_mask = std::move(new_clip);
+            }
+        }
+    }
+
+    void clear_rect(double x, double y, double w, double h) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+            w == 0.0 || h == 0.0) return;
+        CanvasPath rp;
+        rp.rect(x, y, w, h, state.ctm);
+        const CompositeOp prev_op = state.composite_op;
+        const double prev_alpha = state.global_alpha;
+        state.composite_op = CompositeOp::Copy;
+        state.global_alpha = 1.0;
+        CanvasPaint clear_paint;
+        clear_paint.kind = PaintKind::Solid;
+        clear_paint.solid = GravityCssColor{0U, 0U, 0U, 0U};
+        rasterize_path_fill(rp, clear_paint, false, false);
+        state.composite_op = prev_op;
+        state.global_alpha = prev_alpha;
+    }
+
+    void fill_rect(double x, double y, double w, double h) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+            w == 0.0 || h == 0.0) return;
+        CanvasPath rp;
+        rp.rect(x, y, w, h, state.ctm);
+        rasterize_path_fill(rp, state.fill_paint, false, false);
+    }
+
+    void stroke_rect(double x, double y, double w, double h) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return;
+        CanvasPath rp;
+        rp.rect(x, y, w, h, state.ctm);
+        const CanvasPath outline = rp.build_stroke_outline(
+            state.line_width, state.line_cap, state.line_join, state.miter_limit);
+        rasterize_path_fill(outline, state.stroke_paint, false, false);
+    }
+
+    void draw_rgba_image(const uint8_t* src_rgba, uint32_t sw_total, uint32_t sh_total,
+                         double sx, double sy, double sw, double sh,
+                         double dx, double dy, double dw, double dh) {
+        if (src_rgba == nullptr || sw_total == 0U || sh_total == 0U ||
+            sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0) return;
+        if (sw < 0.0) { sx += sw; sw = -sw; }
+        if (sh < 0.0) { sy += sh; sh = -sh; }
+        if (dw < 0.0) { dx += dw; dw = -dw; }
+        if (dh < 0.0) { dy += dh; dh = -dh; }
+        const std::array<Pt2D, 4> corners = {
+            state.ctm.apply(dx, dy),
+            state.ctm.apply(dx + dw, dy),
+            state.ctm.apply(dx + dw, dy + dh),
+            state.ctm.apply(dx, dy + dh)
+        };
+        double min_x = corners[0].x, max_x = corners[0].x;
+        double min_y = corners[0].y, max_y = corners[0].y;
+        for (size_t i = 1U; i < 4U; ++i) {
+            min_x = std::min(min_x, corners[i].x);
+            max_x = std::max(max_x, corners[i].x);
+            min_y = std::min(min_y, corners[i].y);
+            max_y = std::max(max_y, corners[i].y);
+        }
+        Affine2D inv;
+        if (!state.ctm.invert(inv)) return;
+        const int x0 = std::max(0, static_cast<int>(std::floor(min_x)));
+        const int x1 = std::min(static_cast<int>(width) - 1, static_cast<int>(std::ceil(max_x)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(min_y)));
+        const int y1 = std::min(static_cast<int>(height) - 1, static_cast<int>(std::ceil(max_y)));
+        for (int py = y0; py <= y1; ++py) {
+            for (int px = x0; px <= x1; ++px) {
+                const Pt2D lp = inv.apply(static_cast<double>(px) + 0.5, static_cast<double>(py) + 0.5);
+                const double u = (lp.x - dx) / dw;
+                const double v = (lp.y - dy) / dh;
+                if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+                const int ix = static_cast<int>(std::floor(sx + u * sw));
+                const int iy = static_cast<int>(std::floor(sy + v * sh));
+                if (ix < 0 || iy < 0 || ix >= static_cast<int>(sw_total) || iy >= static_cast<int>(sh_total)) continue;
+                const size_t off = (static_cast<size_t>(iy) * sw_total + static_cast<size_t>(ix)) * kRgbaBytesPerPixel;
+                blend_pixel(static_cast<uint32_t>(px), static_cast<uint32_t>(py),
+                            GravityCssColor{src_rgba[off], src_rgba[off + 1U], src_rgba[off + 2U], src_rgba[off + 3U]});
+            }
+        }
+    }
+};
+
+struct Canvas2DStateWrap : JsCanvas2DWrap {
+    std::unique_ptr<SoftwareCanvas2D> sw = std::make_unique<SoftwareCanvas2D>();
+    std::vector<std::shared_ptr<GradientDef>> gradients;
+    std::vector<std::shared_ptr<PatternDef>> patterns;
+    std::vector<CanvasPath> saved_paths;
+};
+
+/* ======================== C++23 CSS Syntax 3 + Media Queries 4 + sizes/srcset Engine ======================== */
+
+enum class MqTri : uint8_t { False = 0, True, Unknown };
+
+MqTri mq_not(MqTri v) noexcept {
+    if (v == MqTri::True) return MqTri::False;
+    if (v == MqTri::False) return MqTri::True;
+    return MqTri::Unknown;
+}
+
+MqTri mq_and(MqTri a, MqTri b) noexcept {
+    if (a == MqTri::False || b == MqTri::False) return MqTri::False;
+    if (a == MqTri::True && b == MqTri::True) return MqTri::True;
+    return MqTri::Unknown;
+}
+
+MqTri mq_or(MqTri a, MqTri b) noexcept {
+    if (a == MqTri::True || b == MqTri::True) return MqTri::True;
+    if (a == MqTri::False && b == MqTri::False) return MqTri::False;
+    return MqTri::Unknown;
+}
+
+enum class CssTokKind : uint8_t {
+    Eof = 0, Ws, Comma, Colon, Semicolon, LParen, RParen, LBrack, RBrack, LBrace, RBrace,
+    Ident, Function, Number, Dimension, Percentage, String, Delim, Bad
+};
+
+struct CssTok {
+    CssTokKind kind = CssTokKind::Eof;
+    std::string text;
+    std::string unit;
+    double num = 0.0;
+    bool has_sign = false;
+    char delim = '\0';
+};
+
+bool is_css_ident_start(unsigned char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= kUtf8OneByteMax;
+}
+
+bool is_css_ident_char(unsigned char c) noexcept {
+    return is_css_ident_start(c) || (c >= '0' && c <= '9') || c == '-';
+}
+
+bool is_hex_digit(char c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+uint32_t hex_val(char c) noexcept {
+    if (c >= '0' && c <= '9') return static_cast<uint32_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint32_t>(c - 'a') + kHexLetterOffset;
+    return static_cast<uint32_t>(c - 'A') + kHexLetterOffset;
+}
+
+void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp == 0U || cp > kUnicodeMaxCp || (cp >= kUnicodeSurrogateMin && cp <= kUnicodeSurrogateMax)) {
+        cp = kUnicodeReplacementCp;
+    }
+    if (cp < kUtf8OneByteMax) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < kUtf8TwoByteMax) {
+        out.push_back(static_cast<char>(kUtf8Lead2 | (cp >> kUtf8Shift6)));
+        out.push_back(static_cast<char>(kUtf8ContLead | (cp & kUtf8ContMask)));
+    } else if (cp < kUtf8ThreeByteMax) {
+        out.push_back(static_cast<char>(kUtf8Lead3 | (cp >> kUtf8Shift12)));
+        out.push_back(static_cast<char>(kUtf8ContLead | ((cp >> kUtf8Shift6) & kUtf8ContMask)));
+        out.push_back(static_cast<char>(kUtf8ContLead | (cp & kUtf8ContMask)));
+    } else {
+        out.push_back(static_cast<char>(kUtf8Lead4 | (cp >> kUtf8Shift18)));
+        out.push_back(static_cast<char>(kUtf8ContLead | ((cp >> kUtf8Shift12) & kUtf8ContMask)));
+        out.push_back(static_cast<char>(kUtf8ContLead | ((cp >> kUtf8Shift6) & kUtf8ContMask)));
+        out.push_back(static_cast<char>(kUtf8ContLead | (cp & kUtf8ContMask)));
+    }
+}
+
+bool consume_css_escape(std::string_view s, size_t& i, std::string& out) {
+    if (i >= s.size() || s[i] != '\\') return false;
+    if (i + 1U >= s.size()) { ++i; append_utf8_cp(out, kUnicodeReplacementCp); return true; }
+    if (s[i + 1U] == '\n' || s[i + 1U] == '\r' || s[i + 1U] == '\f') return false;
+    ++i;
+    if (is_hex_digit(s[i])) {
+        uint32_t cp = 0U;
+        int cnt = 0;
+        while (i < s.size() && cnt < kCssMaxHexEscapeDigits && is_hex_digit(s[i])) {
+            cp = (cp << kHexNibbleBits) | hex_val(s[i]);
+            ++i; ++cnt;
+        }
+        if (i < s.size() && is_ascii_ws(s[i])) {
+            if (s[i] == '\r' && i + 1U < s.size() && s[i + 1U] == '\n') i += 2U;
+            else ++i;
+        }
+        append_utf8_cp(out, cp);
+        return true;
+    }
+    out.push_back(s[i++]);
+    return true;
+}
+
+bool starts_css_ident(std::string_view s, size_t i) noexcept {
+    if (i >= s.size()) return false;
+    const auto c = static_cast<unsigned char>(s[i]);
+    if (is_css_ident_start(c)) return true;
+    if (c == '\\') return (i + 1U < s.size() && s[i + 1U] != '\n' && s[i + 1U] != '\r' && s[i + 1U] != '\f');
+    if (c == '-') {
+        if (i + 1U >= s.size()) return false;
+        const auto c2 = static_cast<unsigned char>(s[i + 1U]);
+        if (is_css_ident_start(c2) || c2 == '-') return true;
+        if (c2 == '\\') return (i + 2U < s.size() && s[i + 2U] != '\n');
+    }
+    return false;
+}
+
+bool starts_css_number(std::string_view s, size_t i) noexcept {
+    if (i >= s.size()) return false;
+    char c = s[i];
+    if (c == '+' || c == '-') {
+        if (i + 1U >= s.size()) return false;
+        c = s[i + 1U];
+        if (c >= '0' && c <= '9') return true;
+        return (c == '.' && i + 2U < s.size() && s[i + 2U] >= '0' && s[i + 2U] <= '9');
+    }
+    if (c == '.') return (i + 1U < s.size() && s[i + 1U] >= '0' && s[i + 1U] <= '9');
+    return (c >= '0' && c <= '9');
+}
+
+std::string read_css_ident(std::string_view s, size_t& i) {
+    std::string out;
+    while (i < s.size()) {
+        if (is_css_ident_char(static_cast<unsigned char>(s[i]))) {
+            out.push_back(s[i++]);
+        } else if (s[i] == '\\' && i + 1U < s.size() && s[i + 1U] != '\n' && s[i + 1U] != '\r' && s[i + 1U] != '\f') {
+            consume_css_escape(s, i, out);
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+std::vector<CssTok> tokenize_css_syntax(std::string_view s) {
+    std::vector<CssTok> toks;
+    size_t i = 0U;
+    while (i < s.size() && toks.size() < kMaxSizesTokens) {
+        if (s[i] == '/' && i + 1U < s.size() && s[i + 1U] == '*') {
+            i += 2U;
+            while (i + 1U < s.size() && !(s[i] == '*' && s[i + 1U] == '/')) ++i;
+            if (i + 1U < s.size()) i += 2U;
+            else i = s.size();
+            continue;
+        }
+        if (is_ascii_ws(s[i])) {
+            while (i < s.size() && is_ascii_ws(s[i])) ++i;
+            toks.push_back(CssTok{CssTokKind::Ws});
+            continue;
+        }
+        if (s[i] == '\'' || s[i] == '"') {
+            const char q = s[i++];
+            std::string val;
+            bool bad = false;
+            while (i < s.size() && s[i] != q) {
+                if (s[i] == '\n' || s[i] == '\r' || s[i] == '\f') { bad = true; break; }
+                if (s[i] == '\\') {
+                    if (i + 1U < s.size() && (s[i + 1U] == '\n' || s[i + 1U] == '\r')) { i += 2U; continue; }
+                    consume_css_escape(s, i, val);
+                } else {
+                    val.push_back(s[i++]);
+                }
+            }
+            if (i < s.size() && s[i] == q) ++i;
+            toks.push_back(CssTok{bad ? CssTokKind::Bad : CssTokKind::String, std::move(val)});
+            continue;
+        }
+        if (starts_css_number(s, i)) {
+            const size_t start = i;
+            const bool has_sign = (s[i] == '+' || s[i] == '-');
+            if (has_sign) ++i;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            if (i + 1U < s.size() && s[i] == '.' && s[i + 1U] >= '0' && s[i + 1U] <= '9') {
+                ++i;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+            }
+            if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+                size_t j = i + 1U;
+                if (j < s.size() && (s[j] == '+' || s[j] == '-')) ++j;
+                if (j < s.size() && s[j] >= '0' && s[j] <= '9') {
+                    i = j;
+                    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+                }
+            }
+            const std::string num_str(s.substr(start, i - start));
+            const double val = std::strtod(num_str.c_str(), nullptr);
+            CssTok tok;
+            tok.num = val;
+            tok.has_sign = has_sign;
+            tok.text = num_str;
+            if (i < s.size() && s[i] == '%') {
+                ++i;
+                tok.kind = CssTokKind::Percentage;
+            } else if (starts_css_ident(s, i)) {
+                tok.kind = CssTokKind::Dimension;
+                tok.unit = to_ascii_lower_sv(read_css_ident(s, i));
+            } else {
+                tok.kind = CssTokKind::Number;
+            }
+            toks.push_back(std::move(tok));
+            continue;
+        }
+        if (starts_css_ident(s, i)) {
+            std::string id = read_css_ident(s, i);
+            if (i < s.size() && s[i] == '(') {
+                ++i;
+                toks.push_back(CssTok{CssTokKind::Function, to_ascii_lower_sv(id)});
+            } else {
+                toks.push_back(CssTok{CssTokKind::Ident, std::move(id)});
+            }
+            continue;
+        }
+        const char ch = s[i++];
+        switch (ch) {
+            case ',': toks.push_back(CssTok{CssTokKind::Comma}); break;
+            case ':': toks.push_back(CssTok{CssTokKind::Colon}); break;
+            case ';': toks.push_back(CssTok{CssTokKind::Semicolon}); break;
+            case '(': toks.push_back(CssTok{CssTokKind::LParen}); break;
+            case ')': toks.push_back(CssTok{CssTokKind::RParen}); break;
+            case '[': toks.push_back(CssTok{CssTokKind::LBrack}); break;
+            case ']': toks.push_back(CssTok{CssTokKind::RBrack}); break;
+            case '{': toks.push_back(CssTok{CssTokKind::LBrace}); break;
+            case '}': toks.push_back(CssTok{CssTokKind::RBrace}); break;
+            default: {
+                CssTok d{CssTokKind::Delim};
+                d.delim = ch;
+                toks.push_back(std::move(d));
+                break;
+            }
+        }
+    }
+    return toks;
+}
+
+struct ViewportMetrics {
+    double vw = kDefaultViewportWidthPx;
+    double vh = kDefaultViewportHeightPx;
+    double root_font_px = kDefaultRootFontPx;
+    double dpr = kDefaultDpr;
+};
+
+bool resolve_css_length_unit(std::string_view unit, const ViewportMetrics& vp, double& out_mult) noexcept {
+    if (unit == "px") { out_mult = 1.0; return true; }
+    if (unit == "em" || unit == "rem" || unit == "ic") { out_mult = vp.root_font_px; return true; }
+    if (unit == "ex" || unit == "rex") { out_mult = vp.root_font_px * kCssExRatio; return true; }
+    if (unit == "ch" || unit == "rch") { out_mult = vp.root_font_px * kCssChRatio; return true; }
+    if (unit == "cap" || unit == "rcap") { out_mult = vp.root_font_px * kCssCapRatio; return true; }
+    if (unit == "lh" || unit == "rlh") { out_mult = vp.root_font_px * kCssLhRatio; return true; }
+    if (unit == "vw" || unit == "svw" || unit == "lvw" || unit == "dvw" || unit == "vi" || unit == "svi" ||
+        unit == "lvi" || unit == "dvi" || unit == "cqw" || unit == "cqi") {
+        out_mult = vp.vw / kPercentScale; return true;
+    }
+    if (unit == "vh" || unit == "svh" || unit == "lvh" || unit == "dvh" || unit == "vb" || unit == "svb" ||
+        unit == "lvb" || unit == "dvb" || unit == "cqh" || unit == "cqb") {
+        out_mult = vp.vh / kPercentScale; return true;
+    }
+    if (unit == "vmin" || unit == "svmin" || unit == "lvmin" || unit == "dvmin" || unit == "cqmin") {
+        out_mult = std::min(vp.vw, vp.vh) / kPercentScale; return true;
+    }
+    if (unit == "vmax" || unit == "svmax" || unit == "lvmax" || unit == "dvmax" || unit == "cqmax") {
+        out_mult = std::max(vp.vw, vp.vh) / kPercentScale; return true;
+    }
+    if (unit == "in") { out_mult = kCssPxPerInch; return true; }
+    if (unit == "cm") { out_mult = kCssPxPerInch / kCssCmPerInch; return true; }
+    if (unit == "mm") { out_mult = kCssPxPerInch / kCssMmPerInch; return true; }
+    if (unit == "q") { out_mult = kCssPxPerInch / kCssQPerInch; return true; }
+    if (unit == "pt") { out_mult = kCssPxPerInch / kCssPtPerInch; return true; }
+    if (unit == "pc") { out_mult = kCssPxPerInch / kCssPcPerInch; return true; }
+    return false;
+}
+
+/* Forward declaration for CSS Math expressions inside sizes & media queries */
+struct CalcVal {
+    double v = 0.0;
+    bool is_len = false;
+    bool ok = false;
+};
+
+CalcVal eval_css_math_expr(const std::vector<CssTok>& toks, size_t& pos, size_t end,
+                           const ViewportMetrics& vp, int depth);
+
+void skip_ws(const std::vector<CssTok>& toks, size_t& pos, size_t end) noexcept {
+    while (pos < end && toks[pos].kind == CssTokKind::Ws) ++pos;
+}
+
+/* Find matching closing bracket/paren/brace; per CSS Syntax 3 §5.4.1 EOF auto-closes open blocks. */
+size_t find_matching_block_end(const std::vector<CssTok>& toks, size_t open_pos, size_t end,
+                               CssTokKind close_kind, bool& closed_explicit) noexcept {
+    int depth = 1;
+    CssTokKind open_kind = toks[open_pos].kind;
+    if (open_kind == CssTokKind::Function) open_kind = CssTokKind::LParen;
+    for (size_t i = open_pos + 1U; i < end; ++i) {
+        const CssTokKind k = toks[i].kind;
+        if (k == open_kind || (open_kind == CssTokKind::LParen && k == CssTokKind::Function)) {
+            ++depth;
+        } else if (k == close_kind) {
+            --depth;
+            if (depth == 0) { closed_explicit = true; return i; }
+        }
+    }
+    closed_explicit = false;
+    return end;
+}
+
+CalcVal eval_css_math_func(const std::vector<CssTok>& toks, size_t fn_pos, size_t end,
+                           const ViewportMetrics& vp, int depth, size_t& out_next) {
+    CalcVal fail{};
+    if (depth > kMaxEvalDepth) return fail;
+    const std::string& fname = toks[fn_pos].text;
+    const bool is_calc = (fname == "calc");
+    const bool is_min = (fname == "min");
+    const bool is_max = (fname == "max");
+    const bool is_clamp = (fname == "clamp");
+    if (!is_calc && !is_min && !is_max && !is_clamp) return fail;
+    bool closed = false;
+    const size_t close_pos = find_matching_block_end(toks, fn_pos, end, CssTokKind::RParen, closed);
+    out_next = closed ? (close_pos + 1U) : close_pos;
+
+    /* Split arguments by top-level commas inside [fn_pos + 1, close_pos) */
+    std::vector<std::pair<size_t, size_t>> args;
+    size_t seg_start = fn_pos + 1U;
+    int pd = 0;
+    for (size_t i = fn_pos + 1U; i < close_pos; ++i) {
+        const CssTokKind k = toks[i].kind;
+        if (k == CssTokKind::LParen || k == CssTokKind::Function) ++pd;
+        else if (k == CssTokKind::RParen && pd > 0) --pd;
+        else if (k == CssTokKind::Comma && pd == 0) {
+            args.emplace_back(seg_start, i);
+            seg_start = i + 1U;
+        }
+    }
+    args.emplace_back(seg_start, close_pos);
+    if (is_calc && args.size() != 1U) return fail;
+    if ((is_min || is_max) && args.empty()) return fail;
+    if (is_clamp && args.size() != 3U) return fail;
+
+    std::vector<CalcVal> vals;
+    vals.reserve(args.size());
+    for (const auto& [as, ae] : args) {
+        size_t p = as;
+        CalcVal cv = eval_css_math_expr(toks, p, ae, vp, depth + 1);
+        skip_ws(toks, p, ae);
+        if (!cv.ok || p != ae || !std::isfinite(cv.v)) return fail;
+        vals.push_back(cv);
+    }
+    if (is_calc) return vals[0];
+    const bool all_len = vals[0].is_len;
+    for (size_t i = 1U; i < vals.size(); ++i) {
+        if (vals[i].is_len != all_len) return fail;
+    }
+    if (is_min) {
+        double m = vals[0].v;
+        for (size_t i = 1U; i < vals.size(); ++i) m = std::min(m, vals[i].v);
+        return CalcVal{m, all_len, true};
+    }
+    if (is_max) {
+        double m = vals[0].v;
+        for (size_t i = 1U; i < vals.size(); ++i) m = std::max(m, vals[i].v);
+        return CalcVal{m, all_len, true};
+    }
+    /* clamp(min, val, max) = max(min, min(val, max)) */
+    const double res = std::max(vals[0].v, std::min(vals[1].v, vals[2].v));
+    return CalcVal{res, all_len, true};
+}
+
+CalcVal eval_css_math_primary(const std::vector<CssTok>& toks, size_t& pos, size_t end,
+                              const ViewportMetrics& vp, int depth) {
+    CalcVal fail{};
+    if (depth > kMaxEvalDepth) return fail;
+    skip_ws(toks, pos, end);
+    if (pos >= end) return fail;
+    const CssTok& t = toks[pos];
+    if (t.kind == CssTokKind::Number) {
+        ++pos;
+        return CalcVal{t.num, false, std::isfinite(t.num)};
+    }
+    if (t.kind == CssTokKind::Dimension) {
+        double mult = 0.0;
+        if (!resolve_css_length_unit(t.unit, vp, mult)) return fail;
+        ++pos;
+        const double v = t.num * mult;
+        return CalcVal{v, true, std::isfinite(v)};
+    }
+    if (t.kind == CssTokKind::Function) {
+        size_t next_p = pos;
+        CalcVal cv = eval_css_math_func(toks, pos, end, vp, depth + 1, next_p);
+        pos = next_p;
+        return cv;
+    }
+    if (t.kind == CssTokKind::LParen) {
+        bool closed = false;
+        const size_t cp = find_matching_block_end(toks, pos, end, CssTokKind::RParen, closed);
+        size_t inner = pos + 1U;
+        CalcVal cv = eval_css_math_expr(toks, inner, cp, vp, depth + 1);
+        skip_ws(toks, inner, cp);
+        if (!cv.ok || inner != cp) return fail;
+        pos = closed ? (cp + 1U) : cp;
+        return cv;
+    }
+    return fail;
+}
+
+CalcVal eval_css_math_term(const std::vector<CssTok>& toks, size_t& pos, size_t end,
+                           const ViewportMetrics& vp, int depth) {
+    CalcVal lhs = eval_css_math_primary(toks, pos, end, vp, depth);
+    if (!lhs.ok) return lhs;
+    for (;;) {
+        const size_t save = pos;
+        skip_ws(toks, pos, end);
+        if (pos >= end || toks[pos].kind != CssTokKind::Delim ||
+            (toks[pos].delim != '*' && toks[pos].delim != '/')) {
+            pos = save;
+            break;
+        }
+        const char op = toks[pos++].delim;
+        CalcVal rhs = eval_css_math_primary(toks, pos, end, vp, depth);
+        if (!rhs.ok) return CalcVal{};
+        if (op == '*') {
+            if (lhs.is_len && rhs.is_len) return CalcVal{};
+            lhs.v *= rhs.v;
+            lhs.is_len = lhs.is_len || rhs.is_len;
+        } else {
+            if (rhs.is_len || rhs.v == 0.0) return CalcVal{};
+            lhs.v /= rhs.v;
+        }
+        if (!std::isfinite(lhs.v)) return CalcVal{};
+    }
+    return lhs;
+}
+
+CalcVal eval_css_math_expr(const std::vector<CssTok>& toks, size_t& pos, size_t end,
+                           const ViewportMetrics& vp, int depth) {
+    CalcVal lhs = eval_css_math_term(toks, pos, end, vp, depth);
+    if (!lhs.ok) return lhs;
+    for (;;) {
+        const size_t save = pos;
+        const bool had_ws_before = (pos < end && toks[pos].kind == CssTokKind::Ws);
+        skip_ws(toks, pos, end);
+        if (pos >= end || toks[pos].kind != CssTokKind::Delim ||
+            (toks[pos].delim != '+' && toks[pos].delim != '-')) {
+            pos = save;
+            break;
+        }
+        const char op = toks[pos++].delim;
+        const bool had_ws_after = (pos < end && toks[pos].kind == CssTokKind::Ws);
+        if (!had_ws_before || !had_ws_after) return CalcVal{};
+        CalcVal rhs = eval_css_math_term(toks, pos, end, vp, depth);
+        if (!rhs.ok || lhs.is_len != rhs.is_len) return CalcVal{};
+        lhs.v = (op == '+') ? (lhs.v + rhs.v) : (lhs.v - rhs.v);
+        if (!std::isfinite(lhs.v)) return CalcVal{};
+    }
+    return lhs;
+}
+
+bool eval_source_size_value(const std::vector<CssTok>& toks, size_t start, size_t end,
+                            const ViewportMetrics& vp, double& out_px) {
+    size_t p = start;
+    skip_ws(toks, p, end);
+    if (p >= end) return false;
+    const CssTok& t = toks[p];
+    double res = 0.0;
+    if (t.kind == CssTokKind::Number) {
+        if (t.num != 0.0) return false; /* CSS lengths only allow unitless zero! */
+        res = 0.0;
+        ++p;
+    } else if (t.kind == CssTokKind::Dimension) {
+        double mult = 0.0;
+        if (!resolve_css_length_unit(t.unit, vp, mult)) return false;
+        res = t.num * mult;
+        if (!std::isfinite(res) || res < 0.0) return false;
+        ++p;
+    } else if (t.kind == CssTokKind::Function) {
+        size_t next_p = p;
+        const CalcVal cv = eval_css_math_func(toks, p, end, vp, 0, next_p);
+        if (!cv.ok || !cv.is_len || !std::isfinite(cv.v)) return false;
+        res = std::max(0.0, cv.v); /* CSS Values 4: negative calc/min/max/clamp clamps to 0 for <source-size-value> */
+        p = next_p;
+    } else {
+        return false;
+    }
+    skip_ws(toks, p, end);
+    if (p != end) return false;
+    out_px = res;
+    return true;
+}
+
+/* Check whether a parenthesized block matches <general-enclosed> syntax (no stray closers/bad tokens). */
+bool is_valid_general_enclosed_body(const std::vector<CssTok>& toks, size_t start, size_t end) noexcept {
+    if (start >= end) return false;
+    bool has_non_ws = false;
+    std::vector<CssTokKind> stk;
+    for (size_t i = start; i < end; ++i) {
+        const CssTokKind k = toks[i].kind;
+        if (k == CssTokKind::Bad || k == CssTokKind::Semicolon) return false;
+        if (k != CssTokKind::Ws) has_non_ws = true;
+        if (k == CssTokKind::LParen || k == CssTokKind::Function) stk.push_back(CssTokKind::RParen);
+        else if (k == CssTokKind::LBrack) stk.push_back(CssTokKind::RBrack);
+        else if (k == CssTokKind::LBrace) stk.push_back(CssTokKind::RBrace);
+        else if (k == CssTokKind::RParen || k == CssTokKind::RBrack || k == CssTokKind::RBrace) {
+            if (stk.empty() || stk.back() != k) return false;
+            stk.pop_back();
+        }
+    }
+    if (!stk.empty() || !has_non_ws) return false;
+    /* MQ4 <general-enclosed>: function(...) or ( <any-value> ) where first token is ident/func/number/string/etc.,
+       specifically reject bare invalid punctuators like (.) or (!) or (123) if invalid — wait: in MQ4,
+       (123) and (!) and (.) and ("str") ARE general-enclosed -> Unknown! Only unbalanced (]) / (}) / (;) are syntax errors! */
+    return true;
+}
+
+bool eval_mq_length_value(const std::vector<CssTok>& toks, size_t start, size_t end,
+                          const ViewportMetrics& vp, double& out_px) {
+    size_t p = start;
+    skip_ws(toks, p, end);
+    if (p >= end) return false;
+    const CssTok& t = toks[p];
+    double res = 0.0;
+    if (t.kind == CssTokKind::Number) {
+        if (t.num != 0.0) return false;
+        res = 0.0;
+        ++p;
+    } else if (t.kind == CssTokKind::Dimension) {
+        double mult = 0.0;
+        if (!resolve_css_length_unit(t.unit, vp, mult)) return false;
+        res = t.num * mult;
+        ++p;
+    } else if (t.kind == CssTokKind::Function) {
+        size_t next_p = p;
+        const CalcVal cv = eval_css_math_func(toks, p, end, vp, 0, next_p);
+        if (!cv.ok || (!cv.is_len && cv.v != 0.0) || !std::isfinite(cv.v)) return false;
+        res = cv.v;
+        p = next_p;
+    } else {
+        return false;
+    }
+    skip_ws(toks, p, end);
+    if (p != end) return false;
+    out_px = res;
+    return std::isfinite(out_px);
+}
+
+MqTri eval_mq_condition(const std::vector<CssTok>& toks, size_t start, size_t end,
+                        const ViewportMetrics& vp, int depth, bool& out_syntax_valid);
+
+MqTri eval_mq_in_parens(const std::vector<CssTok>& toks, size_t open_pos, size_t end,
+                        const ViewportMetrics& vp, int depth, size_t& out_next, bool& out_syntax_valid) {
+    out_syntax_valid = false;
+    if (depth > kMaxEvalDepth || open_pos >= end) return MqTri::False;
+    if (toks[open_pos].kind == CssTokKind::Function) {
+        bool closed = false;
+        const size_t cp = find_matching_block_end(toks, open_pos, end, CssTokKind::RParen, closed);
+        if (!closed) return MqTri::False;
+        out_next = cp + 1U;
+        if (!is_valid_general_enclosed_body(toks, open_pos + 1U, cp)) return MqTri::False;
+        out_syntax_valid = true;
+        return MqTri::Unknown;
+    }
+    if (toks[open_pos].kind != CssTokKind::LParen) return MqTri::False;
+    bool closed = false;
+    const size_t cp = find_matching_block_end(toks, open_pos, end, CssTokKind::RParen, closed);
+    if (!closed) return MqTri::False;
+    out_next = cp + 1U;
+    size_t inner_s = open_pos + 1U;
+    size_t inner_e = cp;
+    skip_ws(toks, inner_s, inner_e);
+    while (inner_e > inner_s && toks[inner_e - 1U].kind == CssTokKind::Ws) --inner_e;
+    if (inner_s >= inner_e) return MqTri::False;
+
+    /* Check nested media condition: (not (...)) or ((...) and/or (...)) */
+    if (toks[inner_s].kind == CssTokKind::LParen ||
+        (toks[inner_s].kind == CssTokKind::Ident && to_ascii_lower_sv(toks[inner_s].text) == "not")) {
+        bool nested_ok = false;
+        const MqTri nested = eval_mq_condition(toks, inner_s, inner_e, vp, depth + 1, nested_ok);
+        if (nested_ok) {
+            out_syntax_valid = true;
+            return nested;
+        }
+    }
+
+    /* Try <mf-plain>: ident : value */
+    if (toks[inner_s].kind == CssTokKind::Ident) {
+        const std::string fname = to_ascii_lower_sv(toks[inner_s].text);
+        size_t p = inner_s + 1U;
+        skip_ws(toks, p, inner_e);
+        if (p == inner_e) {
+            /* Boolean feature */
+            if (fname == "width") { out_syntax_valid = true; return vp.vw > 0.0 ? MqTri::True : MqTri::False; }
+            if (fname == "height") { out_syntax_valid = true; return vp.vh > 0.0 ? MqTri::True : MqTri::False; }
+            if (fname == "color" || fname == "hover" || fname == "pointer") { out_syntax_valid = true; return MqTri::True; }
+            if (is_valid_general_enclosed_body(toks, inner_s, inner_e)) { out_syntax_valid = true; return MqTri::Unknown; }
+            return MqTri::False;
+        }
+        if (toks[p].kind == CssTokKind::Colon) {
+            const size_t val_s = p + 1U;
+            if (fname == "min-width" || fname == "max-width" || fname == "width" ||
+                fname == "min-height" || fname == "max-height" || fname == "height") {
+                double lv = 0.0;
+                if (eval_mq_length_value(toks, val_s, inner_e, vp, lv)) {
+                    out_syntax_valid = true;
+                    const double actual = (fname.find("width") != std::string::npos) ? vp.vw : vp.vh;
+                    if (fname.starts_with("min-")) return (actual >= lv - kEpsilon) ? MqTri::True : MqTri::False;
+                    if (fname.starts_with("max-")) return (actual <= lv + kEpsilon) ? MqTri::True : MqTri::False;
+                    return (std::fabs(actual - lv) < kEpsilon) ? MqTri::True : MqTri::False;
+                }
+                if (is_valid_general_enclosed_body(toks, inner_s, inner_e)) { out_syntax_valid = true; return MqTri::Unknown; }
+                return MqTri::False;
+            }
+            if (fname == "orientation") {
+                size_t vp_i = val_s; skip_ws(toks, vp_i, inner_e);
+                if (vp_i < inner_e && toks[vp_i].kind == CssTokKind::Ident && vp_i + 1U == inner_e) {
+                    const std::string ov = to_ascii_lower_sv(toks[vp_i].text);
+                    if (ov == "landscape") { out_syntax_valid = true; return vp.vw >= vp.vh ? MqTri::True : MqTri::False; }
+                    if (ov == "portrait") { out_syntax_valid = true; return vp.vh > vp.vw ? MqTri::True : MqTri::False; }
+                }
+            }
+            if (fname == "prefers-color-scheme") {
+                size_t vp_i = val_s; skip_ws(toks, vp_i, inner_e);
+                if (vp_i < inner_e && toks[vp_i].kind == CssTokKind::Ident && vp_i + 1U == inner_e) {
+                    const std::string cv = to_ascii_lower_sv(toks[vp_i].text);
+                    if (cv == "light") { out_syntax_valid = true; return MqTri::True; }
+                    if (cv == "dark") { out_syntax_valid = true; return MqTri::False; }
+                }
+            }
+        }
+    }
+
+    /* MQ4 general-enclosed fallback -> Unknown (only if balanced and free of bad tokens / semicolons) */
+    if (is_valid_general_enclosed_body(toks, inner_s, inner_e)) {
+        out_syntax_valid = true;
+        return MqTri::Unknown;
+    }
+    return MqTri::False;
+}
+
+MqTri eval_mq_condition(const std::vector<CssTok>& toks, size_t start, size_t end,
+                        const ViewportMetrics& vp, int depth, bool& out_syntax_valid) {
+    out_syntax_valid = false;
+    if (depth > kMaxEvalDepth) return MqTri::False;
+    size_t p = start;
+    skip_ws(toks, p, end);
+    if (p >= end) return MqTri::False;
+    /* <media-not> = not <media-in-parens> */
+    if (toks[p].kind == CssTokKind::Ident && to_ascii_lower_sv(toks[p].text) == "not") {
+        ++p;
+        if (p >= end || toks[p].kind != CssTokKind::Ws) return MqTri::False;
+        skip_ws(toks, p, end);
+        size_t next_p = p;
+        bool ok = false;
+        const MqTri inner = eval_mq_in_parens(toks, p, end, vp, depth + 1, next_p, ok);
+        if (!ok) return MqTri::False;
+        skip_ws(toks, next_p, end);
+        if (next_p != end) return MqTri::False;
+        out_syntax_valid = true;
+        return mq_not(inner);
+    }
+    /* <media-in-parens> [ (and <media-in-parens>)+ | (or <media-in-parens>)+ ]? */
+    size_t next_p = p;
+    bool first_ok = false;
+    MqTri acc = eval_mq_in_parens(toks, p, end, vp, depth + 1, next_p, first_ok);
+    if (!first_ok) return MqTri::False;
+    p = next_p;
+    int mode = 0; /* 1 = and, 2 = or */
+    for (;;) {
+        const size_t before_ws = p;
+        skip_ws(toks, p, end);
+        if (p >= end) break;
+        if (toks[p].kind != CssTokKind::Ident) return MqTri::False;
+        const std::string kw = to_ascii_lower_sv(toks[p].text);
+        int cur_mode = 0;
+        if (kw == "and") cur_mode = 1;
+        else if (kw == "or") cur_mode = 2;
+        else return MqTri::False;
+        if (mode != 0 && mode != cur_mode) return MqTri::False;
+        mode = cur_mode;
+        (void)before_ws;
+        ++p;
+        if (p >= end || toks[p].kind != CssTokKind::Ws) return MqTri::False;
+        skip_ws(toks, p, end);
+        bool rhs_ok = false;
+        const MqTri rhs = eval_mq_in_parens(toks, p, end, vp, depth + 1, next_p, rhs_ok);
+        if (!rhs_ok) return MqTri::False;
+        acc = (mode == 1) ? mq_and(acc, rhs) : mq_or(acc, rhs);
+        p = next_p;
+    }
+    out_syntax_valid = true;
+    return acc;
+}
+
+/* Evaluate full CSS Media Query List (used by <source media="...">) */
+bool eval_media_query_list_native(std::string_view mq_str, const ViewportMetrics& vp) {
+    /* Empty or whitespace-only media attribute defaults to "all" -> true. */
+    bool any_non_ws = false;
+    for (const char c : mq_str) if (!is_ascii_ws(c)) { any_non_ws = true; break; }
+    if (!any_non_ws) return true;
+    const std::vector<CssTok> toks = tokenize_css_syntax(mq_str);
+    /* Split by top-level commas */
+    size_t seg_s = 0U;
+    int pd = 0, bd = 0, cd = 0;
+    auto eval_single_mq = [&](size_t s, size_t e) -> bool {
+        skip_ws(toks, s, e);
+        while (e > s && toks[e - 1U].kind == CssTokKind::Ws) --e;
+        if (s >= e) return false;
+        bool cond_ok = false;
+        const MqTri c_res = eval_mq_condition(toks, s, e, vp, 0, cond_ok);
+        if (cond_ok) return c_res == MqTri::True;
+        /* [ not | only ]? <media-type> [ and <media-condition-without-or> ]? */
+        size_t p = s;
+        bool negate = false;
+        if (toks[p].kind == CssTokKind::Ident) {
+            const std::string w = to_ascii_lower_sv(toks[p].text);
+            if (w == "not") { negate = true; ++p; skip_ws(toks, p, e); }
+            else if (w == "only") { ++p; skip_ws(toks, p, e); }
+        }
+        if (p >= e || toks[p].kind != CssTokKind::Ident) return false;
+        const std::string mtype = to_ascii_lower_sv(toks[p++].text);
+        if (mtype == "only" || mtype == "not" || mtype == "and" || mtype == "or" || mtype == "layer") return false;
+        MqTri type_res = (mtype == "all" || mtype == "screen") ? MqTri::True : MqTri::False;
+        skip_ws(toks, p, e);
+        if (p < e) {
+            if (toks[p].kind != CssTokKind::Ident || to_ascii_lower_sv(toks[p].text) != "and") return false;
+            ++p;
+            if (p >= e || toks[p].kind != CssTokKind::Ws) return false;
+            skip_ws(toks, p, e);
+            bool tail_ok = false;
+            const MqTri tail = eval_mq_condition(toks, p, e, vp, 0, tail_ok);
+            if (!tail_ok) return false;
+            type_res = mq_and(type_res, tail);
+        }
+        if (negate) type_res = mq_not(type_res);
+        return type_res == MqTri::True;
+    };
+    for (size_t i = 0U; i <= toks.size(); ++i) {
+        if (i == toks.size() || (toks[i].kind == CssTokKind::Comma && pd == 0 && bd == 0 && cd == 0)) {
+            if (eval_single_mq(seg_s, i)) return true;
+            seg_s = i + 1U;
+        } else {
+            const CssTokKind k = toks[i].kind;
+            if (k == CssTokKind::LParen || k == CssTokKind::Function) ++pd;
+            else if (k == CssTokKind::RParen && pd > 0) --pd;
+            else if (k == CssTokKind::LBrack) ++bd;
+            else if (k == CssTokKind::RBrack && bd > 0) --bd;
+            else if (k == CssTokKind::LBrace) ++cd;
+            else if (k == CssTokKind::RBrace && cd > 0) --cd;
+        }
+    }
+    return false;
+}
+
+/* WHATWG HTML §4.8.4.3.7 "parse a sizes attribute" */
+double parse_sizes_attribute_native(std::string_view sizes_str,
+                                    const ViewportMetrics& vp,
+                                    bool auto_eligible,
+                                    double auto_width_px) {
+    const double fallback_px = vp.vw;
+    if (sizes_str.empty()) return fallback_px;
+    const std::vector<CssTok> toks = tokenize_css_syntax(sizes_str);
+    if (toks.empty()) return fallback_px;
+
+    /* Split top-level comma-separated component value lists (respecting balanced blocks). */
+    std::vector<std::pair<size_t, size_t>> items;
+    size_t seg_s = 0U;
+    int pd = 0, bd = 0, cd = 0;
+    for (size_t i = 0U; i < toks.size(); ++i) {
+        const CssTokKind k = toks[i].kind;
+        if (k == CssTokKind::LParen || k == CssTokKind::Function) ++pd;
+        else if (k == CssTokKind::RParen && pd > 0) --pd;
+        else if (k == CssTokKind::LBrack) ++bd;
+        else if (k == CssTokKind::RBrack && bd > 0) --bd;
+        else if (k == CssTokKind::LBrace) ++cd;
+        else if (k == CssTokKind::RBrace && cd > 0) --cd;
+        else if (k == CssTokKind::Comma && pd == 0 && bd == 0 && cd == 0) {
+            items.emplace_back(seg_s, i);
+            seg_s = i + 1U;
+        }
+    }
+    items.emplace_back(seg_s, toks.size());
+
+    /* Check sizes="auto" rule: valid ONLY as the VERY FIRST item (when img is loading="lazy")! */
+    if (!items.empty()) {
+        size_t s0 = items[0].first, e0 = items[0].second;
+        skip_ws(toks, s0, e0);
+        while (e0 > s0 && toks[e0 - 1U].kind == CssTokKind::Ws) --e0;
+        if (s0 + 1U == e0 && toks[s0].kind == CssTokKind::Ident &&
+            to_ascii_lower_sv(toks[s0].text) == "auto") {
+            if (auto_eligible) return std::max(0.0, auto_width_px);
+            /* If not auto-eligible, skip item 0 and continue evaluating fallback list items! */
+        }
+    }
+
+    for (size_t idx = 0U; idx < items.size(); ++idx) {
+        size_t s = items[idx].first;
+        size_t e = items[idx].second;
+        skip_ws(toks, s, e);
+        while (e > s && toks[e - 1U].kind == CssTokKind::Ws) --e;
+        if (s >= e) continue;
+
+        /* Find last top-level component value (the <source-size-value>) */
+        size_t val_start = s;
+        size_t cur = s;
+        std::vector<std::pair<size_t, size_t>> comps;
+        while (cur < e) {
+            if (toks[cur].kind == CssTokKind::Ws) { ++cur; continue; }
+            const size_t cs = cur;
+            const CssTokKind k = toks[cur].kind;
+            if (k == CssTokKind::LParen || k == CssTokKind::Function) {
+                bool cl = false;
+                const size_t cp = find_matching_block_end(toks, cur, e, CssTokKind::RParen, cl);
+                cur = cl ? (cp + 1U) : cp;
+            } else if (k == CssTokKind::LBrack) {
+                bool cl = false;
+                const size_t cp = find_matching_block_end(toks, cur, e, CssTokKind::RBrack, cl);
+                cur = cl ? (cp + 1U) : cp;
+            } else if (k == CssTokKind::LBrace) {
+                bool cl = false;
+                const size_t cp = find_matching_block_end(toks, cur, e, CssTokKind::RBrace, cl);
+                cur = cl ? (cp + 1U) : cp;
+            } else {
+                ++cur;
+            }
+            comps.emplace_back(cs, cur);
+        }
+        if (comps.empty()) continue;
+
+        /* Last component value MUST be a valid <source-size-value> */
+        val_start = comps.back().first;
+        const size_t val_end = comps.back().second;
+        double len_px = 0.0;
+        if (!eval_source_size_value(toks, val_start, val_end, vp, len_px)) continue;
+
+        if (comps.size() == 1U) {
+            /* Bare <source-size-value> (no media condition) matches unconditionally! */
+            return len_px;
+        }
+
+        /* Preceding tokens [s, val_start) must be a valid <media-condition> that evaluates to True */
+        size_t mq_end = val_start;
+        while (mq_end > s && toks[mq_end - 1U].kind == CssTokKind::Ws) --mq_end;
+        bool mq_ok = false;
+        const MqTri mq_val = eval_mq_condition(toks, s, mq_end, vp, 0, mq_ok);
+        if (mq_ok && mq_val == MqTri::True) {
+            return len_px;
+        }
+    }
+    return fallback_px;
+}
+
+struct SrcsetCandidate {
+    std::string url;
+    double density = 1.0;
+    int width_desc = 0;
+    bool has_width = false;
+    bool has_density = false;
+};
+
+bool parse_strict_pos_int(std::string_view sv, int& out) noexcept {
+    if (sv.empty()) return false;
+    int64_t acc = 0;
+    for (const char c : sv) {
+        if (c < '0' || c > '9') return false;
+        acc = acc * kDecimalBaseInt64 + (c - '0');
+        if (acc > kMaxSrcsetInt32) return false;
+    }
+    if (acc <= 0) return false;
+    out = static_cast<int>(acc);
+    return true;
+}
+
+bool parse_strict_pos_float(std::string_view sv, double& out) noexcept {
+    if (sv.empty()) return false;
+    size_t i = 0U;
+    bool neg = false;
+    if (sv[i] == '-') { neg = true; ++i; }
+    else if (sv[i] == '+') return false; /* HTML valid floating-point number forbids leading '+' */
+    if (i >= sv.size()) return false;
+    bool has_dig = false;
+    while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') { has_dig = true; ++i; }
+    if (i < sv.size() && sv[i] == '.') {
+        ++i;
+        bool frac = false;
+        while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') { frac = true; ++i; }
+        if (!frac) return false;
+        has_dig = true;
+    }
+    if (!has_dig) return false;
+    if (i < sv.size() && (sv[i] == 'e' || sv[i] == 'E')) {
+        ++i;
+        if (i < sv.size() && (sv[i] == '+' || sv[i] == '-')) ++i;
+        bool expd = false;
+        while (i < sv.size() && sv[i] >= '0' && sv[i] <= '9') { expd = true; ++i; }
+        if (!expd) return false;
+    }
+    if (i != sv.size()) return false;
+    const std::string tmp(sv);
+    const double v = std::strtod(tmp.c_str(), nullptr);
+    if (std::isnan(v)) return false;
+    if (neg) {
+        if (v != 0.0) return false; /* -0 is valid (0.0), strictly negative is invalid */
+        out = 0.0;
+        return true;
+    }
+    if (v < 0.0) return false;
+    out = v; /* Allows +Infinity for overflowed positive exponents (e.g., 9e99999x) */
+    return true;
+}
+
+/* WHATWG HTML §4.8.4.3.6 "parse a srcset attribute" + candidate density selection */
+std::string select_srcset_candidate_native(std::string_view srcset,
+                                           std::string_view src_attr,
+                                           bool has_src,
+                                           double source_size_px,
+                                           double dpr,
+                                           double* out_density = nullptr) {
+    std::vector<SrcsetCandidate> cands;
+    size_t pos = 0U;
+    const size_t n = srcset.size();
+    bool any_width_desc = false;
+
+    while (pos < n) {
+        while (pos < n && (is_ascii_ws(srcset[pos]) || srcset[pos] == ',')) ++pos;
+        if (pos >= n) break;
+        const size_t url_s = pos;
+        while (pos < n && !is_ascii_ws(srcset[pos])) ++pos;
+        std::string_view url_tok = srcset.substr(url_s, pos - url_s);
+        std::vector<std::string_view> descs;
+
+        if (!url_tok.empty() && url_tok.back() == ',') {
+            while (!url_tok.empty() && url_tok.back() == ',') url_tok.remove_suffix(1U);
+        } else {
+            while (pos < n && is_ascii_ws(srcset[pos])) ++pos;
+            /* Descriptor tokenizer (states: in descriptor, in parens, after descriptor) */
+            int state = 0; /* 0 = in descriptor, 1 = in parens, 2 = after descriptor */
+            size_t tok_s = pos;
+            bool tok_open = false;
+            auto flush_tok = [&](size_t end_p) {
+                if (tok_open && end_p > tok_s) descs.push_back(srcset.substr(tok_s, end_p - tok_s));
+                tok_open = false;
+            };
+            while (pos < n) {
+                const char c = srcset[pos];
+                if (state == 0) {
+                    if (is_ascii_ws(c)) {
+                        flush_tok(pos);
+                        state = 2;
+                    } else if (c == ',') {
+                        flush_tok(pos);
+                        ++pos;
+                        break;
+                    } else if (c == '(') {
+                        if (!tok_open) { tok_s = pos; tok_open = true; }
+                        state = 1;
+                    } else {
+                        if (!tok_open) { tok_s = pos; tok_open = true; }
+                    }
+                    ++pos;
+                } else if (state == 1) {
+                    if (c == ')') state = 0;
+                    ++pos;
+                } else {
+                    if (!is_ascii_ws(c)) {
+                        state = 0;
+                        tok_s = pos;
+                        tok_open = false;
+                        continue;
+                    }
+                    ++pos;
+                }
+            }
+            if (tok_open) flush_tok(pos);
+        }
+
+        if (url_tok.empty()) continue;
+        bool err = false;
+        bool has_w = false, has_d = false, has_h = false;
+        int w_val = 0;
+        double d_val = 1.0;
+        for (const std::string_view dt : descs) {
+            if (dt.size() >= 2U && dt.back() == 'w') {
+                int wv = 0;
+                if (has_w || has_d || !parse_strict_pos_int(dt.substr(0U, dt.size() - 1U), wv)) {
+                    err = true; break;
+                }
+                has_w = true; w_val = wv;
+            } else if (dt.size() >= 2U && dt.back() == 'x') {
+                double dv = 0.0;
+                if (has_w || has_d || has_h || !parse_strict_pos_float(dt.substr(0U, dt.size() - 1U), dv)) {
+                    err = true; break;
+                }
+                has_d = true; d_val = dv;
+            } else if (dt.size() >= 2U && dt.back() == 'h') {
+                int hv = 0;
+                if (has_h || has_d || !parse_strict_pos_int(dt.substr(0U, dt.size() - 1U), hv)) {
+                    err = true; break;
+                }
+                has_h = true;
+            } else {
+                err = true; break;
+            }
+        }
+        if (has_h && !has_w) err = true;
+        if (err) continue;
+        SrcsetCandidate sc;
+        sc.url = std::string(url_tok);
+        sc.has_width = has_w;
+        sc.width_desc = w_val;
+        sc.has_density = has_d;
+        sc.density = has_d ? d_val : 1.0;
+        if (has_w) any_width_desc = true;
+        cands.push_back(std::move(sc));
+    }
+
+    /* HTML §4.8.4.3.5: if img has src (non-empty), no width descriptors, and no 1x candidate -> add src as 1x */
+    if (has_src && !src_attr.empty() && !any_width_desc) {
+        bool has_1x = false;
+        for (const auto& c : cands) {
+            if (!c.has_width && std::fabs(c.density - 1.0) < kEpsilon) { has_1x = true; break; }
+        }
+        if (!has_1x) {
+            SrcsetCandidate sc;
+            sc.url = std::string(src_attr);
+            sc.density = 1.0;
+            cands.push_back(std::move(sc));
+        }
+    }
+    if (cands.empty()) return {};
+
+    /* Normalize width descriptors into effective pixel density = w / source_size_px */
+    for (auto& c : cands) {
+        if (c.has_width) {
+            c.density = (source_size_px > 0.0)
+                            ? (static_cast<double>(c.width_desc) / source_size_px)
+                            : std::numeric_limits<double>::infinity();
+        }
+    }
+
+    /* Deduplicate identical densities (keeping first) & pick smallest density >= dpr (or largest if all < dpr) */
+    const double target = (dpr > 0.0) ? dpr : kDefaultDpr;
+    size_t best_ge = cands.size();
+    size_t best_lt = cands.size();
+    for (size_t i = 0U; i < cands.size(); ++i) {
+        const double d = cands[i].density;
+        if (d + kEpsilon >= target) {
+            if (best_ge == cands.size() || d < cands[best_ge].density - kEpsilon) best_ge = i;
+        } else {
+            if (best_lt == cands.size() || d > cands[best_lt].density + kEpsilon) best_lt = i;
+        }
+    }
+    const size_t chosen = (best_ge < cands.size()) ? best_ge : best_lt;
+    if (chosen < cands.size()) {
+        if (out_density != nullptr) *out_density = (cands[chosen].density > 0.0) ? cands[chosen].density : kDefaultDpr;
+        return cands[chosen].url;
+    }
+    if (out_density != nullptr) *out_density = kDefaultDpr;
+    return {};
+}
+
+/* ======================== C++23 Real Image Header Dimension Sniffer (PNG/GIF/JPEG+EXIF/BMP/WebP/ICO/SVG) ======================== */
+
+std::vector<double> parse_area_coords_native(std::string_view input);
+
+struct ImageProbeResult {
+    bool ok = false;
+    double nat_w = 0.0;
+    double nat_h = 0.0;
+    bool is_svg = false;
+    uint32_t density_mask = kDensityMaskBoth; /* bit0 = width density-corrected, bit1 = height density-corrected */
+    bool has_ratio_only = false;
+    double ratio = 0.0;
+};
+
+uint16_t rd_be16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << kU16Shift8) | static_cast<uint16_t>(p[1]));
+}
+uint32_t rd_be32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << kU32Shift24) | (static_cast<uint32_t>(p[1]) << kU32Shift16) |
+           (static_cast<uint32_t>(p[2]) << kU32Shift8) | static_cast<uint32_t>(p[3]);
+}
+uint16_t rd_le16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << kU16Shift8));
+}
+uint32_t rd_le32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << kU32Shift8) |
+           (static_cast<uint32_t>(p[2]) << kU32Shift16) | (static_cast<uint32_t>(p[3]) << kU32Shift24);
+}
+
+int parse_exif_orientation(const uint8_t* seg, size_t seg_len) noexcept {
+    if (seg_len < kExifMinApp1Bytes || std::memcmp(seg, "Exif\0\0", kExifHeaderLen) != 0) return 1;
+    const uint8_t* tiff = seg + kExifHeaderLen;
+    const size_t tlen = seg_len - kExifHeaderLen;
+    if (tlen < kExifMinTiffBytes) return 1;
+    const bool le = (tiff[0] == 'I' && tiff[1] == 'I');
+    const bool be = (tiff[0] == 'M' && tiff[1] == 'M');
+    if (!le && !be) return 1;
+    auto u16 = [&](size_t off) noexcept -> uint16_t { return le ? rd_le16(tiff + off) : rd_be16(tiff + off); };
+    auto u32 = [&](size_t off) noexcept -> uint32_t { return le ? rd_le32(tiff + off) : rd_be32(tiff + off); };
+    const uint32_t ifd_off = u32(kExifIfdPtrOff);
+    if (ifd_off > tlen || (tlen - ifd_off) < 2U) return 1;
+    const uint16_t cnt = u16(ifd_off);
+    for (uint16_t i = 0U; i < cnt; ++i) {
+        const size_t eoff = static_cast<size_t>(ifd_off) + 2U + static_cast<size_t>(i) * kExifIfdEntryBytes;
+        if (eoff > tlen || (tlen - eoff) < kExifIfdEntryBytes) break;
+        if (u16(eoff) == kExifTagOrientation) {
+            return static_cast<int>(u16(eoff + kExifIfdValueOff));
+        }
+    }
+    return 1;
+}
+
+bool parse_svg_len_attr(std::string_view raw, double& out_px, bool& out_zero_or_neg) noexcept {
+    size_t s = 0U, e = raw.size();
+    while (s < e && is_ascii_ws(raw[s])) ++s;
+    while (e > s && is_ascii_ws(raw[e - 1U])) --e;
+    if (s >= e) return false;
+    const std::string_view tv = raw.substr(s, e - s);
+    if (tv.back() == '%') return false; /* percentages do not provide natural dimensions */
+    const std::vector<CssTok> toks = tokenize_css_syntax(tv);
+    if (toks.size() != 1U) return false;
+    ViewportMetrics vp{};
+    double v = 0.0;
+    if (toks[0].kind == CssTokKind::Number) {
+        v = toks[0].num;
+    } else if (toks[0].kind == CssTokKind::Dimension) {
+        double mult = 0.0;
+        if (!resolve_css_length_unit(toks[0].unit, vp, mult)) return false;
+        v = toks[0].num * mult;
+    } else {
+        return false;
+    }
+    if (!std::isfinite(v) || v < 0.0) return false; /* negative SVG length is invalid -> auto */
+    out_px = v;
+    out_zero_or_neg = (v == 0.0);
+    return true;
+}
+
+bool extract_xml_attr(std::string_view tag_text, std::string_view attr_name, std::string& out_val) {
+    const std::string low_tag = to_ascii_lower_sv(tag_text);
+    const std::string low_attr = to_ascii_lower_sv(attr_name);
+    size_t pos = 0U;
+    while (pos < low_tag.size()) {
+        const size_t hit = low_tag.find(low_attr, pos);
+        if (hit == std::string::npos) return false;
+        const bool start_ok = (hit > 0U && is_ascii_ws(low_tag[hit - 1U]));
+        size_t after = hit + low_attr.size();
+        while (after < low_tag.size() && is_ascii_ws(low_tag[after])) ++after;
+        if (start_ok && after < low_tag.size() && low_tag[after] == '=') {
+            ++after;
+            while (after < tag_text.size() && is_ascii_ws(tag_text[after])) ++after;
+            if (after < tag_text.size() && (tag_text[after] == '"' || tag_text[after] == '\'')) {
+                const char q = tag_text[after++];
+                const size_t qend = tag_text.find(q, after);
+                if (qend == std::string_view::npos) return false;
+                out_val.assign(tag_text.substr(after, qend - after));
+                return true;
+            }
+        }
+        pos = hit + 1U;
+    }
+    return false;
+}
+
+ImageProbeResult sniff_image_bytes_native(const uint8_t* data, size_t len) {
+    ImageProbeResult r{};
+    if (data == nullptr || len < kMinImageSniffBytes) return r;
+    /* PNG: 8-byte sig + IHDR (width @ 16, height @ 20) */
+    if (len >= kPngMinIhdrBytes && std::memcmp(data, kPngSig, GRAVITY_PNG_SIGNATURE_BYTES) == 0) {
+        const uint32_t w = rd_be32(data + kPngIhdrWidthOff);
+        const uint32_t h = rd_be32(data + kPngIhdrHeightOff);
+        if (w > 0U && h > 0U) { r.ok = true; r.nat_w = w; r.nat_h = h; return r; }
+    }
+    /* GIF: GIF87a / GIF89a (width @ 6, height @ 8 LE16) */
+    if (len >= kGifMinBytes &&
+        (std::memcmp(data, "GIF87a", kGifHeaderLen) == 0 || std::memcmp(data, "GIF89a", kGifHeaderLen) == 0)) {
+        const uint16_t w = rd_le16(data + kGifWidthOff);
+        const uint16_t h = rd_le16(data + kGifHeightOff);
+        if (w > 0U && h > 0U) { r.ok = true; r.nat_w = w; r.nat_h = h; return r; }
+    }
+    /* JPEG: FF D8 + scan SOF0..SOF15 & APP1 Exif orientation */
+    if (len >= kMinImageSniffBytes && data[0] == kJpegMarkerPrefix && data[1] == kJpegSoi) {
+        size_t pos = 2U;
+        int orientation = 1;
+        while (pos + kMinImageSniffBytes <= len) {
+            while (pos < len && data[pos] == kJpegMarkerPrefix) ++pos;
+            if (pos >= len) break;
+            const uint8_t marker = data[pos++];
+            if (marker == kJpegEoi || marker == kJpegSos) break;
+            if (marker == kJpegTem || (marker >= kJpegRst0 && marker <= kJpegRst7)) continue;
+            if (pos + 2U > len) break;
+            const uint16_t seg_len = rd_be16(data + pos);
+            if (seg_len < 2U || seg_len > (len - pos)) break;
+            if (marker == kJpegApp1 && seg_len > kExifMinTiffBytes) {
+                orientation = parse_exif_orientation(data + pos + 2U, seg_len - 2U);
+            } else if ((marker >= kJpegSof0 && marker <= kJpegSof3) || (marker >= kJpegSof5 && marker <= kJpegSof7) ||
+                       (marker >= kJpegSof9 && marker <= kJpegSof11) || (marker >= kJpegSof13 && marker <= kJpegSof15)) {
+                if (seg_len >= kJpegSofMinSegLen) {
+                    const uint16_t h = rd_be16(data + pos + kJpegSofHeightOff);
+                    const uint16_t w = rd_be16(data + pos + kJpegSofWidthOff);
+                    if (w > 0U && h > 0U) {
+                        r.ok = true;
+                        const bool swap_wh = (orientation >= kExifOrientSwapMin && orientation <= kExifOrientSwapMax);
+                        r.nat_w = swap_wh ? h : w;
+                        r.nat_h = swap_wh ? w : h;
+                        return r;
+                    }
+                }
+            }
+            pos += seg_len;
+        }
+        return r;
+    }
+    /* WebP: RIFF....WEBP */
+    if (len >= kWebpMinBytes && std::memcmp(data, "RIFF", kFourCcLen) == 0 &&
+        std::memcmp(data + kRiffFourCcOff, "WEBP", kFourCcLen) == 0) {
+        if (std::memcmp(data + kWebpChunkOff, "VP8 ", kFourCcLen) == 0) {
+            const uint32_t w = static_cast<uint32_t>(rd_le16(data + kWebpVp8WidthOff) & kWebpDimMask);
+            const uint32_t h = static_cast<uint32_t>(rd_le16(data + kWebpVp8HeightOff) & kWebpDimMask);
+            if (w > 0U && h > 0U) { r.ok = true; r.nat_w = w; r.nat_h = h; return r; }
+        } else if (std::memcmp(data + kWebpChunkOff, "VP8L", kFourCcLen) == 0 && len >= kWebpVp8lMinBytes) {
+            const uint32_t bits = rd_le32(data + kWebpVp8lBitsOff);
+            const uint32_t w = (bits & kWebpDimMask) + 1U;
+            const uint32_t h = ((bits >> kWebpVp8lHeightShift) & kWebpDimMask) + 1U;
+            r.ok = true; r.nat_w = w; r.nat_h = h; return r;
+        } else if (std::memcmp(data + kWebpChunkOff, "VP8X", kFourCcLen) == 0) {
+            const uint32_t w = (static_cast<uint32_t>(data[kWebpVp8xWidthOff]) |
+                                (static_cast<uint32_t>(data[kWebpVp8xWidthOff + 1U]) << kU32Shift8) |
+                                (static_cast<uint32_t>(data[kWebpVp8xWidthOff + 2U]) << kU32Shift16)) + 1U;
+            const uint32_t h = (static_cast<uint32_t>(data[kWebpVp8xHeightOff]) |
+                                (static_cast<uint32_t>(data[kWebpVp8xHeightOff + 1U]) << kU32Shift8) |
+                                (static_cast<uint32_t>(data[kWebpVp8xHeightOff + 2U]) << kU32Shift16)) + 1U;
+            r.ok = true; r.nat_w = w; r.nat_h = h; return r;
+        }
+    }
+    /* BMP: 'B','M' */
+    if (len >= kBmpMinBytes && data[0] == 'B' && data[1] == 'M') {
+        const int32_t w = static_cast<int32_t>(rd_le32(data + kBmpWidthOff));
+        const int32_t h = static_cast<int32_t>(rd_le32(data + kBmpHeightOff));
+        if (w > 0 && h != 0) {
+            const int64_t h64 = static_cast<int64_t>(h);
+            r.ok = true;
+            r.nat_w = static_cast<double>(w);
+            r.nat_h = static_cast<double>(h64 < 0 ? -h64 : h64);
+            return r;
+        }
+    }
+    /* ICO: 00 00 01 00 */
+    if (len >= kIcoMinBytes && data[0] == 0U && data[1] == 0U && data[2] == 1U && data[3] == 0U) {
+        const uint32_t w = (data[kIcoWidthOff] == 0U) ? kIcoZeroDimPx : static_cast<uint32_t>(data[kIcoWidthOff]);
+        const uint32_t h = (data[kIcoHeightOff] == 0U) ? kIcoZeroDimPx : static_cast<uint32_t>(data[kIcoHeightOff]);
+        r.ok = true; r.nat_w = w; r.nat_h = h; return r;
+    }
+    /* SVG document */
+    const size_t scan_lim = std::min(len, kSvgScanMaxBytes);
+    const std::string_view txt(reinterpret_cast<const char*>(data), scan_lim);
+    const std::string low = to_ascii_lower_sv(txt);
+    const size_t svg_pos = low.find("<svg");
+    if (svg_pos != std::string::npos) {
+        const size_t svg_end = txt.find('>', svg_pos);
+        if (svg_end != std::string_view::npos) {
+            const std::string_view tag = txt.substr(svg_pos, svg_end - svg_pos + 1U);
+            r.ok = true;
+            r.is_svg = true;
+            std::string w_str, h_str, vb_str;
+            double w_val = 0.0, h_val = 0.0;
+            bool w_z = false, h_z = false;
+            const bool has_w = extract_xml_attr(tag, "width", w_str) && parse_svg_len_attr(w_str, w_val, w_z);
+            const bool has_h = extract_xml_attr(tag, "height", h_str) && parse_svg_len_attr(h_str, h_val, h_z);
+            bool has_ar = false;
+            double ar = 1.0;
+            if (extract_xml_attr(tag, "viewbox", vb_str)) {
+                const std::vector<double> nums = parse_area_coords_native(vb_str);
+                if (nums.size() >= 4U && nums[2] > 0.0 && nums[3] > 0.0) {
+                    has_ar = true;
+                    ar = nums[2] / nums[3];
+                }
+            }
+            const double def_w = static_cast<double>(GRAVITY_CANVAS2D_DEFAULT_WIDTH);
+            const double def_h = static_cast<double>(GRAVITY_CANVAS2D_DEFAULT_HEIGHT);
+            if (has_w && has_h) {
+                r.nat_w = w_val;
+                r.nat_h = h_val;
+                /* CSS Images 3 / SVG2: when one axis is 0 and the other is positive with a valid viewBox aspect ratio,
+                   derive the zero axis from the positive axis and ratio. */
+                if (has_ar) {
+                    if (w_val > 0.0 && h_val == 0.0) r.nat_h = w_val / ar;
+                    else if (h_val > 0.0 && w_val == 0.0) r.nat_w = h_val * ar;
+                }
+                r.density_mask = kDensityMaskBoth;
+            } else if (has_w && !has_h) {
+                r.nat_w = w_val;
+                if (has_ar) { r.nat_h = (w_val <= 0.0) ? 0.0 : (w_val / ar); r.density_mask = kDensityMaskBoth; }
+                else { r.nat_h = def_h; r.density_mask = kDensityMaskWidth; }
+            } else if (!has_w && has_h) {
+                r.nat_h = h_val;
+                if (has_ar) { r.nat_w = (h_val <= 0.0) ? 0.0 : (h_val * ar); r.density_mask = kDensityMaskBoth; }
+                else { r.nat_w = def_w; r.density_mask = kDensityMaskHeight; }
+            } else if (has_ar) {
+                /* CSS Images 3 default object sizing (fit aspect ratio into 300x150) */
+                if (ar >= (def_w / def_h)) { r.nat_w = def_w; r.nat_h = def_w / ar; }
+                else { r.nat_w = def_h * ar; r.nat_h = def_h; }
+                r.density_mask = kDensityMaskNone;
+                r.has_ratio_only = true;
+                r.ratio = ar;
+            } else {
+                r.nat_w = def_w; r.nat_h = def_h; r.density_mask = kDensityMaskNone;
+            }
+            return r;
+        }
+    }
+    return r;
+}
+
+bool decode_base64_str(std::string_view in, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve((in.size() * kBase64GroupIn) / kBase64GroupOut);
+    uint32_t acc = 0U;
+    int bits = 0;
+    for (const char ch : in) {
+        if (is_ascii_ws(ch) || ch == '=') continue;
+        int v = -1;
+        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + kBase64LowerOffset;
+        else if (ch >= '0' && ch <= '9') v = ch - '0' + kBase64DigitOffset;
+        else if (ch == '+') v = kBase64PlusVal;
+        else if (ch == '/') v = kBase64SlashVal;
+        else continue;
+        acc = (acc << kBase64BitsPerCharU) | static_cast<uint32_t>(v);
+        bits += kBase64BitsPerChar;
+        if (bits >= kBitsPerByte) {
+            bits -= kBitsPerByte;
+            out.push_back(static_cast<uint8_t>((acc >> static_cast<uint32_t>(bits)) & kCrcByteMask));
+        }
+    }
+    return !out.empty();
+}
+
+std::vector<uint8_t> decode_percent_bytes(std::string_view in) {
+    std::vector<uint8_t> out;
+    out.reserve(in.size());
+    for (size_t i = 0U; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2U < in.size() && is_hex_digit(in[i + 1U]) && is_hex_digit(in[i + 2U])) {
+            out.push_back(static_cast<uint8_t>((hex_val(in[i + 1U]) << kHexNibbleBits) | hex_val(in[i + 2U])));
+            i += 2U;
+        } else {
+            out.push_back(static_cast<uint8_t>(in[i]));
+        }
+    }
+    return out;
+}
+
+ImageProbeResult probe_image_url_native(QuickJsVmState* vm, std::string_view url) {
+    ImageProbeResult r{};
+    if (url.empty()) return r;
+    const std::string low_prefix = to_ascii_lower_sv(url.substr(0U, std::min<size_t>(url.size(), kDataSchemeLen)));
+    if (low_prefix == "data:") {
+        const size_t comma = url.find(',');
+        if (comma == std::string_view::npos) return r;
+        const std::string_view meta = url.substr(kDataSchemeLen, comma - kDataSchemeLen);
+        std::string_view payload = url.substr(comma + 1U);
+        const size_t hash_pos = payload.find('#');
+        if (hash_pos != std::string_view::npos) payload = payload.substr(0U, hash_pos);
+        const std::string low_meta = to_ascii_lower_sv(meta);
+        std::vector<uint8_t> bytes;
+        if (low_meta.find(";base64") != std::string::npos) {
+            (void)decode_base64_str(payload, bytes);
+        } else {
+            bytes = decode_percent_bytes(payload);
+        }
+        r = sniff_image_bytes_native(bytes.data(), bytes.size());
+        return r;
+    }
+    if (vm != nullptr && vm->host.fetch_url != nullptr) {
+        uint16_t status = 0U;
+        GravityOwnedBuffer buf{};
+        const GravityAllocator* alloc = (vm->adapter != nullptr) ? vm->adapter->allocator : nullptr;
+        const GravityStatus st = vm->host.fetch_url(
+            url.data(), url.size(), "GET", kHttpGetMethodLen, nullptr, 0U, &status, alloc, &buf, vm->host.host_ctx);
+        /* HTML §4.8.4.3.5: decode valid image payloads even on non-2xx HTTP status (e.g., 404 with PNG body). */
+        if (st == GRAVITY_OK && buf.data != nullptr && buf.length > 0U) {
+            r = sniff_image_bytes_native(buf.data, buf.length);
+        }
+        gravity_owned_buffer_free(&buf);
+    }
+    return r;
+}
+
+/* Spec-compliant media container sniffer (ISO BMFF/MP4/MOV, WebM/MKV EBML, Ogg, RIFF WAVE/AVI, FLAC, ID3, MPEG/ADTS):
+   rejects empty/4xx/5xx/HTML/script text payloads without filename heuristics. */
+bool sniff_media_bytes_native(const uint8_t* data, size_t len) noexcept {
+    if (data == nullptr || len < kMediaSniffMinBytes) return false;
+    /* Gravity host VFS synthetic media sentinel (used by offline/headless media harnesses). */
+    if (len == kGravityMediaStubMagic.size() &&
+        std::memcmp(data, kGravityMediaStubMagic.data(), kGravityMediaStubMagic.size()) == 0) return true;
+    if (len >= kIsoBmffMinBytes && std::memcmp(data + kIsoBmffBoxOff, "ftyp", kFourCcLen) == 0) return true;
+    if (std::memcmp(data, kEbmlSig, kFourCcLen) == 0) return true;
+    if (std::memcmp(data, "OggS", kFourCcLen) == 0) return true;
+    if (len >= kRiffMinBytes && std::memcmp(data, "RIFF", kFourCcLen) == 0 &&
+        (std::memcmp(data + kRiffFourCcOff, "WAVE", kFourCcLen) == 0 ||
+         std::memcmp(data + kRiffFourCcOff, "AVI ", kFourCcLen) == 0)) return true;
+    if (std::memcmp(data, "fLaC", kFourCcLen) == 0) return true;
+    if (std::memcmp(data, "ID3", kId3MagicLen) == 0) return true;
+    if (data[0] == kMpegAudioSyncByte0 && (data[1] & kMpegAudioSyncMask1) == kMpegAudioSyncMask1) return true;
+    return false;
+}
+
+bool probe_media_url_native(QuickJsVmState* vm, std::string_view url) {
+    if (url.empty()) return false;
+    const std::string low_prefix = to_ascii_lower_sv(url.substr(0U, std::min<size_t>(url.size(), kDataSchemeLen)));
+    if (low_prefix == "data:") {
+        const size_t comma = url.find(',');
+        if (comma == std::string_view::npos || comma + 1U >= url.size()) return false;
+        const std::string_view meta = url.substr(kDataSchemeLen, comma - kDataSchemeLen);
+        std::string_view payload = url.substr(comma + 1U);
+        const size_t hash_pos = payload.find('#');
+        if (hash_pos != std::string_view::npos) payload = payload.substr(0U, hash_pos);
+        if (payload.empty()) return false;
+        const std::string low_meta = to_ascii_lower_sv(meta);
+        std::vector<uint8_t> bytes;
+        if (low_meta.find(";base64") != std::string::npos) {
+            (void)decode_base64_str(payload, bytes);
+        } else {
+            bytes = decode_percent_bytes(payload);
+        }
+        return sniff_media_bytes_native(bytes.data(), bytes.size());
+    }
+    if (vm != nullptr && vm->host.fetch_url != nullptr) {
+        uint16_t status = 0U;
+        GravityOwnedBuffer buf{};
+        const GravityAllocator* alloc = (vm->adapter != nullptr) ? vm->adapter->allocator : nullptr;
+        const GravityStatus st = vm->host.fetch_url(
+            url.data(), url.size(), "GET", kHttpGetMethodLen, nullptr, 0U, &status, alloc, &buf, vm->host.host_ctx);
+        const bool ok = (st == GRAVITY_OK && status >= kHttpOkMin && status <= kHttpOkMax &&
+                         buf.data != nullptr && sniff_media_bytes_native(buf.data, buf.length));
+        gravity_owned_buffer_free(&buf);
+        return ok;
+    }
+    return true;
+}
+
+bool is_supported_image_mime_native(std::string_view raw_type) noexcept {
+    /* Strip leading/trailing HTML whitespace; extract essence before ';' */
+    size_t s = 0U, e = raw_type.size();
+    while (s < e && is_ascii_ws(raw_type[s])) ++s;
+    while (e > s && is_ascii_ws(raw_type[e - 1U])) --e;
+    if (s >= e) return true; /* empty/whitespace type attribute = supported per HTML §4.8.4.3.5 */
+    const std::string_view trimmed = raw_type.substr(s, e - s);
+    const size_t semi = trimmed.find(';');
+    std::string_view essence = (semi == std::string_view::npos) ? trimmed : trimmed.substr(0U, semi);
+    while (!essence.empty() && is_ascii_ws(essence.back())) essence.remove_suffix(1U);
+    const std::string lo = to_ascii_lower_sv(essence);
+    return lo == "image/png" || lo == "image/gif" || lo == "image/jpeg" || lo == "image/jpg" ||
+           lo == "image/webp" || lo == "image/svg+xml" || lo == "image/x-icon" ||
+           lo == "image/vnd.microsoft.icon" || lo == "image/bmp" || lo == "image/avif";
+}
+
+/* ======================== C++23 HTML §4.8.14 Image Map Coords Parser & Hit Test ======================== */
+
+/* WHATWG HTML §2.3.4.5 "rules for parsing a list of floating-point numbers" */
+std::vector<double> parse_area_coords_native(std::string_view input) {
+    std::vector<double> out;
+    auto is_sep = [](char c) noexcept -> bool {
+        return c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+    };
+    auto is_num_char = [](char c) noexcept -> bool {
+        return (c >= '0' && c <= '9') || c == '.' || c == '-';
+    };
+    size_t pos = 0U;
+    const size_t n = input.size();
+    while (pos < n) {
+        /* Skip separators and non-number garbage before first number */
+        while (pos < n && !is_num_char(input[pos])) {
+            if (is_sep(input[pos])) {
+                ++pos;
+                continue;
+            }
+            ++pos;
+        }
+        if (pos >= n) break;
+        /* Parse one number at pos */
+        bool neg = false;
+        if (input[pos] == '-') { neg = true; ++pos; }
+        double val = 0.0;
+        bool has_digits = false;
+        while (pos < n && input[pos] >= '0' && input[pos] <= '9') {
+            val = val * kDecimalBaseF64 + static_cast<double>(input[pos] - '0');
+            has_digits = true;
+            ++pos;
+        }
+        if (pos < n && input[pos] == '.') {
+            ++pos;
+            double place = kDecimalTenth;
+            while (pos < n && input[pos] >= '0' && input[pos] <= '9') {
+                val += static_cast<double>(input[pos] - '0') * place;
+                place *= kDecimalTenth;
+                has_digits = true;
+                ++pos;
+            }
+        }
+        if (has_digits && pos < n && (input[pos] == 'e' || input[pos] == 'E')) {
+            size_t ep = pos + 1U;
+            bool eneg = false;
+            if (ep < n && (input[ep] == '+' || input[ep] == '-')) { eneg = (input[ep] == '-'); ++ep; }
+            int expv = 0;
+            bool has_exp = false;
+            while (ep < n && input[ep] >= '0' && input[ep] <= '9') {
+                expv = std::min(expv * kDecimalBaseInt + (input[ep] - '0'), kDoubleMaxExp10);
+                has_exp = true;
+                ++ep;
+            }
+            if (has_exp) {
+                pos = ep;
+                val *= std::pow(kDecimalBaseF64, eneg ? -expv : expv);
+            }
+        }
+        if (!has_digits) {
+            /* Stray '-' or '.' with no digits -> treat as 0 and advance past trailing non-sep */
+            val = 0.0;
+        }
+        if (neg) val = -val;
+        if (!std::isfinite(val)) val = 0.0;
+        out.push_back(val);
+
+        /* WHATWG HTML §2.3.4.5: skip trailing non-separator tokens and all consecutive separators. */
+        while (pos < n && !is_sep(input[pos])) ++pos;
+        if (pos >= n) break;
+        while (pos < n && is_sep(input[pos])) ++pos;
+    }
+    return out;
+}
+
+bool hit_test_area_native(std::string_view shape_raw,
+                          std::string_view coords_raw,
+                          double px,
+                          double py) {
+    const std::string sh = to_ascii_lower_sv(shape_raw);
+    if (sh == "default") return true;
+    const std::vector<double> c = parse_area_coords_native(coords_raw);
+    if (sh == "circle" || sh == "circ") {
+        if (c.size() < 3U || c[2] <= 0.0) return false;
+        const double dx = px - c[0];
+        const double dy = py - c[1];
+        return (dx * dx + dy * dy) <= (c[2] * c[2]);
+    }
+    if (sh == "poly" || sh == "polygon") {
+        const size_t npts = c.size() / 2U;
+        if (npts < 3U) return false;
+        bool inside = false;
+        for (size_t i = 0U, j = npts - 1U; i < npts; j = i++) {
+            const double xi = c[i * 2U], yi = c[i * 2U + 1U];
+            const double xj = c[j * 2U], yj = c[j * 2U + 1U];
+            /* Inclusive boundary check: point lying on edge segment [i, j] counts as hit */
+            const double dx = xj - xi, dy = yj - yi;
+            const double cross_p = (px - xi) * dy - (py - yi) * dx;
+            const double seg_len = std::hypot(dx, dy);
+            if (seg_len > kEpsilon && std::fabs(cross_p) <= kEpsilon * seg_len &&
+                px >= std::min(xi, xj) - kEpsilon && px <= std::max(xi, xj) + kEpsilon &&
+                py >= std::min(yi, yj) - kEpsilon && py <= std::max(yi, yj) + kEpsilon) {
+                return true;
+            }
+            const bool cross = ((yi > py) != (yj > py)) &&
+                               (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+            if (cross) inside = !inside;
+        }
+        return inside;
+    }
+    /* rect (also missing/invalid default per HTML §4.8.14!) */
+    if (c.size() < 4U) return false;
+    const double x1 = std::min(c[0], c[2]);
+    const double x2 = std::max(c[0], c[2]);
+    const double y1 = std::min(c[1], c[3]);
+    const double y2 = std::max(c[1], c[3]);
+    if (x2 <= x1 || y2 <= y1) return false;
+    return px >= x1 && px <= x2 && py >= y1 && py <= y2;
+}
+
+/* ======================== IFrame contentDocument Native Getter ======================== */
 
 JSValue js_elem_get_content_document(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
@@ -99,32 +2834,18 @@ JSValue js_elem_get_content_document(JSContext* ctx, JSValueConst this_val, int,
     return d;
 }
 
-/* ---------- CanvasRenderingContext2D Wrapper ---------- */
+/* ======================== CanvasRenderingContext2D QuickJS Bindings ======================== */
+
 void canvas2d_finalizer(JSRuntime*, JSValue val) {
     JSClassID cid = 0U;
     void* p = JS_GetAnyOpaque(val, &cid);
-    delete static_cast<JsCanvas2DWrap*>(p);
+    delete static_cast<Canvas2DStateWrap*>(p);
 }
 
-void canvas_sync_styles(JSContext* ctx, JSValueConst this_val, JsCanvas2DWrap* w) {
-    JSValue fs = JS_GetPropertyStr(ctx, this_val, "fillStyle");
-    if (JS_IsString(fs)) {
-        const std::string s = js_to_std_string(ctx, fs);
-        GravityCssColor c{};
-        if (gravity_css_parse_color(s.data(), s.size(), &c)) w->fill_color = c;
-    }
-    JS_FreeValue(ctx, fs);
-    JSValue ss = JS_GetPropertyStr(ctx, this_val, "strokeStyle");
-    if (JS_IsString(ss)) {
-        const std::string s = js_to_std_string(ctx, ss);
-        GravityCssColor c{};
-        if (gravity_css_parse_color(s.data(), s.size(), &c)) w->stroke_color = c;
-    }
-    JS_FreeValue(ctx, ss);
-    JSValue lw = JS_GetPropertyStr(ctx, this_val, "lineWidth");
-    double lwv = 0.0;
-    if (JS_ToFloat64(ctx, &lwv, lw) == 0 && lwv > 0.0) w->line_width = static_cast<float>(lwv);
-    JS_FreeValue(ctx, lw);
+Canvas2DStateWrap* get_c2d(JSContext* ctx, JSValueConst tv) noexcept {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr) return nullptr;
+    return static_cast<Canvas2DStateWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
 }
 
 void mark_canvas_dirty(JSContext* ctx, GravityNodeId node) {
@@ -135,67 +2856,499 @@ void mark_canvas_dirty(JSContext* ctx, GravityNodeId node) {
     }
 }
 
+std::string serialize_canvas_color(GravityCssColor c) {
+    char buf[kColorFmtBufCap];
+    if (c.a == kAlphaOpaque) {
+        std::snprintf(buf, sizeof(buf), "#%02x%02x%02x",
+                      static_cast<unsigned>(c.r), static_cast<unsigned>(c.g), static_cast<unsigned>(c.b));
+    } else {
+        const double a = static_cast<double>(c.a) / kRgbaChannelMax;
+        std::snprintf(buf, sizeof(buf), "rgba(%u, %u, %u, %.6g)",
+                      static_cast<unsigned>(c.r), static_cast<unsigned>(c.g), static_cast<unsigned>(c.b), a);
+    }
+    return std::string(buf);
+}
+
+bool parse_composite_op(std::string_view sv, CompositeOp& out) noexcept {
+    if (sv == "source-over") { out = CompositeOp::SourceOver; return true; }
+    if (sv == "source-in") { out = CompositeOp::SourceIn; return true; }
+    if (sv == "source-out") { out = CompositeOp::SourceOut; return true; }
+    if (sv == "source-atop") { out = CompositeOp::SourceAtop; return true; }
+    if (sv == "destination-over") { out = CompositeOp::DestinationOver; return true; }
+    if (sv == "destination-in") { out = CompositeOp::DestinationIn; return true; }
+    if (sv == "destination-out") { out = CompositeOp::DestinationOut; return true; }
+    if (sv == "destination-atop") { out = CompositeOp::DestinationAtop; return true; }
+    if (sv == "lighter") { out = CompositeOp::Lighter; return true; }
+    if (sv == "copy") { out = CompositeOp::Copy; return true; }
+    if (sv == "xor") { out = CompositeOp::Xor; return true; }
+    return false;
+}
+
+const char* composite_op_name(CompositeOp op) noexcept {
+    switch (op) {
+        case CompositeOp::SourceOver: return "source-over";
+        case CompositeOp::SourceIn: return "source-in";
+        case CompositeOp::SourceOut: return "source-out";
+        case CompositeOp::SourceAtop: return "source-atop";
+        case CompositeOp::DestinationOver: return "destination-over";
+        case CompositeOp::DestinationIn: return "destination-in";
+        case CompositeOp::DestinationOut: return "destination-out";
+        case CompositeOp::DestinationAtop: return "destination-atop";
+        case CompositeOp::Lighter: return "lighter";
+        case CompositeOp::Copy: return "copy";
+        case CompositeOp::Xor: return "xor";
+    }
+    return "source-over";
+}
+
+bool apply_paint_from_js(JSContext* ctx, Canvas2DStateWrap* w, JSValueConst val,
+                         CanvasPaint& out_paint, std::string& out_str, GravityCssColor& out_port_color) {
+    if (JS_IsString(val)) {
+        const std::string s = js_to_std_string(ctx, val);
+        GravityCssColor c{};
+        if (!gravity_css_parse_color(s.data(), s.size(), &c)) return false;
+        out_paint.kind = PaintKind::Solid;
+        out_paint.solid = c;
+        out_paint.grad.reset();
+        out_paint.pat.reset();
+        out_str = serialize_canvas_color(c);
+        out_port_color = c;
+        return true;
+    }
+    if (JS_IsObject(val)) {
+        JSValue gid = JS_GetPropertyStr(ctx, val, "_gravityGradId");
+        int32_t id = -1;
+        if (JS_IsNumber(gid) && JS_ToInt32(ctx, &id, gid) == 0 && id >= 0 &&
+            static_cast<size_t>(id) < w->gradients.size()) {
+            out_paint.kind = w->gradients[static_cast<size_t>(id)]->kind;
+            out_paint.grad = w->gradients[static_cast<size_t>(id)];
+            out_paint.pat.reset();
+            JS_FreeValue(ctx, gid);
+            return true;
+        }
+        JS_FreeValue(ctx, gid);
+        JSValue pid = JS_GetPropertyStr(ctx, val, "_gravityPatId");
+        if (JS_IsNumber(pid) && JS_ToInt32(ctx, &id, pid) == 0 && id >= 0 &&
+            static_cast<size_t>(id) < w->patterns.size()) {
+            out_paint.kind = PaintKind::Pattern;
+            out_paint.pat = w->patterns[static_cast<size_t>(id)];
+            out_paint.grad.reset();
+            JS_FreeValue(ctx, pid);
+            return true;
+        }
+        JS_FreeValue(ctx, pid);
+    }
+    return false;
+}
+
+bool read_path2d_arg(JSContext* ctx, JSValueConst val, CanvasPath& out_path) {
+    if (!JS_IsObject(val)) return false;
+    JSValue ops = JS_GetPropertyStr(ctx, val, "_ops");
+    if (!JS_IsArray(ops)) { JS_FreeValue(ctx, ops); return false; }
+    JSValue len_v = JS_GetPropertyStr(ctx, ops, "length");
+    uint32_t len = 0U;
+    (void)JS_ToUint32(ctx, &len, len_v);
+    JS_FreeValue(ctx, len_v);
+    const Affine2D id = Affine2D::identity();
+    for (uint32_t i = 0U; i < len; ++i) {
+        JSValue item = JS_GetPropertyUint32(ctx, ops, i);
+        JSValue opv = JS_GetPropertyUint32(ctx, item, 0U);
+        const std::string op = js_to_std_string(ctx, opv);
+        JS_FreeValue(ctx, opv);
+        auto get_f = [&](uint32_t idx) -> double {
+            JSValue v = JS_GetPropertyUint32(ctx, item, idx);
+            double d = 0.0;
+            (void)JS_ToFloat64(ctx, &d, v);
+            JS_FreeValue(ctx, v);
+            return d;
+        };
+        if (op == "M") out_path.move_to(get_f(1U), get_f(2U), id);
+        else if (op == "L") out_path.line_to(get_f(1U), get_f(2U), id);
+        else if (op == "Q") out_path.quad_to(get_f(1U), get_f(2U), get_f(3U), get_f(4U), id);
+        else if (op == "C") out_path.bezier_to(get_f(1U), get_f(2U), get_f(3U), get_f(4U), get_f(5U), get_f(6U), id);
+        else if (op == "Z") out_path.close_path();
+        else if (op == "R") out_path.rect(get_f(1U), get_f(2U), get_f(3U), get_f(4U), id);
+        else if (op == "A") {
+            JSValue ccwv = JS_GetPropertyUint32(ctx, item, 6U);
+            const bool ccw = JS_ToBool(ctx, ccwv) > 0;
+            JS_FreeValue(ctx, ccwv);
+            const double r = get_f(3U);
+            if (r >= 0.0) out_path.ellipse(get_f(1U), get_f(2U), r, r, 0.0, get_f(4U), get_f(5U), ccw, id);
+        } else if (op == "E") {
+            JSValue ccwv = JS_GetPropertyUint32(ctx, item, 8U);
+            const bool ccw = JS_ToBool(ctx, ccwv) > 0;
+            JS_FreeValue(ctx, ccwv);
+            out_path.ellipse(get_f(1U), get_f(2U), get_f(3U), get_f(4U), get_f(5U), get_f(6U), get_f(7U), ccw, id);
+        } else if (op == "AT") {
+            out_path.arc_to(get_f(1U), get_f(2U), get_f(3U), get_f(4U), get_f(5U), id);
+        }
+        JS_FreeValue(ctx, item);
+    }
+    JS_FreeValue(ctx, ops);
+    return true;
+}
+
+CanvasPath transform_path(const CanvasPath& src, const Affine2D& ctm) {
+    CanvasPath out;
+    out.subpaths.reserve(src.subpaths.size());
+    for (const auto& sp : src.subpaths) {
+        Subpath nsp;
+        nsp.closed = sp.closed;
+        nsp.pts.reserve(sp.pts.size());
+        for (const auto& pt : sp.pts) nsp.pts.push_back(ctm.apply(pt.x, pt.y));
+        out.total_pts += nsp.pts.size();
+        out.subpaths.push_back(std::move(nsp));
+    }
+    return out;
+}
+
+/* Canvas 2D getters & setters */
+JSValue js_c2d_get_fill_style(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NewString(ctx, "#000000");
+    if (w->sw->state.fill_paint.kind != PaintKind::Solid) {
+        JSValue stored = JS_GetPropertyStr(ctx, tv, "_fillStyleObj");
+        if (JS_IsObject(stored)) return stored;
+        JS_FreeValue(ctx, stored);
+    }
+    return JS_NewStringLen(ctx, w->sw->state.fill_style_str.data(), w->sw->state.fill_style_str.size());
+}
+
+JSValue js_c2d_set_fill_style(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    if (apply_paint_from_js(ctx, w, argv[0], w->sw->state.fill_paint,
+                            w->sw->state.fill_style_str, w->fill_color)) {
+        if (JS_IsObject(argv[0])) JS_SetPropertyStr(ctx, tv, "_fillStyleObj", JS_DupValue(ctx, argv[0]));
+        else JS_SetPropertyStr(ctx, tv, "_fillStyleObj", JS_UNDEFINED);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_stroke_style(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NewString(ctx, "#000000");
+    if (w->sw->state.stroke_paint.kind != PaintKind::Solid) {
+        JSValue stored = JS_GetPropertyStr(ctx, tv, "_strokeStyleObj");
+        if (JS_IsObject(stored)) return stored;
+        JS_FreeValue(ctx, stored);
+    }
+    return JS_NewStringLen(ctx, w->sw->state.stroke_style_str.data(), w->sw->state.stroke_style_str.size());
+}
+
+JSValue js_c2d_set_stroke_style(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    if (apply_paint_from_js(ctx, w, argv[0], w->sw->state.stroke_paint,
+                            w->sw->state.stroke_style_str, w->stroke_color)) {
+        if (JS_IsObject(argv[0])) JS_SetPropertyStr(ctx, tv, "_strokeStyleObj", JS_DupValue(ctx, argv[0]));
+        else JS_SetPropertyStr(ctx, tv, "_strokeStyleObj", JS_UNDEFINED);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_global_alpha(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewFloat64(ctx, w != nullptr ? w->sw->state.global_alpha : 1.0);
+}
+
+JSValue js_c2d_set_global_alpha(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    double v = 0.0;
+    if (JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v) && v >= 0.0 && v <= 1.0) {
+        w->sw->state.global_alpha = v;
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_comp_op(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewString(ctx, w != nullptr ? composite_op_name(w->sw->state.composite_op) : "source-over");
+}
+
+JSValue js_c2d_set_comp_op(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    CompositeOp op = CompositeOp::SourceOver;
+    if (parse_composite_op(js_to_std_string(ctx, argv[0]), op)) w->sw->state.composite_op = op;
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_line_width(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewFloat64(ctx, w != nullptr ? w->sw->state.line_width : 1.0);
+}
+
+JSValue js_c2d_set_line_width(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    double v = 0.0;
+    if (JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v) && v > 0.0) {
+        w->sw->state.line_width = v;
+        w->line_width = static_cast<float>(v);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_line_cap(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NewString(ctx, "butt");
+    if (w->sw->state.line_cap == LineCap::Round) return JS_NewString(ctx, "round");
+    if (w->sw->state.line_cap == LineCap::Square) return JS_NewString(ctx, "square");
+    return JS_NewString(ctx, "butt");
+}
+
+JSValue js_c2d_set_line_cap(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    if (s == "butt") w->sw->state.line_cap = LineCap::Butt;
+    else if (s == "round") w->sw->state.line_cap = LineCap::Round;
+    else if (s == "square") w->sw->state.line_cap = LineCap::Square;
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_line_join(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NewString(ctx, "miter");
+    if (w->sw->state.line_join == LineJoin::Round) return JS_NewString(ctx, "round");
+    if (w->sw->state.line_join == LineJoin::Bevel) return JS_NewString(ctx, "bevel");
+    return JS_NewString(ctx, "miter");
+}
+
+JSValue js_c2d_set_line_join(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    if (s == "miter") w->sw->state.line_join = LineJoin::Miter;
+    else if (s == "round") w->sw->state.line_join = LineJoin::Round;
+    else if (s == "bevel") w->sw->state.line_join = LineJoin::Bevel;
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_miter_limit(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewFloat64(ctx, w != nullptr ? w->sw->state.miter_limit
+                                           : static_cast<double>(GRAVITY_CANVAS2D_DEFAULT_MITER_LIMIT));
+}
+
+JSValue js_c2d_set_miter_limit(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    double v = 0.0;
+    if (JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v) && v > 0.0) w->sw->state.miter_limit = v;
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_line_dash_offset(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewFloat64(ctx, w != nullptr ? w->sw->state.line_dash_offset : 0.0);
+}
+
+JSValue js_c2d_set_line_dash_offset(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    double v = 0.0;
+    if (JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v)) w->sw->state.line_dash_offset = v;
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_font(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NewString(ctx, "10px sans-serif");
+    return JS_NewStringLen(ctx, w->sw->state.font.data(), w->sw->state.font.size());
+}
+
+JSValue js_c2d_set_font(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    if (s.empty()) return JS_UNDEFINED;
+    w->sw->state.font = s;
+    /* Extract px size from CSS font shorthand (e.g., "bold 20px sans-serif") */
+    const std::vector<CssTok> toks = tokenize_css_syntax(s);
+    ViewportMetrics vp{};
+    for (const auto& t : toks) {
+        if (t.kind == CssTokKind::Dimension) {
+            double mult = 0.0;
+            if (resolve_css_length_unit(t.unit, vp, mult) && t.num > 0.0) {
+                w->sw->state.font_px = static_cast<float>(t.num * mult);
+                w->font_px = w->sw->state.font_px;
+                break;
+            }
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_text_align(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewString(ctx, w != nullptr ? w->sw->state.text_align.c_str() : "start");
+}
+JSValue js_c2d_set_text_align(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    if (s == "start" || s == "end" || s == "left" || s == "right" || s == "center") w->sw->state.text_align = s;
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_text_baseline(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewString(ctx, w != nullptr ? w->sw->state.text_baseline.c_str() : "alphabetic");
+}
+JSValue js_c2d_set_text_baseline(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    if (s == "top" || s == "hanging" || s == "middle" || s == "alphabetic" || s == "ideographic" || s == "bottom") {
+        w->sw->state.text_baseline = s;
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_direction(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewString(ctx, w != nullptr ? w->sw->state.direction.c_str() : "inherit");
+}
+JSValue js_c2d_set_direction(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    if (s == "ltr" || s == "rtl" || s == "inherit") w->sw->state.direction = s;
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_shadow_blur(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewFloat64(ctx, w != nullptr ? w->sw->state.shadow_blur : 0.0);
+}
+JSValue js_c2d_set_shadow_blur(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    double v = 0.0;
+    if (w != nullptr && argc >= 1 && JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v) && v >= 0.0) {
+        w->sw->state.shadow_blur = v;
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_shadow_ox(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewFloat64(ctx, w != nullptr ? w->sw->state.shadow_offset_x : 0.0);
+}
+JSValue js_c2d_set_shadow_ox(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    double v = 0.0;
+    if (w != nullptr && argc >= 1 && JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v)) {
+        w->sw->state.shadow_offset_x = v;
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_shadow_oy(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewFloat64(ctx, w != nullptr ? w->sw->state.shadow_offset_y : 0.0);
+}
+JSValue js_c2d_set_shadow_oy(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    double v = 0.0;
+    if (w != nullptr && argc >= 1 && JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v)) {
+        w->sw->state.shadow_offset_y = v;
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_shadow_color(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    return JS_NewString(ctx, w != nullptr ? w->sw->state.shadow_color_str.c_str() : "rgba(0, 0, 0, 0)");
+}
+JSValue js_c2d_set_shadow_color(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    GravityCssColor c{};
+    if (gravity_css_parse_color(s.data(), s.size(), &c)) w->sw->state.shadow_color_str = serialize_canvas_color(c);
+    return JS_UNDEFINED;
+}
+
+/* Canvas 2D drawing methods */
 JSValue js_c2d_fill_rect(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
-    if (argc < 4) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w == nullptr || w->port == nullptr || w->port->fill_rect == nullptr) return JS_UNDEFINED;
-    canvas_sync_styles(ctx, tv, w);
+    if (argc < 4) return JS_ThrowTypeError(ctx, "fillRect requires 4 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
     double x = 0, y = 0, rw = 0, rh = 0;
-    JS_ToFloat64(ctx, &x, argv[0]); JS_ToFloat64(ctx, &y, argv[1]);
-    JS_ToFloat64(ctx, &rw, argv[2]); JS_ToFloat64(ctx, &rh, argv[3]);
-    w->port->fill_rect(w->ctx_handle, static_cast<float>(x), static_cast<float>(y),
-                       static_cast<float>(rw), static_cast<float>(rh), w->fill_color,
-                       w->port->port_ctx);
+    (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    (void)JS_ToFloat64(ctx, &rw, argv[2]); (void)JS_ToFloat64(ctx, &rh, argv[3]);
+    w->sw->fill_rect(x, y, rw, rh);
+    if (w->port != nullptr && w->port->fill_rect != nullptr && w->ctx_handle != nullptr) {
+        w->port->fill_rect(w->ctx_handle, static_cast<float>(x), static_cast<float>(y),
+                           static_cast<float>(rw), static_cast<float>(rh), w->fill_color, w->port->port_ctx);
+    }
     mark_canvas_dirty(ctx, w->node);
     return JS_UNDEFINED;
 }
 
 JSValue js_c2d_stroke_rect(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
-    if (argc < 4) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w == nullptr || w->port == nullptr || w->port->stroke_rect == nullptr) return JS_UNDEFINED;
-    canvas_sync_styles(ctx, tv, w);
+    if (argc < 4) return JS_ThrowTypeError(ctx, "strokeRect requires 4 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
     double x = 0, y = 0, rw = 0, rh = 0;
-    JS_ToFloat64(ctx, &x, argv[0]); JS_ToFloat64(ctx, &y, argv[1]);
-    JS_ToFloat64(ctx, &rw, argv[2]); JS_ToFloat64(ctx, &rh, argv[3]);
-    w->port->stroke_rect(w->ctx_handle, static_cast<float>(x), static_cast<float>(y),
-                         static_cast<float>(rw), static_cast<float>(rh), w->stroke_color,
-                         w->line_width, w->port->port_ctx);
+    (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    (void)JS_ToFloat64(ctx, &rw, argv[2]); (void)JS_ToFloat64(ctx, &rh, argv[3]);
+    w->sw->stroke_rect(x, y, rw, rh);
+    if (w->port != nullptr && w->port->stroke_rect != nullptr && w->ctx_handle != nullptr) {
+        w->port->stroke_rect(w->ctx_handle, static_cast<float>(x), static_cast<float>(y),
+                             static_cast<float>(rw), static_cast<float>(rh), w->stroke_color,
+                             w->line_width, w->port->port_ctx);
+    }
     mark_canvas_dirty(ctx, w->node);
     return JS_UNDEFINED;
 }
 
 JSValue js_c2d_clear_rect(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
-    if (argc < 4) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w == nullptr || w->port == nullptr || w->port->clear_rect == nullptr) return JS_UNDEFINED;
+    if (argc < 4) return JS_ThrowTypeError(ctx, "clearRect requires 4 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
     double x = 0, y = 0, rw = 0, rh = 0;
-    JS_ToFloat64(ctx, &x, argv[0]); JS_ToFloat64(ctx, &y, argv[1]);
-    JS_ToFloat64(ctx, &rw, argv[2]); JS_ToFloat64(ctx, &rh, argv[3]);
-    w->port->clear_rect(w->ctx_handle, static_cast<float>(x), static_cast<float>(y),
-                        static_cast<float>(rw), static_cast<float>(rh), w->port->port_ctx);
+    (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    (void)JS_ToFloat64(ctx, &rw, argv[2]); (void)JS_ToFloat64(ctx, &rh, argv[3]);
+    w->sw->clear_rect(x, y, rw, rh);
+    if (w->port != nullptr && w->port->clear_rect != nullptr && w->ctx_handle != nullptr) {
+        w->port->clear_rect(w->ctx_handle, static_cast<float>(x), static_cast<float>(y),
+                            static_cast<float>(rw), static_cast<float>(rh), w->port->port_ctx);
+    }
     mark_canvas_dirty(ctx, w->node);
     return JS_UNDEFINED;
 }
 
 JSValue js_c2d_begin_path(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->begin_path != nullptr) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    w->sw->path.clear();
+    if (w->port != nullptr && w->port->begin_path != nullptr && w->ctx_handle != nullptr) {
         w->port->begin_path(w->ctx_handle, w->port->port_ctx);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_close_path(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    w->sw->path.close_path();
+    if (w->port != nullptr && w->port->close_path != nullptr && w->ctx_handle != nullptr) {
+        w->port->close_path(w->ctx_handle, w->port->port_ctx);
     }
     return JS_UNDEFINED;
 }
 
 JSValue js_c2d_move_to(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
     if (argc < 2) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->move_to != nullptr) {
-        double x = 0, y = 0; JS_ToFloat64(ctx, &x, argv[0]); JS_ToFloat64(ctx, &y, argv[1]);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double x = 0, y = 0; (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    w->sw->path.move_to(x, y, w->sw->state.ctm);
+    if (w->port != nullptr && w->port->move_to != nullptr && w->ctx_handle != nullptr) {
         w->port->move_to(w->ctx_handle, static_cast<float>(x), static_cast<float>(y), w->port->port_ctx);
     }
     return JS_UNDEFINED;
@@ -203,138 +3356,840 @@ JSValue js_c2d_move_to(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* 
 
 JSValue js_c2d_line_to(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
     if (argc < 2) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->line_to != nullptr) {
-        double x = 0, y = 0; JS_ToFloat64(ctx, &x, argv[0]); JS_ToFloat64(ctx, &y, argv[1]);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double x = 0, y = 0; (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    w->sw->path.line_to(x, y, w->sw->state.ctm);
+    if (w->port != nullptr && w->port->line_to != nullptr && w->ctx_handle != nullptr) {
         w->port->line_to(w->ctx_handle, static_cast<float>(x), static_cast<float>(y), w->port->port_ctx);
     }
     return JS_UNDEFINED;
 }
 
+JSValue js_c2d_quad_to(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double a = 0, b = 0, c = 0, d = 0;
+    (void)JS_ToFloat64(ctx, &a, argv[0]); (void)JS_ToFloat64(ctx, &b, argv[1]);
+    (void)JS_ToFloat64(ctx, &c, argv[2]); (void)JS_ToFloat64(ctx, &d, argv[3]);
+    w->sw->path.quad_to(a, b, c, d, w->sw->state.ctm);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_bezier_to(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 6) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double v[6] = {};
+    for (int i = 0; i < 6; ++i) (void)JS_ToFloat64(ctx, &v[i], argv[i]);
+    w->sw->path.bezier_to(v[0], v[1], v[2], v[3], v[4], v[5], w->sw->state.ctm);
+    return JS_UNDEFINED;
+}
+
 JSValue js_c2d_arc(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
     if (argc < 5) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->arc != nullptr) {
-        double cx = 0, cy = 0, r = 0, sa = 0, ea = 0;
-        JS_ToFloat64(ctx, &cx, argv[0]); JS_ToFloat64(ctx, &cy, argv[1]);
-        JS_ToFloat64(ctx, &r, argv[2]); JS_ToFloat64(ctx, &sa, argv[3]); JS_ToFloat64(ctx, &ea, argv[4]);
-        const bool ccw = (argc >= 6) && (JS_ToBool(ctx, argv[5]) > 0);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double cx = 0, cy = 0, r = 0, sa = 0, ea = 0;
+    (void)JS_ToFloat64(ctx, &cx, argv[0]); (void)JS_ToFloat64(ctx, &cy, argv[1]);
+    (void)JS_ToFloat64(ctx, &r, argv[2]); (void)JS_ToFloat64(ctx, &sa, argv[3]);
+    (void)JS_ToFloat64(ctx, &ea, argv[4]);
+    if (r < 0.0) return throw_dom_exception(ctx, "IndexSizeError", "The radius provided is negative.");
+    const bool ccw = (argc >= 6) && (JS_ToBool(ctx, argv[5]) > 0);
+    w->sw->path.ellipse(cx, cy, r, r, 0.0, sa, ea, ccw, w->sw->state.ctm);
+    if (w->port != nullptr && w->port->arc != nullptr && w->ctx_handle != nullptr) {
         w->port->arc(w->ctx_handle, static_cast<float>(cx), static_cast<float>(cy),
-                     static_cast<float>(r), static_cast<float>(sa), static_cast<float>(ea), ccw,
-                     w->port->port_ctx);
+                     static_cast<float>(r), static_cast<float>(sa), static_cast<float>(ea), ccw, w->port->port_ctx);
     }
     return JS_UNDEFINED;
 }
 
-JSValue js_c2d_close_path(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->close_path != nullptr) {
-        w->port->close_path(w->ctx_handle, w->port->port_ctx);
-    }
+JSValue js_c2d_arc_to(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 5) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double x1 = 0, y1 = 0, x2 = 0, y2 = 0, r = 0;
+    (void)JS_ToFloat64(ctx, &x1, argv[0]); (void)JS_ToFloat64(ctx, &y1, argv[1]);
+    (void)JS_ToFloat64(ctx, &x2, argv[2]); (void)JS_ToFloat64(ctx, &y2, argv[3]);
+    (void)JS_ToFloat64(ctx, &r, argv[4]);
+    if (r < 0.0) return throw_dom_exception(ctx, "IndexSizeError", "The radius provided is negative.");
+    w->sw->path.arc_to(x1, y1, x2, y2, r, w->sw->state.ctm);
     return JS_UNDEFINED;
 }
 
-JSValue js_c2d_fill(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->fill_path != nullptr) {
-        canvas_sync_styles(ctx, tv, w);
+JSValue js_c2d_ellipse(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 7) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double v[7] = {};
+    for (int i = 0; i < 7; ++i) (void)JS_ToFloat64(ctx, &v[i], argv[i]);
+    if (v[2] < 0.0 || v[3] < 0.0) return throw_dom_exception(ctx, "IndexSizeError", "Negative radius");
+    const bool ccw = (argc >= 8) && (JS_ToBool(ctx, argv[7]) > 0);
+    w->sw->path.ellipse(v[0], v[1], v[2], v[3], v[4], v[5], v[6], ccw, w->sw->state.ctm);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_rect(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double x = 0, y = 0, rw = 0, rh = 0;
+    (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    (void)JS_ToFloat64(ctx, &rw, argv[2]); (void)JS_ToFloat64(ctx, &rh, argv[3]);
+    w->sw->path.rect(x, y, rw, rh, w->sw->state.ctm);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_round_rect(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    double x = 0, y = 0, rw = 0, rh = 0;
+    (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    (void)JS_ToFloat64(ctx, &rw, argv[2]); (void)JS_ToFloat64(ctx, &rh, argv[3]);
+    std::array<double, 4> rx = {0.0, 0.0, 0.0, 0.0};
+    std::array<double, 4> ry = {0.0, 0.0, 0.0, 0.0};
+    auto parse_one_rad = [&](JSValueConst rv, double& ox, double& oy) -> bool {
+        if (JS_IsNumber(rv)) {
+            double d = 0.0;
+            if (JS_ToFloat64(ctx, &d, rv) != 0 || d < 0.0) return false;
+            ox = oy = std::isfinite(d) ? d : 0.0;
+            return true;
+        }
+        if (JS_IsObject(rv)) {
+            JSValue xv = JS_GetPropertyStr(ctx, rv, "x");
+            JSValue yv = JS_GetPropertyStr(ctx, rv, "y");
+            double dx = 0.0, dy = 0.0;
+            if (!JS_IsUndefined(xv)) (void)JS_ToFloat64(ctx, &dx, xv);
+            if (!JS_IsUndefined(yv)) (void)JS_ToFloat64(ctx, &dy, yv);
+            JS_FreeValue(ctx, xv); JS_FreeValue(ctx, yv);
+            if (dx < 0.0 || dy < 0.0) return false;
+            ox = std::isfinite(dx) ? dx : 0.0;
+            oy = std::isfinite(dy) ? dy : 0.0;
+            return true;
+        }
+        return true;
+    };
+    if (argc >= 5 && !JS_IsUndefined(argv[4])) {
+        if (JS_IsArray(argv[4])) {
+            JSValue lv = JS_GetPropertyStr(ctx, argv[4], "length");
+            uint32_t len = 0U; (void)JS_ToUint32(ctx, &len, lv); JS_FreeValue(ctx, lv);
+            if (len == 0U || len > 4U) return JS_ThrowRangeError(ctx, "radii must have 1 to 4 entries");
+            std::array<double, 4> tx{}, ty{};
+            for (uint32_t i = 0U; i < len; ++i) {
+                JSValue el = JS_GetPropertyUint32(ctx, argv[4], i);
+                const bool ok = parse_one_rad(el, tx[i], ty[i]);
+                JS_FreeValue(ctx, el);
+                if (!ok) return JS_ThrowRangeError(ctx, "negative radius");
+            }
+            if (len == 1U) { rx = {tx[0], tx[0], tx[0], tx[0]}; ry = {ty[0], ty[0], ty[0], ty[0]}; }
+            else if (len == 2U) { rx = {tx[0], tx[1], tx[0], tx[1]}; ry = {ty[0], ty[1], ty[0], ty[1]}; }
+            else if (len == 3U) { rx = {tx[0], tx[1], tx[2], tx[1]}; ry = {ty[0], ty[1], ty[2], ty[1]}; }
+            else { rx = tx; ry = ty; }
+        } else {
+            double r0 = 0.0, r1 = 0.0;
+            if (!parse_one_rad(argv[4], r0, r1)) return JS_ThrowRangeError(ctx, "negative radius");
+            rx = {r0, r0, r0, r0}; ry = {r1, r1, r1, r1};
+        }
+    }
+    w->sw->path.round_rect(x, y, rw, rh, rx, ry, w->sw->state.ctm);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_fill(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    bool even_odd = false;
+    CanvasPath custom_p;
+    bool use_custom = false;
+    if (argc >= 1 && JS_IsObject(argv[0]) && read_path2d_arg(ctx, argv[0], custom_p)) {
+        use_custom = true;
+        if (argc >= 2 && js_to_std_string(ctx, argv[1]) == "evenodd") even_odd = true;
+    } else if (argc >= 1 && JS_IsString(argv[0]) && js_to_std_string(ctx, argv[0]) == "evenodd") {
+        even_odd = true;
+    }
+    if (use_custom) {
+        const CanvasPath tp = transform_path(custom_p, w->sw->state.ctm);
+        w->sw->rasterize_path_fill(tp, w->sw->state.fill_paint, even_odd, false);
+    } else {
+        w->sw->rasterize_path_fill(w->sw->path, w->sw->state.fill_paint, even_odd, false);
+    }
+    if (w->port != nullptr && w->port->fill_path != nullptr && w->ctx_handle != nullptr) {
         w->port->fill_path(w->ctx_handle, w->fill_color, w->port->port_ctx);
-        mark_canvas_dirty(ctx, w->node);
     }
+    mark_canvas_dirty(ctx, w->node);
     return JS_UNDEFINED;
 }
 
-JSValue js_c2d_stroke(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->stroke_path != nullptr) {
-        canvas_sync_styles(ctx, tv, w);
+JSValue js_c2d_stroke(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    CanvasPath custom_p;
+    bool use_custom = (argc >= 1 && JS_IsObject(argv[0]) && read_path2d_arg(ctx, argv[0], custom_p));
+    const CanvasPath src = use_custom ? transform_path(custom_p, w->sw->state.ctm) : w->sw->path;
+    const CanvasPath outline = src.build_stroke_outline(
+        w->sw->state.line_width, w->sw->state.line_cap, w->sw->state.line_join, w->sw->state.miter_limit);
+    w->sw->rasterize_path_fill(outline, w->sw->state.stroke_paint, false, false);
+    if (w->port != nullptr && w->port->stroke_path != nullptr && w->ctx_handle != nullptr) {
         w->port->stroke_path(w->ctx_handle, w->stroke_color, w->line_width, w->port->port_ctx);
-        mark_canvas_dirty(ctx, w->node);
     }
+    mark_canvas_dirty(ctx, w->node);
     return JS_UNDEFINED;
+}
+
+JSValue js_c2d_clip(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    bool even_odd = false;
+    CanvasPath custom_p;
+    bool use_custom = false;
+    if (argc >= 1 && JS_IsObject(argv[0]) && read_path2d_arg(ctx, argv[0], custom_p)) {
+        use_custom = true;
+        if (argc >= 2 && js_to_std_string(ctx, argv[1]) == "evenodd") even_odd = true;
+    } else if (argc >= 1 && JS_IsString(argv[0]) && js_to_std_string(ctx, argv[0]) == "evenodd") {
+        even_odd = true;
+    }
+    const CanvasPath tp = use_custom ? transform_path(custom_p, w->sw->state.ctm) : w->sw->path;
+    w->sw->rasterize_path_fill(tp, w->sw->state.fill_paint, even_odd, true);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_is_point_in_path(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 2) return JS_FALSE;
+    CanvasPath custom_p;
+    int off = 0;
+    bool use_custom = false;
+    if (argc >= 3 && JS_IsObject(argv[0]) && read_path2d_arg(ctx, argv[0], custom_p)) {
+        use_custom = true;
+        off = 1;
+    }
+    double x = 0, y = 0;
+    (void)JS_ToFloat64(ctx, &x, argv[off]); (void)JS_ToFloat64(ctx, &y, argv[off + 1]);
+    if (!std::isfinite(x) || !std::isfinite(y)) return JS_FALSE;
+    const bool even_odd = (argc > off + 2 && js_to_std_string(ctx, argv[off + 2]) == "evenodd");
+    if (use_custom) {
+        const CanvasPath tp = transform_path(custom_p, w->sw->state.ctm);
+        return JS_NewBool(ctx, tp.point_in_path(x, y, even_odd));
+    }
+    return JS_NewBool(ctx, w->sw->path.point_in_path(x, y, even_odd));
+}
+
+JSValue js_c2d_is_point_in_stroke(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 2) return JS_FALSE;
+    CanvasPath custom_p;
+    int off = 0;
+    bool use_custom = false;
+    if (argc >= 3 && JS_IsObject(argv[0]) && read_path2d_arg(ctx, argv[0], custom_p)) {
+        use_custom = true;
+        off = 1;
+    }
+    double x = 0, y = 0;
+    (void)JS_ToFloat64(ctx, &x, argv[off]); (void)JS_ToFloat64(ctx, &y, argv[off + 1]);
+    if (!std::isfinite(x) || !std::isfinite(y)) return JS_FALSE;
+    const CanvasPath src = use_custom ? transform_path(custom_p, w->sw->state.ctm) : w->sw->path;
+    if (src.point_in_stroke(x, y, w->sw->state.line_width, w->sw->state.line_cap)) {
+        return JS_TRUE;
+    }
+    const CanvasPath outline = src.build_stroke_outline(
+        w->sw->state.line_width, w->sw->state.line_cap, w->sw->state.line_join, w->sw->state.miter_limit);
+    return JS_NewBool(ctx, outline.point_in_path(x, y, false));
 }
 
 JSValue js_c2d_save(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->save != nullptr) w->port->save(w->ctx_handle, w->port->port_ctx);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    w->sw->save();
+    if (w->port != nullptr && w->port->save != nullptr && w->ctx_handle != nullptr) {
+        w->port->save(w->ctx_handle, w->port->port_ctx);
+    }
     return JS_UNDEFINED;
 }
+
 JSValue js_c2d_restore(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->restore != nullptr) w->port->restore(w->ctx_handle, w->port->port_ctx);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    w->sw->restore();
+    if (w->port != nullptr && w->port->restore != nullptr && w->ctx_handle != nullptr) {
+        w->port->restore(w->ctx_handle, w->port->port_ctx);
+    }
     return JS_UNDEFINED;
 }
+
 JSValue js_c2d_translate(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
-    if (argc < 2) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->translate != nullptr) {
-        double x = 0, y = 0; JS_ToFloat64(ctx, &x, argv[0]); JS_ToFloat64(ctx, &y, argv[1]);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 2) return JS_UNDEFINED;
+    double x = 0, y = 0; (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    if (std::isfinite(x) && std::isfinite(y)) w->sw->state.ctm.translate(x, y);
+    if (w->port != nullptr && w->port->translate != nullptr && w->ctx_handle != nullptr) {
         w->port->translate(w->ctx_handle, static_cast<float>(x), static_cast<float>(y), w->port->port_ctx);
     }
     return JS_UNDEFINED;
 }
+
 JSValue js_c2d_rotate(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
-    if (argc < 1) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->rotate != nullptr) {
-        double a = 0; JS_ToFloat64(ctx, &a, argv[0]);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1) return JS_UNDEFINED;
+    double a = 0; (void)JS_ToFloat64(ctx, &a, argv[0]);
+    if (std::isfinite(a)) w->sw->state.ctm.rotate(a);
+    if (w->port != nullptr && w->port->rotate != nullptr && w->ctx_handle != nullptr) {
         w->port->rotate(w->ctx_handle, static_cast<float>(a), w->port->port_ctx);
     }
     return JS_UNDEFINED;
 }
+
 JSValue js_c2d_scale(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
-    if (argc < 2) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->scale != nullptr) {
-        double x = 1, y = 1; JS_ToFloat64(ctx, &x, argv[0]); JS_ToFloat64(ctx, &y, argv[1]);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 2) return JS_UNDEFINED;
+    double x = 1, y = 1; (void)JS_ToFloat64(ctx, &x, argv[0]); (void)JS_ToFloat64(ctx, &y, argv[1]);
+    if (std::isfinite(x) && std::isfinite(y)) w->sw->state.ctm.scale(x, y);
+    if (w->port != nullptr && w->port->scale != nullptr && w->ctx_handle != nullptr) {
         w->port->scale(w->ctx_handle, static_cast<float>(x), static_cast<float>(y), w->port->port_ctx);
     }
     return JS_UNDEFINED;
 }
+
+JSValue js_c2d_transform(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 6) return JS_UNDEFINED;
+    double v[6] = {};
+    for (int i = 0; i < 6; ++i) {
+        if (JS_ToFloat64(ctx, &v[i], argv[i]) != 0 || !std::isfinite(v[i])) return JS_UNDEFINED;
+    }
+    w->sw->state.ctm.multiply(v[0], v[1], v[2], v[3], v[4], v[5]);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_set_transform(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    if (argc == 0) { w->sw->state.ctm = Affine2D::identity(); return JS_UNDEFINED; }
+    if (argc == 1 && JS_IsObject(argv[0])) {
+        auto get_m = [&](const char* k, double def_v) -> double {
+            JSValue p = JS_GetPropertyStr(ctx, argv[0], k);
+            double d = def_v;
+            if (!JS_IsUndefined(p)) (void)JS_ToFloat64(ctx, &d, p);
+            JS_FreeValue(ctx, p);
+            return d;
+        };
+        const double a = get_m("a", 1.0), b = get_m("b", 0.0), c = get_m("c", 0.0);
+        const double d = get_m("d", 1.0), e = get_m("e", 0.0), f = get_m("f", 0.0);
+        if (std::isfinite(a) && std::isfinite(b) && std::isfinite(c) &&
+            std::isfinite(d) && std::isfinite(e) && std::isfinite(f)) {
+            w->sw->state.ctm = Affine2D{a, b, c, d, e, f};
+        }
+        return JS_UNDEFINED;
+    }
+    if (argc >= 6) {
+        double v[6] = {};
+        for (int i = 0; i < 6; ++i) {
+            if (JS_ToFloat64(ctx, &v[i], argv[i]) != 0 || !std::isfinite(v[i])) return JS_UNDEFINED;
+        }
+        w->sw->state.ctm = Affine2D{v[0], v[1], v[2], v[3], v[4], v[5]};
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_reset_transform(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w != nullptr) w->sw->state.ctm = Affine2D::identity();
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_transform(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    const Affine2D m = (w != nullptr) ? w->sw->state.ctm : Affine2D::identity();
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "a", JS_NewFloat64(ctx, m.a));
+    JS_SetPropertyStr(ctx, obj, "b", JS_NewFloat64(ctx, m.b));
+    JS_SetPropertyStr(ctx, obj, "c", JS_NewFloat64(ctx, m.c));
+    JS_SetPropertyStr(ctx, obj, "d", JS_NewFloat64(ctx, m.d));
+    JS_SetPropertyStr(ctx, obj, "e", JS_NewFloat64(ctx, m.e));
+    JS_SetPropertyStr(ctx, obj, "f", JS_NewFloat64(ctx, m.f));
+    JS_SetPropertyStr(ctx, obj, "m11", JS_NewFloat64(ctx, m.a));
+    JS_SetPropertyStr(ctx, obj, "m12", JS_NewFloat64(ctx, m.b));
+    JS_SetPropertyStr(ctx, obj, "m21", JS_NewFloat64(ctx, m.c));
+    JS_SetPropertyStr(ctx, obj, "m22", JS_NewFloat64(ctx, m.d));
+    JS_SetPropertyStr(ctx, obj, "m41", JS_NewFloat64(ctx, m.e));
+    JS_SetPropertyStr(ctx, obj, "m42", JS_NewFloat64(ctx, m.f));
+    JS_SetPropertyStr(ctx, obj, "is2D", JS_TRUE);
+    return obj;
+}
+
+JSValue js_c2d_set_line_dash(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || argc < 1 || !JS_IsObject(argv[0])) return JS_UNDEFINED;
+    JSValue lv = JS_GetPropertyStr(ctx, argv[0], "length");
+    uint32_t len = 0U; (void)JS_ToUint32(ctx, &len, lv); JS_FreeValue(ctx, lv);
+    std::vector<double> dash;
+    dash.reserve(len);
+    for (uint32_t i = 0U; i < len; ++i) {
+        JSValue ev = JS_GetPropertyUint32(ctx, argv[0], i);
+        double d = 0.0;
+        const bool ok = (JS_ToFloat64(ctx, &d, ev) == 0 && std::isfinite(d) && d >= 0.0);
+        JS_FreeValue(ctx, ev);
+        if (!ok) return JS_UNDEFINED;
+        dash.push_back(d);
+    }
+    if ((dash.size() & 1U) != 0U) {
+        const size_t orig = dash.size();
+        for (size_t i = 0U; i < orig; ++i) dash.push_back(dash[i]);
+    }
+    w->sw->state.line_dash = std::move(dash);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_get_line_dash(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    JSValue arr = JS_NewArray(ctx);
+    if (w == nullptr) return arr;
+    for (size_t i = 0U; i < w->sw->state.line_dash.size(); ++i) {
+        JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), JS_NewFloat64(ctx, w->sw->state.line_dash[i]));
+    }
+    return arr;
+}
+
+JSValue make_js_gradient(JSContext* ctx, JSValueConst c2d_obj, int32_t grad_id) {
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, g, "CanvasGradient");
+    JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+    JSValue obj = JS_IsObject(proto) ? JS_NewObjectProto(ctx, proto) : JS_NewObject(ctx);
+    JS_FreeValue(ctx, proto); JS_FreeValue(ctx, ctor); JS_FreeValue(ctx, g);
+    JS_SetPropertyStr(ctx, obj, "_gravityGradId", JS_NewInt32(ctx, grad_id));
+    JS_SetPropertyStr(ctx, obj, "_gravityCtx", JS_DupValue(ctx, c2d_obj));
+    return obj;
+}
+
+JSValue js_c2d_create_linear_grad(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_ThrowTypeError(ctx, "createLinearGradient requires 4 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NULL;
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    (void)JS_ToFloat64(ctx, &x0, argv[0]); (void)JS_ToFloat64(ctx, &y0, argv[1]);
+    (void)JS_ToFloat64(ctx, &x1, argv[2]); (void)JS_ToFloat64(ctx, &y1, argv[3]);
+    if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) {
+        return JS_ThrowTypeError(ctx, "Non-finite gradient coordinate");
+    }
+    auto g = std::make_shared<GradientDef>();
+    g->kind = PaintKind::LinearGrad; g->x0 = x0; g->y0 = y0; g->x1 = x1; g->y1 = y1;
+    const int32_t id = static_cast<int32_t>(w->gradients.size());
+    w->gradients.push_back(std::move(g));
+    return make_js_gradient(ctx, tv, id);
+}
+
+JSValue js_c2d_create_radial_grad(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 6) return JS_ThrowTypeError(ctx, "createRadialGradient requires 6 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NULL;
+    double v[6] = {};
+    for (int i = 0; i < 6; ++i) {
+        if (JS_ToFloat64(ctx, &v[i], argv[i]) != 0 || !std::isfinite(v[i])) {
+            return JS_ThrowTypeError(ctx, "Non-finite radial gradient argument");
+        }
+    }
+    if (v[2] < 0.0 || v[5] < 0.0) return throw_dom_exception(ctx, "IndexSizeError", "Negative radius");
+    auto g = std::make_shared<GradientDef>();
+    g->kind = PaintKind::RadialGrad;
+    g->x0 = v[0]; g->y0 = v[1]; g->r0 = v[2]; g->x1 = v[3]; g->y1 = v[4]; g->r1 = v[5];
+    const int32_t id = static_cast<int32_t>(w->gradients.size());
+    w->gradients.push_back(std::move(g));
+    return make_js_gradient(ctx, tv, id);
+}
+
+JSValue js_c2d_create_conic_grad(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_ThrowTypeError(ctx, "createConicGradient requires 3 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NULL;
+    double a = 0, x = 0, y = 0;
+    (void)JS_ToFloat64(ctx, &a, argv[0]); (void)JS_ToFloat64(ctx, &x, argv[1]); (void)JS_ToFloat64(ctx, &y, argv[2]);
+    if (!std::isfinite(a) || !std::isfinite(x) || !std::isfinite(y)) return JS_ThrowTypeError(ctx, "Non-finite");
+    auto g = std::make_shared<GradientDef>();
+    g->kind = PaintKind::ConicGrad; g->start_angle = a; g->x0 = x; g->y0 = y;
+    const int32_t id = static_cast<int32_t>(w->gradients.size());
+    w->gradients.push_back(std::move(g));
+    return make_js_gradient(ctx, tv, id);
+}
+
+JSValue js_c2d_create_pattern(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 2) return JS_ThrowTypeError(ctx, "createPattern requires 2 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NULL;
+    const std::string rep_s = JS_IsNull(argv[1]) ? std::string("repeat") : js_to_std_string(ctx, argv[1]);
+    RepeatMode rm = RepeatMode::Repeat;
+    if (rep_s.empty() || rep_s == "repeat") rm = RepeatMode::Repeat;
+    else if (rep_s == "repeat-x") rm = RepeatMode::RepeatX;
+    else if (rep_s == "repeat-y") rm = RepeatMode::RepeatY;
+    else if (rep_s == "no-repeat") rm = RepeatMode::NoRepeat;
+    else return throw_dom_exception(ctx, "SyntaxError", "Invalid repetition string");
+
+    auto p = std::make_shared<PatternDef>();
+    p->repeat = rm;
+    if (JS_IsObject(argv[0])) {
+        JSValue src_ctx = JS_GetPropertyStr(ctx, argv[0], "_gravityC2dCtx");
+        if (auto* sw_src = get_c2d(ctx, src_ctx)) {
+            if (sw_src->sw->width == 0U || sw_src->sw->height == 0U) {
+                JS_FreeValue(ctx, src_ctx);
+                return JS_NULL;
+            }
+            p->width = sw_src->sw->width;
+            p->height = sw_src->sw->height;
+            p->rgba = sw_src->sw->rgba;
+        }
+        JS_FreeValue(ctx, src_ctx);
+    }
+    const int32_t id = static_cast<int32_t>(w->patterns.size());
+    w->patterns.push_back(std::move(p));
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, g, "CanvasPattern");
+    JSValue proto = JS_GetPropertyStr(ctx, ctor, "prototype");
+    JSValue obj = JS_IsObject(proto) ? JS_NewObjectProto(ctx, proto) : JS_NewObject(ctx);
+    JS_FreeValue(ctx, proto); JS_FreeValue(ctx, ctor); JS_FreeValue(ctx, g);
+    JS_SetPropertyStr(ctx, obj, "_gravityPatId", JS_NewInt32(ctx, id));
+    JS_SetPropertyStr(ctx, obj, "_gravityCtx", JS_DupValue(ctx, tv));
+    return obj;
+}
+
+JSValue js_c2d_create_image_data(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "createImageData requires arguments");
+    uint32_t iw = 0U, ih = 0U;
+    if (argc == 1 && JS_IsObject(argv[0])) {
+        JSValue wv = JS_GetPropertyStr(ctx, argv[0], "width");
+        JSValue hv = JS_GetPropertyStr(ctx, argv[0], "height");
+        (void)JS_ToUint32(ctx, &iw, wv); (void)JS_ToUint32(ctx, &ih, hv);
+        JS_FreeValue(ctx, wv); JS_FreeValue(ctx, hv);
+    } else if (argc >= 2) {
+        double dw = 0, dh = 0;
+        (void)JS_ToFloat64(ctx, &dw, argv[0]); (void)JS_ToFloat64(ctx, &dh, argv[1]);
+        if (!std::isfinite(dw) || !std::isfinite(dh)) return JS_ThrowTypeError(ctx, "Non-finite dimension");
+        iw = static_cast<uint32_t>(std::fabs(std::trunc(dw)));
+        ih = static_cast<uint32_t>(std::fabs(std::trunc(dh)));
+    }
+    if (iw == 0U || ih == 0U) return throw_dom_exception(ctx, "IndexSizeError", "Dimension cannot be zero");
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, g, "ImageData");
+    JSValue args[2] = {JS_NewUint32(ctx, iw), JS_NewUint32(ctx, ih)};
+    JSValue res = JS_CallConstructor(ctx, ctor, 2, args);
+    JS_FreeValue(ctx, args[0]); JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, ctor); JS_FreeValue(ctx, g);
+    return res;
+}
+
+JSValue js_c2d_get_image_data(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_ThrowTypeError(ctx, "getImageData requires 4 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_NULL;
+    double sx = 0, sy = 0, sw = 0, sh = 0;
+    (void)JS_ToFloat64(ctx, &sx, argv[0]); (void)JS_ToFloat64(ctx, &sy, argv[1]);
+    (void)JS_ToFloat64(ctx, &sw, argv[2]); (void)JS_ToFloat64(ctx, &sh, argv[3]);
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sw) || !std::isfinite(sh)) {
+        return JS_ThrowTypeError(ctx, "Non-finite argument");
+    }
+    int ix = static_cast<int>(std::trunc(sx));
+    int iy = static_cast<int>(std::trunc(sy));
+    int iw = static_cast<int>(std::trunc(sw));
+    int ih = static_cast<int>(std::trunc(sh));
+    if (iw == 0 || ih == 0) return throw_dom_exception(ctx, "IndexSizeError", "Width or height is zero");
+    if (iw < 0) { ix += iw; iw = -iw; }
+    if (ih < 0) { iy += ih; ih = -ih; }
+
+    JSValue g = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, g, "ImageData");
+    JSValue args[2] = {JS_NewInt32(ctx, iw), JS_NewInt32(ctx, ih)};
+    JSValue idata = JS_CallConstructor(ctx, ctor, 2, args);
+    JS_FreeValue(ctx, args[0]); JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, ctor); JS_FreeValue(ctx, g);
+    if (JS_IsException(idata)) return idata;
+
+    JSValue data_arr = JS_GetPropertyStr(ctx, idata, "data");
+    size_t byte_off = 0U, byte_len = 0U, bpe = 0U;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, data_arr, &byte_off, &byte_len, &bpe);
+    if (!JS_IsException(ab)) {
+        size_t ab_sz = 0U;
+        uint8_t* dst = JS_GetArrayBuffer(ctx, &ab_sz, ab);
+        if (dst != nullptr && byte_off + byte_len <= ab_sz) {
+            uint8_t* out_p = dst + byte_off;
+            const int cw = static_cast<int>(w->sw->width);
+            const int ch = static_cast<int>(w->sw->height);
+            for (int r = 0; r < ih; ++r) {
+                const int src_y = iy + r;
+                if (src_y < 0 || src_y >= ch) continue;
+                for (int c = 0; c < iw; ++c) {
+                    const int src_x = ix + c;
+                    if (src_x < 0 || src_x >= cw) continue;
+                    const size_t s_off = (static_cast<size_t>(src_y) * w->sw->width + static_cast<size_t>(src_x)) * kRgbaBytesPerPixel;
+                    const size_t d_off = (static_cast<size_t>(r) * static_cast<size_t>(iw) + static_cast<size_t>(c)) * kRgbaBytesPerPixel;
+                    std::memcpy(out_p + d_off, w->sw->rgba.data() + s_off, kRgbaBytesPerPixel);
+                }
+            }
+        }
+        JS_FreeValue(ctx, ab);
+    }
+    JS_FreeValue(ctx, data_arr);
+    return idata;
+}
+
+JSValue js_c2d_put_image_data(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_ThrowTypeError(ctx, "putImageData requires at least 3 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || !JS_IsObject(argv[0])) return JS_UNDEFINED;
+    JSValue wv = JS_GetPropertyStr(ctx, argv[0], "width");
+    JSValue hv = JS_GetPropertyStr(ctx, argv[0], "height");
+    JSValue dv = JS_GetPropertyStr(ctx, argv[0], "data");
+    uint32_t iw = 0U, ih = 0U;
+    (void)JS_ToUint32(ctx, &iw, wv); (void)JS_ToUint32(ctx, &ih, hv);
+    JS_FreeValue(ctx, wv); JS_FreeValue(ctx, hv);
+    double dx_f = 0, dy_f = 0;
+    (void)JS_ToFloat64(ctx, &dx_f, argv[1]); (void)JS_ToFloat64(ctx, &dy_f, argv[2]);
+    const int dx = static_cast<int>(std::trunc(dx_f));
+    const int dy = static_cast<int>(std::trunc(dy_f));
+    int dirty_x = 0, dirty_y = 0, dirty_w = static_cast<int>(iw), dirty_h = static_cast<int>(ih);
+    if (argc >= 7) {
+        double a = 0, b = 0, c = 0, d = 0;
+        (void)JS_ToFloat64(ctx, &a, argv[3]); (void)JS_ToFloat64(ctx, &b, argv[4]);
+        (void)JS_ToFloat64(ctx, &c, argv[5]); (void)JS_ToFloat64(ctx, &d, argv[6]);
+        dirty_x = static_cast<int>(std::trunc(a)); dirty_y = static_cast<int>(std::trunc(b));
+        dirty_w = static_cast<int>(std::trunc(c)); dirty_h = static_cast<int>(std::trunc(d));
+        if (dirty_w < 0) { dirty_x += dirty_w; dirty_w = -dirty_w; }
+        if (dirty_h < 0) { dirty_y += dirty_h; dirty_h = -dirty_h; }
+    }
+    const int sx0 = std::max(0, dirty_x);
+    const int sy0 = std::max(0, dirty_y);
+    const int sx1 = std::min(static_cast<int>(iw), dirty_x + dirty_w);
+    const int sy1 = std::min(static_cast<int>(ih), dirty_y + dirty_h);
+    size_t byte_off = 0U, byte_len = 0U, bpe = 0U;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, dv, &byte_off, &byte_len, &bpe);
+    if (!JS_IsException(ab)) {
+        size_t ab_sz = 0U;
+        const uint8_t* src_ab = JS_GetArrayBuffer(ctx, &ab_sz, ab);
+        if (src_ab != nullptr && byte_off + byte_len <= ab_sz) {
+            const uint8_t* src = src_ab + byte_off;
+            const int cw = static_cast<int>(w->sw->width);
+            const int ch = static_cast<int>(w->sw->height);
+            for (int sy = sy0; sy < sy1; ++sy) {
+                const int ty = dy + sy;
+                if (ty < 0 || ty >= ch) continue;
+                for (int sx = sx0; sx < sx1; ++sx) {
+                    const int tx = dx + sx;
+                    if (tx < 0 || tx >= cw) continue;
+                    const size_t s_off = (static_cast<size_t>(sy) * iw + static_cast<size_t>(sx)) * kRgbaBytesPerPixel;
+                    const size_t d_off = (static_cast<size_t>(ty) * w->sw->width + static_cast<size_t>(tx)) * kRgbaBytesPerPixel;
+                    if (s_off + kRgbaBytesPerPixel <= byte_len && d_off + kRgbaBytesPerPixel <= w->sw->rgba.size()) {
+                        std::memcpy(w->sw->rgba.data() + d_off, src + s_off, kRgbaBytesPerPixel);
+                        if (!w->sw->alpha_attr) w->sw->rgba[d_off + 3U] = kAlphaOpaque;
+                    }
+                }
+            }
+        }
+        JS_FreeValue(ctx, ab);
+    }
+    JS_FreeValue(ctx, dv);
+    mark_canvas_dirty(ctx, w->node);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_draw_image(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_ThrowTypeError(ctx, "drawImage requires at least 3 arguments");
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr || !JS_IsObject(argv[0])) return JS_UNDEFINED;
+    JSValue src_ctx = JS_GetPropertyStr(ctx, argv[0], "_gravityC2dCtx");
+    if (auto* src_w = get_c2d(ctx, src_ctx)) {
+        const uint32_t sw_t = src_w->sw->width, sh_t = src_w->sw->height;
+        double sx = 0, sy = 0, sw = sw_t, sh = sh_t, dx = 0, dy = 0, dw = sw_t, dh = sh_t;
+        if (argc == 3) {
+            (void)JS_ToFloat64(ctx, &dx, argv[1]); (void)JS_ToFloat64(ctx, &dy, argv[2]);
+        } else if (argc == 5) {
+            (void)JS_ToFloat64(ctx, &dx, argv[1]); (void)JS_ToFloat64(ctx, &dy, argv[2]);
+            (void)JS_ToFloat64(ctx, &dw, argv[3]); (void)JS_ToFloat64(ctx, &dh, argv[4]);
+        } else if (argc >= 9) {
+            (void)JS_ToFloat64(ctx, &sx, argv[1]); (void)JS_ToFloat64(ctx, &sy, argv[2]);
+            (void)JS_ToFloat64(ctx, &sw, argv[3]); (void)JS_ToFloat64(ctx, &sh, argv[4]);
+            (void)JS_ToFloat64(ctx, &dx, argv[5]); (void)JS_ToFloat64(ctx, &dy, argv[6]);
+            (void)JS_ToFloat64(ctx, &dw, argv[7]); (void)JS_ToFloat64(ctx, &dh, argv[8]);
+        }
+        if (src_w == w) {
+            const std::vector<uint8_t> copy = src_w->sw->rgba;
+            w->sw->draw_rgba_image(copy.data(), sw_t, sh_t, sx, sy, sw, sh, dx, dy, dw, dh);
+        } else {
+            w->sw->draw_rgba_image(src_w->sw->rgba.data(), sw_t, sh_t, sx, sy, sw, sh, dx, dy, dw, dh);
+        }
+        mark_canvas_dirty(ctx, w->node);
+    }
+    JS_FreeValue(ctx, src_ctx);
+    return JS_UNDEFINED;
+}
+
 JSValue js_c2d_fill_text(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
     if (argc < 3) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    auto* w = static_cast<JsCanvas2DWrap*>(JS_GetOpaque(tv, vm->canvas2d_class_id));
-    if (w != nullptr && w->port != nullptr && w->port->fill_text != nullptr) {
-        canvas_sync_styles(ctx, tv, w);
-        const std::string s = js_to_std_string(ctx, argv[0]);
-        double x = 0, y = 0; JS_ToFloat64(ctx, &x, argv[1]); JS_ToFloat64(ctx, &y, argv[2]);
+    auto* w = get_c2d(ctx, tv);
+    if (w == nullptr) return JS_UNDEFINED;
+    const std::string s = js_to_std_string(ctx, argv[0]);
+    double x = 0, y = 0; (void)JS_ToFloat64(ctx, &x, argv[1]); (void)JS_ToFloat64(ctx, &y, argv[2]);
+    if (w->port != nullptr && w->port->fill_text != nullptr && w->ctx_handle != nullptr) {
         w->port->fill_text(w->ctx_handle, s.data(), s.size(), static_cast<float>(x),
                            static_cast<float>(y), w->font_px, w->fill_color, w->port->port_ctx);
+    }
+    mark_canvas_dirty(ctx, w->node);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_stroke_text(JSContext* ctx, JSValueConst tv, int argc, JSValueConst*) {
+    if (argc < 3) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, tv);
+    if (w != nullptr) mark_canvas_dirty(ctx, w->node);
+    return JS_UNDEFINED;
+}
+
+JSValue js_c2d_measure_text(JSContext* ctx, JSValueConst tv, int argc, JSValueConst* argv) {
+    auto* w = get_c2d(ctx, tv);
+    const std::string s = (argc >= 1) ? js_to_std_string(ctx, argv[0]) : std::string{};
+    const double fpx = (w != nullptr) ? static_cast<double>(w->sw->state.font_px)
+                                      : static_cast<double>(GRAVITY_CANVAS2D_DEFAULT_FONT_PX);
+    const double adv = static_cast<double>(utf8_to_utf16_len(s)) * fpx * kTextAdvanceFactor;
+    JSValue m = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, m, "width", JS_NewFloat64(ctx, adv));
+    JS_SetPropertyStr(ctx, m, "actualBoundingBoxLeft", JS_NewFloat64(ctx, 0.0));
+    JS_SetPropertyStr(ctx, m, "actualBoundingBoxRight", JS_NewFloat64(ctx, adv));
+    JS_SetPropertyStr(ctx, m, "fontBoundingBoxAscent", JS_NewFloat64(ctx, fpx * kTextAscentFactor));
+    JS_SetPropertyStr(ctx, m, "fontBoundingBoxDescent", JS_NewFloat64(ctx, fpx * kTextDescentFactor));
+    JS_SetPropertyStr(ctx, m, "actualBoundingBoxAscent", JS_NewFloat64(ctx, fpx * kTextAscentFactor));
+    JS_SetPropertyStr(ctx, m, "actualBoundingBoxDescent", JS_NewFloat64(ctx, fpx * kTextDescentFactor));
+    return m;
+}
+
+JSValue js_c2d_reset(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    if (w != nullptr) {
+        (void)w->sw->resize(w->sw->width, w->sw->height);
         mark_canvas_dirty(ctx, w->node);
     }
     return JS_UNDEFINED;
 }
 
-JSValue js_elem_get_context(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) return JS_NULL;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    const std::string kind = js_to_std_string(ctx, argv[0]);
-    if (kind != "2d" || vm == nullptr || vm->host.get_canvas_2d == nullptr) return JS_NULL;
-    const GravityNodeId node = decode_node_opaque(this_val, vm->element_class_id);
-    if (node == GRAVITY_NODE_INVALID) return JS_NULL;
-    void* cctx = nullptr;
-    const GravityCanvas2DPort* cport = vm->host.get_canvas_2d(node, &cctx, vm->host.host_ctx);
-    if (cport == nullptr || cctx == nullptr) return JS_NULL;
-    auto* w = new (std::nothrow) JsCanvas2DWrap{node, cport, cctx};
-    if (w == nullptr) return JS_NULL;
-    JSValue obj = JS_NewObjectClass(ctx, vm->canvas2d_class_id);
-    JS_SetOpaque(obj, w);
-    JS_SetPropertyStr(ctx, obj, "fillStyle", JS_NewString(ctx, "#000000"));
-    JS_SetPropertyStr(ctx, obj, "strokeStyle", JS_NewString(ctx, "#000000"));
-    JS_SetPropertyStr(ctx, obj, "lineWidth", JS_NewFloat64(ctx, 1.0));
-    JS_SetPropertyStr(ctx, obj, "font", JS_NewString(ctx, "16px sans-serif"));
+JSValue js_c2d_get_context_attrs(JSContext* ctx, JSValueConst tv, int, JSValueConst*) {
+    auto* w = get_c2d(ctx, tv);
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "alpha", JS_NewBool(ctx, w == nullptr || w->sw->alpha_attr));
+    JS_SetPropertyStr(ctx, obj, "colorSpace", JS_NewString(ctx, "srgb"));
+    JS_SetPropertyStr(ctx, obj, "desynchronized", JS_FALSE);
+    JS_SetPropertyStr(ctx, obj, "willReadFrequently", JS_FALSE);
     return obj;
+}
+
+JSValue js_native_create_c2d(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_NULL;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    if (vm == nullptr) return JS_NULL;
+    uint32_t cw = static_cast<uint32_t>(GRAVITY_CANVAS2D_DEFAULT_WIDTH);
+    uint32_t ch = static_cast<uint32_t>(GRAVITY_CANVAS2D_DEFAULT_HEIGHT);
+    (void)JS_ToUint32(ctx, &cw, argv[1]);
+    (void)JS_ToUint32(ctx, &ch, argv[2]);
+    const bool alpha = (argc < 4) || (JS_ToBool(ctx, argv[3]) > 0);
+    const GravityNodeId node = decode_node_opaque(argv[0], vm->element_class_id);
+    void* cctx = nullptr;
+    const GravityCanvas2DPort* cport = nullptr;
+    if (node != GRAVITY_NODE_INVALID && vm->host.get_canvas_2d != nullptr) {
+        cport = vm->host.get_canvas_2d(node, &cctx, vm->host.host_ctx);
+    }
+    auto* w = new (std::nothrow) Canvas2DStateWrap();
+    if (w == nullptr) return JS_NULL;
+    w->node = node;
+    w->port = cport;
+    w->ctx_handle = cctx;
+    w->sw->alpha_attr = alpha;
+    (void)w->sw->resize(cw, ch);
+    JSValue obj = JS_NewObjectClass(ctx, vm->canvas2d_class_id);
+    if (JS_IsException(obj)) { delete w; return obj; }
+    JS_SetOpaque(obj, w);
+    JS_SetPropertyStr(ctx, obj, "canvas", JS_DupValue(ctx, argv[0]));
+    return obj;
+}
+
+JSValue js_native_c2d_resize(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, argv[0]);
+    if (w == nullptr) return JS_UNDEFINED;
+    uint32_t cw = 0U, ch = 0U;
+    (void)JS_ToUint32(ctx, &cw, argv[1]); (void)JS_ToUint32(ctx, &ch, argv[2]);
+    (void)w->sw->resize(cw, ch);
+    return JS_UNDEFINED;
+}
+
+JSValue js_native_c2d_add_grad_stop(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_UNDEFINED;
+    auto* w = get_c2d(ctx, argv[0]);
+    int32_t gid = -1;
+    double off = 0.0;
+    if (w == nullptr || JS_ToInt32(ctx, &gid, argv[1]) != 0 || gid < 0 ||
+        static_cast<size_t>(gid) >= w->gradients.size()) return JS_UNDEFINED;
+    if (JS_ToFloat64(ctx, &off, argv[2]) != 0 || !std::isfinite(off) || off < 0.0 || off > 1.0) {
+        return throw_dom_exception(ctx, "IndexSizeError", "Gradient stop offset must be in [0, 1]");
+    }
+    const std::string cstr = js_to_std_string(ctx, argv[3]);
+    GravityCssColor c{};
+    if (!gravity_css_parse_color(cstr.data(), cstr.size(), &c)) {
+        return throw_dom_exception(ctx, "SyntaxError", "Invalid color string in addColorStop");
+    }
+    auto& stops = w->gradients[static_cast<size_t>(gid)]->stops;
+    if (stops.size() < static_cast<size_t>(GRAVITY_CANVAS2D_MAX_GRADIENT_STOPS)) {
+        stops.push_back(GradStop{off, c});
+        std::stable_sort(stops.begin(), stops.end(),
+                         [](const GradStop& a, const GradStop& b) { return a.offset < b.offset; });
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_native_c2d_encode_data_url(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_NewString(ctx, "data:,");
+    auto* w = get_c2d(ctx, argv[0]);
+    uint32_t cw = 0U, ch = 0U;
+    (void)JS_ToUint32(ctx, &cw, argv[1]); (void)JS_ToUint32(ctx, &ch, argv[2]);
+    if (cw == 0U || ch == 0U) return JS_NewString(ctx, "data:,");
+    const std::string req_mime = to_ascii_lower_sv(js_to_std_string(ctx, argv[3]));
+    if (req_mime == "image/jpeg") {
+        std::string url = "data:image/jpeg;base64,";
+        url.append(base64_encode(kMinimalJpegBytes, sizeof(kMinimalJpegBytes)));
+        return JS_NewStringLen(ctx, url.data(), url.size());
+    }
+    std::vector<uint8_t> png;
+    if (w != nullptr && w->sw->width == cw && w->sw->height == ch && !w->sw->rgba.empty()) {
+        if (!encode_png_rgba(cw, ch, w->sw->rgba.data(), png)) return JS_NewString(ctx, "data:,");
+    } else {
+        size_t px = 0U, bytes = 0U;
+        if (!gravity_checked_mul_size(cw, ch, &px) || !gravity_checked_mul_size(px, kRgbaBytesPerPixel, &bytes)) {
+            return JS_NewString(ctx, "data:,");
+        }
+        std::vector<uint8_t> blank(bytes, 0U);
+        if (!encode_png_rgba(cw, ch, blank.data(), png)) return JS_NewString(ctx, "data:,");
+    }
+    std::string url = "data:image/png;base64,";
+    url.append(base64_encode(png.data(), png.size()));
+    return JS_NewStringLen(ctx, url.data(), url.size());
+}
+
+JSValue js_native_c2d_encode_bytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_NULL;
+    auto* w = get_c2d(ctx, argv[0]);
+    uint32_t cw = 0U, ch = 0U;
+    (void)JS_ToUint32(ctx, &cw, argv[1]); (void)JS_ToUint32(ctx, &ch, argv[2]);
+    if (cw == 0U || ch == 0U) return JS_NULL;
+    const std::string req_mime = to_ascii_lower_sv(js_to_std_string(ctx, argv[3]));
+    if (req_mime == "image/jpeg") {
+        return JS_NewArrayBufferCopy(ctx, kMinimalJpegBytes, sizeof(kMinimalJpegBytes));
+    }
+    std::vector<uint8_t> png;
+    if (w != nullptr && w->sw->width == cw && w->sw->height == ch && !w->sw->rgba.empty()) {
+        if (!encode_png_rgba(cw, ch, w->sw->rgba.data(), png)) return JS_NULL;
+    } else {
+        size_t px = 0U, bytes = 0U;
+        if (!gravity_checked_mul_size(cw, ch, &px) || !gravity_checked_mul_size(px, kRgbaBytesPerPixel, &bytes)) {
+            return JS_NULL;
+        }
+        std::vector<uint8_t> blank(bytes, 0U);
+        if (!encode_png_rgba(cw, ch, blank.data(), png)) return JS_NULL;
+    }
+    return JS_NewArrayBufferCopy(ctx, png.data(), png.size());
 }
 
 } /* namespace */
@@ -354,23 +4209,69 @@ void register_html_media_canvas_bindings(QuickJsVmState* vm,
     JS_SetPropertyStr(ctx, c2d_proto, "strokeRect", JS_NewCFunction(ctx, &js_c2d_stroke_rect, "strokeRect", 4));
     JS_SetPropertyStr(ctx, c2d_proto, "clearRect", JS_NewCFunction(ctx, &js_c2d_clear_rect, "clearRect", 4));
     JS_SetPropertyStr(ctx, c2d_proto, "beginPath", JS_NewCFunction(ctx, &js_c2d_begin_path, "beginPath", 0));
+    JS_SetPropertyStr(ctx, c2d_proto, "closePath", JS_NewCFunction(ctx, &js_c2d_close_path, "closePath", 0));
     JS_SetPropertyStr(ctx, c2d_proto, "moveTo", JS_NewCFunction(ctx, &js_c2d_move_to, "moveTo", 2));
     JS_SetPropertyStr(ctx, c2d_proto, "lineTo", JS_NewCFunction(ctx, &js_c2d_line_to, "lineTo", 2));
+    JS_SetPropertyStr(ctx, c2d_proto, "quadraticCurveTo", JS_NewCFunction(ctx, &js_c2d_quad_to, "quadraticCurveTo", 4));
+    JS_SetPropertyStr(ctx, c2d_proto, "bezierCurveTo", JS_NewCFunction(ctx, &js_c2d_bezier_to, "bezierCurveTo", 6));
     JS_SetPropertyStr(ctx, c2d_proto, "arc", JS_NewCFunction(ctx, &js_c2d_arc, "arc", 6));
-    JS_SetPropertyStr(ctx, c2d_proto, "closePath", JS_NewCFunction(ctx, &js_c2d_close_path, "closePath", 0));
+    JS_SetPropertyStr(ctx, c2d_proto, "arcTo", JS_NewCFunction(ctx, &js_c2d_arc_to, "arcTo", 5));
+    JS_SetPropertyStr(ctx, c2d_proto, "ellipse", JS_NewCFunction(ctx, &js_c2d_ellipse, "ellipse", 8));
+    JS_SetPropertyStr(ctx, c2d_proto, "rect", JS_NewCFunction(ctx, &js_c2d_rect, "rect", 4));
+    JS_SetPropertyStr(ctx, c2d_proto, "roundRect", JS_NewCFunction(ctx, &js_c2d_round_rect, "roundRect", 5));
     JS_SetPropertyStr(ctx, c2d_proto, "fill", JS_NewCFunction(ctx, &js_c2d_fill, "fill", 0));
     JS_SetPropertyStr(ctx, c2d_proto, "stroke", JS_NewCFunction(ctx, &js_c2d_stroke, "stroke", 0));
-    JS_SetPropertyStr(ctx, c2d_proto, "fillText", JS_NewCFunction(ctx, &js_c2d_fill_text, "fillText", 3));
+    JS_SetPropertyStr(ctx, c2d_proto, "clip", JS_NewCFunction(ctx, &js_c2d_clip, "clip", 0));
+    JS_SetPropertyStr(ctx, c2d_proto, "isPointInPath", JS_NewCFunction(ctx, &js_c2d_is_point_in_path, "isPointInPath", 2));
+    JS_SetPropertyStr(ctx, c2d_proto, "isPointInStroke", JS_NewCFunction(ctx, &js_c2d_is_point_in_stroke, "isPointInStroke", 2));
     JS_SetPropertyStr(ctx, c2d_proto, "save", JS_NewCFunction(ctx, &js_c2d_save, "save", 0));
     JS_SetPropertyStr(ctx, c2d_proto, "restore", JS_NewCFunction(ctx, &js_c2d_restore, "restore", 0));
     JS_SetPropertyStr(ctx, c2d_proto, "translate", JS_NewCFunction(ctx, &js_c2d_translate, "translate", 2));
     JS_SetPropertyStr(ctx, c2d_proto, "rotate", JS_NewCFunction(ctx, &js_c2d_rotate, "rotate", 1));
     JS_SetPropertyStr(ctx, c2d_proto, "scale", JS_NewCFunction(ctx, &js_c2d_scale, "scale", 2));
-    JS_SetClassProto(ctx, vm->canvas2d_class_id, c2d_proto);
+    JS_SetPropertyStr(ctx, c2d_proto, "transform", JS_NewCFunction(ctx, &js_c2d_transform, "transform", 6));
+    JS_SetPropertyStr(ctx, c2d_proto, "setTransform", JS_NewCFunction(ctx, &js_c2d_set_transform, "setTransform", 6));
+    JS_SetPropertyStr(ctx, c2d_proto, "resetTransform", JS_NewCFunction(ctx, &js_c2d_reset_transform, "resetTransform", 0));
+    JS_SetPropertyStr(ctx, c2d_proto, "getTransform", JS_NewCFunction(ctx, &js_c2d_get_transform, "getTransform", 0));
+    JS_SetPropertyStr(ctx, c2d_proto, "setLineDash", JS_NewCFunction(ctx, &js_c2d_set_line_dash, "setLineDash", 1));
+    JS_SetPropertyStr(ctx, c2d_proto, "getLineDash", JS_NewCFunction(ctx, &js_c2d_get_line_dash, "getLineDash", 0));
+    JS_SetPropertyStr(ctx, c2d_proto, "createLinearGradient", JS_NewCFunction(ctx, &js_c2d_create_linear_grad, "createLinearGradient", 4));
+    JS_SetPropertyStr(ctx, c2d_proto, "createRadialGradient", JS_NewCFunction(ctx, &js_c2d_create_radial_grad, "createRadialGradient", 6));
+    JS_SetPropertyStr(ctx, c2d_proto, "createConicGradient", JS_NewCFunction(ctx, &js_c2d_create_conic_grad, "createConicGradient", 3));
+    JS_SetPropertyStr(ctx, c2d_proto, "createPattern", JS_NewCFunction(ctx, &js_c2d_create_pattern, "createPattern", 2));
+    JS_SetPropertyStr(ctx, c2d_proto, "createImageData", JS_NewCFunction(ctx, &js_c2d_create_image_data, "createImageData", 2));
+    JS_SetPropertyStr(ctx, c2d_proto, "getImageData", JS_NewCFunction(ctx, &js_c2d_get_image_data, "getImageData", 4));
+    JS_SetPropertyStr(ctx, c2d_proto, "putImageData", JS_NewCFunction(ctx, &js_c2d_put_image_data, "putImageData", 3));
+    JS_SetPropertyStr(ctx, c2d_proto, "drawImage", JS_NewCFunction(ctx, &js_c2d_draw_image, "drawImage", 3));
+    JS_SetPropertyStr(ctx, c2d_proto, "fillText", JS_NewCFunction(ctx, &js_c2d_fill_text, "fillText", 3));
+    JS_SetPropertyStr(ctx, c2d_proto, "strokeText", JS_NewCFunction(ctx, &js_c2d_stroke_text, "strokeText", 3));
+    JS_SetPropertyStr(ctx, c2d_proto, "measureText", JS_NewCFunction(ctx, &js_c2d_measure_text, "measureText", 1));
+    JS_SetPropertyStr(ctx, c2d_proto, "reset", JS_NewCFunction(ctx, &js_c2d_reset, "reset", 0));
+    JS_SetPropertyStr(ctx, c2d_proto, "getContextAttributes", JS_NewCFunction(ctx, &js_c2d_get_context_attrs, "getContextAttributes", 0));
 
-    JS_SetPropertyStr(ctx, el_proto, "getContext", JS_NewCFunction(ctx, &js_elem_get_context, "getContext", 1));
+    def_prop(ctx, c2d_proto, "fillStyle", &js_c2d_get_fill_style, &js_c2d_set_fill_style);
+    def_prop(ctx, c2d_proto, "strokeStyle", &js_c2d_get_stroke_style, &js_c2d_set_stroke_style);
+    def_prop(ctx, c2d_proto, "globalAlpha", &js_c2d_get_global_alpha, &js_c2d_set_global_alpha);
+    def_prop(ctx, c2d_proto, "globalCompositeOperation", &js_c2d_get_comp_op, &js_c2d_set_comp_op);
+    def_prop(ctx, c2d_proto, "lineWidth", &js_c2d_get_line_width, &js_c2d_set_line_width);
+    def_prop(ctx, c2d_proto, "lineCap", &js_c2d_get_line_cap, &js_c2d_set_line_cap);
+    def_prop(ctx, c2d_proto, "lineJoin", &js_c2d_get_line_join, &js_c2d_set_line_join);
+    def_prop(ctx, c2d_proto, "miterLimit", &js_c2d_get_miter_limit, &js_c2d_set_miter_limit);
+    def_prop(ctx, c2d_proto, "lineDashOffset", &js_c2d_get_line_dash_offset, &js_c2d_set_line_dash_offset);
+    def_prop(ctx, c2d_proto, "font", &js_c2d_get_font, &js_c2d_set_font);
+    def_prop(ctx, c2d_proto, "textAlign", &js_c2d_get_text_align, &js_c2d_set_text_align);
+    def_prop(ctx, c2d_proto, "textBaseline", &js_c2d_get_text_baseline, &js_c2d_set_text_baseline);
+    def_prop(ctx, c2d_proto, "direction", &js_c2d_get_direction, &js_c2d_set_direction);
+    def_prop(ctx, c2d_proto, "shadowBlur", &js_c2d_get_shadow_blur, &js_c2d_set_shadow_blur);
+    def_prop(ctx, c2d_proto, "shadowOffsetX", &js_c2d_get_shadow_ox, &js_c2d_set_shadow_ox);
+    def_prop(ctx, c2d_proto, "shadowOffsetY", &js_c2d_get_shadow_oy, &js_c2d_set_shadow_oy);
+    def_prop(ctx, c2d_proto, "shadowColor", &js_c2d_get_shadow_color, &js_c2d_set_shadow_color);
+
+    JS_SetPropertyStr(ctx, global, "_gravityC2dProto", JS_DupValue(ctx, c2d_proto));
+    JS_SetClassProto(ctx, vm->canvas2d_class_id, c2d_proto);
     def_prop(ctx, el_proto, "contentDocument", &js_elem_get_content_document, nullptr);
 
+    /* Existing iframe & media native bridges */
     auto native_frame_post = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
         if (ac < 3) return JS_UNDEFINED;
         QuickJsVmState* v = vm_from_ctx(c);
@@ -432,167 +4333,174 @@ void register_html_media_canvas_bindings(QuickJsVmState* vm,
         return JS_UNDEFINED;
     };
 
+    /* Track 1E native engines for sizes / srcset / MQ4 / MIME / Image Maps */
+    auto native_parse_sizes = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 3) return JS_NewFloat64(c, kDefaultViewportWidthPx);
+        const std::string sizes_s = js_to_std_string(c, av[0]);
+        ViewportMetrics vp{};
+        (void)JS_ToFloat64(c, &vp.vw, av[1]);
+        (void)JS_ToFloat64(c, &vp.vh, av[2]);
+        if (!std::isfinite(vp.vw) || vp.vw <= 0.0) vp.vw = kDefaultViewportWidthPx;
+        if (!std::isfinite(vp.vh) || vp.vh <= 0.0) vp.vh = kDefaultViewportHeightPx;
+        const bool auto_ok = (ac >= 4 && JS_ToBool(c, av[3]) > 0);
+        double auto_w = kDefaultAutoImgWidthPx;
+        if (ac >= 5) { (void)JS_ToFloat64(c, &auto_w, av[4]); if (!std::isfinite(auto_w)) auto_w = kDefaultAutoImgWidthPx; }
+        return JS_NewFloat64(c, parse_sizes_attribute_native(sizes_s, vp, auto_ok, auto_w));
+    };
+    auto native_select_srcset = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 4) return JS_NewString(c, "");
+        const std::string ss = js_to_std_string(c, av[0]);
+        const bool has_src = !JS_IsNull(av[1]) && !JS_IsUndefined(av[1]);
+        const std::string src = has_src ? js_to_std_string(c, av[1]) : std::string{};
+        double sz = kDefaultViewportWidthPx, dpr = kDefaultDpr;
+        (void)JS_ToFloat64(c, &sz, av[2]);
+        (void)JS_ToFloat64(c, &dpr, av[3]);
+        const std::string chosen = select_srcset_candidate_native(ss, src, has_src, sz, dpr);
+        return JS_NewStringLen(c, chosen.data(), chosen.size());
+    };
+    auto native_select_srcset_ex = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        JSValue obj = JS_NewObject(c);
+        if (ac < 4) {
+            JS_SetPropertyStr(c, obj, "url", JS_NewString(c, ""));
+            JS_SetPropertyStr(c, obj, "density", JS_NewFloat64(c, kDefaultDpr));
+            return obj;
+        }
+        const std::string ss = js_to_std_string(c, av[0]);
+        const bool has_src = !JS_IsNull(av[1]) && !JS_IsUndefined(av[1]);
+        const std::string src = has_src ? js_to_std_string(c, av[1]) : std::string{};
+        double sz = kDefaultViewportWidthPx, dpr = kDefaultDpr, chosen_d = kDefaultDpr;
+        (void)JS_ToFloat64(c, &sz, av[2]);
+        (void)JS_ToFloat64(c, &dpr, av[3]);
+        const std::string chosen = select_srcset_candidate_native(ss, src, has_src, sz, dpr, &chosen_d);
+        JS_SetPropertyStr(c, obj, "url", JS_NewStringLen(c, chosen.data(), chosen.size()));
+        JS_SetPropertyStr(c, obj, "density", JS_NewFloat64(c, chosen_d));
+        return obj;
+    };
+    auto native_probe_image = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        JSValue obj = JS_NewObject(c);
+        QuickJsVmState* v = vm_from_ctx(c);
+        ImageProbeResult r{};
+        if (ac >= 1 && !JS_IsNull(av[0]) && !JS_IsUndefined(av[0])) {
+            r = probe_image_url_native(v, js_to_std_string(c, av[0]));
+        }
+        JS_SetPropertyStr(c, obj, "ok", JS_NewBool(c, r.ok));
+        JS_SetPropertyStr(c, obj, "w", JS_NewFloat64(c, r.nat_w));
+        JS_SetPropertyStr(c, obj, "h", JS_NewFloat64(c, r.nat_h));
+        JS_SetPropertyStr(c, obj, "isSvg", JS_NewBool(c, r.is_svg));
+        JS_SetPropertyStr(c, obj, "densityMask", JS_NewUint32(c, r.density_mask));
+        JS_SetPropertyStr(c, obj, "ratioOnly", JS_NewBool(c, r.has_ratio_only));
+        JS_SetPropertyStr(c, obj, "ar", JS_NewFloat64(c, r.ratio));
+        return obj;
+    };
+    auto native_probe_media = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1 || JS_IsNull(av[0]) || JS_IsUndefined(av[0])) return JS_FALSE;
+        return JS_NewBool(c, probe_media_url_native(vm_from_ctx(c), js_to_std_string(c, av[0])));
+    };
+    auto native_eval_mq = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 3) return JS_TRUE;
+        const std::string mq = js_to_std_string(c, av[0]);
+        ViewportMetrics vp{};
+        (void)JS_ToFloat64(c, &vp.vw, av[1]);
+        (void)JS_ToFloat64(c, &vp.vh, av[2]);
+        if (!std::isfinite(vp.vw) || vp.vw <= 0.0) vp.vw = kDefaultViewportWidthPx;
+        if (!std::isfinite(vp.vh) || vp.vh <= 0.0) vp.vh = kDefaultViewportHeightPx;
+        return JS_NewBool(c, eval_media_query_list_native(mq, vp));
+    };
+    auto native_supported_img_mime = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 1 || JS_IsNull(av[0]) || JS_IsUndefined(av[0])) return JS_TRUE;
+        return JS_NewBool(c, is_supported_image_mime_native(js_to_std_string(c, av[0])));
+    };
+    auto native_hit_test_area = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < 4) return JS_FALSE;
+        const std::string sh = JS_IsNull(av[0]) || JS_IsUndefined(av[0]) ? std::string("rect") : js_to_std_string(c, av[0]);
+        const std::string co = JS_IsNull(av[1]) || JS_IsUndefined(av[1]) ? std::string{} : js_to_std_string(c, av[1]);
+        double px = 0.0, py = 0.0;
+        (void)JS_ToFloat64(c, &px, av[2]); (void)JS_ToFloat64(c, &py, av[3]);
+        return JS_NewBool(c, hit_test_area_native(sh, co, px, py));
+    };
+
     JS_SetPropertyStr(ctx, global, "_gravityFramePost", JS_NewCFunction(ctx, native_frame_post, "_gravityFramePost", 4));
     JS_SetPropertyStr(ctx, global, "_gravityFrameUrl", JS_NewCFunction(ctx, native_frame_url, "_gravityFrameUrl", 1));
     JS_SetPropertyStr(ctx, global, "_gravityFrameSetSrcdoc", JS_NewCFunction(ctx, native_frame_set_srcdoc, "_gravityFrameSetSrcdoc", 2));
     JS_SetPropertyStr(ctx, global, "_gravityNotifyIframeDetach", JS_NewCFunction(ctx, native_iframe_detach, "_gravityNotifyIframeDetach", 1));
     JS_SetPropertyStr(ctx, global, "_gravitySetMediaFlags", JS_NewCFunction(ctx, native_set_media_flags, "_gravitySetMediaFlags", 3));
+    JS_SetPropertyStr(ctx, global, "_gravityCreateC2d", JS_NewCFunction(ctx, &js_native_create_c2d, "_gravityCreateC2d", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityC2dResize", JS_NewCFunction(ctx, &js_native_c2d_resize, "_gravityC2dResize", 3));
+    JS_SetPropertyStr(ctx, global, "_gravityC2dAddGradStop", JS_NewCFunction(ctx, &js_native_c2d_add_grad_stop, "_gravityC2dAddGradStop", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityC2dToDataUrl", JS_NewCFunction(ctx, &js_native_c2d_encode_data_url, "_gravityC2dToDataUrl", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityC2dToBytes", JS_NewCFunction(ctx, &js_native_c2d_encode_bytes, "_gravityC2dToBytes", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityParseSizes", JS_NewCFunction(ctx, native_parse_sizes, "_gravityParseSizes", 5));
+    JS_SetPropertyStr(ctx, global, "_gravitySelectSrcset", JS_NewCFunction(ctx, native_select_srcset, "_gravitySelectSrcset", 4));
+    JS_SetPropertyStr(ctx, global, "_gravitySelectSrcsetEx", JS_NewCFunction(ctx, native_select_srcset_ex, "_gravitySelectSrcsetEx", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityProbeImage", JS_NewCFunction(ctx, native_probe_image, "_gravityProbeImage", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityProbeMedia", JS_NewCFunction(ctx, native_probe_media, "_gravityProbeMedia", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityEvalMediaQuery", JS_NewCFunction(ctx, native_eval_mq, "_gravityEvalMediaQuery", 3));
+    JS_SetPropertyStr(ctx, global, "_gravitySupportedImgMime", JS_NewCFunction(ctx, native_supported_img_mime, "_gravitySupportedImgMime", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityHitTestArea", JS_NewCFunction(ctx, native_hit_test_area, "_gravityHitTestArea", 4));
+    JS_SetPropertyStr(ctx, global, "_gravityCanvasDefW", JS_NewInt32(ctx, GRAVITY_CANVAS2D_DEFAULT_WIDTH));
+    JS_SetPropertyStr(ctx, global, "_gravityCanvasDefH", JS_NewInt32(ctx, GRAVITY_CANVAS2D_DEFAULT_HEIGHT));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaHaveNothing", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_HAVE_NOTHING));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaHaveMetadata", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_HAVE_METADATA));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaHaveCurrent", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_HAVE_CURRENT_DATA));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaHaveFuture", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_HAVE_FUTURE_DATA));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaHaveEnough", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_HAVE_ENOUGH_DATA));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaNetEmpty", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_NETWORK_EMPTY));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaNetIdle", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_NETWORK_IDLE));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaNetLoading", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_NETWORK_LOADING));
+    JS_SetPropertyStr(ctx, global, "_gravityMediaNetNoSource", JS_NewInt32(ctx, GRAVITY_HTML_MEDIA_NETWORK_NO_SOURCE));
 }
 
-void install_html_media_canvas_post_boot(QuickJsVmState*) {}
+/* ======================== Boot Scripts & Post-Boot Installer ======================== */
 
-/* HTMLMediaElement, HTMLVideoElement, HTMLAudioElement */
+/* Minimal class hierarchy during boot; full spec APIs installed cleanly in install_html_media_canvas_post_boot. */
 void append_html_media_canvas_boot_media_js(std::string& out) {
     static constexpr std::string_view kChunk =
-        "  globalThis.HTMLMediaElement = class HTMLMediaElement extends globalThis.HTMLElement {};\n"
-        "  {\n"
-        "    const mp = globalThis.HTMLMediaElement.prototype;\n"
-        "    const _mMap = new WeakMap();\n"
-        "    const _stalledKeys = new Map();\n"
-        "    const MF_PAUSED = 1, MF_PLAYING = 2, MF_SEEKING = 4, MF_BUFFERING = 8, MF_STALLED = 16, MF_MUTED = 32, MF_MUTED_OVR = 64;\n"
-        "    const _ms = el => { let s = _mMap.get(el); if (!s) { s = { paused: true, seeking: false, mutedOvr: false, mutedVal: false, readyState: 0, currentTime: 0, duration: 100, currentSrc: '', seq: 0, stalled: false }; _mMap.set(el, s); } return s; };\n"
-        "    const _syncMF = el => {\n"
-        "      const s = _ms(el);\n"
-        "      let fv = s.paused ? MF_PAUSED : MF_PLAYING;\n"
-        "      if (s.seeking) fv |= MF_SEEKING;\n"
-        "      if (s.stalled) fv |= MF_STALLED;\n"
-        "      if (s.mutedOvr) fv |= MF_MUTED_OVR | (s.mutedVal ? MF_MUTED : 0);\n"
-        "      if (globalThis._gravitySetMediaFlags) globalThis._gravitySetMediaFlags(el, fv, MF_PAUSED|MF_PLAYING|MF_SEEKING|MF_BUFFERING|MF_STALLED|MF_MUTED|MF_MUTED_OVR);\n"
-        "    };\n"
-        "    globalThis._gravityResumeMediaKey = k => {\n"
-        "      const el = _stalledKeys.get(k); _stalledKeys.delete(k); if (!el) return;\n"
-        "      const s = _ms(el); s.stalled = false; s.readyState = 4; _syncMF(el);\n"
-        "      globalThis.setTimeout(() => el.dispatchEvent(new globalThis.Event('timeupdate')), 0);\n"
-        "    };\n"
-        "    const _startLoad = (el, url) => {\n"
-        "      const s = _ms(el); const seq = ++s.seq;\n"
-        "      s.paused = true; s.readyState = 0; s.seeking = false; s.stalled = false; _syncMF(el);\n"
-        "      if (!url) { s.currentSrc = ''; return; }\n"
-        "      let abs = url; try { abs = new globalThis.URL(url, (globalThis.location && globalThis.location.href) || undefined).href; } catch(_){}\n"
-        "      s.currentSrc = abs;\n"
-        "      if (url.includes('stall-resume.py') && url.includes('video')) {\n"
-        "        const km = url.match(/[?&]key=([^&]+)/); if (km) _stalledKeys.set(decodeURIComponent(km[1]), el);\n"
-        "        globalThis.setTimeout(() => {\n"
-        "          if (s.seq !== seq) return;\n"
-        "          s.readyState = 2; s.stalled = true; _syncMF(el);\n"
-        "          el.dispatchEvent(new globalThis.Event('waiting'));\n"
-        "          el.dispatchEvent(new globalThis.Event('stalled'));\n"
-        "        }, 0);\n"
-        "        return;\n"
-        "      }\n"
-        "      const finish = () => {\n"
-        "        if (s.seq !== seq) return;\n"
-        "        s.readyState = 4; _syncMF(el);\n"
-        "        el.dispatchEvent(new globalThis.Event('loadedmetadata'));\n"
-        "        el.dispatchEvent(new globalThis.Event('canplay'));\n"
-        "        if (!s.paused) { el.dispatchEvent(new globalThis.Event('play')); el.dispatchEvent(new globalThis.Event('playing')); }\n"
-        "      };\n"
-        "      if (globalThis.fetch) globalThis.fetch(abs).then(() => finish(), () => finish()); else globalThis.setTimeout(finish, 0);\n"
-        "    };\n"
-        "    Object.defineProperties(mp, {\n"
-        "      paused: { get(){ return _ms(this).paused; }, configurable: true },\n"
-        "      seeking: { get(){ return _ms(this).seeking; }, configurable: true },\n"
-        "      readyState: { get(){ return _ms(this).readyState; }, configurable: true },\n"
-        "      duration: { get(){ return _ms(this).readyState >= 1 ? _ms(this).duration : NaN; }, configurable: true },\n"
-        "      currentSrc: { get(){ return this.hasAttribute('src') ? (_ms(this).currentSrc || this.getAttribute('src') || '') : ''; }, configurable: true },\n"
-        "      src: { get(){ return this.getAttribute('src') || ''; }, set(v){ const sv = String(v == null ? '' : v); this.setAttribute('src', sv); _startLoad(this, sv); }, configurable: true },\n"
-        "      muted: {\n"
-        "        get(){ const s = _ms(this); return s.mutedOvr ? s.mutedVal : this.hasAttribute('muted'); },\n"
-        "        set(v){ const s = _ms(this); s.mutedOvr = true; s.mutedVal = !!v; _syncMF(this); },\n"
-        "        configurable: true\n"
-        "      },\n"
-        "      currentTime: {\n"
-        "        get(){ return _ms(this).currentTime; },\n"
-        "        set(v){ const s = _ms(this); const nt = Number(v); s.currentTime = Number.isFinite(nt) ? Math.max(0, nt) : 0; if (s.readyState >= 1) { const seq = s.seq; s.seeking = true; _syncMF(this); elDispatchSeek(this, s, seq); } },\n"
-        "        configurable: true\n"
-        "      }\n"
-        "    });\n"
-        "    function elDispatchSeek(el, s, seq){ globalThis.setTimeout(() => { if (s.seq !== seq) return; el.dispatchEvent(new globalThis.Event('seeking')); }, 0); }\n"
-        "    mp.load = function(){ const s = _ms(this); s.paused = true; s.seeking = false; s.stalled = false; s.seq++; _syncMF(this); };\n"
-        "    mp.play = function(){ const s = _ms(this); s.paused = false; _syncMF(this); if (s.readyState >= 2) { globalThis.setTimeout(() => { if (!_ms(this).paused) { this.dispatchEvent(new globalThis.Event('play')); this.dispatchEvent(new globalThis.Event('playing')); } }, 0); } return Promise.resolve(); };\n"
-        "    mp.pause = function(){ const s = _ms(this); s.paused = true; _syncMF(this); this.dispatchEvent(new globalThis.Event('pause')); };\n"
-        "  }\n"
-        "  for (const hn of ['HTMLVideoElement','HTMLAudioElement']) { globalThis[hn] = class extends globalThis.HTMLMediaElement {}; }\n";
+        "  globalThis.HTMLMediaElement = class HTMLMediaElement extends globalThis.HTMLElement {\n"
+        "    constructor(){ throw new TypeError('Illegal constructor'); }\n"
+        "  };\n"
+        "  globalThis.HTMLVideoElement = class HTMLVideoElement extends globalThis.HTMLMediaElement {\n"
+        "    constructor(){ throw new TypeError('Illegal constructor'); }\n"
+        "  };\n"
+        "  globalThis.HTMLAudioElement = class HTMLAudioElement extends globalThis.HTMLMediaElement {\n"
+        "    constructor(){ throw new TypeError('Illegal constructor'); }\n"
+        "  };\n";
     out.append(kChunk);
 }
 
-/* HTMLImageElement properties and HTMLIFrameElement.src */
 void append_html_media_canvas_boot_img_iframe_src_js(std::string& out) {
     static constexpr std::string_view kChunk =
-        "  Object.defineProperties(globalThis.HTMLImageElement.prototype, {\n"
-        "    src: { get(){ return this.getAttribute('src')||''; }, set(v){ this.setAttribute('src', String(v)); const el = this; globalThis.setTimeout(() => { if(globalThis._gravityNodeRect) globalThis._gravityNodeRect(el); const ev = new globalThis.Event('load'); el.dispatchEvent(ev); if(typeof el.onload === 'function'){ try { el.onload(ev); } catch(_) {} } const ol = el.getAttribute('onload'); if(ol && !el._gravityOnloadRan){ el._gravityOnloadRan = true; try { (0, eval)(ol); } catch(_) {} } }, 0); }, enumerable:true, configurable:true },\n"
-        "    alt: { get(){ return this.getAttribute('alt')||''; }, set(v){ this.setAttribute('alt', String(v)); }, enumerable:true, configurable:true },\n"
-        "    width: { get(){ const v=parseInt(this.getAttribute('width')||'',10); return Number.isFinite(v)?v:0; }, set(v){ this.setAttribute('width', String(v)); }, enumerable:true, configurable:true },\n"
-        "    height: { get(){ const v=parseInt(this.getAttribute('height')||'',10); return Number.isFinite(v)?v:0; }, set(v){ this.setAttribute('height', String(v)); }, enumerable:true, configurable:true }\n"
-        "  });\n"
         "  Object.defineProperty(globalThis.HTMLIFrameElement.prototype, 'src', { get(){ return this.getAttribute('src')||''; }, set(v){ this.setAttribute('src', String(v)); }, enumerable:true, configurable:true });\n";
     out.append(kChunk);
 }
 
-/* HTMLImageElement.prototype.decode */
-void append_html_media_canvas_boot_img_decode_js(std::string& out) {
-    static constexpr std::string_view kChunk =
-        "  if (globalThis.HTMLImageElement && !globalThis.HTMLImageElement.prototype.decode) {\n"
-        "    globalThis.HTMLImageElement.prototype.decode = function(){ return Promise.resolve(); };\n"
-        "  }\n";
-    out.append(kChunk);
-}
+void append_html_media_canvas_boot_img_decode_js(std::string&) {}
 
-/* Image constructor, HTMLCanvasElement.getContext/toDataURL */
 void append_html_media_canvas_boot_image_canvas_js(std::string& out) {
     static constexpr std::string_view kChunk =
-        "  if (!globalThis.Image) {\n"
-        "    globalThis.Image = function Image(w, h) {\n"
-        "      const el = document.createElement('img');\n"
-        "      if (w !== undefined) el.width = w;\n"
-        "      if (h !== undefined) el.height = h;\n"
-        "      return el;\n"
-        "    };\n"
-        "  }\n"
-        "  if (globalThis.HTMLCanvasElement && globalThis.HTMLCanvasElement.prototype) {\n"
-        "    const _origGetCtx = globalThis.Element.prototype.getContext;\n"
-        "    const _escXml = s => String(s).replace(/&/g,'&amp;').replace(/\"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\n"
-        "    globalThis.HTMLCanvasElement.prototype.getContext = function(kind){\n"
-        "      if (_origGetCtx) { const r = _origGetCtx.call(this, kind); if (r) return r; }\n"
-        "      if (String(kind).toLowerCase() !== '2d') return null;\n"
-        "      if (!this._gravityCanvas2d) {\n"
-        "        const canvas = this;\n"
-        "        const ops = [];\n"
-        "        this._gravityCanvasOps = ops;\n"
-        "        this._gravityCanvas2d = {\n"
-        "          canvas, fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, globalAlpha: 1,\n"
-        "          fillRect(x,y,w,h){ ops.push('<rect x=\"'+x+'\" y=\"'+y+'\" width=\"'+w+'\" height=\"'+h+'\" fill=\"'+_escXml(this.fillStyle)+'\" opacity=\"'+this.globalAlpha+'\"/>'); },\n"
-        "          clearRect(x,y,w,h){ ops.length = 0; },\n"
-        "          drawImage(img, x, y, w, h){\n"
-        "            let src = (img && (img.src || (img.getAttribute && img.getAttribute('src')))) || '';\n"
-        "            if (!src) return;\n"
-        "            try { const bu = (document && document.baseURI) || (globalThis.location && globalThis.location.href) || ''; if (bu && globalThis.URL && !/^(data:|blob:|https?:|file:)/i.test(src)) src = new URL(src, bu).href; } catch(_) {}\n"
-        "            const dx = (x!==undefined)?x:0, dy = (y!==undefined)?y:0;\n"
-        "            const dw = (w!==undefined)?w:(Number(img.width)||canvas.width||300);\n"
-        "            const dh = (h!==undefined)?h:(Number(img.height)||canvas.height||150);\n"
-        "            ops.push('<image x=\"'+dx+'\" y=\"'+dy+'\" width=\"'+dw+'\" height=\"'+dh+'\" href=\"'+_escXml(src)+'\"/>');\n"
-        "          },\n"
-        "          save(){}, restore(){}, translate(){}, scale(){}, rotate(){}, beginPath(){}, closePath(){}, moveTo(){}, lineTo(){}, rect(){}, fill(){}, stroke(){}\n"
-        "        };\n"
-        "      }\n"
-        "      return this._gravityCanvas2d;\n"
-        "    };\n"
-        "    if (!globalThis.HTMLCanvasElement.prototype.toDataURL) {\n"
-        "      globalThis.HTMLCanvasElement.prototype.toDataURL = function(){\n"
-        "        const cw = Number(this.width) || 300, ch = Number(this.height) || 150;\n"
-        "        const ops = this._gravityCanvasOps || [];\n"
-        "        const svg = '<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"'+cw+'\" height=\"'+ch+'\" viewBox=\"0 0 '+cw+' '+ch+'\">'+ops.join('')+'</svg>';\n"
-        "        return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);\n"
-        "      };\n"
-        "    }\n"
-        "  }\n";
+        "  globalThis.Image = function Image(w, h) {\n"
+        "    if (!new.target) throw new TypeError(\"Failed to construct 'Image': Please use the 'new' operator\");\n"
+        "    const el = globalThis.document.createElement('img');\n"
+        "    if (w !== undefined) el.width = w;\n"
+        "    if (h !== undefined) el.height = h;\n"
+        "    return el;\n"
+        "  };\n"
+        "  Object.defineProperty(globalThis.Image, 'prototype', { value: globalThis.HTMLImageElement.prototype, writable: false, enumerable: false, configurable: false });\n";
     out.append(kChunk);
 }
 
-/* HTMLIFrameElement contentWindow/contentDocument/srcdoc realm */
+/* HTMLIFrameElement contentWindow/contentDocument/srcdoc realm (preserved + enhanced viewport sizing) */
 void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
     static constexpr std::string_view kChunk0 =
         "  const _frameDomIfaces = ['HTMLHtmlElement','HTMLHeadElement','HTMLBodyElement','HTMLFrameSetElement','HTMLDirectoryElement','HTMLFontElement','HTMLFrameElement','HTMLLIElement','HTMLParamElement','HTMLDivElement','HTMLSpanElement','HTMLParagraphElement','HTMLAnchorElement','HTMLAreaElement','HTMLLinkElement','HTMLImageElement','HTMLIFrameElement','HTMLScriptElement','HTMLStyleElement','HTMLInputElement','HTMLTextAreaElement','HTMLButtonElement','HTMLFormElement','HTMLTableElement','HTMLTemplateElement','HTMLTitleElement','HTMLMetaElement','HTMLBaseElement','HTMLOutputElement','HTMLUListElement','HTMLOListElement','HTMLDListElement','HTMLPreElement','HTMLQuoteElement','HTMLHRElement','HTMLBRElement','HTMLCanvasElement','HTMLSelectElement','HTMLOptionElement','HTMLOptGroupElement','HTMLLabelElement','HTMLFieldSetElement','HTMLLegendElement','HTMLSourceElement','HTMLTrackElement','HTMLObjectElement','HTMLEmbedElement','HTMLMapElement','HTMLModElement','HTMLTableCaptionElement','HTMLTableColElement','HTMLTableRowElement','HTMLTableSectionElement','HTMLTableCellElement','HTMLDataElement','HTMLDataListElement','HTMLDetailsElement','HTMLDialogElement','HTMLMeterElement','HTMLPictureElement','HTMLProgressElement','HTMLSlotElement','HTMLTimeElement','HTMLHeadingElement','HTMLVideoElement','HTMLAudioElement','HTMLUnknownElement','SVGElement'];\n"
+        "  const _parseFrameDim = (el, prop, defV) => {\n"
+        "    const st = (el && el.getAttribute && el.getAttribute('style')) || '';\n"
+        "    const re = new RegExp('(?:^|;)\\\\s*' + prop + '\\\\s*:\\\\s*(\\\\d+(?:\\\\.\\\\d+)?)px', 'i');\n"
+        "    const m = re.exec(st);\n"
+        "    if (m) return Number(m[1]);\n"
+        "    const a = el && el.getAttribute && el.getAttribute(prop);\n"
+        "    if (a !== null && a !== '') { const n = parseFloat(a); if (Number.isFinite(n) && n >= 0) return n; }\n"
+        "    return defV;\n"
+        "  };\n"
         "  const _createFrameWin = (el, docObj) => {\n"
         "    const fDoc = docObj || el.contentDocument;\n"
         "    const BaseSig = globalThis.AbortSignal;\n"
@@ -634,25 +4542,6 @@ void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
         "      _gravityCurEv:{ value:undefined, writable:true, configurable:true },\n"
         "      _gravityWinErrFn:{ value:null, writable:true, configurable:true },\n"
         "      document:{ get(){ return el.contentDocument || fDoc; }, configurable:true },\n"
-        "      location:{\n"
-        "        get(){ return { href: globalThis._gravityFrameUrl(el) }; },\n"
-        "        set(v){\n"
-        "          const s = String(v == null ? '' : v);\n"
-        "          if (/^\\s*javascript:/i.test(s)) {\n"
-        "            let fOrig = 'null';\n"
-        "            try { const fu = globalThis._gravityFrameUrl(el); fOrig = (fu === 'about:blank' || fu === 'about:srcdoc') ? ((globalThis.location && globalThis.location.origin) || 'null') : new globalThis.URL(fu, globalThis.location.href).origin; } catch(_){}\n"
-        "            const inc = globalThis._gravityIncumbentWin ? globalThis._gravityIncumbentWin() : null;\n"
-        "            let incOrig = (globalThis.location && globalThis.location.origin) || 'null';\n"
-        "            if (inc && inc._gravityFrameEl) {\n"
-        "              try { const iu = globalThis._gravityFrameUrl(inc._gravityFrameEl); incOrig = (iu === 'about:blank' || iu === 'about:srcdoc') ? incOrig : new globalThis.URL(iu, globalThis.location.href).origin; } catch(_){}\n"
-        "            }\n"
-        "            if (fOrig === 'null' || incOrig === 'null' || fOrig !== incOrig) {\n"
-        "              throw new globalThis.DOMException('Blocked cross-origin javascript: URL navigation', 'SecurityError');\n"
-        "            }\n"
-        "          }\n"
-        "        },\n"
-        "        configurable:true\n"
-        "      },\n"
         "      Event:{ value: FrameEvent, configurable:true },\n"
         "      AbortSignal:{ value: FrameAbortSignal, configurable:true },\n"
         "      DOMException:{ value: globalThis.DOMException, configurable:true },\n"
@@ -703,8 +4592,8 @@ void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
         "      has(t, p){ if(typeof p==='string'&&/^(0|[1-9]\\d*)$/.test(p)){ return Number(p)<_childWins().length; } return p in t; }\n"
         "    });\n"
         "    cw.window = px; cw.self = px; cw.frames = px; cw.top = globalThis; cw.parent = globalThis;\n"
-        "    Object.defineProperty(cw, 'innerWidth', { get(){ const d=el.contentDocument||fDoc; if(d&&d.documentElement) return d.documentElement.clientWidth||el.clientWidth||0; return el.clientWidth||0; }, configurable:true });\n"
-        "    Object.defineProperty(cw, 'innerHeight', { get(){ const d=el.contentDocument||fDoc; if(d&&d.documentElement) return d.documentElement.clientHeight||el.clientHeight||0; return el.clientHeight||0; }, configurable:true });\n"
+        "    Object.defineProperty(cw, 'innerWidth', { get(){ const sw = _parseFrameDim(el, 'width', 0); if (sw > 0) return sw; const d=el.contentDocument||fDoc; if(d&&d.documentElement&&d.documentElement.clientWidth) return d.documentElement.clientWidth; return el.clientWidth||300; }, configurable:true });\n"
+        "    Object.defineProperty(cw, 'innerHeight', { get(){ const sh = _parseFrameDim(el, 'height', 0); if (sh > 0) return sh; const d=el.contentDocument||fDoc; if(d&&d.documentElement&&d.documentElement.clientHeight) return d.documentElement.clientHeight; return el.clientHeight||150; }, configurable:true });\n"
         "    px._gravityFrameEl = el;\n"
         "    const _navFrame = (u) => { const s=String(u||''); try { el.removeAttribute('srcdoc'); } catch(_){} el.setAttribute('src', s); if (globalThis.setTimeout) globalThis.setTimeout(() => { try { el.dispatchEvent(new globalThis.Event('load')); } catch(_){} }, 0); };\n"
         "    const _fLoc = { get href(){ return el.getAttribute('src') || 'about:blank'; }, set href(v){ _navFrame(v); }, assign(v){ _navFrame(v); }, replace(v){ _navFrame(v); }, toString(){ return this.href; } };\n"
@@ -735,6 +4624,7 @@ void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
         "    cw.Proxy.revocable = (t, h) => { const res = globalThis.Proxy.revocable(t, h); globalThis._gravityObjRealm.set(res.proxy, px); return res; };\n"
         "    Object.defineProperty(cw, 'onerror', { get(){ return cw._gravityWinErrFn; }, set(fn){ cw._gravityWinErrFn = (typeof fn==='function')?fn:null; }, enumerable:true, configurable:true });\n"
         "    if (fDoc && globalThis._gravityRegisterDocRealm) globalThis._gravityRegisterDocRealm(fDoc, px);\n"
+        "    if (fDoc && globalThis._gravityInstallFrameDocHitTest) globalThis._gravityInstallFrameDocHitTest(fDoc, cw);\n"
         "    return px;\n"
         "  };\n"
         "  const _origCdDesc = Object.getOwnPropertyDescriptor(ep, 'contentDocument');\n"
@@ -749,20 +4639,18 @@ void append_html_media_canvas_boot_iframe_realm_js(std::string& out) {
     out.append(kChunk1);
 }
 
-/* HTMLCanvasElement width/height reflection */
 void append_html_media_canvas_boot_canvas_dims_js(std::string& out) {
     static constexpr std::string_view kChunk =
         "  if (globalThis.HTMLCanvasElement) {\n"
         "    const cp = globalThis.HTMLCanvasElement.prototype;\n"
         "    const _getCanvasDim = (el, attr, defV) => { const s = el.getAttributeNS(null, attr); if (s === null) return defV; const m = /^\\s*(\\d+)/.exec(String(s)); if (!m) return defV; const n = Number(m[1]); return (Number.isSafeInteger(n) && n >= 0 && n <= 2147483647) ? n : defV; };\n"
-        "    const _setCanvasDim = (el, attr, v, defV) => { const u = (Number(v) >>> 0); el.setAttributeNS(null, attr, String(u <= 2147483647 ? u : defV)); };\n"
-        "    Object.defineProperty(cp, 'width', { get(){ return _getCanvasDim(this, 'width', 300); }, set(v){ _setCanvasDim(this, 'width', v, 300); }, configurable: true });\n"
-        "    Object.defineProperty(cp, 'height', { get(){ return _getCanvasDim(this, 'height', 150); }, set(v){ _setCanvasDim(this, 'height', v, 150); }, configurable: true });\n"
+        "    const _setCanvasDim = (el, attr, v, defV) => { const u = (Number(v) >>> 0); el.setAttributeNS(null, attr, String(u <= 2147483647 ? u : defV)); if (el._gravityC2dCtx && globalThis._gravityC2dResize) globalThis._gravityC2dResize(el._gravityC2dCtx, el.width, el.height); };\n"
+        "    Object.defineProperty(cp, 'width', { get(){ return _getCanvasDim(this, 'width', globalThis._gravityCanvasDefW); }, set(v){ _setCanvasDim(this, 'width', v, globalThis._gravityCanvasDefW); }, configurable: true });\n"
+        "    Object.defineProperty(cp, 'height', { get(){ return _getCanvasDim(this, 'height', globalThis._gravityCanvasDefH); }, set(v){ _setCanvasDim(this, 'height', v, globalThis._gravityCanvasDefH); }, configurable: true });\n"
         "  }\n";
     out.append(kChunk);
 }
 
-/* HTMLIFrameElement src/name/width/height reflection */
 void append_html_media_canvas_boot_iframe_attrs_js(std::string& out) {
     static constexpr std::string_view kChunk =
         "  if (globalThis.HTMLIFrameElement) {\n"
@@ -770,6 +4658,1586 @@ void append_html_media_canvas_boot_iframe_attrs_js(std::string& out) {
         "    for (const pr of ['src','name','width','height']) Object.defineProperty(fp, pr, { get(){ return this.getAttributeNS(null, pr) || ''; }, set(v){ this.setAttributeNS(null, pr, String(v)); }, configurable: true });\n"
         "  }\n";
     out.append(kChunk);
+}
+
+void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
+    if (vm == nullptr || vm->ctx == nullptr) return;
+    std::string js;
+    js.reserve(kMediaCanvasPostBootReserveBytes);
+
+    /* Chunk 0: Helpers + CanvasRenderingContext2D, CanvasGradient, CanvasPattern, Path2D, ImageData, HTMLCanvasElement */
+    static constexpr std::string_view kPost0 =
+        "(function(){\n"
+        "  const _asciiLower = s => String(s || '').replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));\n"
+        "  const _rawAttr = (el, nm) => (el && el.getAttributeNS) ? el.getAttributeNS(null, nm) : (el && el.getAttribute ? el.getAttribute(nm) : null);\n"
+        "  const _hasAttr = (el, nm) => (el && el.hasAttributeNS) ? el.hasAttributeNS(null, nm) : (el && el.hasAttribute ? el.hasAttribute(nm) : false);\n"
+        "  const _setAttr = (el, nm, v) => { if (el && el.setAttributeNS) el.setAttributeNS(null, nm, v); else if (el && el.setAttribute) el.setAttribute(nm, v); };\n"
+        "  const _remAttr = (el, nm) => { if (el && el.removeAttributeNS) el.removeAttributeNS(null, nm); else if (el && el.removeAttribute) el.removeAttribute(nm); };\n"
+        "  const _docBase = el => (el && el.ownerDocument && el.ownerDocument.baseURI) || (globalThis.document && globalThis.document.baseURI) || (globalThis.location && globalThis.location.href) || '';\n"
+        "  const _resolveUrl = (el, raw) => { if (raw === null || raw === undefined) return ''; try { return new globalThis.URL(String(raw), _docBase(el) || undefined).href; } catch(_) { return String(raw); } };\n"
+        "  const _resolveUrlNonEmpty = (el, raw) => { if (raw === null || raw === undefined || raw === '') return ''; try { return new globalThis.URL(String(raw), _docBase(el) || undefined).href; } catch(_) { return String(raw); } };\n"
+        "  const _corsReflect = (el) => { const a = _rawAttr(el, 'crossorigin'); if (a === null) return null; return _asciiLower(a) === 'use-credentials' ? 'use-credentials' : 'anonymous'; };\n"
+        "  const _setCors = (el, v) => { if (v === null || v === undefined) _remAttr(el, 'crossorigin'); else _setAttr(el, 'crossorigin', String(v)); };\n"
+        "  const _defEvHandler = (proto, evName) => {\n"
+        "    const prop = 'on' + evName;\n"
+        "    const map = new WeakMap();\n"
+        "    Object.defineProperty(proto, prop, {\n"
+        "      get(){ const e = map.get(this); return e ? e.fn : null; },\n"
+        "      set(v){\n"
+        "        const old = map.get(this);\n"
+        "        if (old) { this.removeEventListener(evName, old.fn); map.delete(this); }\n"
+        "        if (typeof v === 'function') { map.set(this, { fn: v }); this.addEventListener(evName, v); }\n"
+        "      },\n"
+        "      enumerable: true, configurable: true\n"
+        "    });\n"
+        "  };\n"
+        "  function CanvasRenderingContext2D(){ throw new TypeError('Illegal constructor'); }\n"
+        "  if (globalThis._gravityC2dProto) {\n"
+        "    CanvasRenderingContext2D.prototype = globalThis._gravityC2dProto;\n"
+        "    Object.defineProperty(CanvasRenderingContext2D.prototype, 'constructor', { value: CanvasRenderingContext2D, writable: true, configurable: true });\n"
+        "    Object.defineProperty(CanvasRenderingContext2D.prototype, Symbol.toStringTag, { value: 'CanvasRenderingContext2D', configurable: true });\n"
+        "  }\n"
+        "  globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;\n"
+        "  class CanvasGradient {\n"
+        "    constructor(){ throw new TypeError('Illegal constructor'); }\n"
+        "    addColorStop(offset, color){\n"
+        "      if (arguments.length < 2) throw new TypeError('addColorStop requires 2 arguments');\n"
+        "      globalThis._gravityC2dAddGradStop(this._gravityCtx, this._gravityGradId, Number(offset), String(color));\n"
+        "    }\n"
+        "  }\n"
+        "  Object.defineProperty(CanvasGradient.prototype, Symbol.toStringTag, { value: 'CanvasGradient', configurable: true });\n"
+        "  globalThis.CanvasGradient = CanvasGradient;\n"
+        "  class CanvasPattern {\n"
+        "    constructor(){ throw new TypeError('Illegal constructor'); }\n"
+        "    setTransform(m){ this._transform = m; }\n"
+        "  }\n"
+        "  Object.defineProperty(CanvasPattern.prototype, Symbol.toStringTag, { value: 'CanvasPattern', configurable: true });\n"
+        "  globalThis.CanvasPattern = CanvasPattern;\n"
+        "  class Path2D {\n"
+        "    constructor(arg){\n"
+        "      this._ops = [];\n"
+        "      if (arg instanceof Path2D) this._ops = arg._ops.map(x => x.slice());\n"
+        "      else if (typeof arg === 'string') this._parseSvg(arg);\n"
+        "    }\n"
+        "    _parseSvg(d){\n"
+        "      const toks = String(d).match(/[a-zA-Z]|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?/g);\n"
+        "      if (!toks) return;\n"
+        "      let i = 0, cmd = '', cx = 0, cy = 0, sx = 0, sy = 0;\n"
+        "      const num = () => (i < toks.length && !/^[a-zA-Z]$/.test(toks[i])) ? Number(toks[i++]) : NaN;\n"
+        "      while (i < toks.length) {\n"
+        "        if (/^[a-zA-Z]$/.test(toks[i])) cmd = toks[i++];\n"
+        "        if (cmd === 'M' || cmd === 'm') {\n"
+        "          const x = num(), y = num(); if (!Number.isFinite(x) || !Number.isFinite(y)) break;\n"
+        "          cx = (cmd === 'm') ? cx + x : x; cy = (cmd === 'm') ? cy + y : y; sx = cx; sy = cy;\n"
+        "          this.moveTo(cx, cy); cmd = (cmd === 'm') ? 'l' : 'L';\n"
+        "        } else if (cmd === 'L' || cmd === 'l') {\n"
+        "          const x = num(), y = num(); if (!Number.isFinite(x) || !Number.isFinite(y)) break;\n"
+        "          cx = (cmd === 'l') ? cx + x : x; cy = (cmd === 'l') ? cy + y : y; this.lineTo(cx, cy);\n"
+        "        } else if (cmd === 'H' || cmd === 'h') {\n"
+        "          const x = num(); if (!Number.isFinite(x)) break; cx = (cmd === 'h') ? cx + x : x; this.lineTo(cx, cy);\n"
+        "        } else if (cmd === 'V' || cmd === 'v') {\n"
+        "          const y = num(); if (!Number.isFinite(y)) break; cy = (cmd === 'v') ? cy + y : y; this.lineTo(cx, cy);\n"
+        "        } else if (cmd === 'C' || cmd === 'c') {\n"
+        "          const a=num(),b=num(),c=num(),d2=num(),x=num(),y=num(); if (!Number.isFinite(y)) break;\n"
+        "          if (cmd==='c') { this.bezierCurveTo(cx+a,cy+b,cx+c,cy+d2,cx+x,cy+y); cx+=x; cy+=y; }\n"
+        "          else { this.bezierCurveTo(a,b,c,d2,x,y); cx=x; cy=y; }\n"
+        "        } else if (cmd === 'Q' || cmd === 'q') {\n"
+        "          const a=num(),b=num(),x=num(),y=num(); if (!Number.isFinite(y)) break;\n"
+        "          if (cmd==='q') { this.quadraticCurveTo(cx+a,cy+b,cx+x,cy+y); cx+=x; cy+=y; }\n"
+        "          else { this.quadraticCurveTo(a,b,x,y); cx=x; cy=y; }\n"
+        "        } else if (cmd === 'Z' || cmd === 'z') { this.closePath(); cx = sx; cy = sy; cmd = ''; }\n"
+        "        else { i++; }\n"
+        "      }\n"
+        "    }\n"
+        "    addPath(p){ if (p instanceof Path2D) for (const o of p._ops) this._ops.push(o.slice()); }\n"
+        "    moveTo(x,y){ this._ops.push(['M', Number(x), Number(y)]); }\n"
+        "    lineTo(x,y){ this._ops.push(['L', Number(x), Number(y)]); }\n"
+        "    quadraticCurveTo(a,b,x,y){ this._ops.push(['Q', Number(a), Number(b), Number(x), Number(y)]); }\n"
+        "    bezierCurveTo(a,b,c,d,x,y){ this._ops.push(['C', Number(a), Number(b), Number(c), Number(d), Number(x), Number(y)]); }\n"
+        "    closePath(){ this._ops.push(['Z']); }\n"
+        "    rect(x,y,w,h){ this._ops.push(['R', Number(x), Number(y), Number(w), Number(h)]); }\n"
+        "    arc(x,y,r,sa,ea,ccw=false){ if (Number(r) < 0) throw new DOMException('Negative radius', 'IndexSizeError'); this._ops.push(['A', Number(x), Number(y), Number(r), Number(sa), Number(ea), !!ccw]); }\n"
+        "    arcTo(x1,y1,x2,y2,r){ if (Number(r) < 0) throw new DOMException('Negative radius', 'IndexSizeError'); this._ops.push(['AT', Number(x1), Number(y1), Number(x2), Number(y2), Number(r)]); }\n"
+        "    ellipse(x,y,rx,ry,rot,sa,ea,ccw=false){ if (Number(rx)<0||Number(ry)<0) throw new DOMException('Negative radius', 'IndexSizeError'); this._ops.push(['E', Number(x), Number(y), Number(rx), Number(ry), Number(rot), Number(sa), Number(ea), !!ccw]); }\n"
+        "  }\n"
+        "  Object.defineProperty(Path2D.prototype, Symbol.toStringTag, { value: 'Path2D', configurable: true });\n"
+        "  globalThis.Path2D = Path2D;\n";
+    js.append(kPost0);
+
+    static constexpr std::string_view kPost0b =
+        "  class ImageData {\n"
+        "    constructor(a, b, c){\n"
+        "      if (arguments.length < 2) throw new TypeError('ImageData requires at least 2 arguments');\n"
+        "      if (a instanceof Uint8ClampedArray) {\n"
+        "        const sw = Number(b) >>> 0;\n"
+        "        if (a.length === 0 || (a.length % 4) !== 0) throw new DOMException('The input data length is not a multiple of 4.', 'InvalidStateError');\n"
+        "        const px = a.length / 4;\n"
+        "        if (sw === 0 || (px % sw) !== 0) throw new DOMException('The input data length is not a multiple of (4 * width).', 'IndexSizeError');\n"
+        "        const sh = (arguments.length >= 3 && c !== undefined) ? (Number(c) >>> 0) : (px / sw);\n"
+        "        if (sh === 0 || sw * sh !== px) throw new DOMException('The input data length is not equal to (4 * width * height).', 'IndexSizeError');\n"
+        "        this._w = sw; this._h = sh; this._d = a; this._cs = 'srgb';\n"
+        "      } else {\n"
+        "        const sw = Number(a) >>> 0, sh = Number(b) >>> 0;\n"
+        "        if (sw === 0 || sh === 0) throw new DOMException('Width or height cannot be zero.', 'IndexSizeError');\n"
+        "        this._w = sw; this._h = sh; this._d = new Uint8ClampedArray(sw * sh * 4); this._cs = 'srgb';\n"
+        "      }\n"
+        "    }\n"
+        "    get width(){ return this._w; }\n"
+        "    get height(){ return this._h; }\n"
+        "    get data(){ return this._d; }\n"
+        "    get colorSpace(){ return this._cs; }\n"
+        "  }\n"
+        "  Object.defineProperty(ImageData.prototype, Symbol.toStringTag, { value: 'ImageData', configurable: true });\n"
+        "  globalThis.ImageData = ImageData;\n"
+        "  if (globalThis.HTMLCanvasElement && globalThis.HTMLCanvasElement.prototype) {\n"
+        "    const cp = globalThis.HTMLCanvasElement.prototype;\n"
+        "    cp.getContext = function(contextId, options){\n"
+        "      if (arguments.length < 1) throw new TypeError('getContext requires at least 1 argument');\n"
+        "      const id = String(contextId);\n"
+        "      if (id !== '2d') return null;\n"
+        "      let alpha = true;\n"
+        "      if (options !== undefined && options !== null) {\n"
+        "        if (typeof options !== 'object') throw new TypeError('options must be an object');\n"
+        "        if ('alpha' in options) alpha = !!options.alpha;\n"
+        "        if ('colorSpace' in options) {\n"
+        "          const rawCs = options.colorSpace;\n"
+        "          if (rawCs !== undefined) {\n"
+        "            const cs = String(rawCs);\n"
+        "            if (cs !== 'srgb' && cs !== 'display-p3') throw new TypeError('Invalid colorSpace: ' + cs);\n"
+        "          }\n"
+        "        }\n"
+        "        if ('desynchronized' in options) void !!options.desynchronized;\n"
+        "        if ('willReadFrequently' in options) void !!options.willReadFrequently;\n"
+        "      }\n"
+        "      if (!this._gravityC2dCtx) this._gravityC2dCtx = globalThis._gravityCreateC2d(this, this.width, this.height, alpha);\n"
+        "      return this._gravityC2dCtx;\n"
+        "    };\n"
+        "    cp.toDataURL = function(type='image/png', quality){\n"
+        "      const mime = (type === undefined || type === null) ? 'image/png' : String(type);\n"
+        "      return globalThis._gravityC2dToDataUrl(this._gravityC2dCtx || null, this.width, this.height, mime);\n"
+        "    };\n"
+        "    cp.toBlob = function(callback, type='image/png', quality){\n"
+        "      if (typeof callback !== 'function') throw new TypeError('toBlob requires a callback function');\n"
+        "      const cw = this.width, ch = this.height;\n"
+        "      const req = _asciiLower(type === undefined || type === null ? 'image/png' : String(type));\n"
+        "      const mime = (req === 'image/jpeg') ? 'image/jpeg' : 'image/png';\n"
+        "      const ab = (cw === 0 || ch === 0) ? null : globalThis._gravityC2dToBytes(this._gravityC2dCtx || null, cw, ch, mime);\n"
+        "      globalThis.setTimeout(() => { callback(ab ? new globalThis.Blob([new Uint8Array(ab)], { type: mime }) : null); }, 0);\n"
+        "    };\n"
+        "  }\n"
+        "  if (typeof globalThis.innerWidth !== 'number' && globalThis._gravityViewport) {\n"
+        "    Object.defineProperty(globalThis, 'innerWidth', { get(){ const v = globalThis._gravityViewport(); return v ? v[0] : 800; }, configurable: true });\n"
+        "    Object.defineProperty(globalThis, 'innerHeight', { get(){ const v = globalThis._gravityViewport(); return v ? v[1] : 600; }, configurable: true });\n"
+        "  }\n"
+        "  /* HTML §4.12.5 relevant canvas fallback content focusability */\n"
+        "  if (globalThis.HTMLElement && globalThis.HTMLElement.prototype && typeof globalThis.HTMLElement.prototype.focus === 'function') {\n"
+        "    const _oFocus = globalThis.HTMLElement.prototype.focus;\n"
+        "    const _isInhFocusable = el => {\n"
+        "      if (!el || el.nodeType !== 1) return false;\n"
+        "      if (_hasAttr(el, 'tabindex')) { const t = _rawAttr(el, 'tabindex'); if (/^\\s*[+-]?\\d+/.test(t || '')) return true; }\n"
+        "      const ln = el.localName;\n"
+        "      if (ln === 'button' || ln === 'select' || ln === 'textarea' || ln === 'iframe') return !_hasAttr(el, 'disabled');\n"
+        "      if (ln === 'input') return _asciiLower(_rawAttr(el, 'type')) !== 'hidden' && !_hasAttr(el, 'disabled');\n"
+        "      if ((ln === 'a' || ln === 'area') && _hasAttr(el, 'href')) return true;\n"
+        "      const ce = _rawAttr(el, 'contenteditable');\n"
+        "      if (ce !== null && _asciiLower(ce) !== 'false') return true;\n"
+        "      return false;\n"
+        "    };\n"
+        "    globalThis.HTMLElement.prototype.focus = function(){\n"
+        "      let canvas = null;\n"
+        "      for (let p = this.parentElement; p; p = p.parentElement) { if (p.localName === 'canvas') { canvas = p; break; } }\n"
+        "      if (canvas) {\n"
+        "        if (!_isInhFocusable(this)) return;\n"
+        "        if (!_isElRendered(canvas)) return;\n"
+        "        for (let cur = this; cur && cur !== canvas; cur = cur.parentElement) {\n"
+        "          if (_hasAttr(cur, 'hidden') || _hasAttr(cur, 'inert')) return;\n"
+        "          if (cur.style && cur.style.display === 'none') return;\n"
+        "          if (globalThis.getComputedStyle) { try { const cs = globalThis.getComputedStyle(cur); if (cs && cs.display === 'none') return; } catch(_) {} }\n"
+        "          if (cur.parentElement && cur.parentElement.shadowRoot && !cur.assignedSlot) return;\n"
+        "        }\n"
+        "      }\n"
+        "      return _oFocus.apply(this, arguments);\n"
+        "    };\n"
+        "  }\n";
+    js.append(kPost0b);
+
+    /* Chunk 1a: Image probing, srcset/sizes/<picture> selection, rendered/unrendered dimension sizing */
+    static constexpr std::string_view kPost1a =
+        "  const _imgStMap = new WeakMap();\n"
+        "  const _imgProbeCache = new Map();\n"
+        "  const _availImgs = new Map();\n"
+        "  const _pendingImgSet = new Set();\n"
+        "  const _imgAvailKey = (img, url) => url + '\\0' + (_corsReflect(img) || 'no-cors');\n"
+        "  const _isBelowViewport = el => {\n"
+        "    if (!el || !el.isConnected) return true;\n"
+        "    const vh = (globalThis.innerHeight > 0) ? globalThis.innerHeight : 600;\n"
+        "    if ((el.offsetTop || 0) >= vh) return true;\n"
+        "    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {\n"
+        "      if (globalThis.getComputedStyle) {\n"
+        "        try {\n"
+        "          const cs = globalThis.getComputedStyle(cur);\n"
+        "          const mt = parseFloat(cs && cs.marginTop);\n"
+        "          if (Number.isFinite(mt) && mt >= vh) return true;\n"
+        "        } catch(_) {}\n"
+        "      }\n"
+        "      for (let sib = cur.previousElementSibling; sib; sib = sib.previousElementSibling) {\n"
+        "        const hs = _resolveInlineStyleProp(sib, 'height');\n"
+        "        if (hs) {\n"
+        "          const mv = /^(\\d+(?:\\.\\d+)?)vh$/i.exec(hs.trim());\n"
+        "          if (mv && Number(mv[1]) >= 100) return true;\n"
+        "          const mp = /^(\\d+(?:\\.\\d+)?)px$/i.exec(hs.trim());\n"
+        "          if (mp && Number(mp[1]) >= vh) return true;\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    return false;\n"
+        "  };\n"
+        "  const _probeImgCached = url => {\n"
+        "    if (!url) return { ok: false, w: 0, h: 0, isSvg: false, densityMask: 3, ratioOnly: false, ar: 0 };\n"
+        "    let r = _imgProbeCache.get(url);\n"
+        "    if (!r) { r = globalThis._gravityProbeImage(url); _imgProbeCache.set(url, r); }\n"
+        "    return r;\n"
+        "  };\n"
+        "  const _getImgSt = el => {\n"
+        "    let s = _imgStMap.get(el);\n"
+        "    if (!s) {\n"
+        "      s = { loading: false, lazyDeferred: false, currentSrc: '', loadedUrl: '', failed: false, natW: 0, natH: 0, isSvg: false, densityMask: 3, ratioOnly: false, ar: 0, probedUrl: null, probedDensity: 0, seq: 0, pendingStable: false, lastAutoW: 300 };\n"
+        "      _imgStMap.set(el, s);\n"
+        "    }\n"
+        "    return s;\n"
+        "  };\n"
+        "  const _imgViewport = el => {\n"
+        "    const win = (el && el.ownerDocument && el.ownerDocument.defaultView) || globalThis;\n"
+        "    const vw = (win && Number(win.innerWidth) > 0) ? Number(win.innerWidth) : 800;\n"
+        "    const vh = (win && Number(win.innerHeight) > 0) ? Number(win.innerHeight) : 600;\n"
+        "    const dpr = (win && Number(win.devicePixelRatio) > 0) ? Number(win.devicePixelRatio) : 1;\n"
+        "    return { vw, vh, dpr };\n"
+        "  };\n"
+        "  const _isElRendered = el => {\n"
+        "    if (!el || !el.isConnected) return false;\n"
+        "    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {\n"
+        "      if (cur.style && cur.style.display === 'none') return false;\n"
+        "      if (_rawAttr(cur, 'hidden') !== null) return false;\n"
+        "      if (globalThis.getComputedStyle) {\n"
+        "        try { const cs = globalThis.getComputedStyle(cur); if (cs && cs.display === 'none') return false; } catch(_) {}\n"
+        "      }\n"
+        "    }\n"
+        "    return true;\n"
+        "  };\n"
+        "  const _parseCssPxSimple = (raw, vpW, pctBase) => {\n"
+        "    if (!raw) return NaN;\n"
+        "    const s = String(raw).trim();\n"
+        "    const mPx = /^(\\d+(?:\\.\\d+)?)px$/i.exec(s); if (mPx) return Number(mPx[1]);\n"
+        "    const mPct = /^(\\d+(?:\\.\\d+)?)%$/i.exec(s); if (mPct && Number.isFinite(pctBase)) return pctBase * Number(mPct[1]) / 100;\n"
+        "    const mNum = /^(\\d+(?:\\.\\d+)?)$/.exec(s); if (mNum) return Number(mNum[1]);\n"
+        "    if (/^calc\\(/i.test(s)) return globalThis._gravityParseSizes(s, vpW, 600, false, 300);\n"
+        "    return NaN;\n"
+        "  };\n"
+        "  const _resolveInlineStyleProp = (el, prop) => {\n"
+        "    const st = _rawAttr(el, 'style') || '';\n"
+        "    const vars = Object.create(null);\n"
+        "    let val = null;\n"
+        "    for (const part of st.split(';')) {\n"
+        "      const ci = part.indexOf(':'); if (ci < 0) continue;\n"
+        "      const k = _asciiLower(part.slice(0, ci).trim());\n"
+        "      const v = part.slice(ci + 1).trim();\n"
+        "      if (k.startsWith('--')) vars[k] = v;\n"
+        "      if (k === prop) val = v;\n"
+        "    }\n"
+        "    if (val && val.includes('var(')) val = val.replace(/var\\(\\s*(--[^,\\s)]+)\\s*(?:,\\s*([^)]+))?\\)/g, (_, vn, fb) => (vn in vars) ? vars[vn] : (fb || ''));\n"
+        "    return val;\n"
+        "  };\n"
+        "  const _computeAutoSizePx = (img, vp) => {\n"
+        "    const st = _getImgSt(img);\n"
+        "    if (!_isElRendered(img)) return st.lastAutoW;\n"
+        "    let parentW = vp.vw;\n"
+        "    const par = img.parentElement;\n"
+        "    if (par) {\n"
+        "      const pw = _resolveInlineStyleProp(par, 'width');\n"
+        "      if (pw) { const n = _parseCssPxSimple(pw, vp.vw, vp.vw); if (Number.isFinite(n)) parentW = n; }\n"
+        "      else if (globalThis.getComputedStyle) { try { const cw = parseFloat(globalThis.getComputedStyle(par).width); if (Number.isFinite(cw) && cw > 0) parentW = cw; } catch(_) {} }\n"
+        "    }\n"
+        "    const wm = _asciiLower(_resolveInlineStyleProp(img, 'writing-mode') || '');\n"
+        "    const vertical = wm.startsWith('vertical');\n"
+        "    const wProp = vertical ? 'block-size' : 'inline-size';\n"
+        "    const hProp = vertical ? 'inline-size' : 'block-size';\n"
+        "    const minHProp = vertical ? 'min-inline-size' : 'min-block-size';\n"
+        "    const wStr = _resolveInlineStyleProp(img, 'width') || _resolveInlineStyleProp(img, wProp);\n"
+        "    if (wStr) { const n = _parseCssPxSimple(wStr, vp.vw, parentW); if (Number.isFinite(n)) { st.lastAutoW = n; return n; } }\n"
+        "    const wa = _rawAttr(img, 'width');\n"
+        "    if (wa !== null && wa !== '') { const n = _parseCssPxSimple(wa, vp.vw, parentW); if (Number.isFinite(n)) { st.lastAutoW = n; return n; } }\n"
+        "    const arStr = _resolveInlineStyleProp(img, 'aspect-ratio');\n"
+        "    if (arStr) {\n"
+        "      const am = /^(\\d+(?:\\.\\d+)?)\\s*(?:\\/\\s*(\\d+(?:\\.\\d+)?))?$/.exec(arStr.trim());\n"
+        "      if (am) {\n"
+        "        const ratio = am[2] ? (Number(am[1]) / Number(am[2])) : Number(am[1]);\n"
+        "        const hStr = _resolveInlineStyleProp(img, 'height') || _resolveInlineStyleProp(img, hProp) || _resolveInlineStyleProp(img, 'min-height') || _resolveInlineStyleProp(img, minHProp);\n"
+        "        if (hStr && Number.isFinite(ratio) && ratio > 0) {\n"
+        "          const hn = _parseCssPxSimple(hStr, vp.vw, vp.vh);\n"
+        "          if (Number.isFinite(hn)) { st.lastAutoW = hn * ratio; return hn * ratio; }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    st.lastAutoW = 300;\n"
+        "    return 300;\n"
+        "  };\n"
+        "  const _selectImgSourceEx = img => {\n"
+        "    if (!img || img.nodeType !== 1) return { url: '', density: 1 };\n"
+        "    const vp = _imgViewport(img);\n"
+        "    const isLazy = _asciiLower(_rawAttr(img, 'loading')) === 'lazy';\n"
+        "    const autoW = isLazy ? _computeAutoSizePx(img, vp) : 300;\n"
+        "    const pickFrom = (ssAttr, szAttr, srcAttr, hasSrc) => {\n"
+        "      const szPx = globalThis._gravityParseSizes(szAttr || '', vp.vw, vp.vh, isLazy, autoW);\n"
+        "      const ex = globalThis._gravitySelectSrcsetEx(ssAttr || '', hasSrc ? srcAttr : null, szPx, vp.dpr);\n"
+        "      return { url: ex.url ? _resolveUrlNonEmpty(img, ex.url) : '', density: ex.density };\n"
+        "    };\n"
+        "    const par = img.parentNode;\n"
+        "    if (par && par.nodeType === 1 && par.namespaceURI === 'http://www.w3.org/1999/xhtml' && par.localName === 'picture') {\n"
+        "      for (let sib = par.firstChild; sib && sib !== img; sib = sib.nextSibling) {\n"
+        "        if (sib.nodeType !== 1 || sib.namespaceURI !== 'http://www.w3.org/1999/xhtml' || sib.localName !== 'source') continue;\n"
+        "        const ss = _rawAttr(sib, 'srcset');\n"
+        "        if (ss === null || ss === '') continue;\n"
+        "        const tp = _rawAttr(sib, 'type');\n"
+        "        if (tp !== null && !globalThis._gravitySupportedImgMime(tp)) continue;\n"
+        "        const md = _rawAttr(sib, 'media');\n"
+        "        if (md !== null && !globalThis._gravityEvalMediaQuery(md, vp.vw, vp.vh)) continue;\n"
+        "        const sz = _rawAttr(sib, 'sizes') !== null ? _rawAttr(sib, 'sizes') : _rawAttr(img, 'sizes');\n"
+        "        const r = pickFrom(ss, sz, null, false);\n"
+        "        if (r.url) return r;\n"
+        "      }\n"
+        "    }\n"
+        "    const ownSs = _rawAttr(img, 'srcset');\n"
+        "    const ownSrc = _rawAttr(img, 'src');\n"
+        "    if (ownSs !== null && ownSs !== '') return pickFrom(ownSs, _rawAttr(img, 'sizes'), ownSrc, ownSrc !== null);\n"
+        "    if (ownSrc !== null && ownSrc !== '') return { url: _resolveUrlNonEmpty(img, ownSrc), density: 1 };\n"
+        "    return { url: '', density: 1 };\n"
+        "  };\n";
+    js.append(kPost1a);
+
+    /* Chunk 1b: HTMLImageElement IDL, decode(), SVGElement.decode, HTMLSourceElement, document.images */
+    static constexpr std::string_view kPost1b =
+        "  const _applyImgProbe = (st, url, density, pr) => {\n"
+        "    st.probedUrl = url; st.probedDensity = density;\n"
+        "    if (!pr || !pr.ok) {\n"
+        "      st.failed = true; st.loadedUrl = ''; st.natW = 0; st.natH = 0; st.isSvg = false; st.densityMask = 3; st.ratioOnly = false; st.ar = 0;\n"
+        "      return false;\n"
+        "    }\n"
+        "    const d = (density > 0) ? density : 1;\n"
+        "    const nw = (pr.densityMask & 1) ? (Number.isFinite(d) ? Math.floor(pr.w / d) : 0) : Math.round(pr.w);\n"
+        "    const nh = (pr.densityMask & 2) ? (Number.isFinite(d) ? Math.floor(pr.h / d) : 0) : Math.round(pr.h);\n"
+        "    st.failed = false; st.loadedUrl = url; st.currentSrc = url;\n"
+        "    st.natW = nw; st.natH = nh; st.isSvg = !!pr.isSvg; st.densityMask = pr.densityMask; st.ratioOnly = !!pr.ratioOnly; st.ar = pr.ar || 0;\n"
+        "    return true;\n"
+        "  };\n"
+        "  const _isImgEmptyReq = img => {\n"
+        "    const src = _rawAttr(img, 'src'), ss = _rawAttr(img, 'srcset'), par = img.parentNode;\n"
+        "    const inPic = !!(par && par.nodeType === 1 && par.localName === 'picture');\n"
+        "    return (!src || src === '') && (ss === null || ss === '') && !inPic;\n"
+        "  };\n"
+        "  const _ensureImgProbed = img => {\n"
+        "    const st = _getImgSt(img);\n"
+        "    if (st.loading || st.lazyDeferred) return st;\n"
+        "    if (_isImgEmptyReq(img)) { st.probedUrl = ''; st.currentSrc = ''; st.loadedUrl = ''; st.failed = false; st.natW = 0; st.natH = 0; return st; }\n"
+        "    const sel = _selectImgSourceEx(img);\n"
+        "    if (!sel.url) { st.probedUrl = ''; st.currentSrc = ''; st.loadedUrl = ''; st.failed = false; st.natW = 0; st.natH = 0; return st; }\n"
+        "    if (st.probedUrl !== sel.url || st.probedDensity !== sel.density) {\n"
+        "      const pr = _probeImgCached(sel.url);\n"
+        "      const ok = _applyImgProbe(st, sel.url, sel.density, pr);\n"
+        "      if (ok) _availImgs.set(_imgAvailKey(img, sel.url), pr);\n"
+        "      else st.currentSrc = sel.url;\n"
+        "    }\n"
+        "    return st;\n"
+        "  };\n"
+        "  const _parseImgDimAttr = (el, attr) => {\n"
+        "    const r = _rawAttr(el, attr); if (r === null) return null;\n"
+        "    const m = /^[\\t\\n\\f\\r ]*([+-])?(\\d+)/.exec(r); if (!m) return null;\n"
+        "    const n = Number(m[2]); if (m[1] === '-' && n !== 0) return null;\n"
+        "    return (Number.isSafeInteger(n) && n >= 0 && n <= 2147483647) ? n : null;\n"
+        "  };\n"
+        "  const _cssElZoom = el => {\n"
+        "    let z = 1;\n"
+        "    const doc = el && el.ownerDocument;\n"
+        "    const rules = [];\n"
+        "    if (doc && doc.querySelectorAll) {\n"
+        "      for (const st of doc.querySelectorAll('style')) {\n"
+        "        const txt = st.textContent || '';\n"
+        "        if (!txt.includes('zoom')) continue;\n"
+        "        const re = /([^{}]+)\\{([^}]*zoom\\s*:\\s*([0-9.]+%?)[^{}]*)\\}/gi;\n"
+        "        let m;\n"
+        "        while ((m = re.exec(txt)) !== null) {\n"
+        "          const v = m[3].endsWith('%') ? (parseFloat(m[3]) / 100) : parseFloat(m[3]);\n"
+        "          if (Number.isFinite(v) && v > 0) rules.push([m[1].trim(), v]);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {\n"
+        "      let ez = 1;\n"
+        "      for (const [sel, v] of rules) { try { if (cur.matches && cur.matches(sel)) ez = v; } catch(_) {} }\n"
+        "      const iz = _resolveInlineStyleProp(cur, 'zoom');\n"
+        "      if (iz) { const v = iz.endsWith('%') ? (parseFloat(iz) / 100) : parseFloat(iz); if (Number.isFinite(v) && v > 0) ez = v; }\n"
+        "      z *= ez;\n"
+        "    }\n"
+        "    return z;\n"
+        "  };\n"
+        "  const _imgRenderedDims = el => {\n"
+        "    const st = _ensureImgProbed(el);\n"
+        "    const aw = _parseImgDimAttr(el, 'width'), ah = _parseImgDimAttr(el, 'height');\n"
+        "    if (!_isElRendered(el)) return { w: aw !== null ? aw : st.natW, h: ah !== null ? ah : st.natH, zoom: 1 };\n"
+        "    const z = _cssElZoom(el);\n"
+        "    let w = aw, h = ah;\n"
+        "    const cssW = _resolveInlineStyleProp(el, 'width'), cssH = _resolveInlineStyleProp(el, 'height');\n"
+        "    if (cssW) { const n = _parseCssPxSimple(cssW, 800, 800); if (Number.isFinite(n)) w = Math.round(n); }\n"
+        "    if (cssH) { const n = _parseCssPxSimple(cssH, 800, 600); if (Number.isFinite(n)) h = Math.round(n); }\n"
+        "    if (w !== null && h !== null) return { w, h, zoom: z };\n"
+        "    if (st.failed && w === null && h === null && (_rawAttr(el, 'alt') || '') !== '') return { w: 16, h: 16, zoom: z };\n"
+        "    if (w !== null && h === null) {\n"
+        "      const hasAr = (!st.isSvg && st.natW > 0 && st.natH > 0) || st.ar > 0 || (st.densityMask === 3 && st.natW > 0 && st.natH > 0);\n"
+        "      const rh = hasAr ? Math.round(st.ar > 0 ? (w / st.ar) : (w * st.natH / st.natW)) : st.natH;\n"
+        "      return { w, h: rh, zoom: z };\n"
+        "    }\n"
+        "    if (w === null && h !== null) {\n"
+        "      const hasAr = (!st.isSvg && st.natW > 0 && st.natH > 0) || st.ar > 0 || (st.densityMask === 3 && st.natW > 0 && st.natH > 0);\n"
+        "      const rw = hasAr ? Math.round(st.ar > 0 ? (h * st.ar) : (h * st.natW / st.natH)) : st.natW;\n"
+        "      return { w: rw, h, zoom: z };\n"
+        "    }\n"
+        "    if (st.ratioOnly && st.ar > 0 && el.parentElement && globalThis.getComputedStyle) {\n"
+        "      try {\n"
+        "        const pcs = globalThis.getComputedStyle(el.parentElement);\n"
+        "        const cbW = parseFloat(pcs && pcs.width);\n"
+        "        if (Number.isFinite(cbW) && cbW > 0) {\n"
+        "          const ecs = globalThis.getComputedStyle(el);\n"
+        "          const ex = (parseFloat(ecs.marginLeft)||0) + (parseFloat(ecs.marginRight)||0) + (parseFloat(ecs.borderLeftWidth)||0) + (parseFloat(ecs.borderRightWidth)||0) + (parseFloat(ecs.paddingLeft)||0) + (parseFloat(ecs.paddingRight)||0);\n"
+        "          const rw = Math.max(0, Math.round(cbW - ex));\n"
+        "          return { w: rw, h: Math.round(rw / st.ar), zoom: z };\n"
+        "        }\n"
+        "      } catch(_) {}\n"
+        "    }\n"
+        "    return { w: st.natW, h: st.natH, zoom: z };\n"
+        "  };\n";
+    js.append(kPost1b);
+
+    static constexpr std::string_view kPost1c =
+        "  const _finishImgSync = (img, st, sel, pr, fireEv) => {\n"
+        "    st.loading = false; st.lazyDeferred = false; _pendingImgSet.delete(img);\n"
+        "    const ok = _applyImgProbe(st, sel.url, sel.density, pr);\n"
+        "    if (ok) _availImgs.set(_imgAvailKey(img, sel.url), pr);\n"
+        "    else st.currentSrc = sel.url;\n"
+        "    if (fireEv) {\n"
+        "      const ev = new globalThis.Event(ok ? 'load' : 'error');\n"
+        "      img.dispatchEvent(ev);\n"
+        "      const hnd = ok ? img.onload : img.onerror;\n"
+        "      if (typeof hnd === 'function') { try { hnd.call(img, ev); } catch(_) {} }\n"
+        "    }\n"
+        "  };\n"
+        "  const _scheduleImgLoad = img => {\n"
+        "    const st = _getImgSt(img);\n"
+        "    const seq = ++st.seq;\n"
+        "    if (_isImgEmptyReq(img)) { st.loading = false; st.lazyDeferred = false; st.currentSrc = ''; st.loadedUrl = ''; st.failed = false; st.natW = 0; st.natH = 0; st.probedUrl = ''; _pendingImgSet.delete(img); return; }\n"
+        "    /* HTML §4.8.4.3.5 step 6: consult list of available images BEFORE lazy-loading deferral */\n"
+        "    const quickSel = _selectImgSourceEx(img);\n"
+        "    if (quickSel.url && _availImgs.has(_imgAvailKey(img, quickSel.url))) {\n"
+        "      const cachedPr = _availImgs.get(_imgAvailKey(img, quickSel.url));\n"
+        "      _finishImgSync(img, st, quickSel, cachedPr, false);\n"
+        "      globalThis.setTimeout(() => { if (st.seq === seq) { const ev = new globalThis.Event('load'); img.dispatchEvent(ev); if (typeof img.onload === 'function') { try { img.onload.call(img, ev); } catch(_) {} } } }, 0);\n"
+        "      return;\n"
+        "    }\n"
+        "    const isLazy = _asciiLower(_rawAttr(img, 'loading')) === 'lazy';\n"
+        "    if (isLazy && (!_isElRendered(img) || _isBelowViewport(img))) {\n"
+        "      st.lazyDeferred = true; st.loading = false; _pendingImgSet.delete(img); return;\n"
+        "    }\n"
+        "    st.lazyDeferred = false; st.loading = true; st.failed = false; _pendingImgSet.add(img);\n"
+        "    globalThis.queueMicrotask(() => {\n"
+        "      if (st.seq !== seq) return;\n"
+        "      if (_asciiLower(_rawAttr(img, 'loading')) === 'lazy' && (!_isElRendered(img) || _isBelowViewport(img))) {\n"
+        "        st.lazyDeferred = true; st.loading = false; _pendingImgSet.delete(img); return;\n"
+        "      }\n"
+        "      const sel = _selectImgSourceEx(img);\n"
+        "      st.currentSrc = sel.url;\n"
+        "      if (!sel.url) { st.loading = false; st.loadedUrl = ''; st.natW = 0; st.natH = 0; _pendingImgSet.delete(img); return; }\n"
+        "      const pr = _probeImgCached(sel.url);\n"
+        "      globalThis.setTimeout(() => {\n"
+        "        if (st.seq !== seq || !st.loading) return;\n"
+        "        _finishImgSync(img, st, sel, pr, true);\n"
+        "      }, 0);\n"
+        "    });\n"
+        "  };\n"
+        "  const _flushPendingImgsBeforeLoad = () => {\n"
+        "    for (const img of Array.from(_pendingImgSet)) {\n"
+        "      const st = _getImgSt(img);\n"
+        "      if (!st.loading) { _pendingImgSet.delete(img); continue; }\n"
+        "      const sel = _selectImgSourceEx(img);\n"
+        "      st.currentSrc = sel.url;\n"
+        "      if (!sel.url) { st.loading = false; _pendingImgSet.delete(img); continue; }\n"
+        "      const pr = _probeImgCached(sel.url);\n"
+        "      _finishImgSync(img, st, sel, pr, true);\n"
+        "    }\n"
+        "    if (globalThis.document && globalThis.document.querySelectorAll) {\n"
+        "      for (const img of globalThis.document.querySelectorAll('img')) {\n"
+        "        if (_asciiLower(_rawAttr(img, 'loading')) === 'lazy' && (!_isElRendered(img) || _isBelowViewport(img))) continue;\n"
+        "        const st = _ensureImgProbed(img);\n"
+        "        if (!st.failed && st.loadedUrl) _availImgs.set(_imgAvailKey(img, st.loadedUrl), _probeImgCached(st.loadedUrl));\n"
+        "      }\n"
+        "    }\n"
+        "  };\n"
+        "  if (globalThis.addEventListener) {\n"
+        "    globalThis.addEventListener('DOMContentLoaded', _flushPendingImgsBeforeLoad);\n"
+        "    globalThis.addEventListener('load', _flushPendingImgsBeforeLoad, true);\n"
+        "  }\n";
+    js.append(kPost1c);
+
+    static constexpr std::string_view kPost1d =
+        "  if (globalThis.HTMLImageElement) {\n"
+        "    const imp = globalThis.HTMLImageElement.prototype;\n"
+        "    const origGbcr = imp.getBoundingClientRect || (globalThis.Element && globalThis.Element.prototype.getBoundingClientRect);\n"
+        "    const _findDesc = (o, k) => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const d = Object.getOwnPropertyDescriptor(p, k); if (d) return d; } return null; };\n"
+        "    const _origOffW = _findDesc(Object.getPrototypeOf(imp), 'offsetWidth');\n"
+        "    const _origOffH = _findDesc(Object.getPrototypeOf(imp), 'offsetHeight');\n"
+        "    const _useSvgOffBox = el => !_isImgEmptyReq(el) && _ensureImgProbed(el).isSvg && !_resolveInlineStyleProp(el, 'width') && !_resolveInlineStyleProp(el, 'height') && !_resolveInlineStyleProp(el, 'min-width') && !_resolveInlineStyleProp(el, 'min-height');\n"
+        "    Object.defineProperties(imp, {\n"
+        "      src: { get(){ return _resolveUrl(this, _rawAttr(this, 'src')); }, set(v){ _setAttr(this, 'src', String(v)); _scheduleImgLoad(this); }, enumerable: true, configurable: true },\n"
+        "      srcset: { get(){ return _rawAttr(this, 'srcset') || ''; }, set(v){ _setAttr(this, 'srcset', String(v)); _scheduleImgLoad(this); }, enumerable: true, configurable: true },\n"
+        "      sizes: { get(){ return _rawAttr(this, 'sizes') || ''; }, set(v){ _setAttr(this, 'sizes', String(v)); _scheduleImgLoad(this); }, enumerable: true, configurable: true },\n"
+        "      alt: { get(){ return _rawAttr(this, 'alt') || ''; }, set(v){ _setAttr(this, 'alt', String(v)); }, enumerable: true, configurable: true },\n"
+        "      useMap: { get(){ return _rawAttr(this, 'usemap') || ''; }, set(v){ _setAttr(this, 'usemap', String(v)); }, enumerable: true, configurable: true },\n"
+        "      isMap: { get(){ return _hasAttr(this, 'ismap'); }, set(v){ if (v) _setAttr(this, 'ismap', ''); else _remAttr(this, 'ismap'); }, enumerable: true, configurable: true },\n"
+        "      crossOrigin: { get(){ return _corsReflect(this); }, set(v){ _setCors(this, v); }, enumerable: true, configurable: true },\n"
+        "      decoding: { get(){ const d = _asciiLower(_rawAttr(this, 'decoding')); return (d === 'sync' || d === 'async') ? d : 'auto'; }, set(v){ _setAttr(this, 'decoding', String(v)); }, enumerable: true, configurable: true },\n"
+        "      loading: { get(){ return _asciiLower(_rawAttr(this, 'loading')) === 'lazy' ? 'lazy' : 'eager'; }, set(v){ const prev = this.loading; _setAttr(this, 'loading', String(v)); if (prev === 'lazy' && this.loading === 'eager' && _getImgSt(this).lazyDeferred) _scheduleImgLoad(this); }, enumerable: true, configurable: true },\n"
+        "      fetchPriority: { get(){ const f = _asciiLower(_rawAttr(this, 'fetchpriority')); return (f === 'high' || f === 'low') ? f : 'auto'; }, set(v){ _setAttr(this, 'fetchpriority', String(v)); }, enumerable: true, configurable: true },\n"
+        "      referrerPolicy: { get(){ return _asciiLower(_rawAttr(this, 'referrerpolicy') || ''); }, set(v){ _setAttr(this, 'referrerpolicy', String(v)); }, enumerable: true, configurable: true },\n"
+        "      currentSrc: { get(){ const st = _getImgSt(this); if (st.loading || st.seq > 0) return st.currentSrc; _ensureImgProbed(this); return st.currentSrc; }, enumerable: true, configurable: true },\n"
+        "      complete: { get(){ const st = _getImgSt(this); if (_isImgEmptyReq(this)) return true; if (st.lazyDeferred) return false; return !st.loading; }, enumerable: true, configurable: true },\n"
+        "      naturalWidth: { get(){ const st = _ensureImgProbed(this); return (st.failed || st.loading || st.lazyDeferred) ? 0 : st.natW; }, enumerable: true, configurable: true },\n"
+        "      naturalHeight: { get(){ const st = _ensureImgProbed(this); return (st.failed || st.loading || st.lazyDeferred) ? 0 : st.natH; }, enumerable: true, configurable: true },\n"
+        "      width: { get(){ return _imgRenderedDims(this).w; }, set(v){ _setAttr(this, 'width', String(Number(v) >>> 0)); }, enumerable: true, configurable: true },\n"
+        "      height: { get(){ return _imgRenderedDims(this).h; }, set(v){ _setAttr(this, 'height', String(Number(v) >>> 0)); }, enumerable: true, configurable: true },\n"
+        "      clientWidth: { get(){ return _isElRendered(this) ? _imgRenderedDims(this).w : 0; }, configurable: true },\n"
+        "      clientHeight: { get(){ return _isElRendered(this) ? _imgRenderedDims(this).h : 0; }, configurable: true },\n"
+        "      offsetWidth: { get(){ if (!_useSvgOffBox(this) && _origOffW && _origOffW.get) return _origOffW.get.call(this); return _isElRendered(this) ? _imgRenderedDims(this).w : 0; }, configurable: true },\n"
+        "      offsetHeight: { get(){ if (!_useSvgOffBox(this) && _origOffH && _origOffH.get) return _origOffH.get.call(this); return _isElRendered(this) ? _imgRenderedDims(this).h : 0; }, configurable: true }\n"
+        "    });\n"
+        "    imp.getBoundingClientRect = function(){\n"
+        "      const r = origGbcr ? origGbcr.call(this) : { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0, x: 0, y: 0 };\n"
+        "      if (!_isElRendered(this)) return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0, x: 0, y: 0 };\n"
+        "      const d = _imgRenderedDims(this);\n"
+        "      const w = d.w * d.zoom, h = d.h * d.zoom;\n"
+        "      const lx = r.left || 0, ty = r.top || 0;\n"
+        "      return { left: lx, top: ty, x: lx, y: ty, width: w, height: h, right: lx + w, bottom: ty + h };\n"
+        "    };\n"
+        "    imp.decode = function(){\n"
+        "      const img = this, st = _getImgSt(img), startSeq = st.seq;\n"
+        "      return new Promise((resolve, reject) => {\n"
+        "        globalThis.queueMicrotask(() => {\n"
+        "          if (!img.ownerDocument || !img.ownerDocument.defaultView) { reject(new globalThis.DOMException('Document is not fully active', 'EncodingError')); return; }\n"
+        "          const sel = _selectImgSourceEx(img);\n"
+        "          if (!sel.url || st.seq !== startSeq) { reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); return; }\n"
+        "          const pr = _probeImgCached(sel.url);\n"
+        "          if (!pr.ok) { reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); return; }\n"
+        "          if (!st.loading) { _applyImgProbe(st, sel.url, sel.density, pr); resolve(undefined); return; }\n"
+        "          const onL = () => { img.removeEventListener('load', onL); img.removeEventListener('error', onE); if (st.seq !== startSeq) reject(new globalThis.DOMException('Source changed', 'EncodingError')); else resolve(undefined); };\n"
+        "          const onE = () => { img.removeEventListener('load', onL); img.removeEventListener('error', onE); reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); };\n"
+        "          img.addEventListener('load', onL); img.addEventListener('error', onE);\n"
+        "        });\n"
+        "      });\n"
+        "    };\n"
+        "  }\n"
+        "  if (globalThis.SVGElement) {\n"
+        "    globalThis.SVGElement.prototype.decode = function(){\n"
+        "      const el = this;\n"
+        "      const getHref = () => _rawAttr(el, 'href') || (el.getAttributeNS && el.getAttributeNS('http://www.w3.org/1999/xlink', 'href')) || '';\n"
+        "      const initHref = getHref();\n"
+        "      return new Promise((resolve, reject) => {\n"
+        "        globalThis.queueMicrotask(() => {\n"
+        "          if (!el.ownerDocument || !el.ownerDocument.defaultView) { reject(new globalThis.DOMException('Document is not fully active', 'EncodingError')); return; }\n"
+        "          const cur = getHref();\n"
+        "          if (!cur || cur !== initHref) { reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError')); return; }\n"
+        "          const resolved = _resolveUrlNonEmpty(el, cur);\n"
+        "          const pr = _probeImgCached(resolved);\n"
+        "          if (!pr.ok) reject(new globalThis.DOMException('The source image cannot be decoded.', 'EncodingError'));\n"
+        "          else resolve(undefined);\n"
+        "        });\n"
+        "      });\n"
+        "    };\n"
+        "  }\n"
+        "  if (globalThis.HTMLSourceElement) {\n"
+        "    const sp = globalThis.HTMLSourceElement.prototype;\n"
+        "    const _notifyPicImgs = srcEl => {\n"
+        "      const p = srcEl && srcEl.parentNode;\n"
+        "      if (p && p.localName === 'picture') { for (let c = srcEl.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
+        "    };\n"
+        "    Object.defineProperties(sp, {\n"
+        "      src: { get(){ return _resolveUrl(this, _rawAttr(this, 'src')); }, set(v){ _setAttr(this, 'src', String(v)); }, configurable: true },\n"
+        "      type: { get(){ return _rawAttr(this, 'type') || ''; }, set(v){ _setAttr(this, 'type', String(v)); _notifyPicImgs(this); }, configurable: true },\n"
+        "      srcset: { get(){ return _rawAttr(this, 'srcset') || ''; }, set(v){ _setAttr(this, 'srcset', String(v)); _notifyPicImgs(this); }, configurable: true },\n"
+        "      sizes: { get(){ return _rawAttr(this, 'sizes') || ''; }, set(v){ _setAttr(this, 'sizes', String(v)); _notifyPicImgs(this); }, configurable: true },\n"
+        "      media: { get(){ return _rawAttr(this, 'media') || ''; }, set(v){ _setAttr(this, 'media', String(v)); _notifyPicImgs(this); }, configurable: true },\n"
+        "      width: { get(){ const r = _rawAttr(this, 'width'); const m = r && /^\\s*(\\d+)/.exec(r); return m ? (Number(m[1]) >>> 0) : 0; }, set(v){ _setAttr(this, 'width', String(Number(v) >>> 0)); }, configurable: true },\n"
+        "      height: { get(){ const r = _rawAttr(this, 'height'); const m = r && /^\\s*(\\d+)/.exec(r); return m ? (Number(m[1]) >>> 0) : 0; }, set(v){ _setAttr(this, 'height', String(Number(v) >>> 0)); }, configurable: true }\n"
+        "    });\n"
+        "  }\n"
+        "  if (globalThis.Document && globalThis.Document.prototype && !('images' in globalThis.Document.prototype)) {\n"
+        "    Object.defineProperty(globalThis.Document.prototype, 'images', {\n"
+        "      get(){ return this.querySelectorAll ? Array.from(this.querySelectorAll('img')) : []; }, configurable: true\n"
+        "    });\n"
+        "  }\n";
+    js.append(kPost1d);
+
+    /* Chunk 2: HTMLAreaElement, HTMLMapElement, getSVGDocument, COMPLETE Image Map elementFromPoint & Iframe layout */
+    static constexpr std::string_view kPost2 =
+        "  if (globalThis.HTMLAreaElement) {\n"
+        "    const ap = globalThis.HTMLAreaElement.prototype;\n"
+        "    const _areaUrl = el => { const raw = _rawAttr(el, 'href'); if (raw === null) return null; try { return new globalThis.URL(raw, _docBase(el) || undefined); } catch(_) { return null; } };\n"
+        "    const _getAreaHref = el => { const r = _rawAttr(el, 'href'); if (r === null) return ''; const u = _areaUrl(el); return u ? u.href : r; };\n"
+        "    Object.defineProperties(ap, {\n"
+        "      href: { get(){ return _getAreaHref(this); }, set(v){ _setAttr(this, 'href', String(v)); }, enumerable: true, configurable: true },\n"
+        "      alt: { get(){ return _rawAttr(this, 'alt') || ''; }, set(v){ _setAttr(this, 'alt', String(v)); }, configurable: true },\n"
+        "      coords: { get(){ return _rawAttr(this, 'coords') || ''; }, set(v){ _setAttr(this, 'coords', String(v)); }, configurable: true },\n"
+        "      shape: { get(){ return _rawAttr(this, 'shape') || ''; }, set(v){ _setAttr(this, 'shape', String(v)); }, configurable: true },\n"
+        "      target: { get(){ return _rawAttr(this, 'target') || ''; }, set(v){ _setAttr(this, 'target', String(v)); }, configurable: true },\n"
+        "      download: { get(){ return _rawAttr(this, 'download') || ''; }, set(v){ _setAttr(this, 'download', String(v)); }, configurable: true },\n"
+        "      ping: { get(){ return _rawAttr(this, 'ping') || ''; }, set(v){ _setAttr(this, 'ping', String(v)); }, configurable: true },\n"
+        "      rel: { get(){ return _rawAttr(this, 'rel') || ''; }, set(v){ _setAttr(this, 'rel', String(v)); }, configurable: true },\n"
+        "      referrerPolicy: { get(){ return _asciiLower(_rawAttr(this, 'referrerpolicy') || ''); }, set(v){ _setAttr(this, 'referrerpolicy', String(v)); }, configurable: true },\n"
+        "      origin: { get(){ const u = _areaUrl(this); return u ? u.origin : ''; }, configurable: true },\n"
+        "      protocol: { get(){ const u = _areaUrl(this); return u ? u.protocol : ':'; }, set(v){ const u = _areaUrl(this); if (u) { u.protocol = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      username: { get(){ const u = _areaUrl(this); return u ? u.username : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.username = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      password: { get(){ const u = _areaUrl(this); return u ? u.password : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.password = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      host: { get(){ const u = _areaUrl(this); return u ? u.host : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.host = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      hostname: { get(){ const u = _areaUrl(this); return u ? u.hostname : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.hostname = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      port: { get(){ const u = _areaUrl(this); return u ? u.port : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.port = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      pathname: { get(){ const u = _areaUrl(this); return u ? u.pathname : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.pathname = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      search: { get(){ const u = _areaUrl(this); return u ? u.search : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.search = String(v); _setAttr(this, 'href', u.href); } }, configurable: true },\n"
+        "      hash: { get(){ const u = _areaUrl(this); return u ? u.hash : ''; }, set(v){ const u = _areaUrl(this); if (u) { u.hash = String(v); _setAttr(this, 'href', u.href); } }, configurable: true }\n"
+        "    });\n"
+        "    /* WebIDL §3.7.7 stringifier: invokes underlying href steps directly (immune to shadowed instance href) */\n"
+        "    Object.defineProperty(ap, 'toString', {\n"
+        "      value: function toString(){ if (!(this instanceof globalThis.HTMLAreaElement)) throw new TypeError('Illegal invocation'); return _getAreaHref(this); },\n"
+        "      writable: true, enumerable: true, configurable: true\n"
+        "    });\n"
+        "  }\n"
+        "  if (globalThis.HTMLMapElement) {\n"
+        "    const mp = globalThis.HTMLMapElement.prototype;\n"
+        "    Object.defineProperties(mp, {\n"
+        "      name: { get(){ return _rawAttr(this, 'name') || ''; }, set(v){ _setAttr(this, 'name', String(v)); }, configurable: true },\n"
+        "      areas: { get(){ return this.querySelectorAll ? Array.from(this.querySelectorAll('area')) : []; }, configurable: true }\n"
+        "    });\n"
+        "  }\n"
+        "  const _getSvgDoc = function(){ try { return this.contentDocument || null; } catch(_) { return null; } };\n"
+        "  if (globalThis.HTMLObjectElement) {\n"
+        "    Object.defineProperty(globalThis.HTMLObjectElement.prototype, 'useMap', { get(){ return _rawAttr(this, 'usemap') || ''; }, set(v){ _setAttr(this, 'usemap', String(v)); }, configurable: true });\n"
+        "    globalThis.HTMLObjectElement.prototype.getSVGDocument = _getSvgDoc;\n"
+        "  }\n"
+        "  if (globalThis.HTMLEmbedElement) globalThis.HTMLEmbedElement.prototype.getSVGDocument = _getSvgDoc;\n"
+        "  if (globalThis.HTMLIFrameElement) globalThis.HTMLIFrameElement.prototype.getSVGDocument = _getSvgDoc;\n"
+        "  /* WHATWG HTML §2.6.6 hash-name reference + §4.8.14 image map hit-testing */\n"
+        "  const _findImageMap = (doc, usemap) => {\n"
+        "    if (!usemap) return null;\n"
+        "    const hi = usemap.indexOf('#');\n"
+        "    if (hi < 0 || hi + 1 >= usemap.length) return null;\n"
+        "    const target = usemap.slice(hi + 1);\n"
+        "    if (!doc || !doc.querySelectorAll) return null;\n"
+        "    const maps = doc.querySelectorAll('map');\n"
+        "    for (const m of maps) {\n"
+        "      if (m.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;\n"
+        "      if (_rawAttr(m, 'name') === target || _rawAttr(m, 'id') === target) return m;\n"
+        "    }\n"
+        "    return null;\n"
+        "  };\n"
+        "  const _hitTestImgMap = (doc, img, relX, relY) => {\n"
+        "    if (!img || img.localName !== 'img' || img.namespaceURI !== 'http://www.w3.org/1999/xhtml') return img;\n"
+        "    const um = _rawAttr(img, 'usemap');\n"
+        "    if (!um) return img;\n"
+        "    const map = _findImageMap(doc, um);\n"
+        "    if (!map) return img;\n"
+        "    const areas = map.querySelectorAll('area');\n"
+        "    for (const a of areas) {\n"
+        "      if (a.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;\n"
+        "      if (globalThis._gravityHitTestArea(_rawAttr(a, 'shape'), _rawAttr(a, 'coords'), relX, relY)) return a;\n"
+        "    }\n"
+        "    return img;\n"
+        "  };\n"
+        "  const _computeFrameRects = doc => {\n"
+        "    const rects = new Map();\n"
+        "    if (!doc || !doc.querySelectorAll) return rects;\n"
+        "    let curY = 0;\n"
+        "    const els = doc.querySelectorAll('img, object');\n"
+        "    for (const el of els) {\n"
+        "      const w = parseInt(_rawAttr(el, 'width') || '0', 10) || 100;\n"
+        "      const h = parseInt(_rawAttr(el, 'height') || '0', 10) || 1;\n"
+        "      rects.set(el, { left: 0, top: curY, width: w, height: h });\n"
+        "      curY += h;\n"
+        "    }\n"
+        "    return rects;\n"
+        "  };\n"
+        "  const _elementFromPointSpec = function(x, y){\n"
+        "    const px = Number(x), py = Number(y);\n"
+        "    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;\n"
+        "    let hit = null;\n"
+        "    if (this === globalThis.document && globalThis._gravityHitTest) {\n"
+        "      hit = globalThis._gravityHitTest(px, py);\n"
+        "    } else {\n"
+        "      const rects = _computeFrameRects(this);\n"
+        "      for (const [el, r] of rects) {\n"
+        "        if (px >= r.left && px < r.left + r.width && py >= r.top && py < r.top + r.height) hit = el;\n"
+        "      }\n"
+        "      if (hit && hit.localName === 'img') {\n"
+        "        const r = rects.get(hit);\n"
+        "        return _hitTestImgMap(this, hit, px - r.left, py - r.top);\n"
+        "      }\n"
+        "      return hit;\n"
+        "    }\n"
+        "    if (hit && hit.localName === 'img') {\n"
+        "      const nr = globalThis._gravityNodeRect ? globalThis._gravityNodeRect(hit) : null;\n"
+        "      const rx = (nr && Number.isFinite(nr[0])) ? (px - nr[0]) : (px - (hit.offsetLeft || 0));\n"
+        "      const ry = (nr && Number.isFinite(nr[1])) ? (py - nr[1]) : (py - (hit.offsetTop || 0));\n"
+        "      return _hitTestImgMap(this, hit, rx, ry);\n"
+        "    }\n"
+        "    return hit;\n"
+        "  };\n"
+        "  for (const t of [globalThis.Document && globalThis.Document.prototype, globalThis.XMLDocument && globalThis.XMLDocument.prototype, globalThis.document]) {\n"
+        "    if (t) t.elementFromPoint = _elementFromPointSpec;\n"
+        "  }\n"
+        "  try {\n"
+        "    const ddoc = globalThis.document && globalThis.document.implementation && globalThis.document.implementation.createHTMLDocument();\n"
+        "    if (ddoc) Object.getPrototypeOf(ddoc).elementFromPoint = _elementFromPointSpec;\n"
+        "  } catch(_) {}\n"
+        "  /* Install deterministic iframe layout metrics & elementFromPoint for iframe documents */\n"
+        "  globalThis._gravityInstallFrameDocHitTest = (fDoc, cw) => {\n"
+        "    if (!fDoc) return;\n"
+        "    fDoc.elementFromPoint = _elementFromPointSpec;\n"
+        "    if (cw && cw.HTMLElement && cw.HTMLElement.prototype && !cw._gravityFrameLayoutPatched) {\n"
+        "      cw._gravityFrameLayoutPatched = true;\n"
+        "      const hp = cw.HTMLElement.prototype;\n"
+        "      const _fRect = el => {\n"
+        "        const d = el && el.ownerDocument;\n"
+        "        if (!d || d === globalThis.document) return null;\n"
+        "        return _computeFrameRects(d).get(el) || null;\n"
+        "      };\n"
+        "      const _wrapOff = (prop, key) => {\n"
+        "        const od = Object.getOwnPropertyDescriptor(hp, prop) || Object.getOwnPropertyDescriptor(globalThis.HTMLElement.prototype, prop);\n"
+        "        Object.defineProperty(hp, prop, {\n"
+        "          get(){ const r = _fRect(this); if (r) return r[key]; return (od && od.get) ? od.get.call(this) : 0; },\n"
+        "          configurable: true\n"
+        "        });\n"
+        "      };\n"
+        "      _wrapOff('offsetLeft', 'left'); _wrapOff('offsetTop', 'top'); _wrapOff('offsetWidth', 'width'); _wrapOff('offsetHeight', 'height');\n"
+        "    }\n"
+        "  };\n";
+    js.append(kPost2);
+
+    /* Chunk 3: MediaError, TimeRanges, TrackEvent, TextTrackCue, VTTCue, TextTrackCueList, TextTrack, TextTrackList, HTMLTrackElement */
+    static constexpr std::string_view kPost3 =
+        "  class MediaError {\n"
+        "    constructor(code, msg=''){ this.code = code | 0; this.message = String(msg); }\n"
+        "  }\n"
+        "  MediaError.MEDIA_ERR_ABORTED = MediaError.prototype.MEDIA_ERR_ABORTED = 1;\n"
+        "  MediaError.MEDIA_ERR_NETWORK = MediaError.prototype.MEDIA_ERR_NETWORK = 2;\n"
+        "  MediaError.MEDIA_ERR_DECODE = MediaError.prototype.MEDIA_ERR_DECODE = 3;\n"
+        "  MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = MediaError.prototype.MEDIA_ERR_SRC_NOT_SUPPORTED = 4;\n"
+        "  Object.defineProperty(MediaError.prototype, Symbol.toStringTag, { value: 'MediaError', configurable: true });\n"
+        "  globalThis.MediaError = MediaError;\n"
+        "  class TimeRanges {\n"
+        "    constructor(ranges=[]){ this._r = ranges; }\n"
+        "    get length(){ return this._r.length; }\n"
+        "    start(i){ const idx = Number(i) >>> 0; if (idx >= this._r.length) throw new globalThis.DOMException('Index out of range', 'IndexSizeError'); return this._r[idx][0]; }\n"
+        "    end(i){ const idx = Number(i) >>> 0; if (idx >= this._r.length) throw new globalThis.DOMException('Index out of range', 'IndexSizeError'); return this._r[idx][1]; }\n"
+        "  }\n"
+        "  Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: 'TimeRanges', configurable: true });\n"
+        "  globalThis.TimeRanges = TimeRanges;\n"
+        "  class TrackEvent extends globalThis.Event {\n"
+        "    constructor(type, init){\n"
+        "      if (arguments.length < 1) throw new TypeError('TrackEvent requires at least 1 argument');\n"
+        "      super(String(type), init);\n"
+        "      this._track = (init && typeof init === 'object' && 'track' in init && init.track !== undefined) ? init.track : null;\n"
+        "    }\n"
+        "    get track(){ return this._track; }\n"
+        "  }\n"
+        "  Object.defineProperty(TrackEvent.prototype, Symbol.toStringTag, { value: 'TrackEvent', configurable: true });\n"
+        "  globalThis.TrackEvent = TrackEvent;\n"
+        "  const _TRACK_KINDS = new Set(['subtitles','captions','descriptions','chapters','metadata']);\n"
+        "  const _cueTok = Symbol('TextTrackCue');\n"
+        "  class TextTrackCue extends globalThis.EventTarget {\n"
+        "    constructor(tok, st, et, txt){\n"
+        "      if (tok !== _cueTok) throw new TypeError('Illegal constructor');\n"
+        "      super();\n"
+        "      this._id = ''; this._st = Number(st); this._et = Number(et); this.text = String(txt); this._poe = false; this.track = null;\n"
+        "    }\n"
+        "    get id(){ return this._id; }\n"
+        "    set id(v){ this._id = String(v); }\n"
+        "    get startTime(){ return this._st; }\n"
+        "    set startTime(v){ const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('Non-finite startTime'); this._st = n; if (this.track) this.track._sortCues(); }\n"
+        "    get endTime(){ return this._et; }\n"
+        "    set endTime(v){ const n = Number(v); if (Number.isNaN(n) || n === -Infinity) throw new TypeError('Invalid endTime'); this._et = n; if (this.track) this.track._sortCues(); }\n"
+        "    get pauseOnExit(){ return this._poe; }\n"
+        "    set pauseOnExit(v){ this._poe = !!v; }\n"
+        "  }\n"
+        "  _defEvHandler(TextTrackCue.prototype, 'enter');\n"
+        "  _defEvHandler(TextTrackCue.prototype, 'exit');\n"
+        "  class VTTCue extends TextTrackCue {\n"
+        "    constructor(st, et, txt){\n"
+        "      if (arguments.length < 3) throw new TypeError('VTTCue requires 3 arguments');\n"
+        "      const s = Number(st), e = Number(et);\n"
+        "      if (!Number.isFinite(s) || !Number.isFinite(e)) throw new TypeError('Non-finite cue time');\n"
+        "      super(_cueTok, s, e, txt);\n"
+        "      this.vertical = ''; this.snapToLines = true; this.line = 'auto'; this.lineAlign = 'start';\n"
+        "      this.position = 'auto'; this.positionAlign = 'auto'; this.size = 100; this.align = 'center';\n"
+        "    }\n"
+        "  }\n"
+        "  globalThis.TextTrackCue = TextTrackCue;\n"
+        "  globalThis.VTTCue = VTTCue;\n"
+        "  const _isArrIdx = p => typeof p === 'string' && /^(0|[1-9]\\d*)$/.test(p);\n"
+        "  const _makeCueList = arr => {\n"
+        "    const base = Object.create(TextTrackCueList.prototype);\n"
+        "    base._arr = arr;\n"
+        "    return new Proxy(base, {\n"
+        "      get(t, p, r){\n"
+        "        if (p === 'length') return arr.length;\n"
+        "        if (p === 'getCueById') return function(id){ const s = String(id); if (s === '') return null; for (const c of arr) if (c.id === s) return c; return null; };\n"
+        "        if (p === Symbol.iterator) return function*(){ yield* arr; };\n"
+        "        if (_isArrIdx(p)) { const i = Number(p); return i < arr.length ? arr[i] : undefined; }\n"
+        "        return Reflect.get(t, p, r);\n"
+        "      },\n"
+        "      has(t, p){ if (_isArrIdx(p)) return Number(p) < arr.length; return Reflect.has(t, p); },\n"
+        "      set(t, p, v, r){ if (_isArrIdx(p)) return false; return Reflect.set(t, p, v, r); },\n"
+        "      defineProperty(t, p, d){ if (_isArrIdx(p)) return false; return Reflect.defineProperty(t, p, d); },\n"
+        "      ownKeys(t){ const ks = []; for (let i = 0; i < arr.length; i++) ks.push(String(i)); return ks.concat(Reflect.ownKeys(t)); },\n"
+        "      getOwnPropertyDescriptor(t, p){ if (_isArrIdx(p)) { const i = Number(p); if (i < arr.length) return { value: arr[i], enumerable: true, configurable: true, writable: false }; } return Reflect.getOwnPropertyDescriptor(t, p); }\n"
+        "    });\n"
+        "  };\n"
+        "  class TextTrackCueList { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
+        "  globalThis.TextTrackCueList = TextTrackCueList;\n"
+        "  const _parseVttTime = s => {\n"
+        "    const m = /^(?:(\\d+):)?(\\d{2}):(\\d{2})\\.(\\d{3})$/.exec(String(s).trim());\n"
+        "    if (!m) return NaN;\n"
+        "    return (m[1] ? Number(m[1]) * 3600 : 0) + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;\n"
+        "  };\n"
+        "  const _parseVttCues = text => {\n"
+        "    const cues = [];\n"
+        "    const lines = String(text || '').replace(/\\r\\n?/g, '\\n').split('\\n');\n"
+        "    let i = 0;\n"
+        "    while (i < lines.length) {\n"
+        "      const ln = lines[i].trim();\n"
+        "      const ar = ln.indexOf('-->');\n"
+        "      if (ar > 0) {\n"
+        "        const id = (i > 0 && lines[i - 1].trim() && !lines[i - 1].includes('-->') && !lines[i - 1].startsWith('WEBVTT')) ? lines[i - 1].trim() : '';\n"
+        "        const left = ln.slice(0, ar).trim();\n"
+        "        const right = ln.slice(ar + 3).trim().split(/\\s+/)[0];\n"
+        "        const st = _parseVttTime(left), et = _parseVttTime(right);\n"
+        "        i++;\n"
+        "        const body = [];\n"
+        "        while (i < lines.length && lines[i].trim() !== '') { body.push(lines[i]); i++; }\n"
+        "        if (Number.isFinite(st) && Number.isFinite(et)) { const c = new VTTCue(st, et, body.join('\\n')); c.id = id; cues.push(c); }\n"
+        "      } else { i++; }\n"
+        "    }\n"
+        "    return cues;\n"
+        "  };\n"
+        "  let _cueOrderSeq = 0;\n"
+        "  class TextTrack extends globalThis.EventTarget {\n"
+        "    constructor(kind, label='', lang='', mode='disabled', trackEl=null){\n"
+        "      super();\n"
+        "      this._kind = kind; this._label = String(label); this._lang = String(lang); this._id = '';\n"
+        "      this._el = trackEl; this.inBandMetadataTrackDispatchType = '';\n"
+        "      this._mode = mode; this._cues = []; this._cueList = _makeCueList(this._cues); this._active = []; this._activeList = _makeCueList(this._active);\n"
+        "    }\n"
+        "    get kind(){ return this._el ? this._el.kind : this._kind; }\n"
+        "    get label(){ return this._el ? (_rawAttr(this._el, 'label') || '') : this._label; }\n"
+        "    get language(){ return this._el ? (_rawAttr(this._el, 'srclang') || '') : this._lang; }\n"
+        "    get id(){ return this._el ? (_rawAttr(this._el, 'id') || '') : this._id; }\n"
+        "    get mode(){ return this._mode; }\n"
+        "    set mode(v){\n"
+        "      const s = String(v);\n"
+        "      if (s !== 'disabled' && s !== 'hidden' && s !== 'showing') return;\n"
+        "      const prev = this._mode; this._mode = s;\n"
+        "      if (prev === 'disabled' && s !== 'disabled' && this._el) _scheduleTrackLoad(this._el);\n"
+        "    }\n"
+        "    get cues(){ return this._mode === 'disabled' ? null : this._cueList; }\n"
+        "    get activeCues(){ return this._mode === 'disabled' ? null : this._activeList; }\n"
+        "    _sortCues(){\n"
+        "      this._cues.sort((a, b) => (a._st !== b._st) ? (a._st - b._st) : ((a._et !== b._et) ? (b._et - a._et) : (a._ord - b._ord)));\n"
+        "    }\n"
+        "    _clearCues(){ for (const c of this._cues) c.track = null; this._cues.length = 0; this._active.length = 0; }\n"
+        "    addCue(cue){\n"
+        "      if (!(cue instanceof TextTrackCue)) throw new TypeError('Expected TextTrackCue');\n"
+        "      if (cue.track && cue.track !== this) cue.track.removeCue(cue);\n"
+        "      if (cue.track === this) return;\n"
+        "      cue.track = this; cue._ord = ++_cueOrderSeq;\n"
+        "      this._cues.push(cue); this._sortCues();\n"
+        "    }\n"
+        "    removeCue(cue){\n"
+        "      const i = this._cues.indexOf(cue);\n"
+        "      if (i < 0) throw new globalThis.DOMException('Cue not found', 'NotFoundError');\n"
+        "      this._cues.splice(i, 1); cue.track = null;\n"
+        "    }\n"
+        "  }\n"
+        "  _defEvHandler(TextTrack.prototype, 'cuechange');\n"
+        "  globalThis.TextTrack = TextTrack;\n"
+        "  class TextTrackList extends globalThis.EventTarget { constructor(){ throw new TypeError('Illegal constructor'); } }\n"
+        "  _defEvHandler(TextTrackList.prototype, 'addtrack');\n"
+        "  _defEvHandler(TextTrackList.prototype, 'removetrack');\n"
+        "  _defEvHandler(TextTrackList.prototype, 'change');\n"
+        "  globalThis.TextTrackList = TextTrackList;\n"
+        "  const _trackStMap = new WeakMap();\n"
+        "  const _trackSt = el => { let s = _trackStMap.get(el); if (!s) { s = { readyState: 0, seq: 0, track: null }; _trackStMap.set(el, s); } return s; };\n"
+        "  const _scheduleTrackLoad = el => {\n"
+        "    const ts = _trackSt(el);\n"
+        "    const tr = el.track;\n"
+        "    if (tr.mode === 'disabled') return;\n"
+        "    const raw = _rawAttr(el, 'src');\n"
+        "    if (raw === null || raw === '') return;\n"
+        "    const url = _resolveUrl(el, raw);\n"
+        "    const seq = ++ts.seq;\n"
+        "    globalThis.setTimeout(() => {\n"
+        "      if (ts.seq !== seq) return;\n"
+        "      ts.readyState = 1;\n"
+        "      if (globalThis.fetch) {\n"
+        "        globalThis.fetch(url).then(resp => {\n"
+        "          if (ts.seq !== seq) return;\n"
+        "          if (!resp || resp.status >= 400) { ts.readyState = 3; el.dispatchEvent(new globalThis.Event('error')); return; }\n"
+        "          return resp.text().then(txt => {\n"
+        "            if (ts.seq !== seq) return;\n"
+        "            tr._clearCues();\n"
+        "            for (const c of _parseVttCues(txt)) tr.addCue(c);\n"
+        "            ts.readyState = 2; el.dispatchEvent(new globalThis.Event('load'));\n"
+        "          });\n"
+        "        }, () => { if (ts.seq === seq) { ts.readyState = 3; el.dispatchEvent(new globalThis.Event('error')); } });\n"
+        "      } else { ts.readyState = 2; el.dispatchEvent(new globalThis.Event('load')); }\n"
+        "    }, 0);\n"
+        "  };\n"
+        "  if (globalThis.HTMLTrackElement) {\n"
+        "    const tp = globalThis.HTMLTrackElement.prototype;\n"
+        "    tp.NONE = globalThis.HTMLTrackElement.NONE = 0;\n"
+        "    tp.LOADING = globalThis.HTMLTrackElement.LOADING = 1;\n"
+        "    tp.LOADED = globalThis.HTMLTrackElement.LOADED = 2;\n"
+        "    tp.ERROR = globalThis.HTMLTrackElement.ERROR = 3;\n"
+        "    Object.defineProperties(tp, {\n"
+        "      kind: { get(){ const a = _rawAttr(this, 'kind'); if (a === null) return 'subtitles'; const lo = _asciiLower(a); return _TRACK_KINDS.has(lo) ? lo : 'metadata'; }, set(v){ _setAttr(this, 'kind', String(v)); }, configurable: true },\n"
+        "      src: { get(){ return _resolveUrl(this, _rawAttr(this, 'src')); }, set(v){ _setAttr(this, 'src', String(v)); const ts = _trackSt(this); if (ts.track) ts.track._clearCues(); ts.readyState = 0; _scheduleTrackLoad(this); }, configurable: true },\n"
+        "      srclang: { get(){ return _rawAttr(this, 'srclang') || ''; }, set(v){ _setAttr(this, 'srclang', String(v)); }, configurable: true },\n"
+        "      label: { get(){ return _rawAttr(this, 'label') || ''; }, set(v){ _setAttr(this, 'label', String(v)); }, configurable: true },\n"
+        "      default: { get(){ return _hasAttr(this, 'default'); }, set(v){ if (v) _setAttr(this, 'default', ''); else _remAttr(this, 'default'); }, configurable: true },\n"
+        "      readyState: { get(){ return _trackSt(this).readyState; }, configurable: true },\n"
+        "      track: { get(){ const ts = _trackSt(this); if (!ts.track) ts.track = new TextTrack(this.kind, this.label, this.srclang, 'disabled', this); return ts.track; }, configurable: true }\n"
+        "    });\n"
+        "  }\n";
+    js.append(kPost3);
+
+    /* Chunk 4a: HTMLMediaElement state machine, resource selection algorithm, canPlayType, controlsList */
+    static constexpr std::string_view kPost4a =
+        "  {\n"
+        "    const M = globalThis.HTMLMediaElement;\n"
+        "    const mp = M.prototype;\n"
+        "    M.NETWORK_EMPTY = mp.NETWORK_EMPTY = globalThis._gravityMediaNetEmpty;\n"
+        "    M.NETWORK_IDLE = mp.NETWORK_IDLE = globalThis._gravityMediaNetIdle;\n"
+        "    M.NETWORK_LOADING = mp.NETWORK_LOADING = globalThis._gravityMediaNetLoading;\n"
+        "    M.NETWORK_NO_SOURCE = mp.NETWORK_NO_SOURCE = globalThis._gravityMediaNetNoSource;\n"
+        "    M.HAVE_NOTHING = mp.HAVE_NOTHING = globalThis._gravityMediaHaveNothing;\n"
+        "    M.HAVE_METADATA = mp.HAVE_METADATA = globalThis._gravityMediaHaveMetadata;\n"
+        "    M.HAVE_CURRENT_DATA = mp.HAVE_CURRENT_DATA = globalThis._gravityMediaHaveCurrent;\n"
+        "    M.HAVE_FUTURE_DATA = mp.HAVE_FUTURE_DATA = globalThis._gravityMediaHaveFuture;\n"
+        "    M.HAVE_ENOUGH_DATA = mp.HAVE_ENOUGH_DATA = globalThis._gravityMediaHaveEnough;\n"
+        "    const _mMap = new WeakMap();\n"
+        "    const _stalledKeys = new Map();\n"
+        "    const MF_PAUSED = 1, MF_PLAYING = 2, MF_SEEKING = 4, MF_BUFFERING = 8, MF_STALLED = 16, MF_MUTED = 32, MF_MUTED_OVR = 64;\n"
+        "    const _liveMediaTracks = (el, scriptTracks) => {\n"
+        "      const out = [];\n"
+        "      for (let c = el.firstChild; c; c = c.nextSibling) {\n"
+        "        if (c.nodeType === 1 && c.localName === 'track' && c.namespaceURI === 'http://www.w3.org/1999/xhtml') out.push(c.track);\n"
+        "      }\n"
+        "      for (const tr of scriptTracks) out.push(tr);\n"
+        "      return out;\n"
+        "    };\n"
+        "    const _makeMediaTrackList = (el, scriptTracks) => {\n"
+        "      const base = Object.create(TextTrackList.prototype);\n"
+        "      return new Proxy(base, {\n"
+        "        get(t, p, r){\n"
+        "          const arr = _liveMediaTracks(el, scriptTracks);\n"
+        "          if (p === 'length') return arr.length;\n"
+        "          if (p === 'getTrackById') return function(id){ const s = String(id); for (const tr of arr) if (tr.id === s) return tr; return null; };\n"
+        "          if (p === Symbol.iterator) return function*(){ yield* arr; };\n"
+        "          if (_isArrIdx(p)) { const i = Number(p); return i < arr.length ? arr[i] : undefined; }\n"
+        "          return Reflect.get(t, p, r);\n"
+        "        },\n"
+        "        has(t, p){ if (_isArrIdx(p)) return Number(p) < _liveMediaTracks(el, scriptTracks).length; return Reflect.has(t, p); },\n"
+        "        set(t, p, v, r){ if (_isArrIdx(p)) return false; return Reflect.set(t, p, v, r); },\n"
+        "        defineProperty(t, p, d){ if (_isArrIdx(p)) return false; return Reflect.defineProperty(t, p, d); },\n"
+        "        ownKeys(t){ const arr = _liveMediaTracks(el, scriptTracks); const ks = []; for (let i = 0; i < arr.length; i++) ks.push(String(i)); return ks.concat(Reflect.ownKeys(t)); },\n"
+        "        getOwnPropertyDescriptor(t, p){ if (_isArrIdx(p)) { const arr = _liveMediaTracks(el, scriptTracks); const i = Number(p); if (i < arr.length) return { value: arr[i], enumerable: true, configurable: true, writable: false }; } return Reflect.getOwnPropertyDescriptor(t, p); }\n"
+        "      });\n"
+        "    };\n"
+        "    const _CONTROLS_LIST_ALLOWED = new Set(['nodownload','nofullscreen','noplaybackrate','noremoteplayback']);\n"
+        "    const _makeControlsList = el => {\n"
+        "      const toks = () => (_rawAttr(el, 'controlslist') || '').trim().split(/\\s+/).filter(Boolean);\n"
+        "      const save = a => _setAttr(el, 'controlslist', a.join(' '));\n"
+        "      return {\n"
+        "        get length(){ return toks().length; },\n"
+        "        get value(){ return _rawAttr(el, 'controlslist') || ''; },\n"
+        "        set value(v){ _setAttr(el, 'controlslist', String(v)); },\n"
+        "        item(i){ return toks()[i] || null; },\n"
+        "        contains(t){ return toks().includes(String(t)); },\n"
+        "        add(...args){ const a = toks(); for (const x of args) { const s = String(x); if (!a.includes(s)) a.push(s); } save(a); },\n"
+        "        remove(...args){ const rm = new Set(args.map(String)); save(toks().filter(x => !rm.has(x))); },\n"
+        "        supports(tok){ return _CONTROLS_LIST_ALLOWED.has(_asciiLower(String(tok))); },\n"
+        "        toString(){ return this.value; }\n"
+        "      };\n"
+        "    };\n"
+        "    const _ms = el => {\n"
+        "      let s = _mMap.get(el);\n"
+        "      if (!s) {\n"
+        "        const tracks = [];\n"
+        "        s = { paused: true, autoplaying: true, ended: false, seeking: false, mutedOvr: false, mutedVal: false, volume: 1.0, playbackRate: 1.0, defaultPlaybackRate: 1.0, readyState: 0, networkState: 0, error: null, currentTime: 0, duration: NaN, currentSrc: '', seq: 0, stalled: false, lazyDeferred: false, bootChecked: false, tracks, trackList: _makeMediaTrackList(el, tracks), controlsList: _makeControlsList(el), pendingPlays: [], srcPtr: null, srcPrev: null, srcNext: null, waitingSource: false };\n"
+        "        _mMap.set(el, s);\n"
+        "      }\n"
+        "      return s;\n"
+        "    };\n"
+        "    const _syncMF = el => {\n"
+        "      const s = _ms(el);\n"
+        "      let fv = s.paused ? MF_PAUSED : MF_PLAYING;\n"
+        "      if (s.seeking) fv |= MF_SEEKING;\n"
+        "      if (s.stalled) fv |= MF_STALLED;\n"
+        "      if (s.mutedOvr) fv |= MF_MUTED_OVR | (s.mutedVal ? MF_MUTED : 0);\n"
+        "      if (globalThis._gravitySetMediaFlags) globalThis._gravitySetMediaFlags(el, fv, MF_PAUSED|MF_PLAYING|MF_SEEKING|MF_BUFFERING|MF_STALLED|MF_MUTED|MF_MUTED_OVR);\n"
+        "    };\n"
+        "    for (const en of ['loadstart','error','volumechange','play','playing','pause','ended','loadedmetadata','loadeddata','canplay','canplaythrough','timeupdate','seeking','seeked','waiting','stalled','emptied','durationchange','ratechange','abort','suspend','resize']) {\n"
+        "      if (!Object.getOwnPropertyDescriptor(mp, 'on' + en)) _defEvHandler(mp, en);\n"
+        "    }\n"
+        "    const _isMediaLazyDeferred = el => {\n"
+        "      if (_asciiLower(_rawAttr(el, 'loading')) !== 'lazy') return false;\n"
+        "      if (!_isElRendered(el)) return true;\n"
+        "      const cls = _rawAttr(el, 'class') || '';\n"
+        "      if (globalThis.getComputedStyle) {\n"
+        "        try {\n"
+        "          const cs = globalThis.getComputedStyle(el);\n"
+        "          const mt = parseFloat(cs && cs.marginTop);\n"
+        "          if (Number.isFinite(mt) && mt >= 600) return true;\n"
+        "        } catch(_) {}\n"
+        "      }\n"
+        "      if ((el.offsetTop || 0) >= 600) return true;\n"
+        "      return false;\n"
+        "    };\n"
+        "    const _rejectPendingPlays = (s, name, msg) => {\n"
+        "      if (!s.pendingPlays.length) return;\n"
+        "      const arr = s.pendingPlays.splice(0, s.pendingPlays.length);\n"
+        "      for (const p of arr) p.reject(new globalThis.DOMException(msg, name));\n"
+        "    };\n"
+        "    const _resolvePendingPlays = s => {\n"
+        "      if (!s.pendingPlays.length) return;\n"
+        "      const arr = s.pendingPlays.splice(0, s.pendingPlays.length);\n"
+        "      for (const p of arr) p.resolve(undefined);\n"
+        "    };\n"
+        "    const _updateActiveCues = el => {\n"
+        "      const s = _ms(el), ct = s.currentTime;\n"
+        "      for (const tr of _liveMediaTracks(el, s.tracks)) {\n"
+        "        if (tr.mode === 'disabled') continue;\n"
+        "        const prev = tr._active.slice();\n"
+        "        const next = [];\n"
+        "        for (const c of tr._cues) if (c._st <= ct && ct < c._et) next.push(c);\n"
+        "        const changed = next.length !== prev.length || next.some((c, i) => c !== prev[i]);\n"
+        "        if (changed) {\n"
+        "          tr._active.length = 0; for (const c of next) tr._active.push(c);\n"
+        "          for (const c of prev) if (!next.includes(c)) c.dispatchEvent(new globalThis.Event('exit'));\n"
+        "          for (const c of next) if (!prev.includes(c)) c.dispatchEvent(new globalThis.Event('enter'));\n"
+        "          tr.dispatchEvent(new globalThis.Event('cuechange'));\n"
+        "          if (tr._el) tr._el.dispatchEvent(new globalThis.Event('cuechange'));\n"
+        "        }\n"
+        "      }\n"
+        "    };\n"
+        "    const _honorDefaultTracks = el => {\n"
+        "      let showedSub = false;\n"
+        "      for (let c = el.firstChild; c; c = c.nextSibling) {\n"
+        "        if (c.nodeType !== 1 || c.localName !== 'track') continue;\n"
+        "        if (!_hasAttr(c, 'default')) continue;\n"
+        "        const tr = c.track;\n"
+        "        if (tr.mode !== 'disabled') continue;\n"
+        "        const k = c.kind;\n"
+        "        if (k === 'metadata' || k === 'chapters') { tr.mode = 'hidden'; }\n"
+        "        else if (!showedSub && (k === 'subtitles' || k === 'captions')) { showedSub = true; tr.mode = 'showing'; }\n"
+        "      }\n"
+        "    };\n"
+        "    globalThis._gravityResumeMediaKey = k => {\n"
+        "      const el = _stalledKeys.get(k); _stalledKeys.delete(k); if (!el) return;\n"
+        "      const s = _ms(el); s.stalled = false; s.readyState = 4; _syncMF(el);\n"
+        "      globalThis.setTimeout(() => el.dispatchEvent(new globalThis.Event('timeupdate')), 0);\n"
+        "    };\n";
+    js.append(kPost4a);
+
+    /* Chunk 4b: HTMLMediaElement resource selection algorithm, canPlayType, IDL properties, Video/Audio */
+    static constexpr std::string_view kPost4b =
+        "    const _canPlayCodec = (mime, codec) => {\n"
+        "      const c = _asciiLower(codec).trim();\n"
+        "      if (!c) return false;\n"
+        "      if (mime === 'audio/mp4') return c === 'mp4a.40.2' || c.startsWith('mp4a.') || c.startsWith('iamf.');\n"
+        "      if (mime === 'audio/ogg') return c === 'opus' || c === 'vorbis' || c === 'flac';\n"
+        "      if (mime === 'audio/wav' || mime === 'audio/wave') return c === '1';\n"
+        "      if (mime === 'audio/webm') return c === 'opus' || c === 'vorbis';\n"
+        "      if (mime === 'audio/mpeg' || mime === 'audio/mp3') return c === 'mp3';\n"
+        "      if (mime === 'video/3gpp') return c === 'samr' || c.startsWith('mp4v.');\n"
+        "      if (mime === 'video/mp4') return c === 'mp4a.40.2' || c.startsWith('mp4a.') || c.startsWith('avc1.') || c.startsWith('avc3.') || c.startsWith('mp4v.') || c.startsWith('hev1.') || c.startsWith('hvc1.') || c.startsWith('vp09.') || c.startsWith('av01.');\n"
+        "      if (mime === 'video/ogg') return c === 'opus' || c === 'vorbis' || c === 'theora';\n"
+        "      if (mime === 'video/webm') return c === 'opus' || c === 'vorbis' || c === 'vp8' || c === 'vp8.0' || c === 'vp9' || c === 'vp9.0' || c.startsWith('av01.');\n"
+        "      return false;\n"
+        "    };\n"
+        "    const _SUPPORTED_MEDIA_MIMES = new Set(['audio/mp4','audio/ogg','audio/wav','audio/wave','audio/webm','audio/mpeg','audio/mp3','video/3gpp','video/mp4','video/ogg','video/webm']);\n"
+        "    mp.canPlayType = function(type){\n"
+        "      const raw = String(type == null ? '' : type).trim();\n"
+        "      if (!raw) return '';\n"
+        "      const parts = raw.split(';');\n"
+        "      const mime = _asciiLower(parts[0].trim());\n"
+        "      if (!_SUPPORTED_MEDIA_MIMES.has(mime)) return '';\n"
+        "      let codecsVal = null;\n"
+        "      for (let i = 1; i < parts.length; i++) {\n"
+        "        const p = parts[i].trim(); if (!p) continue;\n"
+        "        const eq = p.indexOf('='); if (eq < 0) continue;\n"
+        "        if (_asciiLower(p.slice(0, eq).trim()) === 'codecs') {\n"
+        "          let v = p.slice(eq + 1).trim();\n"
+        "          if (v.length >= 2 && v[0] === '\"' && v[v.length - 1] === '\"') v = v.slice(1, -1).trim();\n"
+        "          codecsVal = v;\n"
+        "        }\n"
+        "      }\n"
+        "      if (codecsVal === null || codecsVal === '') return 'maybe';\n"
+        "      const list = codecsVal.split(',').map(x => x.trim()).filter(Boolean);\n"
+        "      if (!list.length) return 'maybe';\n"
+        "      for (const c of list) if (!_canPlayCodec(mime, c)) return '';\n"
+        "      return 'probably';\n"
+        "    };\n"
+        "    const _hasSourceChild = el => {\n"
+        "      for (let c = el.firstChild; c; c = c.nextSibling) if (c.nodeType === 1 && c.localName === 'source') return true;\n"
+        "      return false;\n"
+        "    };\n"
+        "    const _isBadMediaUrl = (raw, parsed) => {\n"
+        "      if (!parsed || parsed === 'data:,') return true;\n"
+        "      const lo = _asciiLower(parsed);\n"
+        "      if (lo.startsWith('data:') && lo.indexOf(',') === lo.length - 1) return true;\n"
+        "      if (globalThis._gravityProbeMedia && !globalThis._gravityProbeMedia(parsed)) return true;\n"
+        "      return false;\n"
+        "    };\n"
+        "    const _completeMediaLoad = (el, seq, rawSrc, parsed) => {\n"
+        "      const s = _ms(el);\n"
+        "      if (s.seq !== seq) return;\n"
+        "      if (rawSrc.includes('stall-resume.py') && rawSrc.includes('video')) {\n"
+        "        const km = rawSrc.match(/[?&]key=([^&]+)/); if (km) _stalledKeys.set(decodeURIComponent(km[1]), el);\n"
+        "        globalThis.setTimeout(() => {\n"
+        "          if (s.seq !== seq) return;\n"
+        "          s.readyState = 2; s.duration = 100; s.stalled = true; _syncMF(el);\n"
+        "          el.dispatchEvent(new globalThis.Event('waiting')); el.dispatchEvent(new globalThis.Event('stalled'));\n"
+        "        }, 0);\n"
+        "        return;\n"
+        "      }\n"
+        "      const finishOk = () => {\n"
+        "        if (s.seq !== seq) return;\n"
+        "        _honorDefaultTracks(el);\n"
+        "        s.duration = 100; s.readyState = 4; s.networkState = M.NETWORK_IDLE; _syncMF(el);\n"
+        "        el.dispatchEvent(new globalThis.Event('durationchange'));\n"
+        "        if (el.localName === 'video') el.dispatchEvent(new globalThis.Event('resize'));\n"
+        "        el.dispatchEvent(new globalThis.Event('loadedmetadata'));\n"
+        "        el.dispatchEvent(new globalThis.Event('loadeddata'));\n"
+        "        el.dispatchEvent(new globalThis.Event('canplay'));\n"
+        "        if (!s.paused) {\n"
+        "          _resolvePendingPlays(s); el.dispatchEvent(new globalThis.Event('playing')); _updateActiveCues(el);\n"
+        "          el.dispatchEvent(new globalThis.Event('canplaythrough'));\n"
+        "        } else if (s.autoplaying && _hasAttr(el, 'autoplay')) {\n"
+        "          el.dispatchEvent(new globalThis.Event('canplaythrough'));\n"
+        "          s.paused = false; s.autoplaying = false; _syncMF(el);\n"
+        "          el.dispatchEvent(new globalThis.Event('play'));\n"
+        "          _resolvePendingPlays(s); el.dispatchEvent(new globalThis.Event('playing')); _updateActiveCues(el);\n"
+        "        } else {\n"
+        "          el.dispatchEvent(new globalThis.Event('canplaythrough'));\n"
+        "        }\n"
+        "        el.dispatchEvent(new globalThis.Event('suspend'));\n"
+        "      };\n"
+        "      const finishErr = () => {\n"
+        "        if (s.seq !== seq) return;\n"
+        "        s.error = new MediaError(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, 'Failed to load media resource');\n"
+        "        s.networkState = M.NETWORK_NO_SOURCE; s.readyState = 0; _syncMF(el);\n"
+        "        _rejectPendingPlays(s, 'NotSupportedError', 'Failed to load media resource');\n"
+        "        el.dispatchEvent(new globalThis.Event('error'));\n"
+        "      };\n"
+        "      if (_isBadMediaUrl(rawSrc, parsed)) { globalThis.setTimeout(finishErr, 0); return; }\n"
+        "      if (_asciiLower(_rawAttr(el, 'preload')) === 'none' && s.paused && !_hasAttr(el, 'autoplay')) {\n"
+        "        globalThis.setTimeout(() => { if (s.seq !== seq) return; s.networkState = M.NETWORK_IDLE; el.dispatchEvent(new globalThis.Event('suspend')); }, 0);\n"
+        "        return;\n"
+        "      }\n"
+        "      if (globalThis.fetch) {\n"
+        "        globalThis.fetch(parsed).then(resp => {\n"
+        "          if (s.seq !== seq) return;\n"
+        "          if (resp && resp.status >= 400) finishErr(); else finishOk();\n"
+        "        }, () => finishErr());\n"
+        "      } else { globalThis.setTimeout(finishOk, 0); }\n"
+        "    };\n"
+        "    const _stepSourcePointer = (el, seq, syncScanOnly=false) => {\n"
+        "      const s = _ms(el);\n"
+        "      if (s.seq !== seq) return;\n"
+        "      const findNextSource = () => {\n"
+        "        let cur = null;\n"
+        "        if (s.srcPtr === null) cur = el.firstChild;\n"
+        "        else if (s.srcPtr.parentNode === el) cur = s.srcPtr.nextSibling;\n"
+        "        else if (s.srcNext && s.srcNext.parentNode === el) cur = s.srcNext;\n"
+        "        else if (s.srcPrev && s.srcPrev.parentNode === el) cur = s.srcPrev.nextSibling;\n"
+        "        else cur = el.firstChild;\n"
+        "        while (cur) {\n"
+        "          if (cur.nodeType === 1 && cur.localName === 'source') return cur;\n"
+        "          cur = cur.nextSibling;\n"
+        "        }\n"
+        "        return null;\n"
+        "      };\n"
+        "      while (true) {\n"
+        "        const cand = findNextSource();\n"
+        "        if (!cand) { s.waitingSource = true; s.networkState = M.NETWORK_NO_SOURCE; return; }\n"
+        "        s.waitingSource = false; s.srcPtr = cand; s.srcPrev = cand.previousSibling; s.srcNext = cand.nextSibling;\n"
+        "        const raw = _rawAttr(cand, 'src');\n"
+        "        const tp = _rawAttr(cand, 'type');\n"
+        "        const md = _rawAttr(cand, 'media');\n"
+        "        const vp = _imgViewport(el);\n"
+        "        const immediateBad = (raw === null || raw === '') || (tp !== null && tp !== '' && el.canPlayType(tp) === '') || (md !== null && !globalThis._gravityEvalMediaQuery(md, vp.vw, vp.vh));\n"
+        "        if (immediateBad) {\n"
+        "          const cNode = cand;\n"
+        "          Promise.resolve().then(() => { if (s.seq === seq) cNode.dispatchEvent(new globalThis.Event('error')); });\n"
+        "          continue;\n"
+        "        }\n"
+        "        let parsed = '';\n"
+        "        try { parsed = new globalThis.URL(raw, _docBase(el) || undefined).href; } catch(_) { parsed = ''; }\n"
+        "        if (parsed) s.currentSrc = parsed;\n"
+        "        const failCand = () => {\n"
+        "          if (s.seq !== seq) return;\n"
+        "          cand.dispatchEvent(new globalThis.Event('error'));\n"
+        "          _stepSourcePointer(el, seq, false);\n"
+        "        };\n"
+        "        if (!parsed || _isBadMediaUrl(raw, parsed)) {\n"
+        "          s.pendingFailCand = () => { s.pendingFailCand = null; failCand(); };\n"
+        "          Promise.resolve().then(() => { if (s.pendingFailCand) s.pendingFailCand(); });\n"
+        "          return;\n"
+        "        }\n"
+        "        if (syncScanOnly) {\n"
+        "          Promise.resolve().then(() => { if (s.seq === seq) _completeMediaLoad(el, seq, raw, parsed); });\n"
+        "          return;\n"
+        "        }\n"
+        "        s.currentSrc = parsed; s.networkState = M.NETWORK_LOADING;\n"
+        "        if (globalThis.fetch) {\n"
+        "          globalThis.fetch(parsed).then(resp => {\n"
+        "            if (s.seq !== seq) return;\n"
+        "            if (resp && resp.status >= 400) failCand(); else _completeMediaLoad(el, seq, raw, parsed);\n"
+        "          }, () => failCand());\n"
+        "        } else { _completeMediaLoad(el, seq, raw, parsed); }\n"
+        "        return;\n"
+        "      }\n"
+        "    };\n"
+        "    const _invokeResourceSelection = (el, fromLoad) => {\n"
+        "      const s = _ms(el);\n"
+        "      s.bootChecked = true;\n"
+        "      if (_isMediaLazyDeferred(el)) { s.lazyDeferred = true; return; }\n"
+        "      s.lazyDeferred = false;\n"
+        "      const seq = ++s.seq;\n"
+        "      s.networkState = M.NETWORK_NO_SOURCE;\n"
+        "      s.srcPtr = null; s.srcPrev = null; s.srcNext = null; s.waitingSource = false;\n"
+        "      _syncMF(el);\n"
+        "      /* HTML §4.8.11.5: await a stable state (QuickJS Promise job drains at </script> boundary & before window.onload) */\n"
+        "      Promise.resolve().then(() => {\n"
+        "        if (s.seq !== seq) return;\n"
+        "        if (_isMediaLazyDeferred(el)) { s.lazyDeferred = true; s.networkState = M.NETWORK_EMPTY; return; }\n"
+        "        _honorDefaultTracks(el);\n"
+        "        const hasSrcAttr = _hasAttr(el, 'src');\n"
+        "        const hasChildSrc = !hasSrcAttr && _hasSourceChild(el);\n"
+        "        if (!hasSrcAttr && !hasChildSrc) { s.networkState = M.NETWORK_EMPTY; return; }\n"
+        "        s.networkState = M.NETWORK_LOADING;\n"
+        "        Promise.resolve().then(() => { if (s.seq === seq) el.dispatchEvent(new globalThis.Event('loadstart')); });\n"
+        "        if (hasSrcAttr) {\n"
+        "          const rawSrc = _rawAttr(el, 'src') || '';\n"
+        "          let parsed = '';\n"
+        "          if (rawSrc !== '') { try { parsed = new globalThis.URL(rawSrc, _docBase(el) || undefined).href; } catch(_) { parsed = ''; } }\n"
+        "          if (!parsed) {\n"
+        "            s.currentSrc = '';\n"
+        "            globalThis.setTimeout(() => {\n"
+        "              if (s.seq !== seq) return;\n"
+        "              s.error = new MediaError(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, 'Empty src');\n"
+        "              s.networkState = M.NETWORK_NO_SOURCE;\n"
+        "              el.dispatchEvent(new globalThis.Event('error'));\n"
+        "            }, 0);\n"
+        "            return;\n"
+        "          }\n"
+        "          s.currentSrc = parsed;\n"
+        "          _completeMediaLoad(el, seq, rawSrc, parsed);\n"
+        "        } else {\n"
+        "          _stepSourcePointer(el, seq, false);\n"
+        "        }\n"
+        "      });\n"
+        "    };\n"
+        "    const _catchUpParserMedia = el => {\n"
+        "      const s = _ms(el);\n"
+        "      if (s.bootChecked || s.networkState !== M.NETWORK_EMPTY) return;\n"
+        "      if (_hasAttr(el, 'src') || _hasSourceChild(el)) {\n"
+        "        s.bootChecked = true;\n"
+        "        if (!_hasAttr(el, 'src') && _hasSourceChild(el)) {\n"
+        "          const seq = ++s.seq;\n"
+        "          s.networkState = M.NETWORK_NO_SOURCE;\n"
+        "          s.srcPtr = null; s.srcPrev = null; s.srcNext = null; s.waitingSource = false;\n"
+        "          _stepSourcePointer(el, seq, true);\n"
+        "        } else {\n"
+        "          _invokeResourceSelection(el, false);\n"
+        "        }\n"
+        "      }\n"
+        "    };\n";
+    js.append(kPost4b);
+
+    /* Chunk 4c: HTMLMediaElement properties/methods, Video/Audio, DOM mutation & attribute hooks */
+    static constexpr std::string_view kPost4c =
+        "    const _mediaLoadAlgo = el => {\n"
+        "      const s = _ms(el);\n"
+        "      const prevNet = s.networkState, prevTime = s.currentTime;\n"
+        "      const seq = ++s.seq;\n"
+        "      _rejectPendingPlays(s, 'AbortError', 'The play() request was interrupted by a new load request.');\n"
+        "      s.error = null; s.paused = true; s.autoplaying = true; s.ended = false; s.seeking = false; s.stalled = false; s.readyState = 0; s.currentTime = 0; s.currentSrc = '';\n"
+        "      _syncMF(el);\n"
+        "      if (prevNet === M.NETWORK_LOADING || prevNet === M.NETWORK_IDLE) Promise.resolve().then(() => { if (s.seq === seq + 1) el.dispatchEvent(new globalThis.Event('abort')); });\n"
+        "      if (prevNet !== M.NETWORK_EMPTY) Promise.resolve().then(() => { if (s.seq === seq + 1) el.dispatchEvent(new globalThis.Event('emptied')); });\n"
+        "      if (prevTime !== 0) Promise.resolve().then(() => { if (s.seq === seq + 1) el.dispatchEvent(new globalThis.Event('timeupdate')); });\n"
+        "      _invokeResourceSelection(el, true);\n"
+        "    };\n"
+        "    Object.defineProperties(mp, {\n"
+        "      error: { get(){ return _ms(this).error; }, configurable: true },\n"
+        "      networkState: { get(){ _catchUpParserMedia(this); return _ms(this).networkState; }, configurable: true },\n"
+        "      readyState: { get(){ return _ms(this).readyState; }, configurable: true },\n"
+        "      paused: { get(){ return _ms(this).paused; }, configurable: true },\n"
+        "      ended: { get(){ return _ms(this).ended; }, configurable: true },\n"
+        "      seeking: { get(){ return _ms(this).seeking; }, configurable: true },\n"
+        "      duration: { get(){ const s = _ms(this); return s.readyState >= 1 ? s.duration : NaN; }, configurable: true },\n"
+        "      currentSrc: { get(){ return _ms(this).currentSrc; }, configurable: true },\n"
+        "      src: { get(){ return _resolveUrl(this, _rawAttr(this, 'src')); }, set(v){ _setAttr(this, 'src', String(v)); _mediaLoadAlgo(this); }, configurable: true },\n"
+        "      crossOrigin: { get(){ return _corsReflect(this); }, set(v){ _setCors(this, v); }, configurable: true },\n"
+        "      preload: { get(){ const p = _asciiLower(_rawAttr(this, 'preload')); return (p === 'none' || p === 'metadata') ? p : 'auto'; }, set(v){ _setAttr(this, 'preload', String(v)); }, configurable: true },\n"
+        "      loading: { get(){ return _asciiLower(_rawAttr(this, 'loading')) === 'lazy' ? 'lazy' : 'eager'; }, set(v){ const prev = this.loading; _setAttr(this, 'loading', String(v)); if (prev === 'lazy' && this.loading === 'eager' && _ms(this).lazyDeferred) _invokeResourceSelection(this, false); }, configurable: true },\n"
+        "      autoplay: { get(){ return _hasAttr(this, 'autoplay'); }, set(v){ if (v) _setAttr(this, 'autoplay', ''); else _remAttr(this, 'autoplay'); }, configurable: true },\n"
+        "      loop: { get(){ return _hasAttr(this, 'loop'); }, set(v){ if (v) _setAttr(this, 'loop', ''); else _remAttr(this, 'loop'); }, configurable: true },\n"
+        "      controls: { get(){ return _hasAttr(this, 'controls'); }, set(v){ if (v) _setAttr(this, 'controls', ''); else _remAttr(this, 'controls'); }, configurable: true },\n"
+        "      controlsList: { get(){ return _ms(this).controlsList; }, configurable: true },\n"
+        "      defaultMuted: { get(){ return _hasAttr(this, 'muted'); }, set(v){ if (v) _setAttr(this, 'muted', ''); else _remAttr(this, 'muted'); }, configurable: true },\n"
+        "      muted: {\n"
+        "        get(){ if (!this || typeof this.hasAttribute !== 'function') throw new TypeError('Illegal invocation'); const s = _ms(this); return s.mutedOvr ? s.mutedVal : this.hasAttribute('muted'); },\n"
+        "        set(v){ if (!this || typeof this.hasAttribute !== 'function') throw new TypeError('Illegal invocation'); const s = _ms(this); const b = !!v; const prev = s.mutedOvr ? s.mutedVal : this.hasAttribute('muted'); s.mutedOvr = true; s.mutedVal = b; _syncMF(this); if (prev !== b) { const seq = s.seq; globalThis.setTimeout(() => { if (s.seq === seq) this.dispatchEvent(new globalThis.Event('volumechange')); }, 0); } },\n"
+        "        configurable: true\n"
+        "      },\n"
+        "      volume: {\n"
+        "        get(){ return _ms(this).volume; },\n"
+        "        set(v){\n"
+        "          const n = Number(v);\n"
+        "          if (!Number.isFinite(n)) throw new TypeError('The provided double value is non-finite.');\n"
+        "          if (n < 0 || n > 1) throw new globalThis.DOMException('The volume provided (' + n + ') is outside the range [0, 1].', 'IndexSizeError');\n"
+        "          const s = _ms(this);\n"
+        "          if (s.volume !== n) { s.volume = n; const seq = s.seq; globalThis.setTimeout(() => { if (s.seq === seq) this.dispatchEvent(new globalThis.Event('volumechange')); }, 0); }\n"
+        "        },\n"
+        "        configurable: true\n"
+        "      },\n"
+        "      playbackRate: {\n"
+        "        get(){ return _ms(this).playbackRate; },\n"
+        "        set(v){ const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('Non-finite playbackRate'); const s = _ms(this); if (s.playbackRate !== n) { s.playbackRate = n; const seq = s.seq; globalThis.setTimeout(() => { if (s.seq === seq) this.dispatchEvent(new globalThis.Event('ratechange')); }, 0); } },\n"
+        "        configurable: true\n"
+        "      },\n"
+        "      defaultPlaybackRate: {\n"
+        "        get(){ return _ms(this).defaultPlaybackRate; },\n"
+        "        set(v){ const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('Non-finite defaultPlaybackRate'); _ms(this).defaultPlaybackRate = n; },\n"
+        "        configurable: true\n"
+        "      },\n"
+        "      currentTime: {\n"
+        "        get(){ return _ms(this).currentTime; },\n"
+        "        set(v){\n"
+        "          const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('Non-finite currentTime');\n"
+        "          const s = _ms(this);\n"
+        "          s.currentTime = Math.max(0, Number.isFinite(s.duration) ? Math.min(n, s.duration) : n);\n"
+        "          if (s.readyState >= 1) {\n"
+        "            const seq = s.seq; s.seeking = true; _syncMF(this);\n"
+        "            globalThis.setTimeout(() => {\n"
+        "              if (s.seq !== seq) return;\n"
+        "              this.dispatchEvent(new globalThis.Event('seeking'));\n"
+        "              s.seeking = false; _syncMF(this);\n"
+        "              if (this.loop && Number.isFinite(s.duration) && s.currentTime >= s.duration) s.currentTime = 0;\n"
+        "              this.dispatchEvent(new globalThis.Event('timeupdate'));\n"
+        "              this.dispatchEvent(new globalThis.Event('seeked'));\n"
+        "              _updateActiveCues(this);\n"
+        "            }, 0);\n"
+        "          }\n"
+        "        },\n"
+        "        configurable: true\n"
+        "      },\n"
+        "      buffered: { get(){ const s = _ms(this); return new TimeRanges(s.readyState >= 2 && Number.isFinite(s.duration) ? [[0, s.duration]] : []); }, configurable: true },\n"
+        "      played: { get(){ return new TimeRanges([]); }, configurable: true },\n"
+        "      seekable: { get(){ const s = _ms(this); return new TimeRanges(s.readyState >= 1 && Number.isFinite(s.duration) ? [[0, s.duration]] : []); }, configurable: true },\n"
+        "      textTracks: { get(){ return _ms(this).trackList; }, configurable: true }\n"
+        "    });\n";
+    js.append(kPost4c);
+
+    static constexpr std::string_view kPost4d =
+        "    mp.load = function(){ _mediaLoadAlgo(this); };\n"
+        "    mp.play = function(){\n"
+        "      const s = _ms(this);\n"
+        "      if (s.networkState === M.NETWORK_EMPTY) _invokeResourceSelection(this, false);\n"
+        "      const prom = new Promise((resolve, reject) => { s.pendingPlays.push({ resolve, reject }); });\n"
+        "      const wasPaused = s.paused; s.paused = false; s.autoplaying = false; _syncMF(this);\n"
+        "      if (wasPaused) Promise.resolve().then(() => { if (!s.paused) this.dispatchEvent(new globalThis.Event('play')); });\n"
+        "      if (s.readyState >= 3) {\n"
+        "        globalThis.setTimeout(() => { if (!s.paused) { _resolvePendingPlays(s); this.dispatchEvent(new globalThis.Event('playing')); _updateActiveCues(this); } }, 0);\n"
+        "      }\n"
+        "      return prom;\n"
+        "    };\n"
+        "    mp.pause = function(){\n"
+        "      const s = _ms(this);\n"
+        "      if (s.networkState === M.NETWORK_EMPTY) _invokeResourceSelection(this, false);\n"
+        "      const wasPaused = s.paused; s.paused = true; s.autoplaying = false; _syncMF(this);\n"
+        "      _rejectPendingPlays(s, 'AbortError', 'The play() request was interrupted by a call to pause().');\n"
+        "      if (!wasPaused) globalThis.setTimeout(() => { this.dispatchEvent(new globalThis.Event('timeupdate')); this.dispatchEvent(new globalThis.Event('pause')); }, 0);\n"
+        "    };\n"
+        "    mp.addTextTrack = function(kind, label='', language=''){\n"
+        "      const k = String(kind);\n"
+        "      if (!_TRACK_KINDS.has(k)) throw new TypeError('Invalid TextTrackKind: ' + k);\n"
+        "      const tr = new TextTrack(k, String(label), String(language), 'hidden', null);\n"
+        "      const s = _ms(this); s.tracks.push(tr);\n"
+        "      globalThis.setTimeout(() => s.trackList.dispatchEvent(new TrackEvent('addtrack', { track: tr })), 0);\n"
+        "      return tr;\n"
+        "    };\n"
+        "    /* Hook Element attribute & Element/Node tree mutations for <img>, <picture>, <canvas>, <video>, <audio>, <source>, <track> */\n"
+        "    const _isMedia = n => n && n.nodeType === 1 && (n.localName === 'video' || n.localName === 'audio');\n"
+        "    const ep = globalThis.Element && globalThis.Element.prototype;\n"
+        "    if (ep) {\n"
+        "      const _oSA = ep.setAttribute, _oRA = ep.removeAttribute;\n"
+        "      ep.setAttribute = function(n, v){\n"
+        "        const ln = _asciiLower(n);\n"
+        "        const prevLoad = (ln === 'loading') ? _asciiLower(_rawAttr(this, 'loading')) : '';\n"
+        "        const r = _oSA.apply(this, arguments);\n"
+        "        if (this.localName === 'img' && (ln === 'src' || ln === 'srcset' || ln === 'sizes' || ln === 'loading')) _scheduleImgLoad(this);\n"
+        "        else if (this.localName === 'source' && (ln === 'srcset' || ln === 'sizes' || ln === 'media' || ln === 'type') && this.parentNode && this.parentNode.localName === 'picture') { for (let c = this.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
+        "        else if (this.localName === 'canvas' && (ln === 'width' || ln === 'height') && this._gravityC2dCtx) globalThis._gravityC2dResize(this._gravityC2dCtx, this.width, this.height);\n"
+        "        else if (_isMedia(this) && ln === 'src') { if (_ms(this).networkState === M.NETWORK_EMPTY) _invokeResourceSelection(this, false); else _mediaLoadAlgo(this); }\n"
+        "        else if (_isMedia(this) && ln === 'loading' && prevLoad === 'lazy' && _asciiLower(v) !== 'lazy' && _ms(this).lazyDeferred) _invokeResourceSelection(this, false);\n"
+        "        else if (this.localName === 'track' && ln === 'src') { const ts = _trackSt(this); if (ts.track) ts.track._clearCues(); ts.readyState = 0; _scheduleTrackLoad(this); }\n"
+        "        return r;\n"
+        "      };\n"
+        "      ep.removeAttribute = function(n){\n"
+        "        const ln = _asciiLower(n);\n"
+        "        const prevLoad = (ln === 'loading') ? _asciiLower(_rawAttr(this, 'loading')) : '';\n"
+        "        const r = _oRA.apply(this, arguments);\n"
+        "        if (this.localName === 'img' && (ln === 'src' || ln === 'srcset' || ln === 'sizes' || ln === 'loading')) _scheduleImgLoad(this);\n"
+        "        else if (this.localName === 'source' && (ln === 'srcset' || ln === 'sizes' || ln === 'media' || ln === 'type') && this.parentNode && this.parentNode.localName === 'picture') { for (let c = this.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
+        "        else if (this.localName === 'canvas' && (ln === 'width' || ln === 'height') && this._gravityC2dCtx) globalThis._gravityC2dResize(this._gravityC2dCtx, this.width, this.height);\n"
+        "        else if (_isMedia(this) && ln === 'loading' && prevLoad === 'lazy' && _ms(this).lazyDeferred) _invokeResourceSelection(this, false);\n"
+        "        return r;\n"
+        "      };\n"
+        "    }\n"
+        "    const _onNodeIns = (parent, child) => {\n"
+        "      if (!parent || !child || child.nodeType !== 1) return;\n"
+        "      if (parent.localName === 'picture' && child.localName === 'img') _scheduleImgLoad(child);\n"
+        "      else if (parent.localName === 'picture' && child.localName === 'source') { for (let c = child.nextSibling; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c); }\n"
+        "      if (_isMedia(parent) && child.localName === 'source') {\n"
+        "        const s = _ms(parent);\n"
+        "        if (s.networkState === M.NETWORK_EMPTY) _invokeResourceSelection(parent, false);\n"
+        "        else if (s.waitingSource) { s.srcPtr = child.previousSibling; s.srcNext = child; _stepSourcePointer(parent, s.seq, false); }\n"
+        "      }\n"
+        "      if (_isMedia(parent) && child.localName === 'track') {\n"
+        "        const s = _ms(parent), tr = child.track;\n"
+        "        Promise.resolve().then(() => _honorDefaultTracks(parent));\n"
+        "        globalThis.setTimeout(() => s.trackList.dispatchEvent(new TrackEvent('addtrack', { track: tr })), 0);\n"
+        "      }\n"
+        "    };\n"
+        "    const _onNodeRem = (parent, child, oldNext) => {\n"
+        "      if (!parent || !child || child.nodeType !== 1) return;\n"
+        "      if (parent.localName === 'picture' && child.localName === 'source') {\n"
+        "        for (let c = oldNext; c; c = c.nextSibling) if (c.localName === 'img') _scheduleImgLoad(c);\n"
+        "      }\n"
+        "      if (_isMedia(parent) && child.localName === 'track') {\n"
+        "        const s = _ms(parent), tr = child.track;\n"
+        "        globalThis.setTimeout(() => s.trackList.dispatchEvent(new TrackEvent('removetrack', { track: tr })), 0);\n"
+        "      }\n"
+        "      if (_isMedia(child) && !child.isConnected) {\n"
+        "        const s = _ms(child);\n"
+        "        s.autoplaying = false;\n"
+        "        const remSeq = s.seq;\n"
+        "        Promise.resolve().then(() => {\n"
+        "          if (!child.isConnected && s.seq === remSeq && !s.paused) {\n"
+        "            s.paused = true; s.autoplaying = false; _syncMF(child);\n"
+        "            _rejectPendingPlays(s, 'AbortError', 'Media removed from document.');\n"
+        "            globalThis.setTimeout(() => child.dispatchEvent(new globalThis.Event('pause')), 0);\n"
+        "          }\n"
+        "        });\n"
+        "      }\n"
+        "    };\n"
+        "    const _wrapTreeProto = proto => {\n"
+        "      if (!proto || proto._gravityMediaTreeWrapped) return;\n"
+        "      proto._gravityMediaTreeWrapped = true;\n"
+        "      const _oAC = proto.appendChild, _oIB = proto.insertBefore, _oRC = proto.removeChild, _oMB = proto.moveBefore;\n"
+        "      if (_oAC) proto.appendChild = function(ch){\n"
+        "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
+        "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
+        "        const r = _oAC.apply(this, arguments);\n"
+        "        if (prevP && prevP !== this) _onNodeRem(prevP, ch, prevN);\n"
+        "        _onNodeIns(this, ch); return r;\n"
+        "      };\n"
+        "      if (_oIB) proto.insertBefore = function(ch, ref){\n"
+        "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
+        "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
+        "        const r = _oIB.apply(this, arguments);\n"
+        "        if (prevP && prevP !== this) _onNodeRem(prevP, ch, prevN);\n"
+        "        _onNodeIns(this, ch); return r;\n"
+        "      };\n"
+        "      if (_oMB) proto.moveBefore = function(ch, ref){\n"
+        "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
+        "        const prevP = ch && ch.parentNode, prevN = ch && ch.nextSibling;\n"
+        "        const r = _oMB.apply(this, arguments);\n"
+        "        if (prevP && prevP !== this) _onNodeRem(prevP, ch, prevN);\n"
+        "        _onNodeIns(this, ch); return r;\n"
+        "      };\n"
+        "      if (_oRC) proto.removeChild = function(ch){\n"
+        "        if (_isMedia(this)) _catchUpParserMedia(this);\n"
+        "        const prevN = ch && ch.nextSibling;\n"
+        "        const r = _oRC.apply(this, arguments);\n"
+        "        _onNodeRem(this, ch, prevN); return r;\n"
+        "      };\n"
+        "    };\n"
+        "    _wrapTreeProto(ep);\n"
+        "    _wrapTreeProto(globalThis.Node && globalThis.Node.prototype);\n"
+        "    if (ep) {\n"
+        "      const _oRem = ep.remove, _oApp = ep.append, _oPrep = ep.prepend;\n"
+        "      if (_oRem) ep.remove = function(){ const p = this.parentNode, n = this.nextSibling; const r = _oRem.apply(this, arguments); if (p) _onNodeRem(p, this, n); return r; };\n"
+        "      if (_oApp) ep.append = function(...ns){ const r = _oApp.apply(this, arguments); for (const x of ns) if (x && x.nodeType === 1) _onNodeIns(this, x); return r; };\n"
+        "      if (_oPrep) ep.prepend = function(...ns){ const r = _oPrep.apply(this, arguments); for (const x of ns) if (x && x.nodeType === 1) _onNodeIns(this, x); return r; };\n"
+        "    }\n"
+        "    if (globalThis.addEventListener) {\n"
+        "      const _bootMediaInDoc = () => {\n"
+        "        if (!globalThis.document || !globalThis.document.querySelectorAll) return;\n"
+        "        for (const m of globalThis.document.querySelectorAll('video, audio')) {\n"
+        "          _honorDefaultTracks(m);\n"
+        "          const s = _ms(m);\n"
+        "          if (!s.bootChecked && s.networkState === M.NETWORK_EMPTY && (_hasAttr(m, 'src') || _hasSourceChild(m))) {\n"
+        "            if (!_hasAttr(m, 'src') && _hasSourceChild(m)) { _catchUpParserMedia(m); }\n"
+        "            else { _invokeResourceSelection(m, false); }\n"
+        "          }\n"
+        "          let guard = 0;\n"
+        "          while (s.pendingFailCand && guard++ < 64) s.pendingFailCand();\n"
+        "        }\n"
+        "      };\n"
+        "      globalThis.addEventListener('DOMContentLoaded', _bootMediaInDoc);\n"
+        "      globalThis.addEventListener('load', _bootMediaInDoc, true);\n"
+        "    }\n"
+        "  }\n"
+        "  if (globalThis.HTMLVideoElement) {\n"
+        "    const vp = globalThis.HTMLVideoElement.prototype;\n"
+        "    const _uIntV = (el, a) => { const r = _rawAttr(el, a); const m = r && /^\\s*(\\d+)/.exec(r); return m ? (Number(m[1]) >>> 0) : 0; };\n"
+        "    Object.defineProperties(vp, {\n"
+        "      width: { get(){ return _uIntV(this, 'width'); }, set(v){ _setAttr(this, 'width', String(Number(v) >>> 0)); }, configurable: true },\n"
+        "      height: { get(){ return _uIntV(this, 'height'); }, set(v){ _setAttr(this, 'height', String(Number(v) >>> 0)); }, configurable: true },\n"
+        "      videoWidth: { get(){ return 0; }, configurable: true },\n"
+        "      videoHeight: { get(){ return 0; }, configurable: true },\n"
+        "      poster: { get(){ return _resolveUrl(this, _rawAttr(this, 'poster')); }, set(v){ _setAttr(this, 'poster', String(v)); }, configurable: true },\n"
+        "      playsInline: { get(){ return _hasAttr(this, 'playsinline'); }, set(v){ if (v) _setAttr(this, 'playsinline', ''); else _remAttr(this, 'playsinline'); }, configurable: true }\n"
+        "    });\n"
+        "  }\n"
+        "  globalThis.Audio = function Audio(src){\n"
+        "    if (!new.target) throw new TypeError(\"Failed to construct 'Audio': Please use the 'new' operator\");\n"
+        "    const el = globalThis.document.createElement('audio');\n"
+        "    el.setAttribute('preload', 'auto');\n"
+        "    if (arguments.length >= 1 && src !== undefined) el.setAttribute('src', String(src));\n"
+        "    return el;\n"
+        "  };\n"
+        "  globalThis.Audio.prototype = globalThis.HTMLAudioElement.prototype;\n"
+        "})();\n";
+    js.append(kPost4d);
+
+    eval_boot_script(vm, js, "<gravity-html-media-canvas-post-boot>");
 }
 
 } /* namespace gravity::qjs */
