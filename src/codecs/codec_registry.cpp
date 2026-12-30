@@ -435,6 +435,24 @@ GravityStatus copy_rgba_to_frame(const DecodedImageFrame& src,
 
 } /* namespace gravity::codecs_internal */
 
+#ifdef GRAVITY_HAVE_CODEC_FONT
+namespace gravity::codecs_internal {
+bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
+                                               const char* utf8,
+                                               size_t utf8_len,
+                                               float fs,
+                                               uint16_t weight,
+                                               uint8_t direction,
+                                               const char* font_family_utf8,
+                                               size_t font_family_len,
+                                               bool italic,
+                                               float origin_x_subpixel,
+                                               const GravityShapedGlyph** out_glyphs,
+                                               size_t* out_count,
+                                               void** out_run_token);
+} /* namespace gravity::codecs_internal */
+#endif
+
 struct GravityCodecs {
     const GravityAllocator* allocator = nullptr;
     GravityImageDecoderRegistry* registry = nullptr;
@@ -890,6 +908,18 @@ GravityGlyphPort gravity_codecs_glyph_port(GravityCodecs* codecs) {
         if (c == nullptr || c->font == nullptr) return false;
         return gravity::codecs_internal::font_engine_has_glyph(c->font, cp);
     };
+    port.rasterize_shaped_run_subpixel =
+        [](const char* utf8, size_t utf8_len, float fs, uint16_t weight,
+           uint8_t direction, const char* fam, size_t fam_len, bool italic,
+           float origin_x_subpixel, const GravityShapedGlyph** out_glyphs,
+           size_t* out_count, void** out_run_token, void* ctx) -> bool {
+        auto* c = static_cast<GravityCodecs*>(ctx);
+        if (c == nullptr || c->font == nullptr) return false;
+        std::lock_guard<std::mutex> lock(c->font_mutex);
+        return gravity::codecs_internal::font_engine_rasterize_shaped_run_subpixel(
+            c->font, utf8, utf8_len, fs, weight, direction, fam, fam_len, italic,
+            origin_x_subpixel, out_glyphs, out_count, out_run_token);
+    };
 #else
     (void)codecs;
 #endif
@@ -1047,6 +1077,18 @@ GravityFontLoaderPort gravity_codecs_font_loader_port(const GravityAllocator* al
             const auto* w = static_cast<const LoadedFontFaceWrap*>(wctx);
             if (w == nullptr || w->font == nullptr) return false;
             return gravity::codecs_internal::font_engine_has_glyph(w->font, cp);
+        };
+        out_face->glyph_port.rasterize_shaped_run_subpixel =
+            [](const char* utf8, size_t utf8_len, float fs, uint16_t weight,
+               uint8_t direction, const char* fam, size_t fam_len, bool italic,
+               float origin_x_subpixel, const GravityShapedGlyph** out_glyphs,
+               size_t* out_count, void** out_run_token, void* wctx) -> bool {
+            auto* w = static_cast<LoadedFontFaceWrap*>(wctx);
+            if (w == nullptr || w->font == nullptr) return false;
+            std::lock_guard<std::mutex> lock(w->mutex);
+            return gravity::codecs_internal::font_engine_rasterize_shaped_run_subpixel(
+                w->font, utf8, utf8_len, fs, weight, direction, fam, fam_len, italic,
+                origin_x_subpixel, out_glyphs, out_count, out_run_token);
         };
 
         out_face->text_port.user_ctx = wrap;

@@ -470,6 +470,9 @@ struct ClipMaskView {
 };
 
 constexpr uint8_t kClipExtParamsTag = 0xFFU;
+/* CSS Masking 1 §6.1: inline SVG <clipPath> path tags (point_count is unused on GRAVITY_CLIP_PATH_PATH). */
+constexpr uint8_t kClipPathObjectBBoxTag = 0xFAU;
+constexpr uint8_t kClipPathEmptyTag = 0xFBU;
 constexpr float kClipRadModeClosestSide = 1.0F;
 constexpr float kClipRadModeFarthestSide = 2.0F;
 constexpr float kClipRadModeClosestCorner = 3.0F;
@@ -719,15 +722,30 @@ float clip_path_aa_coverage(float fcx,
         const uint16_t sub_end = static_cast<uint16_t>(n);
         return eval_poly_subpaths_aa(fcx, fcy, tmp_xy, n, &sub_end, 1U, cp.evenodd);
     }
-    if (cp.kind == GRAVITY_CLIP_PATH_PATH && cp.path_point_count >= 3U && cp.path_subpath_count > 0U) {
-        const size_t n = std::min<size_t>(cp.path_point_count, static_cast<size_t>(GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS));
-        float tmp_xy[GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS * 2U]{};
-        for (size_t i = 0U; i < n; ++i) {
-            tmp_xy[i * 2U + 0U] = r.x + cp.path_xy[i * 2U + 0U];
-            tmp_xy[i * 2U + 1U] = r.y + cp.path_xy[i * 2U + 1U];
+    if (cp.kind == GRAVITY_CLIP_PATH_PATH) {
+        if (cp.point_count == kClipPathEmptyTag) return 0.0F;
+        if (cp.path_point_count >= 3U && cp.path_subpath_count > 0U) {
+            const size_t n = std::min<size_t>(cp.path_point_count, static_cast<size_t>(GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS));
+            const bool is_obb = (cp.point_count == kClipPathObjectBBoxTag);
+            const bool has_obb_xf = is_obb && (cp.inset_radius > 0.0F);
+            const float sx = is_obb ? r.width : 1.0F;
+            const float sy = is_obb ? r.height : 1.0F;
+            float tmp_xy[GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS * 2U]{};
+            for (size_t i = 0U; i < n; ++i) {
+                const float lx = cp.path_xy[i * 2U + 0U] * sx;
+                const float ly = cp.path_xy[i * 2U + 1U] * sy;
+                if (has_obb_xf) {
+                    tmp_xy[i * 2U + 0U] = r.x + cp.params[0] * lx + cp.params[2] * ly + cp.inset_radii[0];
+                    tmp_xy[i * 2U + 1U] = r.y + cp.params[1] * lx + cp.params[3] * ly + cp.inset_radii[1];
+                } else {
+                    tmp_xy[i * 2U + 0U] = r.x + lx;
+                    tmp_xy[i * 2U + 1U] = r.y + ly;
+                }
+            }
+            const uint8_t sc = std::min<uint8_t>(cp.path_subpath_count, static_cast<uint8_t>(GRAVITY_CSS_CLIP_PATH_MAX_SUBPATHS));
+            return eval_poly_subpaths_aa(fcx, fcy, tmp_xy, n, cp.path_subpath_ends, sc, cp.evenodd);
         }
-        const uint8_t sc = std::min<uint8_t>(cp.path_subpath_count, static_cast<uint8_t>(GRAVITY_CSS_CLIP_PATH_MAX_SUBPATHS));
-        return eval_poly_subpaths_aa(fcx, fcy, tmp_xy, n, cp.path_subpath_ends, sc, cp.evenodd);
+        return 0.0F;
     }
     return 1.0F;
 }
@@ -2543,20 +2561,29 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                        : (top_y + glyph_h);
 
     if (!cmd.vertical_text && opts != nullptr &&
-        (opts->glyph_port.rasterize_shaped_run_family != nullptr ||
+        (opts->glyph_port.rasterize_shaped_run_subpixel != nullptr ||
+         opts->glyph_port.rasterize_shaped_run_family != nullptr ||
          opts->glyph_port.rasterize_shaped_run != nullptr)) {
         const GravityShapedGlyph* shaped = nullptr;
         size_t shaped_count = 0U;
         void* run_tok = nullptr;
+        const bool use_subpixel =
+            (opts->enable_subpixel_glyphs &&
+             opts->glyph_port.rasterize_shaped_run_subpixel != nullptr);
         const bool shaped_ok =
-            (opts->glyph_port.rasterize_shaped_run_family != nullptr)
-                ? opts->glyph_port.rasterize_shaped_run_family(
+            use_subpixel
+                ? opts->glyph_port.rasterize_shaped_run_subpixel(
                       cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
                       cmd.font_family.data, cmd.font_family.length, cmd.font_italic,
-                      &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx)
-                : opts->glyph_port.rasterize_shaped_run(
-                      cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
-                      &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx);
+                      cursor_x, &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx)
+                : ((opts->glyph_port.rasterize_shaped_run_family != nullptr)
+                       ? opts->glyph_port.rasterize_shaped_run_family(
+                             cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
+                             cmd.font_family.data, cmd.font_family.length, cmd.font_italic,
+                             &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx)
+                       : opts->glyph_port.rasterize_shaped_run(
+                             cmd.text.data, cmd.text.length, fs, cmd.font_weight, cmd.direction,
+                             &shaped, &shaped_count, &run_tok, opts->glyph_port.user_ctx));
         if (shaped_ok) {
             float last_base_x = cursor_x;
             for (size_t gi = 0U; gi < shaped_count; ++gi) {
@@ -2564,8 +2591,13 @@ PreparedTextRun prepare_text_run(const GravityPaintCommand& cmd,
                 const float draw_x = (sg.is_mark && gi > 0U) ? last_base_x : cursor_x;
                 if (sg.alpha_coverage != nullptr && sg.width > 0U && sg.height > 0U) {
                     PreparedGlyphQuad q{};
-                    q.gx = std::round(draw_x) + static_cast<float>(sg.bearing_x);
-                    q.gy = std::round(baseline_y) - static_cast<float>(sg.bearing_y);
+                    /* 4-phase subpixel path decomposes exact_x = floor(draw_x) + carry_px + phase/4.
+                       Baseline uses floor() paired with font_ttf_raster::compute_rasterizer_baseline_adj_px
+                       to preserve exact Blink half-leading parity on both even and odd line heights. */
+                    constexpr float kBaselineFloorEps = 1.0e-4F;
+                    q.gx = (use_subpixel ? std::floor(draw_x) : std::round(draw_x)) +
+                           static_cast<float>(sg.bearing_x);
+                    q.gy = std::floor(baseline_y + kBaselineFloorEps) - static_cast<float>(sg.bearing_y);
                     q.w = sg.width;
                     q.h = sg.height;
                     const size_t byte_cnt =

@@ -1,4 +1,7 @@
 #include "gravity/gravity.hpp"
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+#include "gravity/codecs/codecs.h"
+#endif
 #include "test_harness.h"
 
 #include <cmath>
@@ -565,6 +568,118 @@ int test_w1a_transforms_2_preserve_3d_and_z_sorting() {
     return 0;
 }
 
+int test_w2_inline_svg_clip_path_url_and_object_bbox() {
+    constexpr uint32_t kDim = 100U;
+    const GravityCssColor kGreen{0U, 128U, 0U, kChMax};
+    const GravityCssColor kWhite{kChMax, kChMax, kChMax, kChMax};
+
+    /* 1. CSS Masking 1 §5: clip-path: url("#clip-user") referencing inline <clipPath> userSpaceOnUse */
+    constexpr std::string_view kUserSpaceHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<svg width='0' height='0' style='position:absolute'>"
+        "<defs><clipPath id='clip-user'>"
+        "<rect x='20' y='20' width='40' height='40'/>"
+        "</clipPath></defs></svg>"
+        "<div style='width:100px;height:100px;background:green;clip-path:url(\"#clip-user\")'></div>"
+        "</body></html>";
+    const RenderedImage us = render_html(kUserSpaceHtml, kDim, kDim);
+    GRAVITY_TEST_CHECK(color_near(us.at(40U, 40U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(us.at(10U, 10U), kWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(us.at(80U, 80U), kWhite, kColorTolTight));
+
+    /* 2. clipPathUnits="objectBoundingBox" scaled to target element's bounding box */
+    constexpr std::string_view kObjBboxHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<svg width='0' height='0' style='position:absolute'>"
+        "<defs><clipPath id='clip-ob' clipPathUnits='objectBoundingBox'>"
+        "<rect x='0.25' y='0.25' width='0.5' height='0.5'/>"
+        "</clipPath></defs></svg>"
+        "<div style='position:absolute;left:10px;top:10px;width:80px;height:80px;"
+        "background:green;clip-path:url(#clip-ob)'></div>"
+        "</body></html>";
+    const RenderedImage ob = render_html(kObjBboxHtml, kDim, kDim);
+    /* Box [10..90]x[10..90], clipped to [30..70]x[30..70]. */
+    GRAVITY_TEST_CHECK(color_near(ob.at(50U, 50U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(ob.at(20U, 20U), kWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(ob.at(80U, 80U), kWhite, kColorTolTight));
+
+    /* 3. Empty <clipPath> clips out the entire target box (CSS Masking 1 §6.1) */
+    constexpr std::string_view kEmptyClipHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<svg width='0' height='0' style='position:absolute'>"
+        "<defs><clipPath id='clip-empty'></clipPath></defs></svg>"
+        "<div style='width:80px;height:80px;background:red;clip-path:url(#clip-empty)'></div>"
+        "</body></html>";
+    const RenderedImage ec = render_html(kEmptyClipHtml, kDim, kDim);
+    GRAVITY_TEST_CHECK(color_near(ec.at(40U, 40U), kWhite, kColorTolTight));
+    return 0;
+}
+
+int test_w2_light_dark_shorthand_inline_lh_and_lazy_mask_image() {
+    constexpr uint32_t kDim = 100U;
+    const GravityCssColor kWhite{kChMax, kChMax, kChMax, kChMax};
+
+    /* 1. CSS Color 5: background: light-dark(...) shorthand selects light vs dark color-scheme */
+    constexpr std::string_view kLightDarkHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='color-scheme:light;width:50px;height:40px;background:light-dark(#10a020, #2030d0)'></div>"
+        "<div style='color-scheme:dark;width:50px;height:40px;background:light-dark(#10a020, #2030d0)'></div>"
+        "</body></html>";
+    const RenderedImage ld = render_html(kLightDarkHtml, kDim, kDim);
+    GRAVITY_TEST_CHECK(color_near(ld.at(25U, 20U), GravityCssColor{0x10U, 0xA0U, 0x20U, kChMax}, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(ld.at(25U, 60U), GravityCssColor{0x20U, 0x30U, 0xD0U, kChMax}, kColorTolTight));
+
+    /* 2. CSS 2.2 §10.6.1: pure inline box background height stays centered near font-size under large line-height */
+    constexpr std::string_view kInlineLhHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='font-size:16px;line-height:64px'>"
+        "<span style='background:#009900;color:#009900'>XXXX</span>"
+        "</div></body></html>";
+    const RenderedImage ilh = render_html(kInlineLhHtml, kDim, kDim);
+    /* Top and bottom half-leading strips of the 64px line box must remain uncolored white,
+     * while the centered inline content band (~y=22..42) is painted green. */
+    GRAVITY_TEST_CHECK(color_near(ilh.at(12U, 4U), kWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(ilh.at(12U, 60U), kWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(ilh.at(12U, 32U), GravityCssColor{0x00U, 0x99U, 0x00U, kChMax}, kColorTolTight));
+
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    /* 3. Lazy-render paint resource hydration: mask-image data:image/svg+xml must apply on first framebuffer read */
+    {
+        gravity::BuiltinCodecs codecs;
+        GRAVITY_TEST_CHECK(codecs.valid());
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kDim;
+        cfg.viewport_height = kDim;
+        cfg.enable_scripting = false;
+        cfg.image_port = codecs.image_port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        constexpr std::string_view kMaskSvgHtml =
+            "<!DOCTYPE html><html><body style=\"margin:0;background:#ffffff\">"
+            "<div style=\"width:80px;height:80px;background-color:#008822;"
+            "mask-repeat:no-repeat;mask-size:80px 80px;"
+            "mask-image:url('data:image/svg+xml,"
+            "%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%2280%22%20height=%2280%22%3E"
+            "%3Crect%20x=%2240%22%20y=%220%22%20width=%2240%22%20height=%2280%22%20fill=%22%23000%22/%3E%3C/svg%3E')\"></div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kMaskSvgHtml, "https://mask-lazy.test/") == GRAVITY_OK);
+        const GravityFramebuffer* fb = gravity_page_framebuffer(page.handle());
+        GRAVITY_TEST_CHECK(fb != nullptr);
+        size_t flen = 0U;
+        const uint8_t* fpx = gravity_framebuffer_pixels(fb, &flen);
+        GRAVITY_TEST_CHECK(fpx != nullptr && flen >= static_cast<size_t>(kDim) * kDim * kRgbaStride);
+        const auto px_at = [&](uint32_t x, uint32_t y) noexcept -> GravityCssColor {
+            const size_t o = (static_cast<size_t>(y) * kDim + x) * kRgbaStride;
+            return GravityCssColor{fpx[o + 0U], fpx[o + 1U], fpx[o + 2U], fpx[o + 3U]};
+        };
+        /* Left half [0..40) is masked out (white background), right half [40..80) reveals green! */
+        GRAVITY_TEST_CHECK(color_near(px_at(15U, 40U), kWhite, kColorTolTight));
+        GRAVITY_TEST_CHECK(color_near(px_at(60U, 40U), GravityCssColor{0x00U, 0x88U, 0x22U, kChMax}, kColorTolTight));
+    }
+#endif
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -576,5 +691,7 @@ int main() {
     GRAVITY_RUN_TEST(test_w1a_masking_1_mask_mode_composite_and_boxes);
     GRAVITY_RUN_TEST(test_w1a_transforms_2_3d_perspective_and_backface);
     GRAVITY_RUN_TEST(test_w1a_transforms_2_preserve_3d_and_z_sorting);
+    GRAVITY_RUN_TEST(test_w2_inline_svg_clip_path_url_and_object_bbox);
+    GRAVITY_RUN_TEST(test_w2_light_dark_shorthand_inline_lh_and_lazy_mask_image);
     GRAVITY_TEST_SUMMARY();
 }

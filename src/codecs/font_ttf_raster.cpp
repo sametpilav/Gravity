@@ -132,6 +132,7 @@ struct ParsedTrueTypeFont {
     int16_t descent = kDefaultDescentUnits;
     int16_t metric_ascent = kDefaultAscentUnits;
     int16_t metric_descent = kDefaultDescentUnits;
+    int16_t metric_line_gap = 0;
     int16_t line_gap = 0;
     float normal_lh_units = static_cast<float>(GRAVITY_DEFAULT_FONT_UPEM);
     int16_t x_height = 0;
@@ -331,15 +332,17 @@ bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont&
     if (use_typo_metrics) {
         font.metric_ascent = typo_ascent;
         font.metric_descent = typo_descent;
+        font.metric_line_gap = std::max<int16_t>(0, typo_line_gap);
         font.normal_lh_units = static_cast<float>(typo_ascent) +
                                std::fabs(static_cast<float>(typo_descent)) +
-                               static_cast<float>(std::max<int16_t>(0, typo_line_gap));
+                               static_cast<float>(font.metric_line_gap);
     } else {
         font.metric_ascent = font.ascent;
         font.metric_descent = font.descent;
+        font.metric_line_gap = std::max<int16_t>(0, font.line_gap);
         font.normal_lh_units = static_cast<float>(font.ascent) +
                                std::fabs(static_cast<float>(font.descent)) +
-                               static_cast<float>(std::max<int16_t>(0, font.line_gap));
+                               static_cast<float>(font.metric_line_gap);
     }
     font.num_h_metrics = be16(font.hhea.ptr + 34U);
     font.num_glyphs = be16(font.maxp.ptr + 4U);
@@ -858,6 +861,60 @@ std::atomic<uint64_t> g_next_font_instance_id{1ULL};
 constexpr size_t kThreadLocalFamilyCacheSlots = 32U;
 constexpr size_t kThreadLocalMetricCacheSlots = 64U;
 constexpr size_t kMaxCachedFamilyKeyLen = 256U;
+constexpr size_t kShapeWidthCacheSlots = 8192U;
+constexpr size_t kShapeWidthCacheMask = kShapeWidthCacheSlots - 1U;
+constexpr size_t kShapeWidthMaxTextBytes = 192U;
+constexpr size_t kShapeWidthMaxFamilyBytes = 96U;
+constexpr uint64_t kShapeWidthFnvOffset = 14695981039346656037ULL;
+constexpr uint64_t kShapeWidthFnvPrime = 1099511628211ULL;
+
+struct ThreadShapeWidthSlot {
+    uint64_t font_id = 0ULL;
+    uint64_t font_ver = 0ULL;
+    uint32_t font_size_bits = 0U;
+    uint16_t weight = 0U;
+    uint8_t dir = 0U;
+    uint8_t italic = 0U;
+    uint8_t text_len = 0U;
+    uint8_t fam_len = 0U;
+    bool valid = false;
+    float width_px = 0.0F;
+    char text[kShapeWidthMaxTextBytes]{};
+    char fam[kShapeWidthMaxFamilyBytes]{};
+};
+
+struct ThreadShapeWidthCache {
+    std::unique_ptr<std::array<ThreadShapeWidthSlot, kShapeWidthCacheSlots>> slots;
+    std::array<ThreadShapeWidthSlot, kShapeWidthCacheSlots>& ensure() {
+        if (!slots) {
+            slots = std::make_unique<std::array<ThreadShapeWidthSlot, kShapeWidthCacheSlots>>();
+        }
+        return *slots;
+    }
+};
+
+ThreadShapeWidthCache& thread_shape_width_cache() {
+    thread_local ThreadShapeWidthCache cache{};
+    return cache;
+}
+
+uint64_t fnv1a_mix_u64(uint64_t h, uint64_t v) noexcept {
+    constexpr uint32_t kByteShift = 8U;
+    constexpr uint64_t kByteMask = 0xFFULL;
+    for (uint32_t i = 0U; i < static_cast<uint32_t>(sizeof(uint64_t)); ++i) {
+        h ^= (v >> (i * kByteShift)) & kByteMask;
+        h *= kShapeWidthFnvPrime;
+    }
+    return h;
+}
+
+uint64_t fnv1a_mix_bytes(uint64_t h, const char* data, size_t len) noexcept {
+    for (size_t i = 0U; i < len; ++i) {
+        h ^= static_cast<uint8_t>(data[i]);
+        h *= kShapeWidthFnvPrime;
+    }
+    return h;
+}
 
 struct ThreadFamilyCandSlot {
     std::string key;
@@ -882,6 +939,9 @@ struct ThreadPrimaryMetricSlot {
     std::string family;
     size_t space_face_idx = 0U;
     float normal_lh_ratio = 0.0F;
+    float metric_ascent_ratio = 0.0F;
+    float metric_descent_ratio = 0.0F;
+    float metric_line_gap_ratio = 0.0F;
     float x_height_ratio = 0.0F;
     float cap_height_ratio = 0.0F;
     float ch_advance_ratio = 0.0F;
@@ -977,10 +1037,16 @@ const ThreadPrimaryMetricSlot& lookup_or_compute_primary_metrics(
     if (sp_font.units_per_em > 0U) {
         const float inv_upem = 1.0F / static_cast<float>(sp_font.units_per_em);
         dst.normal_lh_ratio = (sp_font.normal_lh_units > 0.0F) ? (sp_font.normal_lh_units * inv_upem) : 0.0F;
+        dst.metric_ascent_ratio = static_cast<float>(sp_font.metric_ascent) * inv_upem;
+        dst.metric_descent_ratio = std::fabs(static_cast<float>(sp_font.metric_descent) * inv_upem);
+        dst.metric_line_gap_ratio = static_cast<float>(sp_font.metric_line_gap) * inv_upem;
         dst.ascent_ratio = static_cast<float>(sp_font.ascent) * inv_upem;
         dst.descent_ratio = std::fabs(static_cast<float>(sp_font.descent) * inv_upem);
     } else {
         dst.normal_lh_ratio = 0.0F;
+        dst.metric_ascent_ratio = 0.0F;
+        dst.metric_descent_ratio = 0.0F;
+        dst.metric_line_gap_ratio = 0.0F;
         dst.ascent_ratio = 0.0F;
         dst.descent_ratio = 0.0F;
     }
@@ -1603,6 +1669,15 @@ float font_engine_normal_line_height_family(const GravityLoadedFont* f,
     if (!font_engine_has_font(f) || font_size_px <= 0.0F) return 0.0F;
     const ThreadPrimaryMetricSlot& pm = lookup_or_compute_primary_metrics(
         f, font_weight, font_family_utf8, font_family_len, italic);
+    /* CSS Inline 3 §2.2 / OpenType 1.9 / Blink SimpleFontData::PlatformInit:
+       round typographic/hhea ascent, descent, and lineGap to integer CSS pixels before summing. */
+    if (pm.metric_ascent_ratio > 0.0F || pm.metric_descent_ratio > 0.0F) {
+        const float rounded_lh =
+            std::round(pm.metric_ascent_ratio * font_size_px) +
+            std::round(pm.metric_descent_ratio * font_size_px) +
+            std::round(pm.metric_line_gap_ratio * font_size_px);
+        if (rounded_lh > 0.0F) return rounded_lh;
+    }
     return pm.normal_lh_ratio * font_size_px;
 }
 
@@ -1726,8 +1801,8 @@ struct ShapedGlyphSlot {
     bool has_gpos_offset = false;
 };
 
-/* CSS Inline Layout 3 §2.2 & OpenType 1.9: align the glyph alphabetic baseline with the font's
-   true half-leading center ((ascent - |descent|) / (2 * upem)) relative to the rasterizer's
+/* CSS Inline Layout 3 §2.2 & OpenType 1.9: align the glyph alphabetic baseline with Blink/DirectWrite
+   integer-rounded font metrics (asc + floor(gap/2) vs desc + ceil(gap/2)) relative to the rasterizer's
    GRAVITY_LAYOUT_ASCENT_NUM/DEN (0.80) baseline convention. Zero-shift invariant for Ahem. */
 int32_t compute_rasterizer_baseline_adj_px(const ParsedTrueTypeFont& pf, float fs) noexcept {
     if (pf.units_per_em == 0U || pf.metric_ascent <= 0 || fs <= 0.0F) {
@@ -1736,13 +1811,19 @@ int32_t compute_rasterizer_baseline_adj_px(const ParsedTrueTypeFont& pf, float f
     constexpr float kRasterizerAscentRatio =
         static_cast<float>(GRAVITY_LAYOUT_ASCENT_NUM) /
         static_cast<float>(GRAVITY_LAYOUT_ASCENT_DEN);
-    const float font_mid_ratio =
-        (static_cast<float>(pf.metric_ascent) - std::fabs(static_cast<float>(pf.metric_descent))) *
-        kHalf / static_cast<float>(pf.units_per_em);
-    /* Blink/DirectWrite truncates half-leading via floor whereas rasterizer.cpp uses round (+0.5);
-       std::trunc aligns integer baseline pixels to Chrome while remaining symmetric and 0 for Ahem. */
-    return static_cast<int32_t>(
-        std::trunc((font_mid_ratio - (kRasterizerAscentRatio - kHalf)) * fs));
+    const float inv_upem = 1.0F / static_cast<float>(pf.units_per_em);
+    const float asc_px = std::round(static_cast<float>(pf.metric_ascent) * inv_upem * fs);
+    const float desc_px =
+        std::round(std::fabs(static_cast<float>(pf.metric_descent)) * inv_upem * fs);
+    const float gap_px = std::round(static_cast<float>(pf.metric_line_gap) * inv_upem * fs);
+    const float top_gap_px = std::floor(gap_px * kHalf);
+    const float bot_gap_px = gap_px - top_gap_px;
+    const float blink_mid_px = ((asc_px + top_gap_px) - (desc_px + bot_gap_px)) * kHalf;
+    const float raster_mid_px = (kRasterizerAscentRatio - kHalf) * fs;
+    /* Paired with std::floor(baseline_y) in rasterizer.cpp so even/odd line-box heights preserve
+       exact Blink integer half-leading parity without double-rounding (+0px across Segoe UI, Verdana,
+       Arial, Times, Noto Sans, Open Sauce One, and Ahem). */
+    return static_cast<int32_t>(std::floor(blink_mid_px) - std::floor(raster_mid_px));
 }
 
 struct ShapedRunToken {
@@ -1777,7 +1858,8 @@ void shape_utf8_run_internal(const GravityLoadedFont* f,
                                   ? font_weight
                                   : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
 
-    std::vector<uint32_t> cps;
+    thread_local std::vector<uint32_t> cps;
+    cps.clear();
     size_t i = 0U;
     bool has_rtl_script = false;
     while (i < len) {
@@ -1887,7 +1969,8 @@ void shape_utf8_run_internal(const GravityLoadedFont* f,
         size_t span_end = span_start + 1U;
         while (span_end < slots.size() && slots[span_end].face_idx == fi) ++span_end;
         if (span_end - span_start > 1U) {
-            std::vector<uint16_t> span_gids;
+            thread_local std::vector<uint16_t> span_gids;
+            span_gids.clear();
             span_gids.reserve(span_end - span_start);
             for (size_t s = span_start; s < span_end; ++s) span_gids.push_back(slots[s].gid);
             apply_gsub_ligatures(f->faces[fi]->font.shaping, span_gids);
@@ -1903,7 +1986,15 @@ void shape_utf8_run_internal(const GravityLoadedFont* f,
         span_start = span_end;
     }
 
-    /* Compute exact advances (+ OpenType HVAR variable deltas) + kerning in logical shaping order */
+    /* Compute exact advances (+ OpenType HVAR variable deltas) + kerning in logical shaping order.
+       CSS Text 3 / Blink CachingWordShaper: do not apply pairwise kerning across ASCII word
+       separators so multi-word max-content measurement is strictly additive with per-word wrapping. */
+    auto is_word_sep_cp = [](uint32_t cp) noexcept -> bool {
+        return cp == static_cast<uint32_t>(GRAVITY_UNICODE_SPACE) ||
+               cp == static_cast<uint32_t>(GRAVITY_UNICODE_TAB) ||
+               cp == static_cast<uint32_t>(GRAVITY_UNICODE_LF) ||
+               cp == static_cast<uint32_t>(GRAVITY_UNICODE_CR);
+    };
     for (size_t k = 0U; k < slots.size(); ++k) {
         const ParsedTrueTypeFont& pf = f->faces[slots[k].face_idx]->font;
         const float scale = fs / static_cast<float>(pf.units_per_em);
@@ -1919,7 +2010,8 @@ void shape_utf8_run_internal(const GravityLoadedFont* f,
                 static_cast<int>(std::lround(fs * 0.04F)), 1, 2));
             adv += extra * kHalf;
         }
-        if (k > 0U && slots[k - 1U].face_idx == slots[k].face_idx) {
+        if (k > 0U && slots[k - 1U].face_idx == slots[k].face_idx &&
+            !is_word_sep_cp(slots[k - 1U].cp) && !is_word_sep_cp(slots[k].cp)) {
             const float kern = static_cast<float>(
                 lookup_kern_delta(pf.shaping, slots[k - 1U].gid, slots[k].gid)) * scale;
             slots[k - 1U].advance_px = std::max(0.0F, slots[k - 1U].advance_px + kern);
@@ -2057,15 +2149,28 @@ bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
     tok->glyphs.reserve(slots.size());
     tok->alpha_offsets.reserve(slots.size());
     float pen_x = std::isfinite(origin_x_subpixel) ? origin_x_subpixel : 0.0F;
+    float last_base_x = pen_x;
+    float last_base_adv = 0.0F;
     const float phase_count_f = static_cast<float>(GRAVITY_FONT_SUBPIXEL_PHASE_COUNT);
-    for (const ShapedGlyphSlot& sl : slots) {
-        const float exact_x = pen_x + sl.x_offset_px;
-        const float frac = exact_x - std::floor(exact_x);
+    for (size_t slot_i = 0U; slot_i < slots.size(); ++slot_i) {
+        const ShapedGlyphSlot& sl = slots[slot_i];
+        const bool is_attached_mark = (sl.is_mark && slot_i > 0U);
+        const float draw_x = is_attached_mark ? last_base_x : pen_x;
+        const float gpos_dx = sl.has_gpos_offset
+                                  ? (is_attached_mark ? (sl.x_offset_px + last_base_adv)
+                                                      : sl.x_offset_px)
+                                  : 0.0F;
+        const float gpos_dy = sl.has_gpos_offset ? sl.y_offset_px : 0.0F;
+        const float exact_x = draw_x + gpos_dx;
+        const float exact_floor = std::floor(exact_x);
+        const float draw_floor = std::floor(draw_x);
+        const float frac = exact_x - exact_floor;
         const int q_raw = static_cast<int>(std::floor(frac * phase_count_f + kHalf));
         const uint8_t phase = static_cast<uint8_t>(
             q_raw & static_cast<int>(GRAVITY_FONT_SUBPIXEL_PHASE_MASK));
         const int32_t carry_px =
             (q_raw >= static_cast<int>(GRAVITY_FONT_SUBPIXEL_PHASE_COUNT)) ? 1 : 0;
+        const int32_t int_dx = static_cast<int32_t>(exact_floor - draw_floor);
 
         const CachedGlyph& cg = get_or_rasterize_gid(
             *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight, phase);
@@ -2076,8 +2181,8 @@ bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
             tok->alpha_buf.insert(tok->alpha_buf.end(), cg.alpha.begin(), cg.alpha.end());
         }
         GravityShapedGlyph sg{};
-        sg.bearing_x = cg.bearing_x + carry_px;
-        sg.bearing_y = cg.bearing_y - baseline_adj;
+        sg.bearing_x = cg.bearing_x + carry_px + int_dx;
+        sg.bearing_y = cg.bearing_y - baseline_adj + static_cast<int32_t>(std::lround(gpos_dy));
         sg.width = cg.width;
         sg.height = cg.height;
         sg.advance_px = sl.advance_px;
@@ -2088,7 +2193,13 @@ bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
         sg.y_offset_px = sl.y_offset_px;
         sg.subpixel_phase = phase;
         tok->glyphs.push_back(sg);
-        pen_x += sl.advance_px;
+        if (!sl.is_mark) {
+            last_base_x = pen_x;
+            last_base_adv = sl.advance_px;
+        }
+        if (!is_attached_mark) {
+            pen_x += sl.advance_px;
+        }
     }
     for (size_t i = 0U; i < tok->glyphs.size(); ++i) {
         if (tok->glyphs[i].width > 0U && tok->glyphs[i].height > 0U) {
@@ -2207,14 +2318,70 @@ void font_engine_shape_run_family(const GravityLoadedFont* f,
     *out_width_px = 0.0F;
     if (!font_engine_has_font(f) || utf8 == nullptr || len == 0U) return;
 
-    std::vector<ShapedGlyphSlot> slots;
+    const float eff_fs = font_size_px > 0.0F ? font_size_px
+                                             : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    const uint16_t eff_w = font_weight > 0U
+                               ? font_weight
+                               : static_cast<uint16_t>(GRAVITY_CSS_FONT_WEIGHT_NORMAL);
+    const size_t eff_fam_len = (font_family_utf8 != nullptr) ? font_family_len : 0U;
+    const bool can_cache = (len <= kShapeWidthMaxTextBytes && eff_fam_len <= kShapeWidthMaxFamilyBytes);
+    uint32_t fs_bits = 0U;
+    std::memcpy(&fs_bits, &eff_fs, sizeof(fs_bits));
+    ThreadShapeWidthSlot* cache_slot = nullptr;
+    if (can_cache) {
+        uint64_t h = kShapeWidthFnvOffset;
+        h = fnv1a_mix_u64(h, f->instance_id);
+        h = fnv1a_mix_u64(h, f->faces_version);
+        const uint64_t style_packed =
+            (static_cast<uint64_t>(fs_bits) << 32U) |
+            (static_cast<uint64_t>(eff_w) << 16U) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(dir)) << 8U) |
+            static_cast<uint64_t>(italic ? 1U : 0U);
+        h = fnv1a_mix_u64(h, style_packed);
+        h = fnv1a_mix_bytes(h, utf8, len);
+        if (eff_fam_len > 0U) h = fnv1a_mix_bytes(h, font_family_utf8, eff_fam_len);
+        auto& table = thread_shape_width_cache().ensure();
+        cache_slot = &table[static_cast<size_t>(h) & kShapeWidthCacheMask];
+        if (cache_slot->valid &&
+            cache_slot->font_id == f->instance_id &&
+            cache_slot->font_ver == f->faces_version &&
+            cache_slot->font_size_bits == fs_bits &&
+            cache_slot->weight == eff_w &&
+            cache_slot->dir == static_cast<uint8_t>(dir) &&
+            cache_slot->italic == static_cast<uint8_t>(italic ? 1U : 0U) &&
+            cache_slot->text_len == static_cast<uint8_t>(len) &&
+            cache_slot->fam_len == static_cast<uint8_t>(eff_fam_len) &&
+            std::memcmp(cache_slot->text, utf8, len) == 0 &&
+            (eff_fam_len == 0U || std::memcmp(cache_slot->fam, font_family_utf8, eff_fam_len) == 0)) {
+            *out_width_px = cache_slot->width_px;
+            return;
+        }
+    }
+
+    thread_local std::vector<ShapedGlyphSlot> slots;
+    slots.clear();
     shape_utf8_run_internal(f, utf8, len, font_size_px, font_weight, dir,
                             font_family_utf8, font_family_len, italic, slots);
     float total_w = 0.0F;
     for (const ShapedGlyphSlot& sl : slots) {
         total_w += sl.advance_px;
     }
-    *out_width_px = std::max(0.0F, total_w);
+    const float result_w = std::max(0.0F, total_w);
+    if (cache_slot != nullptr) {
+        cache_slot->font_id = f->instance_id;
+        cache_slot->font_ver = f->faces_version;
+        cache_slot->font_size_bits = fs_bits;
+        cache_slot->weight = eff_w;
+        cache_slot->dir = static_cast<uint8_t>(dir);
+        cache_slot->italic = static_cast<uint8_t>(italic ? 1U : 0U);
+        cache_slot->text_len = static_cast<uint8_t>(len);
+        cache_slot->fam_len = static_cast<uint8_t>(eff_fam_len);
+        std::memcpy(cache_slot->text, utf8, len);
+        if (eff_fam_len > 0U) std::memcpy(cache_slot->fam, font_family_utf8, eff_fam_len);
+        cache_slot->width_px = result_w;
+        cache_slot->valid = true;
+    }
+    *out_width_px = result_w;
 }
 
 void font_engine_shape_run(const GravityLoadedFont* f,

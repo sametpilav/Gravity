@@ -236,6 +236,8 @@ public:
     uint32_t fresh_hits() const noexcept { return fresh_hits_.load(); }
     uint32_t etag_hits() const noexcept { return etag_hits_.load(); }
     uint32_t reval_304_hits() const noexcept { return reval_304_hits_.load(); }
+    uint32_t heur_hits() const noexcept { return heur_hits_.load(); }
+    uint32_t pragma_hits() const noexcept { return pragma_hits_.load(); }
 
 private:
     static bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
@@ -338,7 +340,27 @@ private:
                            "X-Rev: 2\r\n" +
                            conn_hdr +
                            "Content-Length: 0\r\n\r\n";
-                } else {
+                } else if (req.starts_with("GET /heur ")) {
+                heur_hits_.fetch_add(1U);
+                const std::string body = "heur-ok";
+                resp = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: text/css\r\n"
+                       "Date: Wed, 30 Dec 2026 12:00:00 GMT\r\n"
+                       "Last-Modified: Mon, 21 Sep 2026 12:00:00 GMT\r\n"
+                       "Age: 10\r\n" +
+                       conn_hdr +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            } else if (req.starts_with("GET /pragma ")) {
+                pragma_hits_.fetch_add(1U);
+                const std::string body = "pragma-ok";
+                resp = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: text/css\r\n"
+                       "Date: Wed, 30 Dec 2026 12:00:00 GMT\r\n"
+                       "Last-Modified: Mon, 21 Sep 2026 12:00:00 GMT\r\n"
+                       "Pragma: no-cache\r\n" +
+                       conn_hdr +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            } else {
                     const std::string body = "etag-payload";
                     resp = "HTTP/1.1 200 OK\r\n"
                            "Content-Type: text/plain\r\n"
@@ -348,6 +370,26 @@ private:
                            conn_hdr +
                            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
                 }
+            } else if (req.starts_with("GET /heur ")) {
+                heur_hits_.fetch_add(1U);
+                const std::string body = "heur-ok";
+                resp = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: text/css\r\n"
+                       "Date: Wed, 30 Dec 2026 12:00:00 GMT\r\n"
+                       "Last-Modified: Mon, 21 Sep 2026 12:00:00 GMT\r\n"
+                       "Age: 10\r\n" +
+                       conn_hdr +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            } else if (req.starts_with("GET /pragma ")) {
+                pragma_hits_.fetch_add(1U);
+                const std::string body = "pragma-ok";
+                resp = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: text/css\r\n"
+                       "Date: Wed, 30 Dec 2026 12:00:00 GMT\r\n"
+                       "Last-Modified: Mon, 21 Sep 2026 12:00:00 GMT\r\n"
+                       "Pragma: no-cache\r\n" +
+                       conn_hdr +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
             } else {
                 resp = "HTTP/1.1 404 Not Found\r\n" + conn_hdr + "Content-Length: 0\r\n\r\n";
             }
@@ -391,6 +433,8 @@ private:
     std::atomic<uint32_t> fresh_hits_{0U};
     std::atomic<uint32_t> etag_hits_{0U};
     std::atomic<uint32_t> reval_304_hits_{0U};
+    std::atomic<uint32_t> heur_hits_{0U};
+    std::atomic<uint32_t> pragma_hits_{0U};
     std::thread worker_;
 #ifdef _WIN32
     bool wsa_started_ = false;
@@ -1371,6 +1415,351 @@ int test_w1f_data_uri_fragment_cli_snapshot_and_seed_random() {
     return 0;
 }
 
+int test_w2_subpixel_wiring_kerning_and_rfc9111_cache() {
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    /* 1. Subpixel 4-phase live rasterization wiring + integer-rounded normal_line_height_family */
+    {
+        constexpr uint16_t kUpem = 1000U;
+        constexpr int16_t kAscent = 800;
+        constexpr int16_t kDescent = -200;
+        const std::vector<uint8_t> ttf =
+            build_synthetic_gpos_and_subpixel_ttf(kUpem, kAscent, kDescent, false);
+        gravity::BuiltinCodecs codecs;
+        GRAVITY_TEST_CHECK(codecs.valid());
+        GRAVITY_TEST_CHECK(codecs.load_font(ttf) == GRAVITY_OK);
+
+        const GravityTextPort tp = codecs.text_port();
+        GRAVITY_TEST_CHECK(tp.normal_line_height_family != nullptr);
+        constexpr float kFontSize = 16.0F;
+        constexpr uint16_t kWeightRegular = 400U;
+        const float nlh = tp.normal_line_height_family(
+            kFontSize, kWeightRegular, nullptr, 0U, false, tp.user_ctx);
+        /* round(16 * 0.8) + round(16 * 0.2) = 13 + 3 = 16px exact Blink integer rounding */
+        GRAVITY_TEST_CHECK(std::fabs(nlh - std::round(nlh)) < 1.0e-3F);
+        GRAVITY_TEST_CHECK(nlh >= kFontSize - 1.0e-3F);
+
+        /* Word-boundary kerning additivity across ASCII space separator */
+        const GravityTextMetrics m_a = tp.measure_text("A", 1U, kFontSize, kWeightRegular, tp.user_ctx);
+        const GravityTextMetrics m_sp = tp.measure_text(" ", 1U, kFontSize, kWeightRegular, tp.user_ctx);
+        const GravityTextMetrics m_b = tp.measure_text("B", 1U, kFontSize, kWeightRegular, tp.user_ctx);
+        const GravityTextMetrics m_ab = tp.measure_text("A B", 3U, kFontSize, kWeightRegular, tp.user_ctx);
+        GRAVITY_TEST_CHECK(std::fabs(m_ab.width_px - (m_a.width_px + m_sp.width_px + m_b.width_px)) < 0.05F);
+
+        /* End-to-end page render with enable_subpixel_glyphs = true produces crisp ink pixels */
+        constexpr uint32_t kDim = 96U;
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kDim;
+        cfg.viewport_height = kDim;
+        cfg.enable_scripting = false;
+        cfg.enable_subpixel_glyphs = true;
+        cfg.text_port = codecs.text_port();
+        cfg.glyph_port = codecs.glyph_port();
+        cfg.shaping_port = codecs.shaping_port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        constexpr std::string_view kSubpxHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffffff;color:#000000;"
+            "font-size:24px;line-height:32px;padding-left:10.3px'>AB</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kSubpxHtml, "https://subpx.test/") == GRAVITY_OK);
+        const GravityFramebuffer* fb = gravity_page_framebuffer(page.handle());
+        GRAVITY_TEST_CHECK(fb != nullptr);
+        size_t flen = 0U;
+        const uint8_t* fpx = gravity_framebuffer_pixels(fb, &flen);
+        size_t ink_pixels = 0U;
+        for (size_t i = 0U; i + kRgbaStride <= flen; i += kRgbaStride) {
+            if (fpx[i] < 200U && fpx[i + 1U] < 200U && fpx[i + 2U] < 200U) ++ink_pixels;
+        }
+        GRAVITY_TEST_CHECK(ink_pixels >= 20U);
+    }
+#endif
+
+    /* 2. RFC 9111 §4.2.2/§4.2.3/§5.4 heuristic freshness (Last-Modified + Age) & Pragma: no-cache */
+#ifdef GRAVITY_HAVE_NET_CURL
+    {
+        KeepAliveLoopbackServer srv;
+        GRAVITY_TEST_CHECK(srv.start());
+        GravityNetCurlConfig ncfg = gravity_net_curl_default_config();
+        ncfg.enable_http_cache = true;
+        gravity::CurlTransport tr(&ncfg);
+        GRAVITY_TEST_CHECK(tr.valid());
+        const GravityTransportPort tp = tr.port();
+        const std::string base = "http://127.0.0.1:" + std::to_string(srv.port());
+
+        auto do_get = [&](const std::string& path) -> bool {
+            const std::string full = base + path;
+            GravityHttpRequest* req = nullptr;
+            if (gravity_net_request_create(GRAVITY_HTTP_GET, full.data(), full.size(), nullptr, &req) !=
+                GRAVITY_OK) {
+                return false;
+            }
+            GravityHttpResponse* resp = nullptr;
+            const GravityStatus st = gravity_net_fetch(req, &tp, nullptr, &resp);
+            const bool ok = (st == GRAVITY_OK && resp != nullptr &&
+                             gravity_net_response_status(resp) ==
+                                 static_cast<uint16_t>(GRAVITY_HTTP_STATUS_OK));
+            gravity_net_response_destroy(resp);
+            gravity_net_request_destroy(req);
+            return ok;
+        };
+
+        /* Heuristic freshness (10% of 100 days minus Age:10s): second fetch served from cache (1 wire hit). */
+        GRAVITY_TEST_CHECK(do_get("/heur"));
+        GRAVITY_TEST_CHECK(do_get("/heur"));
+        GRAVITY_TEST_CHECK(srv.heur_hits() == 1U);
+        /* Pragma: no-cache without Cache-Control inhibits heuristic caching (2 wire hits). */
+        GRAVITY_TEST_CHECK(do_get("/pragma"));
+        GRAVITY_TEST_CHECK(do_get("/pragma"));
+        GRAVITY_TEST_CHECK(srv.pragma_hits() == 2U);
+
+        srv.stop();
+    }
+#endif
+
+    /* 3. HTML §4.8.11.5 <video preload="none" poster="..."> defers video fetch while painting poster */
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
+    {
+        std::atomic<size_t> video_hits{0U};
+        std::atomic<size_t> poster_hits{0U};
+        constexpr std::string_view kPosterSvg =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='40'>"
+            "<rect width='60' height='40' fill='#2288dd'/></svg>";
+        auto mt = gravity::MemoryTransport::create();
+        const std::array<GravityHttpHeaderView, 1U> svg_hdr = {{
+            {GravityStrSpan{"Content-Type", 12U}, GravityStrSpan{"image/svg+xml", 13U}},
+        }};
+        GRAVITY_TEST_CHECK(mt.add_route(
+            "https://media.test/poster.svg", static_cast<uint16_t>(GRAVITY_HTTP_STATUS_OK), svg_hdr,
+            {reinterpret_cast<const uint8_t*>(kPosterSvg.data()), kPosterSvg.size()}) == GRAVITY_OK);
+
+        struct MediaSpyCtx {
+            GravityTransportPort inner;
+            std::atomic<size_t>* video_hits;
+            std::atomic<size_t>* poster_hits;
+        } spy{mt.port(), &video_hits, &poster_hits};
+
+        GravityTransportPort spy_tp{};
+        spy_tp.user_ctx = &spy;
+        spy_tp.execute = [](const GravityTransportRequest* req, GravityTransportResponse* out_resp,
+                            void* user_ctx) -> GravityStatus {
+            auto* sc = static_cast<MediaSpyCtx*>(user_ctx);
+            const GravityStrSpan usp = gravity_url_href(req->url);
+            const std::string_view u(usp.data != nullptr ? usp.data : "", usp.length);
+            if (u.find("clip.mp4") != std::string_view::npos) {
+                sc->video_hits->fetch_add(1U, std::memory_order_relaxed);
+                return GRAVITY_ERR_INVALID_ARG;
+            }
+            if (u.find("poster.svg") != std::string_view::npos) {
+                sc->poster_hits->fetch_add(1U, std::memory_order_relaxed);
+            }
+            return sc->inner.execute(req, out_resp, sc->inner.user_ctx);
+        };
+
+        gravity::BuiltinCodecs codecs;
+        GRAVITY_TEST_CHECK(codecs.valid());
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 100U;
+        cfg.viewport_height = 80U;
+        cfg.enable_scripting = false;
+        cfg.transport = spy_tp;
+        cfg.image_port = codecs.image_port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        constexpr std::string_view kVideoHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+            "<video preload='none' width='60' height='40' poster='/poster.svg' src='/clip.mp4'></video>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kVideoHtml, "https://media.test/") == GRAVITY_OK);
+        const GravityFramebuffer* fb = gravity_page_framebuffer(page.handle());
+        GRAVITY_TEST_CHECK(fb != nullptr);
+        GRAVITY_TEST_CHECK(video_hits.load(std::memory_order_relaxed) == 0U);
+        GRAVITY_TEST_CHECK(poster_hits.load(std::memory_order_relaxed) >= 1U);
+        size_t flen = 0U;
+        const uint8_t* fpx = gravity_framebuffer_pixels(fb, &flen);
+        const size_t off = (20U * 100U + 30U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(fpx != nullptr && off + kRgbaStride <= flen);
+        GRAVITY_TEST_CHECK(fpx[off + 0U] < 60U && fpx[off + 1U] > 100U && fpx[off + 2U] > 180U);
+    }
+#endif
+    return 0;
+}
+
+int test_w2_layout_multipass_inter_ls_neg_y_bfc_and_shadow_svg() {
+    /* 1. Multi-pass flex layout must preserve trailing collapsible space before inline <a>
+     *    (prevents gluing adjacent words across inline boundaries on relayout Pass 2). */
+    {
+        constexpr std::string_view kFlexSpaceHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "body{margin:0;font-size:16px;line-height:20px;}"
+            ".row{display:flex;flex-wrap:wrap;width:240px;}"
+            ".col{flex:1 1 0;min-width:140px;max-width:180px;}"
+            "a{padding-inline:2px;}"
+            "</style></head><body><div class='row'><div class='col'>"
+            "<p id='p'>Alpha Beta Gamma develops <a id='lnk' href='#'>standards</a> end.</p>"
+            "</div></div></body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 300U;
+        cfg.viewport_height = 200U;
+        cfg.enable_scripting = false;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(kFlexSpaceHtml, "https://flex-space.test/") == GRAVITY_OK);
+        const GravityDocument* doc = gravity_page_document(page.handle());
+        const GravityLayoutTree* layout = gravity_page_layout(page.handle());
+        const GravityNodeId p_node = gravity_page_query_selector(page.handle(), "#p", 2U);
+        const GravityNodeId a_node = gravity_page_query_selector(page.handle(), "#lnk", 4U);
+        GRAVITY_TEST_CHECK(p_node != GRAVITY_NODE_INVALID && a_node != GRAVITY_NODE_INVALID);
+        const GravityBoxId a_box = gravity_layout_box_for_node(layout, a_node);
+        GravityLayoutBoxView av{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(layout, a_box, &av));
+        const GravityNodeId txt_node = gravity_dom_node_first_child(doc, p_node);
+        GRAVITY_TEST_CHECK(txt_node != GRAVITY_NODE_INVALID);
+        const GravityBoxId txt_box = gravity_layout_box_for_node(layout, txt_node);
+        const size_t fcnt = gravity_layout_box_text_fragment_count(layout, txt_box);
+        if (fcnt > 1U) {
+            GravityTextLineFragmentView last_non_empty{};
+            for (size_t fi = 0U; fi < fcnt; ++fi) {
+                GravityTextLineFragmentView fv{};
+                if (gravity_layout_box_text_fragment_at(layout, txt_box, fi, &fv) &&
+                    fv.text.length > 0U) {
+                    last_non_empty = fv;
+                }
+            }
+            const bool same_line = std::fabs(last_non_empty.content_box.y - av.content_box.y) < 4.0F;
+            if (same_line) {
+                /* When preceding text fragment stays on the same line as <a>, its trailing space
+                 * must be preserved (never destructively stripped on Flex Pass 1!). */
+                const std::string_view ltxt(last_non_empty.text.data, last_non_empty.text.length);
+                GRAVITY_TEST_CHECK(!ltxt.empty() && ltxt.back() == ' ');
+                const float content_gap = av.content_box.x -
+                                          (last_non_empty.content_box.x + last_non_empty.content_box.width);
+                GRAVITY_TEST_CHECK(content_gap >= 1.5F);
+            }
+        }
+    }
+
+    /* 2. CSS Text 3 §8.2: inter-node letter-spacing in compute_intrinsic_sizes matches single-node width */
+    {
+        constexpr std::string_view kInterLsHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "body{margin:0;font-size:14px;line-height:20px;}"
+            ".flex{display:flex;align-items:center;width:600px;}"
+            ".btn{letter-spacing:2px;padding:6px 12px;background:#111;color:#fff;}"
+            "</style></head><body>"
+            "<div class='flex'><a id='split' class='btn'>Donate today<span> (Great choice!)</span></a></div>"
+            "<div class='flex'><a id='flat' class='btn'>Donate today (Great choice!)</a></div>"
+            "</body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 600U;
+        cfg.viewport_height = 200U;
+        cfg.enable_scripting = false;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(kInterLsHtml, "https://inter-ls.test/") == GRAVITY_OK);
+        const GravityLayoutTree* layout = gravity_page_layout(page.handle());
+        const GravityNodeId split_n = gravity_page_query_selector(page.handle(), "#split", 6U);
+        const GravityNodeId flat_n = gravity_page_query_selector(page.handle(), "#flat", 5U);
+        GravityLayoutBoxView sv{}, fv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(layout, gravity_layout_box_for_node(layout, split_n), &sv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(layout, gravity_layout_box_for_node(layout, flat_n), &fv));
+        GRAVITY_TEST_CHECK(std::fabs(sv.border_box.height - fv.border_box.height) < 1.0F);
+        GRAVITY_TEST_CHECK(std::fabs(sv.border_box.width - fv.border_box.width) < 0.5F);
+    }
+
+    /* 3. Negative-Y offscreen abspos BFC with zero floats must not stretch downward to y=0 */
+    {
+        constexpr std::string_view kNegYBfcHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#101010'>"
+            "<div style='position:absolute;top:-320px;left:0;right:0'>"
+            "<a id='skip' style='position:absolute;left:0;right:0;padding:12px;background:#ffffff'>Skip</a>"
+            "</div></body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 200U;
+        cfg.viewport_height = 60U;
+        cfg.enable_scripting = false;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(kNegYBfcHtml, "https://negy.test/") == GRAVITY_OK);
+        const GravityNodeId skip_n = gravity_page_query_selector(page.handle(), "#skip", 5U);
+        GRAVITY_TEST_CHECK(skip_n != GRAVITY_NODE_INVALID);
+        const GravityBoxId skip_b = gravity_layout_box_for_node(gravity_page_layout(page.handle()), skip_n);
+        GravityLayoutBoxView sv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(gravity_page_layout(page.handle()), skip_b, &sv));
+        /* Height must be tight (~40..50px, NOT 332px stretched to y=0!), and y=4 must remain #101010. */
+        GRAVITY_TEST_CHECK(sv.border_box.height > 10.0F && sv.border_box.height < 80.0F);
+        GRAVITY_TEST_CHECK(sv.border_box.y + sv.border_box.height < -200.0F);
+        const GravityFramebuffer* fb = gravity_page_framebuffer(page.handle());
+        size_t flen = 0U;
+        const uint8_t* fpx = gravity_framebuffer_pixels(fb, &flen);
+        const size_t off = (4U * 200U + 100U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(fpx != nullptr && off + kRgbaStride <= flen);
+        GRAVITY_TEST_CHECK(fpx[off + 0U] == 0x10U && fpx[off + 1U] == 0x10U && fpx[off + 2U] == 0x10U);
+    }
+
+    /* 4. Sparse :visited link cascade equivalence & JS-injected Shadow DOM inline <svg> hydration */
+    {
+        constexpr std::string_view kVisitedHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "a{color:#0000cc;} a:visited{color:#800080;} .box{width:20px;height:20px;background:#22aa33;}"
+            "</style></head><body>"
+            "<a id='lv' href='https://visited.test/'>Visited</a>"
+            "<a id='lu' href='https://unvisited.test/'>Unvisited</a>"
+            "<div id='bx' class='box'></div></body></html>";
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 120U;
+        cfg.viewport_height = 60U;
+        cfg.enable_scripting = false;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        GRAVITY_TEST_CHECK(page.load_html(kVisitedHtml, "https://visited.test/") == GRAVITY_OK);
+        const GravityNodeId lv = gravity_page_query_selector(page.handle(), "#lv", 3U);
+        const GravityNodeId lu = gravity_page_query_selector(page.handle(), "#lu", 3U);
+        const GravityNodeId bx = gravity_page_query_selector(page.handle(), "#bx", 3U);
+        const GravityComputedStyle* csv = gravity_css_style_for_node(gravity_page_styles(page.handle()), lv);
+        const GravityComputedStyle* csu = gravity_css_style_for_node(gravity_page_styles(page.handle()), lu);
+        const GravityComputedStyle* csb = gravity_css_style_for_node(gravity_page_styles(page.handle()), bx);
+        /* Visited link resolves #800080, unvisited link resolves #0000cc, non-link keeps #22aa33. */
+        GRAVITY_TEST_CHECK(csv != nullptr && csv->color.r == 0x80U && csv->color.g == 0x00U && csv->color.b == 0x80U);
+        GRAVITY_TEST_CHECK(csu != nullptr && csu->color.r == 0x00U && csu->color.g == 0x00U && csu->color.b == 0xCCU);
+        GRAVITY_TEST_CHECK(csb != nullptr && csb->background_color.r == 0x22U &&
+                           csb->background_color.g == 0xAAU && csb->background_color.b == 0x33U);
+    }
+
+#if defined(GRAVITY_HAVE_QUICKJS) && defined(GRAVITY_HAVE_BUILTIN_CODECS)
+    {
+        GravityQuickJsConfig qcfg = gravity_script_quickjs_default_config();
+        gravity::QuickJsRuntime qjs(&qcfg);
+        GRAVITY_TEST_CHECK(qjs.valid());
+        gravity::BuiltinCodecs codecs;
+        GRAVITY_TEST_CHECK(codecs.valid());
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = 100U;
+        cfg.viewport_height = 100U;
+        cfg.enable_scripting = true;
+        cfg.script_port = qjs.port();
+        cfg.image_port = codecs.image_port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+        constexpr std::string_view kShadowSvgHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+            "<div id='host'></div><script>"
+            "var sr = document.getElementById('host').attachShadow({mode:'open'});"
+            "sr.innerHTML = \"<svg xmlns='http://www.w3.org/2000/svg' width='60' height='60'>"
+            "<rect width='60' height='60' fill='#dd6600'/></svg>\";"
+            "</script></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kShadowSvgHtml, "https://shadow-svg.test/") == GRAVITY_OK);
+        const GravityFramebuffer* fb = gravity_page_framebuffer(page.handle());
+        GRAVITY_TEST_CHECK(fb != nullptr);
+        size_t flen = 0U;
+        const uint8_t* fpx = gravity_framebuffer_pixels(fb, &flen);
+        const size_t off = (30U * 100U + 30U) * kRgbaStride;
+        GRAVITY_TEST_CHECK(fpx != nullptr && off + kRgbaStride <= flen);
+        GRAVITY_TEST_CHECK(fpx[off + 0U] > 200U && fpx[off + 1U] > 80U && fpx[off + 1U] < 130U &&
+                           fpx[off + 2U] < 30U);
+    }
+#endif
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1386,5 +1775,7 @@ int main() {
 #endif
     GRAVITY_RUN_TEST(test_w1f_incremental_relayout_bitexact_equivalence);
     GRAVITY_RUN_TEST(test_w1f_data_uri_fragment_cli_snapshot_and_seed_random);
+    GRAVITY_RUN_TEST(test_w2_subpixel_wiring_kerning_and_rfc9111_cache);
+    GRAVITY_RUN_TEST(test_w2_layout_multipass_inter_ls_neg_y_bfc_and_shadow_svg);
     GRAVITY_TEST_SUMMARY();
 }

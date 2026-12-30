@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -23,7 +24,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <windns.h>
 #include <winhttp.h>
 #endif
 
@@ -45,6 +50,14 @@ constexpr int64_t kMaxFreshnessSec = static_cast<int64_t>(UINT32_MAX);
 #if !defined(GRAVITY_NET_CURL_USE_LIBCURL) && defined(_WIN32)
 constexpr size_t kReadChunkBytes = 16384U;
 constexpr int kMaxGetRetryAttempts = 2;
+constexpr size_t kMaxHttp2FallbackHosts = 256U;
+constexpr size_t kMaxWinHttpDnsCacheEntries = 256U;
+constexpr int64_t kWinHttpDnsCacheTtlSec = 60LL;
+constexpr uint16_t kWinSockVersion2_2 = 0x0202U;
+constexpr size_t kMaxOsIpv4DnsServers = 4U;
+constexpr uint32_t kIpv4OctetMask = 0xFFU;
+constexpr uint32_t kIpv4OctetBits = 8U;
+constexpr uint32_t kIpv4MaxOctetVal = 255U;
 #endif
 
 struct StoredHdr {
@@ -430,10 +443,13 @@ bool cache_entry_is_fresh(const TransportCacheEntry& entry,
 
 int64_t compute_freshness_lifetime_ms(const std::vector<StoredHdr>& hdrs,
                                       const ParsedCacheControl& cc) noexcept {
+    constexpr uint64_t kHeuristicFreshnessDivisor = 10ULL; /* RFC 9111 §4.2.2: 10% of age since Last-Modified */
+    int64_t lifetime_sec = 0LL;
     if (cc.has_max_age) {
-        return static_cast<int64_t>(cc.max_age_sec) * kMsPerSecond;
-    }
-    if (const StoredHdr* exp_hdr = find_stored_header(hdrs, "Expires")) {
+        const uint64_t clamped_u64 = std::min<uint64_t>(
+            static_cast<uint64_t>(cc.max_age_sec), static_cast<uint64_t>(kMaxFreshnessSec));
+        lifetime_sec = static_cast<int64_t>(clamped_u64);
+    } else if (const StoredHdr* exp_hdr = find_stored_header(hdrs, "Expires")) {
         int64_t exp_sec = 0LL;
         if (parse_imf_fixdate(exp_hdr->value, exp_sec)) {
             int64_t ref_sec = 0LL;
@@ -441,17 +457,62 @@ int64_t compute_freshness_lifetime_ms(const std::vector<StoredHdr>& hdrs,
                 date_hdr == nullptr || !parse_imf_fixdate(date_hdr->value, ref_sec)) {
                 ref_sec = static_cast<int64_t>(std::time(nullptr));
             }
-            if (exp_sec <= ref_sec) return 0LL;
-            const uint64_t diff_u64 =
-                static_cast<uint64_t>(exp_sec) - static_cast<uint64_t>(ref_sec);
-            const int64_t clamped_sec =
-                (diff_u64 > static_cast<uint64_t>(kMaxFreshnessSec))
-                    ? kMaxFreshnessSec
-                    : static_cast<int64_t>(diff_u64);
-            return clamped_sec * kMsPerSecond;
+            if (exp_sec > ref_sec) {
+                const uint64_t diff_u64 =
+                    static_cast<uint64_t>(exp_sec) - static_cast<uint64_t>(ref_sec);
+                const uint64_t clamped_u64 =
+                    std::min<uint64_t>(diff_u64, static_cast<uint64_t>(kMaxFreshnessSec));
+                lifetime_sec = static_cast<int64_t>(clamped_u64);
+            }
+        }
+    } else if (!cc.no_cache && !cc.no_store && !cc.must_revalidate) {
+        /* RFC 9111 §5.4: honor legacy Pragma: no-cache when Cache-Control is absent. */
+        bool pragma_no_cache = false;
+        if (const StoredHdr* pr_hdr = find_stored_header(hdrs, "Pragma")) {
+            pragma_no_cache = ascii_eq_ci(trim_ows(pr_hdr->value), "no-cache");
+        }
+        if (!pragma_no_cache) {
+            if (const StoredHdr* lm_hdr = find_stored_header(hdrs, "Last-Modified")) {
+                int64_t lm_sec = 0LL;
+                if (parse_imf_fixdate(lm_hdr->value, lm_sec)) {
+                    int64_t ref_sec = 0LL;
+                    if (const StoredHdr* date_hdr = find_stored_header(hdrs, "Date");
+                        date_hdr == nullptr || !parse_imf_fixdate(date_hdr->value, ref_sec)) {
+                        ref_sec = static_cast<int64_t>(std::time(nullptr));
+                    }
+                    if (ref_sec > lm_sec) {
+                        const uint64_t since_mod =
+                            static_cast<uint64_t>(ref_sec) - static_cast<uint64_t>(lm_sec);
+                        const uint64_t heur_sec = since_mod / kHeuristicFreshnessDivisor;
+                        const uint64_t clamped_u64 =
+                            std::min<uint64_t>(heur_sec, static_cast<uint64_t>(kMaxFreshnessSec));
+                        lifetime_sec = static_cast<int64_t>(clamped_u64);
+                    }
+                }
+            }
         }
     }
-    return 0LL;
+    if (lifetime_sec <= 0LL) return 0LL;
+    /* RFC 9111 §4.2.3: deduct response Age header from freshness lifetime. */
+    if (const StoredHdr* age_hdr = find_stored_header(hdrs, "Age")) {
+        const std::string_view age_sv = trim_ows(age_hdr->value);
+        if (!age_sv.empty()) {
+            uint64_t age_sec = 0ULL;
+            bool age_ok = true;
+            for (char ch : age_sv) {
+                if (ch < '0' || ch > '9') { age_ok = false; break; }
+                const uint64_t d = static_cast<uint64_t>(ch - '0');
+                if (age_sec < static_cast<uint64_t>(kMaxFreshnessSec)) {
+                    age_sec = age_sec * static_cast<uint64_t>(kDecimalBase) + d;
+                }
+            }
+            if (age_ok) {
+                if (age_sec >= static_cast<uint64_t>(lifetime_sec)) return 0LL;
+                lifetime_sec -= static_cast<int64_t>(age_sec);
+            }
+        }
+    }
+    return lifetime_sec * kMsPerSecond;
 }
 
 void populate_cache_entry_metadata(TransportCacheEntry& entry,
@@ -533,6 +594,10 @@ struct CachedWinHttpConn {
     HINTERNET h_connect = nullptr;
     SteadyClock::time_point last_used{};
 };
+struct CachedWinHttpDnsEntry {
+    std::wstring ipv4_literal;
+    SteadyClock::time_point expires_at{};
+};
 #endif
 
 struct GravityNetCurlTransport {
@@ -551,6 +616,8 @@ struct GravityNetCurlTransport {
 #elif defined(_WIN32)
     mutable HINTERNET pooled_session = nullptr;
     mutable std::vector<CachedWinHttpConn> pooled_conns;
+    mutable std::unordered_set<std::wstring> http2_fallback_hosts;
+    mutable std::unordered_map<std::wstring, CachedWinHttpDnsEntry> ipv4_dns_cache;
 #endif
 };
 
@@ -936,6 +1003,187 @@ void prune_expired_winhttp_locked(const GravityNetCurlTransport* tr, SteadyClock
     }
 }
 
+/* RFC 8305 Happy Eyeballs v2 DNS fast-path: resolve IPv4 A record via ws2_32.dll dynamically
+   so hosts whose upstream DNS blackholes IPv6 AAAA do not stall WinHTTP for 3s per origin,
+   while preserving the real hostname in WinHttpConnect for TLS SNI, X.509 validation, and Host. */
+bool is_ip_or_localhost_wide(const std::wstring& w_host) noexcept {
+    if (w_host.empty()) return true;
+    if (w_host == L"localhost" || w_host == L"LOCALHOST") return true;
+    bool all_ipv4_chars = true;
+    for (wchar_t ch : w_host) {
+        if (ch == L':' || ch == L'[' || ch == L']') return true;
+        if (!((ch >= L'0' && ch <= L'9') || ch == L'.')) {
+            all_ipv4_chars = false;
+        }
+    }
+    return all_ipv4_chars;
+}
+
+bool parse_ipv4_dotted_netorder(const char* str, uint32_t& out_net_ip) noexcept {
+    if (str == nullptr || str[0] == '\0') return false;
+    uint32_t octets[4] = {};
+    size_t idx = 0U;
+    const char* p = str;
+    while (*p != '\0' && idx < 4U) {
+        if (*p < '0' || *p > '9') return false;
+        uint32_t val = 0U;
+        while (*p >= '0' && *p <= '9') {
+            val = val * static_cast<uint32_t>(kDecimalBase) + static_cast<uint32_t>(*p - '0');
+            if (val > kIpv4MaxOctetVal) return false;
+            ++p;
+        }
+        octets[idx++] = val;
+        if (idx < 4U) {
+            if (*p != '.') return false;
+            ++p;
+        }
+    }
+    if (idx != 4U || *p != '\0') return false;
+    out_net_ip = octets[0] | (octets[1] << kIpv4OctetBits) |
+                 (octets[2] << (kIpv4OctetBits * 2U)) | (octets[3] << (kIpv4OctetBits * 3U));
+    return out_net_ip != 0U;
+}
+
+std::wstring format_ipv4_netorder_wide(uint32_t net_ip) {
+    return std::to_wstring(net_ip & kIpv4OctetMask) + L"." +
+           std::to_wstring((net_ip >> kIpv4OctetBits) & kIpv4OctetMask) + L"." +
+           std::to_wstring((net_ip >> (kIpv4OctetBits * 2U)) & kIpv4OctetMask) + L"." +
+           std::to_wstring((net_ip >> (kIpv4OctetBits * 3U)) & kIpv4OctetMask);
+}
+
+std::wstring resolve_ipv4_fast_literal(const GravityNetCurlTransport* tr,
+                                       const std::wstring& w_host) {
+    if (tr == nullptr || is_ip_or_localhost_wide(w_host)) return {};
+    const SteadyClock::time_point now = SteadyClock::now();
+    {
+        std::lock_guard<std::mutex> lock(tr->pool_mutex);
+        const auto it = tr->ipv4_dns_cache.find(w_host);
+        if (it != tr->ipv4_dns_cache.end() && now < it->second.expires_at) {
+            return it->second.ipv4_literal;
+        }
+    }
+
+    using GetNetworkParamsFn = DWORD(WINAPI*)(PFIXED_INFO, PULONG);
+    using DnsQueryWFn = DNS_STATUS(WINAPI*)(PCWSTR, WORD, DWORD, PVOID, PDNS_RECORDW*, PVOID*);
+    using DnsRecordListFreeFn = VOID(WINAPI*)(PVOID, DNS_FREE_TYPE);
+    using WsaStartupFn = int(WSAAPI*)(WORD, LPWSADATA);
+    using GetAddrInfoWFn = INT(WSAAPI*)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*);
+    using FreeAddrInfoWFn = VOID(WSAAPI*)(PADDRINFOW);
+
+    struct WinDnsDynamic {
+        HMODULE iphlp_mod = nullptr;
+        HMODULE dns_mod = nullptr;
+        HMODULE ws2_mod = nullptr;
+        GetNetworkParamsFn get_net_params = nullptr;
+        DnsQueryWFn dns_query_w = nullptr;
+        DnsRecordListFreeFn dns_free = nullptr;
+        GetAddrInfoWFn get_addr_w = nullptr;
+        FreeAddrInfoWFn free_addr_w = nullptr;
+        std::array<uint32_t, kMaxOsIpv4DnsServers> os_ipv4_dns{};
+        size_t os_ipv4_dns_count = 0U;
+        bool ws2_ready = false;
+
+        WinDnsDynamic() {
+            iphlp_mod = LoadLibraryW(L"iphlpapi.dll");
+            dns_mod = LoadLibraryW(L"dnsapi.dll");
+            if (iphlp_mod != nullptr && dns_mod != nullptr) {
+                get_net_params = reinterpret_cast<GetNetworkParamsFn>(
+                    reinterpret_cast<void*>(GetProcAddress(iphlp_mod, "GetNetworkParams")));
+                dns_query_w = reinterpret_cast<DnsQueryWFn>(
+                    reinterpret_cast<void*>(GetProcAddress(dns_mod, "DnsQuery_W")));
+                dns_free = reinterpret_cast<DnsRecordListFreeFn>(
+                    reinterpret_cast<void*>(GetProcAddress(dns_mod, "DnsRecordListFree")));
+                if (get_net_params != nullptr && dns_query_w != nullptr && dns_free != nullptr) {
+                    ULONG buf_len = 0UL;
+                    if (get_net_params(nullptr, &buf_len) == ERROR_BUFFER_OVERFLOW && buf_len > 0UL) {
+                        std::vector<uint8_t> buf(static_cast<size_t>(buf_len));
+                        auto* fi = reinterpret_cast<PFIXED_INFO>(buf.data());
+                        if (get_net_params(fi, &buf_len) == ERROR_SUCCESS) {
+                            for (PIP_ADDR_STRING cur = &fi->DnsServerList;
+                                 cur != nullptr && os_ipv4_dns_count < kMaxOsIpv4DnsServers;
+                                 cur = cur->Next) {
+                                uint32_t net_ip = 0U;
+                                if (parse_ipv4_dotted_netorder(cur->IpAddress.String, net_ip)) {
+                                    os_ipv4_dns[os_ipv4_dns_count++] = net_ip;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ws2_mod = LoadLibraryW(L"ws2_32.dll");
+            if (ws2_mod != nullptr) {
+                const auto wsa_start = reinterpret_cast<WsaStartupFn>(
+                    reinterpret_cast<void*>(GetProcAddress(ws2_mod, "WSAStartup")));
+                get_addr_w = reinterpret_cast<GetAddrInfoWFn>(
+                    reinterpret_cast<void*>(GetProcAddress(ws2_mod, "GetAddrInfoW")));
+                free_addr_w = reinterpret_cast<FreeAddrInfoWFn>(
+                    reinterpret_cast<void*>(GetProcAddress(ws2_mod, "FreeAddrInfoW")));
+                if (wsa_start != nullptr && get_addr_w != nullptr && free_addr_w != nullptr) {
+                    WSADATA wd{};
+                    if (wsa_start(kWinSockVersion2_2, &wd) == 0) {
+                        ws2_ready = true;
+                    }
+                }
+            }
+        }
+    };
+    static const WinDnsDynamic s_dns;
+    std::wstring resolved;
+
+    /* RFC 8305 Happy Eyeballs DNS fast-path: query the OS-configured IPv4 DNS servers directly
+       via dnsapi.dll so dead link-local IPv6 DNS servers (e.g. fe80::1) cannot stall A lookups
+       for 3s per origin; fall back to GetAddrInfoW for hosts-file or IPv6-only networks. */
+    if (s_dns.dns_query_w != nullptr && s_dns.dns_free != nullptr && s_dns.os_ipv4_dns_count > 0U) {
+        struct LocalIp4DnsArray {
+            DWORD AddrCount = 0UL;
+            IP4_ADDRESS AddrArray[kMaxOsIpv4DnsServers]{};
+        } srv_list;
+        srv_list.AddrCount = static_cast<DWORD>(s_dns.os_ipv4_dns_count);
+        for (size_t i = 0U; i < s_dns.os_ipv4_dns_count; ++i) {
+            srv_list.AddrArray[i] = static_cast<IP4_ADDRESS>(s_dns.os_ipv4_dns[i]);
+        }
+        PDNS_RECORDW recs = nullptr;
+        if (s_dns.dns_query_w(w_host.c_str(), DNS_TYPE_A, DNS_QUERY_STANDARD,
+                              &srv_list, &recs, nullptr) == ERROR_SUCCESS &&
+            recs != nullptr) {
+            for (PDNS_RECORDW cur = recs; cur != nullptr; cur = cur->pNext) {
+                if (cur->wType == DNS_TYPE_A) {
+                    resolved = format_ipv4_netorder_wide(static_cast<uint32_t>(cur->Data.A.IpAddress));
+                    break;
+                }
+            }
+            s_dns.dns_free(recs, DnsFreeRecordList);
+        }
+    }
+
+    if (resolved.empty() && s_dns.ws2_ready) {
+        ADDRINFOW hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        PADDRINFOW res = nullptr;
+        if (s_dns.get_addr_w(w_host.c_str(), nullptr, &hints, &res) == 0 && res != nullptr) {
+            for (PADDRINFOW cur = res; cur != nullptr; cur = cur->ai_next) {
+                if (cur->ai_family == AF_INET && cur->ai_addr != nullptr &&
+                    cur->ai_addrlen >= sizeof(sockaddr_in)) {
+                    const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+                    resolved = format_ipv4_netorder_wide(static_cast<uint32_t>(sin->sin_addr.S_un.S_addr));
+                    break;
+                }
+            }
+            s_dns.free_addr_w(res);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(tr->pool_mutex);
+    if (tr->ipv4_dns_cache.size() >= kMaxWinHttpDnsCacheEntries) {
+        tr->ipv4_dns_cache.clear();
+    }
+    tr->ipv4_dns_cache[w_host] = CachedWinHttpDnsEntry{
+        resolved, now + std::chrono::seconds(kWinHttpDnsCacheTtlSec)};
+    return resolved;
+}
+
 void configure_winhttp_session(HINTERNET h_session, const GravityNetCurlTransport* tr) {
     const int conn_ms = static_cast<int>(tr->config.connect_timeout_ms);
     const int xfer_ms = static_cast<int>(tr->config.transfer_timeout_ms);
@@ -1048,7 +1296,9 @@ GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
         return GRAVITY_ERR_IO;
     }
 
+    bool conn_from_pool = false;
     auto acquire_conn = [&]() -> HINTERNET {
+        conn_from_pool = false;
         if (use_pool) {
             std::lock_guard<std::mutex> lock(tr->pool_mutex);
             prune_expired_winhttp_locked(tr, SteadyClock::now());
@@ -1059,6 +1309,7 @@ GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
                     c.h_connect != nullptr) {
                     HINTERNET hc = c.h_connect;
                     tr->pooled_conns.erase(tr->pooled_conns.begin() + static_cast<ptrdiff_t>(i - 1U));
+                    conn_from_pool = true;
                     return hc;
                 }
             }
@@ -1118,9 +1369,23 @@ GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
 
     HINTERNET h_request = nullptr;
     BOOL req_ok = FALSE;
-    const bool allow_retry =
-        (req->method == GRAVITY_HTTP_GET || req->method == GRAVITY_HTTP_HEAD);
+    bool host_skips_http2 = false;
+    if (tr->config.enable_http2) {
+        std::lock_guard<std::mutex> lock(tr->pool_mutex);
+        host_skips_http2 = (tr->http2_fallback_hosts.find(w_host) != tr->http2_fallback_hosts.end());
+    }
+    const bool is_idempotent = (req->method == GRAVITY_HTTP_GET || req->method == GRAVITY_HTTP_HEAD);
+    const bool can_try_http2 = (tr->config.enable_http2 && !host_skips_http2);
+    /* Retry idempotent GET/HEAD only on stale pooled keep-alive sockets or immediate HTTP/2
+       negotiation failures (never double-wait a fresh timeout, DNS, or connection-refused stall). */
+    const bool allow_retry = is_idempotent && (conn_from_pool || can_try_http2);
     const int max_attempts = allow_retry ? kMaxGetRetryAttempts : 1;
+    bool fell_back_from_http2 = false;
+#ifdef WINHTTP_OPTION_RESOLUTION_HOSTNAME
+    /* Apply cached IPv4 literal on every request (including pooled HINTERNET connections, since
+       WINHTTP_OPTION_RESOLUTION_HOSTNAME is per-request and WinHTTP may open a fresh TCP socket). */
+    const std::wstring fast_ipv4_host = resolve_ipv4_fast_literal(tr, w_host);
+#endif
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
         h_request = WinHttpOpenRequest(
             h_connect, w_method.c_str(), w_target.c_str(), nullptr, WINHTTP_NO_REFERER,
@@ -1135,6 +1400,15 @@ GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
             return GRAVITY_ERR_IO;
         }
 
+#ifdef WINHTTP_OPTION_RESOLUTION_HOSTNAME
+        if (!fast_ipv4_host.empty()) {
+            (void)WinHttpSetOption(
+                h_request, WINHTTP_OPTION_RESOLUTION_HOSTNAME,
+                const_cast<wchar_t*>(fast_ipv4_host.c_str()),
+                static_cast<DWORD>((fast_ipv4_host.size() + 1U) * sizeof(wchar_t)));
+        }
+#endif
+
         DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(h_request, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
         if (!use_pool) {
@@ -1146,10 +1420,12 @@ GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
         DWORD decomp_flags = WINHTTP_DECOMPRESSION_FLAG_ALL;
         (void)WinHttpSetOption(h_request, WINHTTP_OPTION_DECOMPRESSION, &decomp_flags, sizeof(decomp_flags));
 #endif
+        bool tried_http2 = false;
 #ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
-        if (tr->config.enable_http2 && attempt == 0) {
+        if (can_try_http2 && attempt == 0) {
             DWORD h2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
             (void)WinHttpSetOption(h_request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &h2_flag, sizeof(h2_flag));
+            tried_http2 = true;
         }
 #endif
         if (is_https && !tr->config.verify_tls_peer) {
@@ -1167,18 +1443,34 @@ GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
             static_cast<DWORD>(req->body_len),
             static_cast<DWORD>(req->body_len),
             0);
-        if (sent && WinHttpReceiveResponse(h_request, nullptr)) {
+        const BOOL recvd = sent ? WinHttpReceiveResponse(h_request, nullptr) : FALSE;
+        if (sent && recvd) {
             req_ok = TRUE;
+            if (fell_back_from_http2) {
+                std::lock_guard<std::mutex> lock(tr->pool_mutex);
+                if (tr->http2_fallback_hosts.size() < kMaxHttp2FallbackHosts) {
+                    tr->http2_fallback_hosts.insert(w_host);
+                }
+            }
             break;
         }
+        const DWORD win_err = GetLastError();
         WinHttpCloseHandle(h_request);
         h_request = nullptr;
         release_conn(h_connect, false);
         h_connect = nullptr;
-        if (attempt == 0 && allow_retry) {
+        const bool is_hard_net_fail =
+            (win_err == ERROR_WINHTTP_TIMEOUT ||
+             win_err == ERROR_WINHTTP_NAME_NOT_RESOLVED ||
+             win_err == ERROR_WINHTTP_CANNOT_CONNECT);
+        const bool should_retry =
+            (attempt == 0 && allow_retry && (conn_from_pool || (tried_http2 && !is_hard_net_fail)));
+        if (should_retry) {
+            if (tried_http2 && !conn_from_pool) fell_back_from_http2 = true;
             h_connect = WinHttpConnect(h_session, w_host.c_str(), static_cast<INTERNET_PORT>(port), 0);
             if (h_connect != nullptr) continue;
         }
+        break;
     }
     if (!req_ok || h_request == nullptr) {
         release_conn(h_connect, false);

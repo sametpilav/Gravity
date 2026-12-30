@@ -4323,6 +4323,7 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
                         ab.inline_first_frag = ab_frag;
                         ab.inline_last_frag = ab_frag;
                         ab.has_inline_frags = true;
+                        ab.inline_line_frags.clear();
                         ab.inline_line_frags.push_back(ab_frag);
                     } else {
                         if (li == v_anc_first_line[anc]) {
@@ -4987,6 +4988,7 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
                     ab.inline_first_frag = ab_frag;
                     ab.inline_last_frag = ab_frag;
                     ab.has_inline_frags = true;
+                    ab.inline_line_frags.clear();
                     ab.inline_line_frags.push_back(ab_frag);
                 } else {
                     if (li == anc_first_line[anc]) {
@@ -5016,11 +5018,14 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
         tree->boxes[tbid].text_line_frags.clear();
         auto bit = by_box.find(tbid);
         const bool has_nl_in_raw = (tree->boxes[tbid].text.find('\n') != std::string::npos);
+        const bool text_changed = (text_rebuilt[tbid] != tree->boxes[tbid].text);
         if (bit != by_box.end() &&
             (bit->second.size() > 1U ||
-             (bit->second.size() == 1U && (has_nl_in_raw || text_has_transformed[tbid])))) {
-            /* Keep original b.text intact (preserving '\n' across multi-pass flex/grid relayout!)
-             * while display_list paints each per-line / justified / tab-aligned / '\n'-stripped fragment. */
+             (bit->second.size() == 1U &&
+              (has_nl_in_raw || text_has_transformed[tbid] || text_changed)))) {
+            /* Keep original b.text intact (preserving '\n' and collapsible whitespace across
+             * multi-pass flex/grid relayout!) while display_list paints each per-line /
+             * justified / tab-aligned / trimmed fragment. */
             auto& dst = tree->boxes[tbid].text_line_frags;
             dst.reserve(std::max<size_t>(2U, bit->second.size()));
             for (auto& fr : bit->second) {
@@ -5029,6 +5034,14 @@ void layout_inline_run_boxes(GravityLayoutTree* tree,
             if (dst.size() == 1U) {
                 dst.push_back(BoxRecord::TextLineFragment{});
             }
+        } else if (text_changed && !ellipsis_active) {
+            /* Promote single-line trimmed/collapsed text into text_line_frags with empty
+             * sentinel so b.text stays immutable across multi-pass flex/grid relayout. */
+            auto& dst = tree->boxes[tbid].text_line_frags;
+            dst.reserve(2U);
+            dst.push_back(BoxRecord::TextLineFragment{
+                tree->boxes[tbid].content_box, std::move(text_rebuilt[tbid])});
+            dst.push_back(BoxRecord::TextLineFragment{});
         } else if (!has_nl_in_raw || ellipsis_active) {
             tree->boxes[tbid].text = std::move(text_rebuilt[tbid]);
         }
@@ -7551,7 +7564,7 @@ void layout_block_children(GravityLayoutTree* tree,
     }
 
     float raw_used = std::max(0.0F, cur_y - content_y);
-    if (cont_bfc) {
+    if (cont_bfc && active_floats != nullptr && !active_floats->floats.empty()) {
         raw_used = std::max(raw_used, active_floats->max_bottom() - content_y);
     }
     out_used_height = raw_used;

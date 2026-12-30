@@ -2267,6 +2267,172 @@ void setup_dom_globals(QuickJsVmState* vm) {
     install_html_forms_post_boot(vm);
     install_html_media_canvas_post_boot(vm);
 
+    /* RFC 9110 §14.2: wrap _gravityProbeMedia with a per-VM memoized, bounded byte-range probe
+       so media container sniffing inspects the container header without downloading multi-MB streams
+       or repeating probes for the same URL. Delegates data: URIs directly to the original sniffer. */
+    {
+        JSValue g = JS_GetGlobalObject(ctx);
+        JSValue orig_probe = JS_GetPropertyStr(ctx, g, "_gravityProbeMedia");
+        if (JS_IsFunction(ctx, orig_probe)) {
+            JSValue map_ctor = JS_GetPropertyStr(ctx, g, "Map");
+            JSValue probe_cache = JS_IsFunction(ctx, map_ctor)
+                                      ? JS_CallConstructor(ctx, map_ctor, 0, nullptr)
+                                      : JS_UNDEFINED;
+            JS_FreeValue(ctx, map_ctor);
+            auto native_probe_media_bounded = [](JSContext* c, JSValueConst, int ac,
+                                                 JSValueConst* av, int, JSValue* fn_data) -> JSValue {
+                if (ac < 1) return JS_FALSE;
+                const std::string url = js_to_std_string(c, av[0]);
+                if (url.empty()) return JS_FALSE;
+                const bool is_data_uri =
+                    (url.size() >= 5U &&
+                     (url[0] == 'd' || url[0] == 'D') && (url[1] == 'a' || url[1] == 'A') &&
+                     (url[2] == 't' || url[2] == 'T') && (url[3] == 'a' || url[3] == 'A') &&
+                     url[4] == ':');
+                if (is_data_uri) {
+                    return JS_Call(c, fn_data[0], JS_UNDEFINED, 1, av);
+                }
+                /* HTML §4.8.11.5 step 2: when every media element referencing this URL has
+                   preload="none", no autoplay, and is paused, suspend without a network request
+                   (uncached so an explicit play() or preload change performs a real probe). */
+                {
+                    const bool is_http_url =
+                        (url.size() >= 7U &&
+                         (url[0] == 'h' || url[0] == 'H') && (url[1] == 't' || url[1] == 'T') &&
+                         (url[2] == 't' || url[2] == 'T') && (url[3] == 'p' || url[3] == 'P') &&
+                         ((url[4] == ':' && url[5] == '/' && url[6] == '/') ||
+                          (url.size() >= 8U && (url[4] == 's' || url[4] == 'S') &&
+                           url[5] == ':' && url[6] == '/' && url[7] == '/')));
+                    if (is_http_url) {
+                        JSValue check_fn = fn_data[2];
+                        if (JS_IsFunction(c, check_fn)) {
+                            JSValue skip_v = JS_Call(c, check_fn, JS_UNDEFINED, 1, av);
+                            const bool should_defer = (!JS_IsException(skip_v) && JS_ToBool(c, skip_v) > 0);
+                            if (JS_IsException(skip_v)) {
+                                JSValue exc = JS_GetException(c);
+                                JS_FreeValue(c, exc);
+                            }
+                            JS_FreeValue(c, skip_v);
+                            if (should_defer) return JS_TRUE;
+                        }
+                    }
+                }
+                JSValue cache_map = fn_data[1];
+                if (JS_IsObject(cache_map)) {
+                    JSValue has_fn = JS_GetPropertyStr(c, cache_map, "has");
+                    if (JS_IsFunction(c, has_fn)) {
+                        JSValue has_res = JS_Call(c, has_fn, cache_map, 1, av);
+                        const bool hit = JS_ToBool(c, has_res) > 0;
+                        JS_FreeValue(c, has_res);
+                        JS_FreeValue(c, has_fn);
+                        if (hit) {
+                            JSValue get_fn = JS_GetPropertyStr(c, cache_map, "get");
+                            JSValue cached = JS_IsFunction(c, get_fn)
+                                                 ? JS_Call(c, get_fn, cache_map, 1, av)
+                                                 : JS_FALSE;
+                            JS_FreeValue(c, get_fn);
+                            return cached;
+                        }
+                    } else {
+                        JS_FreeValue(c, has_fn);
+                    }
+                }
+                QuickJsVmState* v = vm_from_ctx(c);
+                bool ok = true;
+                if (v != nullptr && v->host.fetch_url != nullptr) {
+                    constexpr std::string_view kProbeMethod = "GET-SNIFF";
+                    constexpr size_t kMinSniffBytes = 4U;
+                    constexpr size_t kIsoBmffMin = 12U;
+                    constexpr size_t kIsoBmffOff = 4U;
+                    constexpr size_t kRiffMin = 12U;
+                    constexpr size_t kRiffFourCcOff = 8U;
+                    constexpr size_t kFourCc = 4U;
+                    constexpr size_t kId3Len = 3U;
+                    constexpr uint8_t kMpegSync0 = 0xFFU;
+                    constexpr uint8_t kMpegSyncMask1 = 0xE0U;
+                    static constexpr uint8_t kEbmlSig[kFourCc] = {0x1AU, 0x45U, 0xDFU, 0xA3U};
+                    static constexpr std::string_view kStubMagic = "GRAVITY_MEDIA";
+                    uint16_t status = 0U;
+                    GravityOwnedBuffer buf{};
+                    const GravityAllocator* alloc = (v->adapter != nullptr) ? v->adapter->allocator : nullptr;
+                    const GravityStatus st = v->host.fetch_url(
+                        url.data(), url.size(), kProbeMethod.data(), kProbeMethod.size(),
+                        nullptr, 0U, &status, alloc, &buf, v->host.host_ctx);
+                    ok = false;
+                    if (st == GRAVITY_OK && status >= kHttpOkMin && status <= kHttpOkMax &&
+                        buf.data != nullptr && buf.length >= kMinSniffBytes) {
+                        const uint8_t* d = buf.data;
+                        const size_t n = buf.length;
+                        if ((n == kStubMagic.size() && std::memcmp(d, kStubMagic.data(), kStubMagic.size()) == 0) ||
+                            (n >= kIsoBmffMin && std::memcmp(d + kIsoBmffOff, "ftyp", kFourCc) == 0) ||
+                            std::memcmp(d, kEbmlSig, kFourCc) == 0 ||
+                            std::memcmp(d, "OggS", kFourCc) == 0 ||
+                            (n >= kRiffMin && std::memcmp(d, "RIFF", kFourCc) == 0 &&
+                             (std::memcmp(d + kRiffFourCcOff, "WAVE", kFourCc) == 0 ||
+                              std::memcmp(d + kRiffFourCcOff, "AVI ", kFourCc) == 0)) ||
+                            std::memcmp(d, "fLaC", kFourCc) == 0 ||
+                            std::memcmp(d, "ID3", kId3Len) == 0 ||
+                            (d[0] == kMpegSync0 && (d[1] & kMpegSyncMask1) == kMpegSyncMask1)) {
+                            ok = true;
+                        }
+                    }
+                    gravity_owned_buffer_free(&buf);
+                }
+                JSValue res = JS_NewBool(c, ok);
+                if (JS_IsObject(cache_map)) {
+                    JSValue set_fn = JS_GetPropertyStr(c, cache_map, "set");
+                    if (JS_IsFunction(c, set_fn)) {
+                        JSValueConst sargs[2] = {av[0], res};
+                        JSValue sr = JS_Call(c, set_fn, cache_map, 2, const_cast<JSValue*>(sargs));
+                        JS_FreeValue(c, sr);
+                    }
+                    JS_FreeValue(c, set_fn);
+                }
+                return res;
+            };
+            static constexpr std::string_view kPreloadNoneCheckJs =
+                "(function(targetUrl){\n"
+                "  if (!globalThis.document || !globalThis.document.querySelectorAll) return false;\n"
+                "  const media = globalThis.document.querySelectorAll('video, audio');\n"
+                "  if (!media || !media.length) return false;\n"
+                "  const base = globalThis.document.baseURI || (globalThis.location && globalThis.location.href) || undefined;\n"
+                "  let matched = false;\n"
+                "  for (let i = 0; i < media.length; i++) {\n"
+                "    const m = media[i];\n"
+                "    let hits = (m.currentSrc === targetUrl);\n"
+                "    if (!hits) {\n"
+                "      const s = m.getAttribute('src');\n"
+                "      if (s) { try { if (new globalThis.URL(s, base).href === targetUrl) hits = true; } catch(_) {} }\n"
+                "    }\n"
+                "    if (!hits) {\n"
+                "      for (let ch = m.firstChild; ch; ch = ch.nextSibling) {\n"
+                "        if (ch.nodeType === 1 && ch.localName === 'source') {\n"
+                "          const ss = ch.getAttribute('src');\n"
+                "          if (ss) { try { if (new globalThis.URL(ss, base).href === targetUrl) { hits = true; break; } } catch(_) {} }\n"
+                "        }\n"
+                "      }\n"
+                "    }\n"
+                "    if (!hits) continue;\n"
+                "    matched = true;\n"
+                "    const pl = (m.getAttribute('preload') || '').toLowerCase();\n"
+                "    if (pl !== 'none' || m.hasAttribute('autoplay') || !m.paused) return false;\n"
+                "  }\n"
+                "  return matched;\n"
+                "})";
+            JSValue preload_none_check = JS_Eval(
+                ctx, kPreloadNoneCheckJs.data(), kPreloadNoneCheckJs.size(),
+                "<gravity-media-preload-check>", JS_EVAL_TYPE_GLOBAL);
+            JSValueConst fdata[3] = {orig_probe, probe_cache, preload_none_check};
+            JSValue wrapped = JS_NewCFunctionData(
+                ctx, native_probe_media_bounded, 1, 0, 3, const_cast<JSValue*>(fdata));
+            JS_SetPropertyStr(ctx, g, "_gravityProbeMedia", wrapped);
+            JS_FreeValue(ctx, preload_none_check);
+            JS_FreeValue(ctx, probe_cache);
+        }
+        JS_FreeValue(ctx, orig_probe);
+        JS_FreeValue(ctx, g);
+    }
+
     JSValue glob_obj = JS_GetGlobalObject(ctx);
     auto get_proto_of = [&](const char* cname) -> JSValue {
         JSValue ctor = JS_GetPropertyStr(ctx, glob_obj, cname);
