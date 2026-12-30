@@ -11,15 +11,16 @@
 
 namespace {
 
+constexpr std::string_view kBaseUrl = "https://w1e.test/page.html";
+
+#ifdef GRAVITY_HAVE_QUICKJS
 constexpr uint32_t kTestViewportW = 800U;
 constexpr uint32_t kTestViewportH = 600U;
 constexpr uint64_t kTickStepMs = 10ULL;
 constexpr size_t kTickRounds = 8U;
-constexpr std::string_view kBaseUrl = "https://w1e.test/page.html";
 constexpr std::string_view kOutSelector = "#out";
 constexpr std::string_view kPassSentinel = "PASS";
 
-#ifdef GRAVITY_HAVE_QUICKJS
 struct JsTestRun {
     bool ok = false;
     std::string output;
@@ -273,6 +274,10 @@ stepn.stepUp(2);
 assert(stepn.value === '8', 'stepUp(2)');
 stepn.stepDown(1);
 assert(stepn.value === '6', 'stepDown(1)');
+/* Extreme out-of-range valueAsNumber / valueAsDate must not trigger float-cast-overflow UB */
+dt.valueAsNumber = 1e25;
+assert(dt.value === '', 'extreme date valueAsNumber safely clears');
+dt.value = '2026-05-15';
 assert(dt.valueAsDate instanceof Date && dt.valueAsDate.getUTCFullYear() === 2026, 'valueAsDate');
 
 /* HTMLSelectElement & new Option() */
@@ -418,6 +423,19 @@ const probePng = globalThis._gravityProbeImage(pngUrl);
 assert(probePng.ok === true && probePng.w === 64 && probePng.h === 64, 'PNG roundtrip 64x64');
 const jpgUrl = c.toDataURL('image/jpeg');
 assert(jpgUrl.startsWith('data:image/jpeg;base64,/9j/'), 'valid JPEG SOI magic header');
+
+/* Overflow/OOM hardening: extreme getImageData/putImageData coords & drawImage(HTMLImageElement) */
+let oobThrew = false;
+try { ctx.getImageData(0, 0, 1e20, 10); } catch (e) { oobThrew = (e.name === 'IndexSizeError'); }
+assert(oobThrew, 'huge getImageData throws IndexSizeError');
+ctx.putImageData(idata, 1e20, 0, 0, 0, 1e20, 2);
+const svgImg = new Image();
+svgImg.src = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' fill='green'/></svg>";
+ctx.drawImage(svgImg, 0, 0, 64, 64);
+const compUrl = c.toDataURL();
+assert(compUrl.startsWith('data:image/svg+xml;charset=utf-8,'), 'drawImage(HTMLImageElement) composite SVG toDataURL');
+const probeComp = globalThis._gravityProbeImage(compUrl);
+assert(probeComp.ok === true && probeComp.w === 64 && probeComp.h === 64, 'composite SVG probe 64x64');
 
 document.getElementById('out').textContent = 'PASS';
 </script>

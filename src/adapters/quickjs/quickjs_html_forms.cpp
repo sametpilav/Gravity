@@ -25,6 +25,10 @@ constexpr double kWeekEpochBaseMs = -259200000.0; /* WHATWG §4.10.5.1.10: 1969-
 constexpr int64_t kEpochYear = 1970;
 constexpr int64_t kMinCalendarYear = 1;
 constexpr int64_t kMaxCalendarYear = 275760;
+constexpr double kMinCalendarEpochDays = -719528.0; /* Bounds for year 0001..275760 (float-cast-overflow safe) */
+constexpr double kMaxCalendarEpochDays = 100720000.0;
+constexpr double kMinCalendarEpochMonths = -24000.0;
+constexpr double kMaxCalendarEpochMonths = 3300000.0;
 constexpr int kMonthsPerYear = 12;
 constexpr int kDaysPerWeek = 7;
 constexpr int kHoursPerDay = 24;
@@ -406,7 +410,9 @@ bool parse_datetime_local_string(std::string_view sv,
 
 std::string format_date_from_ms(double ms) {
     if (!std::isfinite(ms)) return {};
-    const int64_t days = static_cast<int64_t>(std::floor(ms / kMsPerDay));
+    const double days_d = std::floor(ms / kMsPerDay);
+    if (days_d < kMinCalendarEpochDays || days_d > kMaxCalendarEpochDays) return {};
+    const int64_t days = static_cast<int64_t>(days_d);
     int64_t y = 0;
     int m = 0, d = 0;
     civil_from_days(days, y, m, d);
@@ -416,7 +422,9 @@ std::string format_date_from_ms(double ms) {
 
 std::string format_month_from_num(double months_val) {
     if (!std::isfinite(months_val)) return {};
-    const int64_t total = static_cast<int64_t>(std::trunc(months_val));
+    const double trunc_m = std::trunc(months_val);
+    if (trunc_m < kMinCalendarEpochMonths || trunc_m > kMaxCalendarEpochMonths) return {};
+    const int64_t total = static_cast<int64_t>(trunc_m);
     int64_t y = kEpochYear + (total >= 0 ? total / kMonthsPerYear : (total - (kMonthsPerYear - 1)) / kMonthsPerYear);
     int64_t m0 = total - (y - kEpochYear) * kMonthsPerYear;
     if (m0 < 0) { m0 += kMonthsPerYear; --y; }
@@ -426,7 +434,9 @@ std::string format_month_from_num(double months_val) {
 
 std::string format_week_from_ms(double ms) {
     if (!std::isfinite(ms)) return {};
-    const int64_t days = static_cast<int64_t>(std::floor(ms / kMsPerDay));
+    const double days_d = std::floor(ms / kMsPerDay);
+    if (days_d < kMinCalendarEpochDays || days_d > kMaxCalendarEpochDays) return {};
+    const int64_t days = static_cast<int64_t>(days_d);
     int64_t y = 0;
     int m = 0, d = 0;
     civil_from_days(days, y, m, d);
@@ -456,7 +466,9 @@ std::string format_time_from_ms(double ms) {
 
 std::string format_datetime_local_from_ms(double ms) {
     if (!std::isfinite(ms)) return {};
-    const int64_t days = static_cast<int64_t>(std::floor(ms / kMsPerDay));
+    const double days_d = std::floor(ms / kMsPerDay);
+    if (days_d < kMinCalendarEpochDays || days_d > kMaxCalendarEpochDays) return {};
+    const int64_t days = static_cast<int64_t>(days_d);
     const double time_ms = ms - static_cast<double>(days) * kMsPerDay;
     const std::string dpart = format_date_from_ms(static_cast<double>(days) * kMsPerDay);
     if (dpart.empty()) return {};
@@ -1531,10 +1543,13 @@ void register_html_forms_bindings(QuickJsVmState*,
         std::string out;
         if (tp == "date") out = format_date_from_ms(ms);
         else if (tp == "month") {
-            const int64_t days = static_cast<int64_t>(std::floor(ms / kMsPerDay));
-            int64_t y = 0; int m = 0, d = 0;
-            civil_from_days(days, y, m, d);
-            if (y >= kMinCalendarYear && y <= kMaxCalendarYear) out = pad_year(y) + "-" + pad2(m);
+            const double days_d = std::floor(ms / kMsPerDay);
+            if (days_d >= kMinCalendarEpochDays && days_d <= kMaxCalendarEpochDays) {
+                const int64_t days = static_cast<int64_t>(days_d);
+                int64_t y = 0; int m = 0, d = 0;
+                civil_from_days(days, y, m, d);
+                if (y >= kMinCalendarYear && y <= kMaxCalendarYear) out = pad_year(y) + "-" + pad2(m);
+            }
         } else if (tp == "week") out = format_week_from_ms(ms);
         else if (tp == "time") out = format_time_from_ms(ms);
         return JS_NewStringLen(c, out.data(), out.size());

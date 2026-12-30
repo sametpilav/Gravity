@@ -31,7 +31,6 @@ constexpr int kMinArcSegments = 8;
 constexpr int kArcSegmentsPerTurn = 64;
 constexpr double kRgbaChannelMax = 255.0;
 constexpr uint8_t kAlphaOpaque = 255U;
-constexpr uint8_t kAlphaTransparent = 0U;
 constexpr size_t kRgbaBytesPerPixel = 4U;
 constexpr double kDefaultRootFontPx = 16.0;
 constexpr double kDefaultViewportWidthPx = 800.0;
@@ -55,8 +54,11 @@ constexpr double kTextDescentFactor = 0.2;
 constexpr size_t kMaxSizesTokens = 4096U;
 constexpr size_t kMaxCanvasPathPts = 65536U;
 constexpr int kMaxEvalDepth = 32;
-constexpr double kDefaultAutoSizeMinEps = 1e-4;
-constexpr int kMaxPolyClipPts = 4096;
+constexpr size_t kMaxDrawnImageLayers = 256U;
+constexpr double kMaxSafeJsIntCoord = 9007199254740991.0; /* IEEE-754 MAX_SAFE_INTEGER (2^53 - 1) */
+constexpr uint32_t kUriHexMask = 0x0FU;
+constexpr uint32_t kUriHexShift = 4U;
+constexpr size_t kSvgNumFmtBufCap = 64U;
 constexpr uint32_t kCrcByteMask = 0xFFU;
 constexpr uint32_t kCrcBitsPerByte = 8U;
 constexpr uint32_t kU32Shift24 = 24U;
@@ -886,10 +888,21 @@ struct CanvasState {
     std::vector<uint8_t> clip_mask;
 };
 
+struct DrawnImageLayer {
+    std::string src;
+    double dx = 0.0;
+    double dy = 0.0;
+    double dw = 0.0;
+    double dh = 0.0;
+    double alpha = 1.0;
+    Affine2D ctm{};
+};
+
 struct SoftwareCanvas2D {
     uint32_t width = static_cast<uint32_t>(GRAVITY_CANVAS2D_DEFAULT_WIDTH);
     uint32_t height = static_cast<uint32_t>(GRAVITY_CANVAS2D_DEFAULT_HEIGHT);
     std::vector<uint8_t> rgba;
+    std::vector<DrawnImageLayer> drawn_images;
     CanvasState state{};
     std::vector<CanvasState> stack;
     CanvasPath path{};
@@ -910,6 +923,7 @@ struct SoftwareCanvas2D {
         width = cw;
         height = ch;
         rgba.assign(byte_count, 0U);
+        drawn_images.clear();
         if (!alpha_attr) {
             for (size_t i = 3U; i < byte_count; i += kRgbaBytesPerPixel) rgba[i] = kAlphaOpaque;
         }
@@ -1029,8 +1043,17 @@ struct SoftwareCanvas2D {
             }
             return;
         }
-        const int y_start = std::max(0, static_cast<int>(std::floor(min_y)));
-        const int y_end = std::min(static_cast<int>(height) - 1, static_cast<int>(std::ceil(max_y)));
+        const double max_w_d = static_cast<double>(width - 1U);
+        const double max_h_d = static_cast<double>(height - 1U);
+        if (!std::isfinite(min_y) || !std::isfinite(max_y) || max_y < 0.0 || min_y > max_h_d) {
+            if (is_clip) {
+                state.has_clip = true;
+                state.clip_mask = std::move(new_clip);
+            }
+            return;
+        }
+        const int y_start = static_cast<int>(std::clamp(std::floor(min_y), 0.0, max_h_d));
+        const int y_end = static_cast<int>(std::clamp(std::ceil(max_y), 0.0, max_h_d));
         struct XHit { double x; int dir; };
         std::vector<XHit> hits;
         for (int y = y_start; y <= y_end; ++y) {
@@ -1049,8 +1072,11 @@ struct SoftwareCanvas2D {
                 wind += hits[i].dir;
                 const bool inside = even_odd ? ((wind & 1) != 0) : (wind != 0);
                 if (!inside) continue;
-                const int xs = std::max(0, static_cast<int>(std::ceil(hits[i].x - 0.5)));
-                const int xe = std::min(static_cast<int>(width) - 1, static_cast<int>(std::floor(hits[i + 1U].x - 0.5)));
+                const double x0_d = std::ceil(hits[i].x - 0.5);
+                const double x1_d = std::floor(hits[i + 1U].x - 0.5);
+                if (x1_d < 0.0 || x0_d > max_w_d) continue;
+                const int xs = static_cast<int>(std::clamp(x0_d, 0.0, max_w_d));
+                const int xe = static_cast<int>(std::clamp(x1_d, 0.0, max_w_d));
                 for (int x = xs; x <= xe; ++x) {
                     if (is_clip) {
                         new_clip[static_cast<size_t>(y) * width + static_cast<size_t>(x)] = kAlphaOpaque;
@@ -1076,6 +1102,18 @@ struct SoftwareCanvas2D {
     void clear_rect(double x, double y, double w, double h) {
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
             w == 0.0 || h == 0.0) return;
+        const bool is_id = (std::fabs(state.ctm.a - 1.0) < kEpsilon && std::fabs(state.ctm.b) < kEpsilon &&
+                            std::fabs(state.ctm.c) < kEpsilon && std::fabs(state.ctm.d - 1.0) < kEpsilon &&
+                            std::fabs(state.ctm.e) < kEpsilon && std::fabs(state.ctm.f) < kEpsilon);
+        if (is_id && !state.has_clip) {
+            const double cx0 = std::min(x, x + w);
+            const double cy0 = std::min(y, y + h);
+            const double cx1 = std::max(x, x + w);
+            const double cy1 = std::max(y, y + h);
+            if (cx0 <= 0.0 && cy0 <= 0.0 && cx1 >= static_cast<double>(width) && cy1 >= static_cast<double>(height)) {
+                drawn_images.clear();
+            }
+        }
         CanvasPath rp;
         rp.rect(x, y, w, h, state.ctm);
         const CompositeOp prev_op = state.composite_op;
@@ -1110,7 +1148,9 @@ struct SoftwareCanvas2D {
     void draw_rgba_image(const uint8_t* src_rgba, uint32_t sw_total, uint32_t sh_total,
                          double sx, double sy, double sw, double sh,
                          double dx, double dy, double dw, double dh) {
-        if (src_rgba == nullptr || sw_total == 0U || sh_total == 0U ||
+        if (src_rgba == nullptr || sw_total == 0U || sh_total == 0U || width == 0U || height == 0U ||
+            !std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sw) || !std::isfinite(sh) ||
+            !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dw) || !std::isfinite(dh) ||
             sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0) return;
         if (sw < 0.0) { sx += sw; sw = -sw; }
         if (sh < 0.0) { sy += sh; sh = -sh; }
@@ -1124,7 +1164,8 @@ struct SoftwareCanvas2D {
         };
         double min_x = corners[0].x, max_x = corners[0].x;
         double min_y = corners[0].y, max_y = corners[0].y;
-        for (size_t i = 1U; i < 4U; ++i) {
+        for (size_t i = 0U; i < 4U; ++i) {
+            if (!std::isfinite(corners[i].x) || !std::isfinite(corners[i].y)) return;
             min_x = std::min(min_x, corners[i].x);
             max_x = std::max(max_x, corners[i].x);
             min_y = std::min(min_y, corners[i].y);
@@ -1132,20 +1173,28 @@ struct SoftwareCanvas2D {
         }
         Affine2D inv;
         if (!state.ctm.invert(inv)) return;
-        const int x0 = std::max(0, static_cast<int>(std::floor(min_x)));
-        const int x1 = std::min(static_cast<int>(width) - 1, static_cast<int>(std::ceil(max_x)));
-        const int y0 = std::max(0, static_cast<int>(std::floor(min_y)));
-        const int y1 = std::min(static_cast<int>(height) - 1, static_cast<int>(std::ceil(max_y)));
+        const double max_w_d = static_cast<double>(width - 1U);
+        const double max_h_d = static_cast<double>(height - 1U);
+        if (max_x < 0.0 || min_x > max_w_d || max_y < 0.0 || min_y > max_h_d) return;
+        const int x0 = static_cast<int>(std::clamp(std::floor(min_x), 0.0, max_w_d));
+        const int x1 = static_cast<int>(std::clamp(std::ceil(max_x), 0.0, max_w_d));
+        const int y0 = static_cast<int>(std::clamp(std::floor(min_y), 0.0, max_h_d));
+        const int y1 = static_cast<int>(std::clamp(std::ceil(max_y), 0.0, max_h_d));
+        const double sw_lim = static_cast<double>(sw_total);
+        const double sh_lim = static_cast<double>(sh_total);
         for (int py = y0; py <= y1; ++py) {
             for (int px = x0; px <= x1; ++px) {
                 const Pt2D lp = inv.apply(static_cast<double>(px) + 0.5, static_cast<double>(py) + 0.5);
                 const double u = (lp.x - dx) / dw;
                 const double v = (lp.y - dy) / dh;
-                if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
-                const int ix = static_cast<int>(std::floor(sx + u * sw));
-                const int iy = static_cast<int>(std::floor(sy + v * sh));
-                if (ix < 0 || iy < 0 || ix >= static_cast<int>(sw_total) || iy >= static_cast<int>(sh_total)) continue;
-                const size_t off = (static_cast<size_t>(iy) * sw_total + static_cast<size_t>(ix)) * kRgbaBytesPerPixel;
+                if (!std::isfinite(u) || !std::isfinite(v) || u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+                const double fx = std::floor(sx + u * sw);
+                const double fy = std::floor(sy + v * sh);
+                if (!std::isfinite(fx) || !std::isfinite(fy) ||
+                    fx < 0.0 || fy < 0.0 || fx >= sw_lim || fy >= sh_lim) continue;
+                const size_t ix = static_cast<size_t>(fx);
+                const size_t iy = static_cast<size_t>(fy);
+                const size_t off = (iy * static_cast<size_t>(sw_total) + ix) * kRgbaBytesPerPixel;
                 blend_pixel(static_cast<uint32_t>(px), static_cast<uint32_t>(py),
                             GravityCssColor{src_rgba[off], src_rgba[off + 1U], src_rgba[off + 2U], src_rgba[off + 3U]});
             }
@@ -3886,17 +3935,28 @@ JSValue js_c2d_get_image_data(JSContext* ctx, JSValueConst tv, int argc, JSValue
     if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sw) || !std::isfinite(sh)) {
         return JS_ThrowTypeError(ctx, "Non-finite argument");
     }
-    int ix = static_cast<int>(std::trunc(sx));
-    int iy = static_cast<int>(std::trunc(sy));
-    int iw = static_cast<int>(std::trunc(sw));
-    int ih = static_cast<int>(std::trunc(sh));
+    const double tx_d = std::trunc(sx);
+    const double ty_d = std::trunc(sy);
+    const double tw_d = std::trunc(sw);
+    const double th_d = std::trunc(sh);
+    if (std::fabs(tx_d) > kMaxSafeJsIntCoord || std::fabs(ty_d) > kMaxSafeJsIntCoord ||
+        std::fabs(tw_d) > kMaxSafeJsIntCoord || std::fabs(th_d) > kMaxSafeJsIntCoord) {
+        return throw_dom_exception(ctx, "IndexSizeError", "ImageData coordinates out of range");
+    }
+    int64_t ix = static_cast<int64_t>(tx_d);
+    int64_t iy = static_cast<int64_t>(ty_d);
+    int64_t iw = static_cast<int64_t>(tw_d);
+    int64_t ih = static_cast<int64_t>(th_d);
     if (iw == 0 || ih == 0) return throw_dom_exception(ctx, "IndexSizeError", "Width or height is zero");
     if (iw < 0) { ix += iw; iw = -iw; }
     if (ih < 0) { iy += ih; ih = -ih; }
+    if (iw > static_cast<int64_t>(GRAVITY_CANVAS2D_MAX_DIM) || ih > static_cast<int64_t>(GRAVITY_CANVAS2D_MAX_DIM)) {
+        return throw_dom_exception(ctx, "IndexSizeError", "ImageData dimensions exceed maximum");
+    }
 
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue ctor = JS_GetPropertyStr(ctx, g, "ImageData");
-    JSValue args[2] = {JS_NewInt32(ctx, iw), JS_NewInt32(ctx, ih)};
+    JSValue args[2] = {JS_NewInt32(ctx, static_cast<int32_t>(iw)), JS_NewInt32(ctx, static_cast<int32_t>(ih))};
     JSValue idata = JS_CallConstructor(ctx, ctor, 2, args);
     JS_FreeValue(ctx, args[0]); JS_FreeValue(ctx, args[1]);
     JS_FreeValue(ctx, ctor); JS_FreeValue(ctx, g);
@@ -3908,19 +3968,22 @@ JSValue js_c2d_get_image_data(JSContext* ctx, JSValueConst tv, int argc, JSValue
     if (!JS_IsException(ab)) {
         size_t ab_sz = 0U;
         uint8_t* dst = JS_GetArrayBuffer(ctx, &ab_sz, ab);
-        if (dst != nullptr && byte_off + byte_len <= ab_sz) {
+        if (dst != nullptr && byte_off <= ab_sz && byte_len <= (ab_sz - byte_off)) {
             uint8_t* out_p = dst + byte_off;
-            const int cw = static_cast<int>(w->sw->width);
-            const int ch = static_cast<int>(w->sw->height);
-            for (int r = 0; r < ih; ++r) {
-                const int src_y = iy + r;
+            const int64_t cw = static_cast<int64_t>(w->sw->width);
+            const int64_t ch = static_cast<int64_t>(w->sw->height);
+            for (int64_t r = 0; r < ih; ++r) {
+                const int64_t src_y = iy + r;
                 if (src_y < 0 || src_y >= ch) continue;
-                for (int c = 0; c < iw; ++c) {
-                    const int src_x = ix + c;
+                for (int64_t c = 0; c < iw; ++c) {
+                    const int64_t src_x = ix + c;
                     if (src_x < 0 || src_x >= cw) continue;
                     const size_t s_off = (static_cast<size_t>(src_y) * w->sw->width + static_cast<size_t>(src_x)) * kRgbaBytesPerPixel;
                     const size_t d_off = (static_cast<size_t>(r) * static_cast<size_t>(iw) + static_cast<size_t>(c)) * kRgbaBytesPerPixel;
-                    std::memcpy(out_p + d_off, w->sw->rgba.data() + s_off, kRgbaBytesPerPixel);
+                    if (d_off <= byte_len && (byte_len - d_off) >= kRgbaBytesPerPixel &&
+                        s_off <= w->sw->rgba.size() && (w->sw->rgba.size() - s_off) >= kRgbaBytesPerPixel) {
+                        std::memcpy(out_p + d_off, w->sw->rgba.data() + s_off, kRgbaBytesPerPixel);
+                    }
                 }
             }
         }
@@ -3942,40 +4005,53 @@ JSValue js_c2d_put_image_data(JSContext* ctx, JSValueConst tv, int argc, JSValue
     JS_FreeValue(ctx, wv); JS_FreeValue(ctx, hv);
     double dx_f = 0, dy_f = 0;
     (void)JS_ToFloat64(ctx, &dx_f, argv[1]); (void)JS_ToFloat64(ctx, &dy_f, argv[2]);
-    const int dx = static_cast<int>(std::trunc(dx_f));
-    const int dy = static_cast<int>(std::trunc(dy_f));
-    int dirty_x = 0, dirty_y = 0, dirty_w = static_cast<int>(iw), dirty_h = static_cast<int>(ih);
+    if (!std::isfinite(dx_f) || !std::isfinite(dy_f) ||
+        std::fabs(std::trunc(dx_f)) > kMaxSafeJsIntCoord || std::fabs(std::trunc(dy_f)) > kMaxSafeJsIntCoord) {
+        JS_FreeValue(ctx, dv);
+        return JS_UNDEFINED;
+    }
+    const int64_t dx = static_cast<int64_t>(std::trunc(dx_f));
+    const int64_t dy = static_cast<int64_t>(std::trunc(dy_f));
+    int64_t dirty_x = 0, dirty_y = 0;
+    int64_t dirty_w = static_cast<int64_t>(iw), dirty_h = static_cast<int64_t>(ih);
     if (argc >= 7) {
         double a = 0, b = 0, c = 0, d = 0;
         (void)JS_ToFloat64(ctx, &a, argv[3]); (void)JS_ToFloat64(ctx, &b, argv[4]);
         (void)JS_ToFloat64(ctx, &c, argv[5]); (void)JS_ToFloat64(ctx, &d, argv[6]);
-        dirty_x = static_cast<int>(std::trunc(a)); dirty_y = static_cast<int>(std::trunc(b));
-        dirty_w = static_cast<int>(std::trunc(c)); dirty_h = static_cast<int>(std::trunc(d));
+        if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) || !std::isfinite(d) ||
+            std::fabs(std::trunc(a)) > kMaxSafeJsIntCoord || std::fabs(std::trunc(b)) > kMaxSafeJsIntCoord ||
+            std::fabs(std::trunc(c)) > kMaxSafeJsIntCoord || std::fabs(std::trunc(d)) > kMaxSafeJsIntCoord) {
+            JS_FreeValue(ctx, dv);
+            return JS_UNDEFINED;
+        }
+        dirty_x = static_cast<int64_t>(std::trunc(a)); dirty_y = static_cast<int64_t>(std::trunc(b));
+        dirty_w = static_cast<int64_t>(std::trunc(c)); dirty_h = static_cast<int64_t>(std::trunc(d));
         if (dirty_w < 0) { dirty_x += dirty_w; dirty_w = -dirty_w; }
         if (dirty_h < 0) { dirty_y += dirty_h; dirty_h = -dirty_h; }
     }
-    const int sx0 = std::max(0, dirty_x);
-    const int sy0 = std::max(0, dirty_y);
-    const int sx1 = std::min(static_cast<int>(iw), dirty_x + dirty_w);
-    const int sy1 = std::min(static_cast<int>(ih), dirty_y + dirty_h);
+    const int64_t sx0 = std::max<int64_t>(0, dirty_x);
+    const int64_t sy0 = std::max<int64_t>(0, dirty_y);
+    const int64_t sx1 = std::min<int64_t>(static_cast<int64_t>(iw), dirty_x + dirty_w);
+    const int64_t sy1 = std::min<int64_t>(static_cast<int64_t>(ih), dirty_y + dirty_h);
     size_t byte_off = 0U, byte_len = 0U, bpe = 0U;
     JSValue ab = JS_GetTypedArrayBuffer(ctx, dv, &byte_off, &byte_len, &bpe);
     if (!JS_IsException(ab)) {
         size_t ab_sz = 0U;
         const uint8_t* src_ab = JS_GetArrayBuffer(ctx, &ab_sz, ab);
-        if (src_ab != nullptr && byte_off + byte_len <= ab_sz) {
+        if (src_ab != nullptr && byte_off <= ab_sz && byte_len <= (ab_sz - byte_off)) {
             const uint8_t* src = src_ab + byte_off;
-            const int cw = static_cast<int>(w->sw->width);
-            const int ch = static_cast<int>(w->sw->height);
-            for (int sy = sy0; sy < sy1; ++sy) {
-                const int ty = dy + sy;
+            const int64_t cw = static_cast<int64_t>(w->sw->width);
+            const int64_t ch = static_cast<int64_t>(w->sw->height);
+            for (int64_t sy = sy0; sy < sy1; ++sy) {
+                const int64_t ty = dy + sy;
                 if (ty < 0 || ty >= ch) continue;
-                for (int sx = sx0; sx < sx1; ++sx) {
-                    const int tx = dx + sx;
+                for (int64_t sx = sx0; sx < sx1; ++sx) {
+                    const int64_t tx = dx + sx;
                     if (tx < 0 || tx >= cw) continue;
                     const size_t s_off = (static_cast<size_t>(sy) * iw + static_cast<size_t>(sx)) * kRgbaBytesPerPixel;
                     const size_t d_off = (static_cast<size_t>(ty) * w->sw->width + static_cast<size_t>(tx)) * kRgbaBytesPerPixel;
-                    if (s_off + kRgbaBytesPerPixel <= byte_len && d_off + kRgbaBytesPerPixel <= w->sw->rgba.size()) {
+                    if (s_off <= byte_len && (byte_len - s_off) >= kRgbaBytesPerPixel &&
+                        d_off <= w->sw->rgba.size() && (w->sw->rgba.size() - d_off) >= kRgbaBytesPerPixel) {
                         std::memcpy(w->sw->rgba.data() + d_off, src + s_off, kRgbaBytesPerPixel);
                         if (!w->sw->alpha_attr) w->sw->rgba[d_off + 3U] = kAlphaOpaque;
                     }
@@ -4015,6 +4091,46 @@ JSValue js_c2d_draw_image(JSContext* ctx, JSValueConst tv, int argc, JSValueCons
             w->sw->draw_rgba_image(src_w->sw->rgba.data(), sw_t, sh_t, sx, sy, sw, sh, dx, dy, dw, dh);
         }
         mark_canvas_dirty(ctx, w->node);
+    } else {
+        /* HTML §4.12.5.1.14: drawImage(HTMLImageElement | SVGImageElement, ...) */
+        std::string img_src;
+        JSValue cs_v = JS_GetPropertyStr(ctx, argv[0], "currentSrc");
+        if (JS_IsString(cs_v)) img_src = js_to_std_string(ctx, cs_v);
+        JS_FreeValue(ctx, cs_v);
+        if (img_src.empty()) {
+            JSValue src_v = JS_GetPropertyStr(ctx, argv[0], "src");
+            if (JS_IsString(src_v)) img_src = js_to_std_string(ctx, src_v);
+            JS_FreeValue(ctx, src_v);
+        }
+        if (!img_src.empty() && w->sw->drawn_images.size() < kMaxDrawnImageLayers) {
+            double nat_w = static_cast<double>(w->sw->width);
+            double nat_h = static_cast<double>(w->sw->height);
+            JSValue nw_v = JS_GetPropertyStr(ctx, argv[0], "naturalWidth");
+            JSValue nh_v = JS_GetPropertyStr(ctx, argv[0], "naturalHeight");
+            double nw_d = 0.0, nh_d = 0.0;
+            if (JS_ToFloat64(ctx, &nw_d, nw_v) == 0 && std::isfinite(nw_d) && nw_d > 0.0) nat_w = nw_d;
+            if (JS_ToFloat64(ctx, &nh_d, nh_v) == 0 && std::isfinite(nh_d) && nh_d > 0.0) nat_h = nh_d;
+            JS_FreeValue(ctx, nw_v);
+            JS_FreeValue(ctx, nh_v);
+            double dx = 0.0, dy = 0.0, dw = nat_w, dh = nat_h;
+            if (argc == 3) {
+                (void)JS_ToFloat64(ctx, &dx, argv[1]); (void)JS_ToFloat64(ctx, &dy, argv[2]);
+            } else if (argc == 5) {
+                (void)JS_ToFloat64(ctx, &dx, argv[1]); (void)JS_ToFloat64(ctx, &dy, argv[2]);
+                (void)JS_ToFloat64(ctx, &dw, argv[3]); (void)JS_ToFloat64(ctx, &dh, argv[4]);
+            } else if (argc >= 9) {
+                (void)JS_ToFloat64(ctx, &dx, argv[5]); (void)JS_ToFloat64(ctx, &dy, argv[6]);
+                (void)JS_ToFloat64(ctx, &dw, argv[7]); (void)JS_ToFloat64(ctx, &dh, argv[8]);
+            }
+            if (std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dw) && std::isfinite(dh) &&
+                dw != 0.0 && dh != 0.0) {
+                if (dw < 0.0) { dx += dw; dw = -dw; }
+                if (dh < 0.0) { dy += dh; dh = -dh; }
+                w->sw->drawn_images.push_back(DrawnImageLayer{
+                    std::move(img_src), dx, dy, dw, dh, w->sw->state.global_alpha, w->sw->state.ctm});
+                mark_canvas_dirty(ctx, w->node);
+            }
+        }
     }
     JS_FreeValue(ctx, src_ctx);
     return JS_UNDEFINED;
@@ -4140,12 +4256,52 @@ JSValue js_native_c2d_add_grad_stop(JSContext* ctx, JSValueConst, int argc, JSVa
     return JS_UNDEFINED;
 }
 
+std::string xml_escape_attr_native(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (const char c : sv) {
+        if (c == '&') out.append("&amp;");
+        else if (c == '"') out.append("&quot;");
+        else if (c == '<') out.append("&lt;");
+        else if (c == '>') out.append("&gt;");
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string percent_encode_uri_native(std::string_view sv) {
+    static constexpr char kHexDigits[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(sv.size());
+    for (const char c : sv) {
+        const auto u = static_cast<unsigned char>(c);
+        const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                          c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' ||
+                          c == '\'' || c == '(' || c == ')';
+        if (safe) {
+            out.push_back(c);
+        } else {
+            out.push_back('%');
+            out.push_back(kHexDigits[(u >> kUriHexShift) & kUriHexMask]);
+            out.push_back(kHexDigits[u & kUriHexMask]);
+        }
+    }
+    return out;
+}
+
+std::string fmt_svg_num(double v) {
+    char buf[kSvgNumFmtBufCap];
+    std::snprintf(buf, sizeof(buf), "%.6g", std::isfinite(v) ? v : 0.0);
+    return std::string(buf);
+}
+
 JSValue js_native_c2d_encode_data_url(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 4) return JS_NewString(ctx, "data:,");
     auto* w = get_c2d(ctx, argv[0]);
     uint32_t cw = 0U, ch = 0U;
     (void)JS_ToUint32(ctx, &cw, argv[1]); (void)JS_ToUint32(ctx, &ch, argv[2]);
-    if (cw == 0U || ch == 0U) return JS_NewString(ctx, "data:,");
+    const uint32_t max_dim = static_cast<uint32_t>(GRAVITY_CANVAS2D_MAX_DIM);
+    if (cw == 0U || ch == 0U || cw > max_dim || ch > max_dim) return JS_NewString(ctx, "data:,");
     const std::string req_mime = to_ascii_lower_sv(js_to_std_string(ctx, argv[3]));
     if (req_mime == "image/jpeg") {
         std::string url = "data:image/jpeg;base64,";
@@ -4153,7 +4309,8 @@ JSValue js_native_c2d_encode_data_url(JSContext* ctx, JSValueConst, int argc, JS
         return JS_NewStringLen(ctx, url.data(), url.size());
     }
     std::vector<uint8_t> png;
-    if (w != nullptr && w->sw->width == cw && w->sw->height == ch && !w->sw->rgba.empty()) {
+    const bool has_backing = (w != nullptr && w->sw->width == cw && w->sw->height == ch && !w->sw->rgba.empty());
+    if (has_backing) {
         if (!encode_png_rgba(cw, ch, w->sw->rgba.data(), png)) return JS_NewString(ctx, "data:,");
     } else {
         size_t px = 0U, bytes = 0U;
@@ -4162,6 +4319,41 @@ JSValue js_native_c2d_encode_data_url(JSContext* ctx, JSValueConst, int argc, JS
         }
         std::vector<uint8_t> blank(bytes, 0U);
         if (!encode_png_rgba(cw, ch, blank.data(), png)) return JS_NewString(ctx, "data:,");
+    }
+    if (w != nullptr && !w->sw->drawn_images.empty()) {
+        std::string svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + std::to_string(cw) +
+                          "\" height=\"" + std::to_string(ch) + "\" viewBox=\"0 0 " +
+                          std::to_string(cw) + " " + std::to_string(ch) + "\">";
+        if (has_backing) {
+            bool any_alpha = false;
+            for (size_t i = 3U; i < w->sw->rgba.size(); i += kRgbaBytesPerPixel) {
+                if (w->sw->rgba[i] != 0U) { any_alpha = true; break; }
+            }
+            if (any_alpha) {
+                svg.append("<image x=\"0\" y=\"0\" width=\"" + std::to_string(cw) + "\" height=\"" +
+                           std::to_string(ch) + "\" href=\"data:image/png;base64," +
+                           base64_encode(png.data(), png.size()) + "\"/>");
+            }
+        }
+        for (const auto& layer : w->sw->drawn_images) {
+            svg.append("<image x=\"" + fmt_svg_num(layer.dx) + "\" y=\"" + fmt_svg_num(layer.dy) +
+                       "\" width=\"" + fmt_svg_num(layer.dw) + "\" height=\"" + fmt_svg_num(layer.dh) +
+                       "\" opacity=\"" + fmt_svg_num(layer.alpha) +
+                       "\" preserveAspectRatio=\"none\"");
+            const bool is_id = (std::fabs(layer.ctm.a - 1.0) < kEpsilon && std::fabs(layer.ctm.b) < kEpsilon &&
+                                std::fabs(layer.ctm.c) < kEpsilon && std::fabs(layer.ctm.d - 1.0) < kEpsilon &&
+                                std::fabs(layer.ctm.e) < kEpsilon && std::fabs(layer.ctm.f) < kEpsilon);
+            if (!is_id) {
+                svg.append(" transform=\"matrix(" + fmt_svg_num(layer.ctm.a) + " " + fmt_svg_num(layer.ctm.b) +
+                           " " + fmt_svg_num(layer.ctm.c) + " " + fmt_svg_num(layer.ctm.d) + " " +
+                           fmt_svg_num(layer.ctm.e) + " " + fmt_svg_num(layer.ctm.f) + ")\"");
+            }
+            svg.append(" href=\"" + xml_escape_attr_native(layer.src) + "\"/>");
+        }
+        svg.append("</svg>");
+        std::string url = "data:image/svg+xml;charset=utf-8,";
+        url.append(percent_encode_uri_native(svg));
+        return JS_NewStringLen(ctx, url.data(), url.size());
     }
     std::string url = "data:image/png;base64,";
     url.append(base64_encode(png.data(), png.size()));
@@ -4173,7 +4365,8 @@ JSValue js_native_c2d_encode_bytes(JSContext* ctx, JSValueConst, int argc, JSVal
     auto* w = get_c2d(ctx, argv[0]);
     uint32_t cw = 0U, ch = 0U;
     (void)JS_ToUint32(ctx, &cw, argv[1]); (void)JS_ToUint32(ctx, &ch, argv[2]);
-    if (cw == 0U || ch == 0U) return JS_NULL;
+    const uint32_t max_dim = static_cast<uint32_t>(GRAVITY_CANVAS2D_MAX_DIM);
+    if (cw == 0U || ch == 0U || cw > max_dim || ch > max_dim) return JS_NULL;
     const std::string req_mime = to_ascii_lower_sv(js_to_std_string(ctx, argv[3]));
     if (req_mime == "image/jpeg") {
         return JS_NewArrayBufferCopy(ctx, kMinimalJpegBytes, sizeof(kMinimalJpegBytes));
