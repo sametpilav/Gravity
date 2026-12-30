@@ -810,15 +810,17 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
             mid.offset_px = raw_stops[i].offset_px;
             mid.has_position = true;
             /* Premultiplied 50/50 midpoint color at the transition hint */
+            constexpr float kGradHintAlphaEps = 1.0e-6F;
+            constexpr long kChanMaxL = static_cast<long>(GRAVITY_CSS_CHANNEL_MAX);
             const float aa = static_cast<float>(a.color.a) / static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
             const float ab = static_cast<float>(b.color.a) / static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
             const float am = 0.5F * (aa + ab);
-            if (am > 1e-6F) {
+            if (am > kGradHintAlphaEps) {
                 const float inv = 0.5F / am;
-                mid.color.r = static_cast<uint8_t>(std::clamp(std::lround((a.color.r * aa + b.color.r * ab) * inv), 0L, 255L));
-                mid.color.g = static_cast<uint8_t>(std::clamp(std::lround((a.color.g * aa + b.color.g * ab) * inv), 0L, 255L));
-                mid.color.b = static_cast<uint8_t>(std::clamp(std::lround((a.color.b * aa + b.color.b * ab) * inv), 0L, 255L));
-                mid.color.a = static_cast<uint8_t>(std::clamp(std::lround(am * static_cast<float>(GRAVITY_CSS_CHANNEL_MAX)), 0L, 255L));
+                mid.color.r = static_cast<uint8_t>(std::clamp(std::lround((a.color.r * aa + b.color.r * ab) * inv), 0L, kChanMaxL));
+                mid.color.g = static_cast<uint8_t>(std::clamp(std::lround((a.color.g * aa + b.color.g * ab) * inv), 0L, kChanMaxL));
+                mid.color.b = static_cast<uint8_t>(std::clamp(std::lround((a.color.b * aa + b.color.b * ab) * inv), 0L, kChanMaxL));
+                mid.color.a = static_cast<uint8_t>(std::clamp(std::lround(am * static_cast<float>(GRAVITY_CSS_CHANNEL_MAX)), 0L, kChanMaxL));
             }
             final_stops.push_back(mid);
         }
@@ -828,9 +830,13 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
        space with relative positions, pre-sample intermediate stops in full double-precision CssColorSpace
        before sRGB gamut mapping so wide-gamut chroma and polar hue arcs are preserved accurately within
        the 16-stop C11 ABI without post-quantization hue drift. */
+    constexpr float kGradOffsetEps = 1.0e-4F;
+    constexpr float kGradSegSpanEps = 1.0e-5F;
+    constexpr double kGradPremulAlphaEps = 1.0e-7;
+    constexpr double kGradOpaqueAlphaEps = 1.0e-6;
     const bool all_relative_stops = [&]() noexcept {
         for (const RawStop& rs : final_stops) {
-            if (rs.is_length_px || std::fabs(rs.offset_px) > 1e-4F) return false;
+            if (rs.is_length_px || std::fabs(rs.offset_px) > kGradOffsetEps) return false;
         }
         return true;
     }();
@@ -907,7 +913,7 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
 
         std::vector<size_t> active_seg;
         for (size_t i = 0U; i + 1U < final_stops.size(); ++i) {
-            if (final_stops[i + 1U].position - final_stops[i].position > 1e-5F) {
+            if (final_stops[i + 1U].position - final_stops[i].position > kGradSegSpanEps) {
                 active_seg.push_back(i);
             }
         }
@@ -923,7 +929,7 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                 if (i + 1U >= final_stops.size()) break;
                 const float p0 = final_stops[i].position;
                 const float p1 = final_stops[i + 1U].position;
-                if (p1 - p0 <= 1e-5F) continue;
+                if (p1 - p0 <= kGradSegSpanEps) continue;
                 const size_t ins = base_extra + (rem_extra > 0U ? 1U : 0U);
                 if (rem_extra > 0U) --rem_extra;
                 if (ins == 0U) continue;
@@ -950,7 +956,8 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                             mid_cv.c[ch] = c0.c[ch];
                         } else if (static_cast<int>(ch) == hue_idx) {
                             mid_cv.c[ch] = interp_hue_d(c0.c[ch], c1.c[ch], u);
-                        } else if (out_a > 1e-7 && (a0 < 1.0 - 1e-6 || a1 < 1.0 - 1e-6)) {
+                        } else if (out_a > kGradPremulAlphaEps &&
+                                   (a0 < 1.0 - kGradOpaqueAlphaEps || a1 < 1.0 - kGradOpaqueAlphaEps)) {
                             mid_cv.c[ch] = (c0.c[ch] * a0 * w0 + c1.c[ch] * a1 * u) / out_a;
                         } else {
                             mid_cv.c[ch] = c0.c[ch] * w0 + c1.c[ch] * u;
@@ -1250,11 +1257,12 @@ struct FlattenedClipPathBuilder {
     bool has_open_sub = false;
 
     void add_pt(float x, float y) noexcept {
+        constexpr float kPathDedupEpsPx = 1.0e-3F;
         if (cp.path_point_count >= static_cast<uint16_t>(GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS)) return;
         if (cp.path_point_count > sub_start) {
             const float px = cp.path_xy[(cp.path_point_count - 1U) * 2U + 0U];
             const float py = cp.path_xy[(cp.path_point_count - 1U) * 2U + 1U];
-            if (std::fabs(px - x) < 1e-3F && std::fabs(py - y) < 1e-3F) return;
+            if (std::fabs(px - x) < kPathDedupEpsPx && std::fabs(py - y) < kPathDedupEpsPx) return;
         }
         cp.path_xy[cp.path_point_count * 2U + 0U] = x;
         cp.path_xy[cp.path_point_count * 2U + 1U] = y;
@@ -1325,13 +1333,20 @@ struct FlattenedClipPathBuilder {
         const double y1 = static_cast<double>(cur_y);
         const double ex = static_cast<double>(x2);
         const double ey = static_cast<double>(y2);
-        if (std::hypot(ex - x1, ey - y1) < 1e-4) return;
+        constexpr double kArcChordMinPx = 1.0e-4;
+        constexpr double kArcRadMinPx = 1.0e-5;
+        constexpr double kArcHalfTurnDeg = 180.0;
+        constexpr double kArcDenomEps = 1.0e-12;
+        constexpr double kArcStepAngleDiv = 8.0; /* pi/8 = 22.5 deg max chord sweep per segment */
+        constexpr int kArcMinSteps = 2;
+        constexpr int kArcMaxSteps = 16;
+        if (std::hypot(ex - x1, ey - y1) < kArcChordMinPx) return;
         double rx = std::fabs(static_cast<double>(rx_in));
         double ry = std::fabs(static_cast<double>(ry_in));
-        if (rx < 1e-5 || ry < 1e-5) { line_to(x2, y2); return; }
+        if (rx < kArcRadMinPx || ry < kArcRadMinPx) { line_to(x2, y2); return; }
         /* SVG 2 §9.5.1 endpoint-to-center elliptical arc parameterization */
         constexpr double kPiD = 3.14159265358979323846;
-        const double phi = static_cast<double>(x_rot_deg) * kPiD / 180.0;
+        const double phi = static_cast<double>(x_rot_deg) * kPiD / kArcHalfTurnDeg;
         const double cphi = std::cos(phi);
         const double sphi = std::sin(phi);
         const double dx2 = 0.5 * (x1 - ex);
@@ -1347,15 +1362,16 @@ struct FlattenedClipPathBuilder {
         const double rx2 = rx * rx, ry2 = ry * ry;
         const double x1p2 = x1p * x1p, y1p2 = y1p * y1p;
         const double num = std::max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
-        const double den = std::max(1e-12, rx2 * y1p2 + ry2 * x1p2);
+        const double den = std::max(kArcDenomEps, rx2 * y1p2 + ry2 * x1p2);
         const double coef = ((large_arc == sweep) ? -1.0 : 1.0) * std::sqrt(num / den);
         const double cxp = coef * (rx * y1p / ry);
         const double cyp = coef * (-ry * x1p / rx);
         const double cx = cphi * cxp - sphi * cyp + 0.5 * (x1 + ex);
         const double cy = sphi * cxp + cphi * cyp + 0.5 * (y1 + ey);
         auto vec_ang = [](double ux, double uy, double vx, double vy) noexcept -> double {
+            constexpr double kVecLenEps = 1.0e-12;
             const double dot = ux * vx + uy * vy;
-            const double len = std::max(1e-12, std::hypot(ux, uy) * std::hypot(vx, vy));
+            const double len = std::max(kVecLenEps, std::hypot(ux, uy) * std::hypot(vx, vy));
             const double a = std::acos(std::clamp(dot / len, -1.0, 1.0));
             return (ux * vy - uy * vx < 0.0) ? -a : a;
         };
@@ -1365,7 +1381,9 @@ struct FlattenedClipPathBuilder {
         double dtheta = vec_ang(vx1, vy1, vx2, vy2);
         if (!sweep && dtheta > 0.0) dtheta -= 2.0 * kPiD;
         else if (sweep && dtheta < 0.0) dtheta += 2.0 * kPiD;
-        const int steps = std::clamp(static_cast<int>(std::ceil(std::fabs(dtheta) / (kPiD / 8.0))), 2, 16);
+        const int steps = std::clamp(
+            static_cast<int>(std::ceil(std::fabs(dtheta) / (kPiD / kArcStepAngleDiv))),
+            kArcMinSteps, kArcMaxSteps);
         for (int s = 1; s <= steps; ++s) {
             const double ang = theta1 + dtheta * (static_cast<double>(s) / static_cast<double>(steps));
             const double ca = std::cos(ang), sa = std::sin(ang);
@@ -2458,9 +2476,10 @@ bool expand_visual_fx_shorthand(PropMap& map,
                 }
                 GravityCssColor dummy{};
                 CssColorValue dummy_cv{};
+                constexpr GravityCssColor kProbeBlack{0U, 0U, 0U, static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX)};
                 if (li + 1U == raw_layers.size() &&
-                    (parse_css_color_value(grp, css_color_from_u8(GravityCssColor{0, 0, 0, 255}), false, dummy_cv) ||
-                     parse_color_from_tokens(grp, GravityCssColor{0, 0, 0, 255}, dummy))) {
+                    (parse_css_color_value(grp, css_color_from_u8(kProbeBlack), false, dummy_cv) ||
+                     parse_color_from_tokens(grp, kProbeBlack, dummy))) {
                     final_color = grp;
                     saw_color = true;
                     layer_has_tok = true;
@@ -3145,7 +3164,8 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                     l.size_h = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, 0.0F};
                     l.size_kind = GRAVITY_BG_SIZE_AUTO;
                     /* Store non-1dppx image-set resolution in size_w_px while size_kind==AUTO. */
-                    l.size_w_px = (res_dppx > 0.0F && std::fabs(res_dppx - 1.0F) > 1e-4F) ? res_dppx : 0.0F;
+                    constexpr float kImageSetResEps = 1.0e-4F;
+                    l.size_w_px = (res_dppx > 0.0F && std::fabs(res_dppx - 1.0F) > kImageSetResEps) ? res_dppx : 0.0F;
                     l.repeat = GRAVITY_BG_REPEAT;
                 }
             };
@@ -3268,8 +3288,9 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                             for (const auto& p : parts) {
                                 const auto pt = trim_ws_token_edges(p);
                                 if (pt.empty()) continue;
+                                constexpr double kCrossFadeFullPct = 100.0;
                                 if (!has_p && pt.size() == 1U && pt[0].kind == TokenKind::Percentage) {
-                                    if (pt[0].number_value < 0.0 || pt[0].number_value > 100.0) return false;
+                                    if (pt[0].number_value < 0.0 || pt[0].number_value > kCrossFadeFullPct) return false;
                                     p_val = pt[0].number_value;
                                     has_p = true;
                                     pct_s = std::to_string(static_cast<long long>(std::llround(p_val))) + "%";
@@ -3337,15 +3358,18 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                                 if (cf_has_pct[i]) sum_spec += cf_pcts[i];
                                 else ++num_omitted;
                             }
+                            constexpr double kCrossFadeFullPct = 100.0;
+                            constexpr double kCrossFadeAlphaEps = 1.0e-6;
+                            constexpr long kChanMaxL = static_cast<long>(GRAVITY_CSS_CHANNEL_MAX);
                             if (num_omitted > 0U) {
-                                const double each = std::max(0.0, 100.0 - sum_spec) / static_cast<double>(num_omitted);
+                                const double each = std::max(0.0, kCrossFadeFullPct - sum_spec) / static_cast<double>(num_omitted);
                                 for (size_t i = 0U; i < cf_cols.size(); ++i) {
                                     if (!cf_has_pct[i]) cf_pcts[i] = each;
                                 }
                             }
                             double total = 0.0;
                             for (double p : cf_pcts) total += p;
-                            const double denom = (total > 100.0) ? total : 100.0;
+                            const double denom = (total > kCrossFadeFullPct) ? total : kCrossFadeFullPct;
                             double pr = 0.0, pg = 0.0, pb = 0.0, pa = 0.0;
                             for (size_t i = 0U; i < cf_cols.size(); ++i) {
                                 const double w = cf_pcts[i] / denom;
@@ -3356,11 +3380,11 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                                 pa += a * w;
                             }
                             GravityCssColor blended{};
-                            if (pa > 1e-6) {
-                                blended.r = static_cast<uint8_t>(std::clamp(std::lround(pr / pa), 0L, 255L));
-                                blended.g = static_cast<uint8_t>(std::clamp(std::lround(pg / pa), 0L, 255L));
-                                blended.b = static_cast<uint8_t>(std::clamp(std::lround(pb / pa), 0L, 255L));
-                                blended.a = static_cast<uint8_t>(std::clamp(std::lround(pa * kCssAlphaChannelMax), 0L, 255L));
+                            if (pa > kCrossFadeAlphaEps) {
+                                blended.r = static_cast<uint8_t>(std::clamp(std::lround(pr / pa), 0L, kChanMaxL));
+                                blended.g = static_cast<uint8_t>(std::clamp(std::lround(pg / pa), 0L, kChanMaxL));
+                                blended.b = static_cast<uint8_t>(std::clamp(std::lround(pb / pa), 0L, kChanMaxL));
+                                blended.a = static_cast<uint8_t>(std::clamp(std::lround(pa * kCssAlphaChannelMax), 0L, kChanMaxL));
                             }
                             push_grad_layer(make_solid_color_gradient(blended),
                                             GRAVITY_GRADIENT_LINEAR, false,
@@ -4445,12 +4469,13 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
             ext.mask_pos_x_is_px = false;
             ext.mask_pos_y_is_px = false;
         } else {
+            constexpr float kMaskPosZeroEps = 1.0e-6F;
             ext.mask_pos_x_pct = mcx.pct_frac * kGradFullPct;
             ext.mask_pos_x_px = mcx.px;
-            ext.mask_pos_x_is_px = (std::fabs(mcx.pct_frac) < 1e-6F && std::fabs(mcx.px) > 1e-6F);
+            ext.mask_pos_x_is_px = (std::fabs(mcx.pct_frac) < kMaskPosZeroEps && std::fabs(mcx.px) > kMaskPosZeroEps);
             ext.mask_pos_y_pct = mcy.pct_frac * kGradFullPct;
             ext.mask_pos_y_px = mcy.px;
-            ext.mask_pos_y_is_px = (std::fabs(mcy.pct_frac) < 1e-6F && std::fabs(mcy.px) > 1e-6F);
+            ext.mask_pos_y_is_px = (std::fabs(mcy.pct_frac) < kMaskPosZeroEps && std::fabs(mcy.px) > kMaskPosZeroEps);
         }
     }
     if (auto it = prop_map.find("mask-mode"); it != prop_map.end()) {
@@ -4960,15 +4985,16 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
             }
             return o;
         };
+        constexpr float kTransformZeroEps = 1.0e-6F;
         const bool has_ind_tr_px = extra_vals.has_translate &&
                                    extra_vals.translate_x.unit == GRAVITY_LEN_PX &&
                                    extra_vals.translate_y.unit == GRAVITY_LEN_PX;
         const bool has_ind_tr_pct = extra_vals.has_translate && !has_ind_tr_px;
-        const bool has_ind_tr_z = extra_vals.has_translate && std::fabs(extra_vals.translate_z_px) > 1e-6F;
+        const bool has_ind_tr_z = extra_vals.has_translate && std::fabs(extra_vals.translate_z_px) > kTransformZeroEps;
         const bool has_ind_rot_2d = ext.has_rotate && !ext.rotate_has_axis;
         const bool has_ind_rot_3d = ext.has_rotate && ext.rotate_has_axis;
         const bool has_ind_sc = ext.has_scale;
-        const bool has_ind_sc_3d = ext.has_scale && std::fabs(ext.scale_z - 1.0F) > 1e-6F;
+        const bool has_ind_sc_3d = ext.has_scale && std::fabs(ext.scale_z - 1.0F) > kTransformZeroEps;
         const bool any_ind = extra_vals.has_translate || ext.has_rotate || ext.has_scale;
         const bool need_3d_compose =
             any_ind && (ext.transform_3d.has_3d || has_ind_tr_z || has_ind_rot_3d || has_ind_sc_3d);
@@ -4980,6 +5006,10 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                 0.0F, 1.0F, 0.0F, 0.0F,
                 0.0F, 0.0F, 1.0F, 0.0F,
                 0.0F, 0.0F, 0.0F, 1.0F};
+            float ind_pct_w = 0.0F;
+            float ind_pct_h = 0.0F;
+            bool has_ind_pct_w = false;
+            bool has_ind_pct_h = false;
             if (extra_vals.has_translate) {
                 std::array<float, 16> tm = acc;
                 if (extra_vals.translate_x.unit == GRAVITY_LEN_PX) tm[3] = extra_vals.translate_x.value;
@@ -4990,19 +5020,17 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                 acc = mul_4x4(acc, tm);
                 if (extra_vals.translate_x.unit == GRAVITY_LEN_PERCENT ||
                     extra_vals.translate_x.unit == GRAVITY_LEN_CALC) {
-                    const float pf = (extra_vals.translate_x.unit == GRAVITY_LEN_PERCENT)
-                                         ? (extra_vals.translate_x.value / kGradFullPct)
-                                         : (extra_vals.translate_x.percent / kGradFullPct);
-                    ext.transform_3d.pct_w_col[0] += pf;
-                    ext.transform_3d.has_pct_translate = true;
+                    ind_pct_w = (extra_vals.translate_x.unit == GRAVITY_LEN_PERCENT)
+                                    ? (extra_vals.translate_x.value / kGradFullPct)
+                                    : (extra_vals.translate_x.percent / kGradFullPct);
+                    has_ind_pct_w = true;
                 }
                 if (extra_vals.translate_y.unit == GRAVITY_LEN_PERCENT ||
                     extra_vals.translate_y.unit == GRAVITY_LEN_CALC) {
-                    const float pf = (extra_vals.translate_y.unit == GRAVITY_LEN_PERCENT)
-                                         ? (extra_vals.translate_y.value / kGradFullPct)
-                                         : (extra_vals.translate_y.percent / kGradFullPct);
-                    ext.transform_3d.pct_h_col[1] += pf;
-                    ext.transform_3d.has_pct_translate = true;
+                    ind_pct_h = (extra_vals.translate_y.unit == GRAVITY_LEN_PERCENT)
+                                    ? (extra_vals.translate_y.value / kGradFullPct)
+                                    : (extra_vals.translate_y.percent / kGradFullPct);
+                    has_ind_pct_h = true;
                 }
             }
             if (ext.has_rotate) {
@@ -5011,7 +5039,7 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                 float uy = ext.rotate_has_axis ? ext.rotate_y : 0.0F;
                 float uz = ext.rotate_has_axis ? ext.rotate_z : 1.0F;
                 const float len = std::sqrt(ux * ux + uy * uy + uz * uz);
-                if (len > 1e-6F) {
+                if (len > kTransformZeroEps) {
                     ux /= len; uy /= len; uz /= len;
                     const float rad = ext.rotate_angle_deg * kDegToRadF;
                     const float c = std::cos(rad);
@@ -5033,23 +5061,32 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                     0.0F, 0.0F, 0.0F, 1.0F};
                 acc = mul_4x4(acc, sm);
             }
+            /* CSS Transforms 2 §11: acc = translate * rotate * scale multiplies base's % columns,
+               while individual translate's own % sits outside rotate/scale and is added unrotated after. */
+            if (ext.transform_3d.has_pct_translate) {
+                float nw[4]{}, nh[4]{};
+                for (size_t r = 0U; r < 4U; ++r) {
+                    for (size_t k = 0U; k < 4U; ++k) {
+                        nw[r] += acc[r * 4U + k] * ext.transform_3d.pct_w_col[k];
+                        nh[r] += acc[r * 4U + k] * ext.transform_3d.pct_h_col[k];
+                    }
+                }
+                for (size_t r = 0U; r < 4U; ++r) {
+                    ext.transform_3d.pct_w_col[r] = nw[r];
+                    ext.transform_3d.pct_h_col[r] = nh[r];
+                }
+            }
+            if (has_ind_pct_w) {
+                ext.transform_3d.pct_w_col[0] += ind_pct_w;
+                ext.transform_3d.has_pct_translate = true;
+            }
+            if (has_ind_pct_h) {
+                ext.transform_3d.pct_h_col[1] += ind_pct_h;
+                ext.transform_3d.has_pct_translate = true;
+            }
             if (ext.transform_3d.has_3d) {
                 std::array<float, 16> base{};
                 std::memcpy(base.data(), ext.transform_3d.m, sizeof(base));
-                /* Transform existing pct_w_col / pct_h_col by acc before multiplying */
-                if (ext.transform_3d.has_pct_translate) {
-                    float nw[4]{}, nh[4]{};
-                    for (size_t r = 0U; r < 4U; ++r) {
-                        for (size_t k = 0U; k < 4U; ++k) {
-                            nw[r] += acc[r * 4U + k] * ext.transform_3d.pct_w_col[k];
-                            nh[r] += acc[r * 4U + k] * ext.transform_3d.pct_h_col[k];
-                        }
-                    }
-                    for (size_t r = 0U; r < 4U; ++r) {
-                        ext.transform_3d.pct_w_col[r] = nw[r];
-                        ext.transform_3d.pct_h_col[r] = nh[r];
-                    }
-                }
                 acc = mul_4x4(acc, base);
             } else if (style.transform.has_transform) {
                 const std::array<float, 16> t2{
@@ -5191,13 +5228,14 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
             ext.transform_3d.perspective_origin_x_is_px = false;
             ext.transform_3d.perspective_origin_y_is_px = false;
         } else {
+            constexpr float kPerspOrigPctZeroEps = 1.0e-6F;
             ext.transform_3d.has_perspective_origin = true;
             ext.transform_3d.perspective_origin_x_pct = pox.pct_frac;
             ext.transform_3d.perspective_origin_x_px = pox.px;
-            ext.transform_3d.perspective_origin_x_is_px = (std::fabs(pox.pct_frac) < 1e-6F);
+            ext.transform_3d.perspective_origin_x_is_px = (std::fabs(pox.pct_frac) < kPerspOrigPctZeroEps);
             ext.transform_3d.perspective_origin_y_pct = poy.pct_frac;
             ext.transform_3d.perspective_origin_y_px = poy.px;
-            ext.transform_3d.perspective_origin_y_is_px = (std::fabs(poy.pct_frac) < 1e-6F);
+            ext.transform_3d.perspective_origin_y_is_px = (std::fabs(poy.pct_frac) < kPerspOrigPctZeroEps);
         }
     }
     if (auto it = prop_map.find("transform-origin"); it != prop_map.end()) {
@@ -5510,7 +5548,8 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
             }
         }
         if (auto it = prop_map.find("border-image-slice"); it != prop_map.end()) {
-            std::array<float, 4> sl{100.0F, 100.0F, 100.0F, 100.0F};
+            constexpr float kDefaultSlicePct = static_cast<float>(GRAVITY_CSS_BORDER_IMAGE_SLICE_DEFAULT_PCT);
+            std::array<float, 4> sl{kDefaultSlicePct, kDefaultSlicePct, kDefaultSlicePct, kDefaultSlicePct};
             std::array<bool, 4> sl_pct{true, true, true, true};
             bool sl_fill = false;
             int mode = 2;

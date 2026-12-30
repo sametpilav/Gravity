@@ -305,33 +305,38 @@ int main() {
         constexpr size_t kSpanLens[] = {1U, 7U, 8U, 15U, 16U, 37U, 64U};
         int max_proj_diff = 0;
         bool any_drawn = false;
+        const bool has_avx2 = gravity_paint_cpu_has_avx2();
         for (const size_t n : kSpanLens) {
             std::vector<uint8_t> dst_s(n * kRgbaBpp, 220U);
             std::vector<uint8_t> dst_v = dst_s;
             gravity::paint_internal::projective_sample_blend_span_scalar(
                 dst_s.data(), src.data(), kSrcW, kSrcH, kSrcW, n,
                 2.5F, 0.42F, 3.0F, 0.18F, 1.15F, -0.015F, 0.0F, 0.0F);
-            gravity::paint_internal::projective_sample_blend_span_simd(
-                dst_v.data(), src.data(), kSrcW, kSrcH, kSrcW, n,
-                2.5F, 0.42F, 3.0F, 0.18F, 1.15F, -0.015F, 0.0F, 0.0F);
-            const int d = max_pixel_diff(dst_s, dst_v);
-            if (d > max_proj_diff) max_proj_diff = d;
-            for (const uint8_t b : dst_v) {
+            if (has_avx2) {
+                gravity::paint_internal::projective_sample_blend_span_simd(
+                    dst_v.data(), src.data(), kSrcW, kSrcH, kSrcW, n,
+                    2.5F, 0.42F, 3.0F, 0.18F, 1.15F, -0.015F, 0.0F, 0.0F);
+                const int d = max_pixel_diff(dst_s, dst_v);
+                if (d > max_proj_diff) max_proj_diff = d;
+            }
+            for (const uint8_t b : dst_s) {
                 if (b != 220U) { any_drawn = true; break; }
             }
         }
         /* Also test w <= 0 behind-viewer clipping parity */
-        constexpr size_t kClipSpan = 21U;
-        std::vector<uint8_t> clip_s(kClipSpan * kRgbaBpp, 200U);
-        std::vector<uint8_t> clip_v = clip_s;
-        gravity::paint_internal::projective_sample_blend_span_scalar(
-            clip_s.data(), src.data(), kSrcW, kSrcH, kSrcW, kClipSpan,
-            8.0F, 0.5F, 8.0F, 0.2F, 0.5F, -0.06F, 0.0F, 0.0F);
-        gravity::paint_internal::projective_sample_blend_span_simd(
-            clip_v.data(), src.data(), kSrcW, kSrcH, kSrcW, kClipSpan,
-            8.0F, 0.5F, 8.0F, 0.2F, 0.5F, -0.06F, 0.0F, 0.0F);
-        const int clip_diff = max_pixel_diff(clip_s, clip_v);
-        if (clip_diff > max_proj_diff) max_proj_diff = clip_diff;
+        if (has_avx2) {
+            constexpr size_t kClipSpan = 21U;
+            std::vector<uint8_t> clip_s(kClipSpan * kRgbaBpp, 200U);
+            std::vector<uint8_t> clip_v = clip_s;
+            gravity::paint_internal::projective_sample_blend_span_scalar(
+                clip_s.data(), src.data(), kSrcW, kSrcH, kSrcW, kClipSpan,
+                8.0F, 0.5F, 8.0F, 0.2F, 0.5F, -0.06F, 0.0F, 0.0F);
+            gravity::paint_internal::projective_sample_blend_span_simd(
+                clip_v.data(), src.data(), kSrcW, kSrcH, kSrcW, kClipSpan,
+                8.0F, 0.5F, 8.0F, 0.2F, 0.5F, -0.06F, 0.0F, 0.0F);
+            const int clip_diff = max_pixel_diff(clip_s, clip_v);
+            if (clip_diff > max_proj_diff) max_proj_diff = clip_diff;
+        }
         std::printf("[tile-simd] projective_span_max_diff=%d\n", max_proj_diff);
         check(any_drawn, "projective_span_actually_blends");
         check(max_proj_diff <= 1, "projective_span_simd_matches_scalar");

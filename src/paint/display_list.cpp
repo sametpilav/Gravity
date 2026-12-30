@@ -1177,7 +1177,10 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 nat_w /= bl->size_w_px;
                 nat_h /= bl->size_w_px;
             }
-            const float nat_ratio = nat_w / std::max(1.0e-5F, nat_h);
+            constexpr float kBgRatioDimEps = 1.0e-5F;
+            constexpr float kBgPctDivisor = 100.0F;
+            constexpr float kBgFitEpsPx = 0.01F;
+            const float nat_ratio = nat_w / std::max(kBgRatioDimEps, nat_h);
             float draw_w = nat_w;
             float draw_h = nat_h;
             bool w_was_auto = true;
@@ -1195,8 +1198,8 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 } else if (bl->size_kind == GRAVITY_BG_SIZE_EXPLICIT) {
                     auto eval_bg_dim = [](GravityCssLength len, float basis, bool& is_auto) noexcept {
                         if (len.unit == GRAVITY_LEN_PX) { is_auto = false; return std::max(0.0F, len.value); }
-                        if (len.unit == GRAVITY_LEN_PERCENT) { is_auto = false; return std::max(0.0F, (len.value / 100.0F) * basis); }
-                        if (len.unit == GRAVITY_LEN_CALC) { is_auto = false; return std::max(0.0F, len.value + (len.percent / 100.0F) * basis); }
+                        if (len.unit == GRAVITY_LEN_PERCENT) { is_auto = false; return std::max(0.0F, (len.value / kBgPctDivisor) * basis); }
+                        if (len.unit == GRAVITY_LEN_CALC) { is_auto = false; return std::max(0.0F, len.value + (len.percent / kBgPctDivisor) * basis); }
                         is_auto = true;
                         return 0.0F;
                     };
@@ -1242,10 +1245,10 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                                       float px_fallback,
                                       bool is_px_fallback,
                                       float avail_delta) noexcept -> float {
-                    if (l.unit == GRAVITY_LEN_PERCENT) return (l.value / 100.0F) * avail_delta;
+                    if (l.unit == GRAVITY_LEN_PERCENT) return (l.value / kBgPctDivisor) * avail_delta;
                     if (l.unit == GRAVITY_LEN_PX) return l.value;
-                    if (l.unit == GRAVITY_LEN_CALC) return l.value + (l.percent / 100.0F) * avail_delta;
-                    return is_px_fallback ? px_fallback : (pct_fallback / 100.0F) * avail_delta;
+                    if (l.unit == GRAVITY_LEN_CALC) return l.value + (l.percent / kBgPctDivisor) * avail_delta;
+                    return is_px_fallback ? px_fallback : (pct_fallback / kBgPctDivisor) * avail_delta;
                 };
                 float ox = img_origin.x +
                            ((bl != nullptr)
@@ -1293,9 +1296,9 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 if (img_border_area) emit_border_area_push_clip(v, out_cmds);
                 const bool fits_single =
                     !rep_x && !rep_y && !img_border_area &&
-                    ox >= img_clip_rect.x - 0.01F && oy >= img_clip_rect.y - 0.01F &&
-                    ox + draw_w <= img_clip_rect.x + img_clip_rect.width + 0.01F &&
-                    oy + draw_h <= img_clip_rect.y + img_clip_rect.height + 0.01F;
+                    ox >= img_clip_rect.x - kBgFitEpsPx && oy >= img_clip_rect.y - kBgFitEpsPx &&
+                    ox + draw_w <= img_clip_rect.x + img_clip_rect.width + kBgFitEpsPx &&
+                    oy + draw_h <= img_clip_rect.y + img_clip_rect.height + kBgFitEpsPx;
                 if (fits_single) {
                     GravityPaintCommand im{};
                     im.kind = GRAVITY_PAINT_DRAW_IMAGE;
@@ -1321,8 +1324,8 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                     const float y_start = rep_y
                                               ? (oy - std::ceil((oy - img_clip_rect.y) / stride_y) * stride_y)
                                               : oy;
-                    const float x_end = rep_x ? (img_clip_rect.x + img_clip_rect.width) : (ox + 0.01F);
-                    const float y_end = rep_y ? (img_clip_rect.y + img_clip_rect.height) : (oy + 0.01F);
+                    const float x_end = rep_x ? (img_clip_rect.x + img_clip_rect.width) : (ox + kBgFitEpsPx);
+                    const float y_end = rep_y ? (img_clip_rect.y + img_clip_rect.height) : (oy + kBgFitEpsPx);
                     for (float ty = y_start; ty < y_end && tile_count < kMaxBgTiles; ty += stride_y) {
                         for (float tx = x_start; tx < x_end && tile_count < kMaxBgTiles; tx += stride_x) {
                             GravityPaintCommand im{};

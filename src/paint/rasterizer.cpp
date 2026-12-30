@@ -33,6 +33,7 @@ void projective_sample_blend_span_simd(uint8_t* dst_rgba,
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <vector>
 
@@ -526,22 +527,24 @@ float sd_elliptical_rounded_box(float px,
 float eval_poly_subpaths_aa(float fcx,
                             float fcy,
                             const float* xy,
+                            size_t max_points,
                             const uint16_t* sub_ends,
                             uint8_t sub_count,
                             bool evenodd) noexcept {
+    constexpr size_t kMinSubpathPoints = 3U;
     int winding = 0;
-    float min_d2 = 1e30F;
-    uint16_t start = 0U;
+    float min_d2 = std::numeric_limits<float>::infinity();
+    size_t start = 0U;
     for (uint8_t s = 0U; s < sub_count; ++s) {
-        const uint16_t end = sub_ends[s];
-        if (end <= start + 2U) {
-            start = end;
+        const size_t end = std::min<size_t>(static_cast<size_t>(sub_ends[s]), max_points);
+        if (end < start || (end - start) < kMinSubpathPoints) {
+            start = std::max(start, end);
             continue;
         }
-        const uint16_t cnt = static_cast<uint16_t>(end - start);
-        for (uint16_t k = 0U, prev = static_cast<uint16_t>(cnt - 1U); k < cnt; prev = k++) {
-            const size_t i0 = static_cast<size_t>(start + prev) * 2U;
-            const size_t i1 = static_cast<size_t>(start + k) * 2U;
+        const size_t cnt = end - start;
+        for (size_t k = 0U, prev = cnt - 1U; k < cnt; prev = k++) {
+            const size_t i0 = (start + prev) * 2U;
+            const size_t i1 = (start + k) * 2U;
             const float x0 = xy[i0 + 0U];
             const float y0 = xy[i0 + 1U];
             const float x1 = xy[i1 + 0U];
@@ -567,6 +570,7 @@ float eval_poly_subpaths_aa(float fcx,
         }
         start = end;
     }
+    if (!std::isfinite(min_d2)) return 0.0F;
     const bool inside = evenodd ? ((winding & 1) != 0) : (winding != 0);
     const float sd = inside ? -std::sqrt(min_d2) : std::sqrt(min_d2);
     return std::clamp(kAaWidth - sd, 0.0F, 1.0F);
@@ -714,7 +718,7 @@ float clip_path_aa_coverage(float fcx,
             }
         }
         const uint16_t sub_end = static_cast<uint16_t>(n);
-        return eval_poly_subpaths_aa(fcx, fcy, tmp_xy, &sub_end, 1U, cp.evenodd);
+        return eval_poly_subpaths_aa(fcx, fcy, tmp_xy, n, &sub_end, 1U, cp.evenodd);
     }
     if (cp.kind == GRAVITY_CLIP_PATH_PATH && cp.path_point_count >= 3U && cp.path_subpath_count > 0U) {
         const size_t n = std::min<size_t>(cp.path_point_count, static_cast<size_t>(GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS));
@@ -724,7 +728,7 @@ float clip_path_aa_coverage(float fcx,
             tmp_xy[i * 2U + 1U] = r.y + cp.path_xy[i * 2U + 1U];
         }
         const uint8_t sc = std::min<uint8_t>(cp.path_subpath_count, static_cast<uint8_t>(GRAVITY_CSS_CLIP_PATH_MAX_SUBPATHS));
-        return eval_poly_subpaths_aa(fcx, fcy, tmp_xy, cp.path_subpath_ends, sc, cp.evenodd);
+        return eval_poly_subpaths_aa(fcx, fcy, tmp_xy, n, cp.path_subpath_ends, sc, cp.evenodd);
     }
     return 1.0F;
 }
@@ -1080,8 +1084,27 @@ constexpr double kLabWx = 0.3457 / 0.3585;
 constexpr double kLabWy = 1.0;
 constexpr double kLabWz = (1.0 - 0.3457 - 0.3585) / 0.3585;
 constexpr double kAchEps = 1.0e-7;
+constexpr double kAlphaPremulEps = 1.0e-6;
+constexpr double kRoundHalfUpEps = 1.0e-12;
 constexpr double kLchAchEps = 0.0015;
 constexpr double kOklchAchEps = 0.000004;
+/* CSS Color 4 §7/§8/§9: HSL/HWB sextant & CIE Lab transfer constants. */
+constexpr double kHueSectorDeg = 60.0;
+constexpr double kHueSectorHalfDeg = 30.0;
+constexpr double kHueSectorWrap = 12.0;
+constexpr double kHueSextantGreenOff = 2.0;
+constexpr double kHueSextantBlueOff = 4.0;
+constexpr double kHueSextantRedWrap = 6.0;
+constexpr double kHslFRedOff = 0.0;
+constexpr double kHslFGreenOff = 8.0;
+constexpr double kHslFBlueOff = 4.0;
+constexpr double kHslRampLow = 3.0;
+constexpr double kHslRampHigh = 9.0;
+constexpr double kHwbMidLightnessPct = 50.0;
+constexpr double kLabOffset = 16.0;
+constexpr double kLabLScale = 116.0;
+constexpr double kLabAScale = 500.0;
+constexpr double kLabBScale = 200.0;
 
 struct Mat3D { double m[3][3]; };
 
@@ -1179,10 +1202,10 @@ inline std::array<double, 3> srgb_to_space(GravityCssColorInterpolationSpace sp,
         if (d > kAchEps) {
             const double den = std::min(l, 1.0 - l);
             s = (den > kAchEps) ? ((mx - l) / den) : 0.0;
-            if (mx == rgb[0]) h = (rgb[1] - rgb[2]) / d + (rgb[1] < rgb[2] ? 6.0 : 0.0);
-            else if (mx == rgb[1]) h = (rgb[2] - rgb[0]) / d + 2.0;
-            else h = (rgb[0] - rgb[1]) / d + 4.0;
-            h = norm_hue(h * 60.0);
+            if (mx == rgb[0]) h = (rgb[1] - rgb[2]) / d + (rgb[1] < rgb[2] ? kHueSextantRedWrap : 0.0);
+            else if (mx == rgb[1]) h = (rgb[2] - rgb[0]) / d + kHueSextantGreenOff;
+            else h = (rgb[0] - rgb[1]) / d + kHueSextantBlueOff;
+            h = norm_hue(h * kHueSectorDeg);
         } else {
             out_hue_powerless = true;
         }
@@ -1194,10 +1217,10 @@ inline std::array<double, 3> srgb_to_space(GravityCssColorInterpolationSpace sp,
         const double d = mx - mn;
         double h = 0.0;
         if (d > kAchEps) {
-            if (mx == rgb[0]) h = (rgb[1] - rgb[2]) / d + (rgb[1] < rgb[2] ? 6.0 : 0.0);
-            else if (mx == rgb[1]) h = (rgb[2] - rgb[0]) / d + 2.0;
-            else h = (rgb[0] - rgb[1]) / d + 4.0;
-            h = norm_hue(h * 60.0);
+            if (mx == rgb[0]) h = (rgb[1] - rgb[2]) / d + (rgb[1] < rgb[2] ? kHueSextantRedWrap : 0.0);
+            else if (mx == rgb[1]) h = (rgb[2] - rgb[0]) / d + kHueSextantGreenOff;
+            else h = (rgb[0] - rgb[1]) / d + kHueSextantBlueOff;
+            h = norm_hue(h * kHueSectorDeg);
         } else {
             out_hue_powerless = true;
         }
@@ -1240,9 +1263,9 @@ inline std::array<double, 3> srgb_to_space(GravityCssColorInterpolationSpace sp,
         case GRAVITY_COLOR_SPACE_LAB:
         case GRAVITY_COLOR_SPACE_LCH: {
             const auto d50 = mul3(kD65ToD50, xyz);
-            auto f = [](double t) noexcept { return (t > kLabEps) ? std::cbrt(t) : ((kLabKappa * t + 16.0) / 116.0); };
+            auto f = [](double t) noexcept { return (t > kLabEps) ? std::cbrt(t) : ((kLabKappa * t + kLabOffset) / kLabLScale); };
             const double fx = f(d50[0] / kLabWx), fy = f(d50[1] / kLabWy), fz = f(d50[2] / kLabWz);
-            const std::array<double, 3> lab{116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)};
+            const std::array<double, 3> lab{kLabLScale * fy - kLabOffset, kLabAScale * (fx - fy), kLabBScale * (fy - fz)};
             if (sp == GRAVITY_COLOR_SPACE_LAB) return lab;
             const double C = std::hypot(lab[1], lab[2]);
             out_hue_powerless = (C <= kLchAchEps);
@@ -1260,11 +1283,11 @@ inline std::array<double, 3> space_to_srgb(GravityCssColorInterpolationSpace sp,
     if (sp == GRAVITY_COLOR_SPACE_HSL) {
         const double h = norm_hue(c[0]), s = c[1] / kPctScale, l = c[2] / kPctScale;
         auto f = [&](double n) noexcept {
-            const double k = std::fmod(n + h / 30.0, 12.0);
+            const double k = std::fmod(n + h / kHueSectorHalfDeg, kHueSectorWrap);
             const double a = s * std::min(l, 1.0 - l);
-            return l - a * std::max(-1.0, std::min({k - 3.0, 9.0 - k, 1.0}));
+            return l - a * std::max(-1.0, std::min({k - kHslRampLow, kHslRampHigh - k, 1.0}));
         };
-        return {f(0.0), f(8.0), f(4.0)};
+        return {f(kHslFRedOff), f(kHslFGreenOff), f(kHslFBlueOff)};
     }
     if (sp == GRAVITY_COLOR_SPACE_HWB) {
         const double h = norm_hue(c[0]), w = c[1] / kPctScale, b = c[2] / kPctScale;
@@ -1272,7 +1295,7 @@ inline std::array<double, 3> space_to_srgb(GravityCssColorInterpolationSpace sp,
             const double g = (w + b > 0.0) ? (w / (w + b)) : 0.0;
             return {g, g, g};
         }
-        const auto rgb = space_to_srgb(GRAVITY_COLOR_SPACE_HSL, {h, kPctScale, 50.0});
+        const auto rgb = space_to_srgb(GRAVITY_COLOR_SPACE_HSL, {h, kPctScale, kHwbMidLightnessPct});
         const double fac = 1.0 - w - b;
         return {rgb[0] * fac + w, rgb[1] * fac + w, rgb[2] * fac + w};
     }
@@ -1315,12 +1338,12 @@ inline std::array<double, 3> space_to_srgb(GravityCssColorInterpolationSpace sp,
                 const double rad = c[2] * kDegToRad;
                 lab = {c[0], c[1] * std::cos(rad), c[1] * std::sin(rad)};
             }
-            const double fy = (lab[0] + 16.0) / 116.0;
-            const double fx = lab[1] / 500.0 + fy;
-            const double fz = fy - lab[2] / 200.0;
-            const double xr = (fx * fx * fx > kLabEps) ? (fx * fx * fx) : ((116.0 * fx - 16.0) / kLabKappa);
+            const double fy = (lab[0] + kLabOffset) / kLabLScale;
+            const double fx = lab[1] / kLabAScale + fy;
+            const double fz = fy - lab[2] / kLabBScale;
+            const double xr = (fx * fx * fx > kLabEps) ? (fx * fx * fx) : ((kLabLScale * fx - kLabOffset) / kLabKappa);
             const double yr = (lab[0] > kLabKappa * kLabEps) ? (fy * fy * fy) : (lab[0] / kLabKappa);
-            const double zr = (fz * fz * fz > kLabEps) ? (fz * fz * fz) : ((116.0 * fz - 16.0) / kLabKappa);
+            const double zr = (fz * fz * fz > kLabEps) ? (fz * fz * fz) : ((kLabLScale * fz - kLabOffset) / kLabKappa);
             xyz = mul3(kD50ToD65, {xr * kLabWx, yr * kLabWy, zr * kLabWz});
             break;
         }
@@ -1332,7 +1355,7 @@ inline std::array<double, 3> space_to_srgb(GravityCssColorInterpolationSpace sp,
 inline GravityCssColor gamut_map_srgb_to_u8(const std::array<double, 3>& rgb, double alpha01) noexcept {
     auto clamp01d = [](double v) noexcept { return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0; };
     auto u8 = [&](double v) noexcept -> uint8_t {
-        return static_cast<uint8_t>(std::floor(clamp01d(v) * kChMax + 0.5 + 1e-12));
+        return static_cast<uint8_t>(std::floor(clamp01d(v) * kChMax + 0.5 + kRoundHalfUpEps));
     };
     const uint8_t a8 = u8(alpha01);
     if (rgb[0] >= 0.0 && rgb[0] <= 1.0 && rgb[1] >= 0.0 && rgb[1] <= 1.0 && rgb[2] >= 0.0 && rgb[2] <= 1.0) {
@@ -1437,7 +1460,7 @@ GravityCssColor sample_gradient_stop(const GravityCssGradient& grad, float t) no
 
             if (sp == GRAVITY_COLOR_SPACE_SRGB) {
                 /* CSS Images 3/4 & CSS Color 4 §12.3: premultiplied sRGB interpolation. */
-                if (out_a <= 1e-7) return GravityCssColor{0U, 0U, 0U, 0U};
+                if (out_a <= grad_color4::kAchEps) return GravityCssColor{0U, 0U, 0U, 0U};
                 const double inv_a = 1.0 / out_a;
                 const long max_ch = static_cast<long>(GRAVITY_CSS_CHANNEL_MAX);
                 const double r = (s0.color.r * a0 * w0 + s1.color.r * a1 * u) * inv_a;
@@ -1473,7 +1496,8 @@ GravityCssColor sample_gradient_stop(const GravityCssGradient& grad, float t) no
                     else if (h0_miss) ci[k] = c1[k];
                     else if (h1_miss) ci[k] = c0[k];
                     else ci[k] = grad_color4::interp_hue_deg(c0[k], c1[k], u, grad.hue_interpolation);
-                } else if (out_a > 1e-7 && (a0 < 1.0 - 1e-6 || a1 < 1.0 - 1e-6)) {
+                } else if (out_a > grad_color4::kAchEps &&
+                           (a0 < 1.0 - grad_color4::kAlphaPremulEps || a1 < 1.0 - grad_color4::kAlphaPremulEps)) {
                     ci[k] = (c0[k] * a0 * w0 + c1[k] * a1 * u) / out_a;
                 } else {
                     ci[k] = c0[k] * w0 + c1[k] * u;
@@ -3164,9 +3188,10 @@ void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand&
             }
         };
 
+        constexpr float kMaskDimEps = 1.0e-5F;
         const float nat_w = has_img_mask ? static_cast<float>(fx_cmd.mask_width) : fx_cmd.rect.width;
         const float nat_h = has_img_mask ? static_cast<float>(fx_cmd.mask_height) : fx_cmd.rect.height;
-        const float nat_ratio = nat_w / std::max(1.0e-5F, nat_h);
+        const float nat_ratio = nat_w / std::max(kMaskDimEps, nat_h);
         /* CSS Masking 1 §7.8: mask-size: auto uses intrinsic dimensions for images, positioning area for gradients. */
         float draw_w = nat_w;
         float draw_h = nat_h;
@@ -3175,8 +3200,8 @@ void apply_layer_fx_surface(const PixelSurface& surf, const GravityPaintCommand&
         bool mask_empty = false;
         if (fx_cmd.mask_size_kind == GRAVITY_BG_SIZE_CONTAIN ||
             fx_cmd.mask_size_kind == GRAVITY_BG_SIZE_COVER) {
-            const float sx = fx_cmd.rect.width / std::max(1.0e-5F, nat_w);
-            const float sy = fx_cmd.rect.height / std::max(1.0e-5F, nat_h);
+            const float sx = fx_cmd.rect.width / std::max(kMaskDimEps, nat_w);
+            const float sy = fx_cmd.rect.height / std::max(kMaskDimEps, nat_h);
             const float s = (fx_cmd.mask_size_kind == GRAVITY_BG_SIZE_CONTAIN)
                                 ? std::min(sx, sy)
                                 : std::max(sx, sy);
@@ -4714,8 +4739,9 @@ void rasterize_preserve_3d_context(const PixelSurface& dst,
 
     auto run_p3d_tiles = [](size_t t_start, size_t t_end, uint32_t /*worker*/, void* raw) {
         const auto* c = static_cast<const P3DCompositeCtx*>(raw);
+        constexpr double kP3DZBucketBound = 1.0e15;
         struct DepthSample {
-            double z;
+            int64_t z_bucket;
             size_t order;
             GravityCssColor col;
         };
@@ -4848,13 +4874,17 @@ void rasterize_preserve_3d_context(const PixelSurface& dst,
                                 (p00[2] * a00 + p10[2] * a10 + p01[2] * a01 + p11[2] * a11) * inv_a), 0L, ch_max)),
                             static_cast<uint8_t>(std::clamp(std::lround(ba), 0L, ch_max))};
                         const double z_ndc = pl.z_a * qxd + pl.z_b * qyd + pl.z_c;
-                        samples.push_back(DepthSample{z_ndc, pl.paint_order, col});
+                        if (!std::isfinite(z_ndc)) continue;
+                        const double z_scaled = std::clamp(z_ndc / kP3DZSortEps, -kP3DZBucketBound, kP3DZBucketBound);
+                        const int64_t z_bucket = static_cast<int64_t>(std::llround(z_scaled));
+                        samples.push_back(DepthSample{z_bucket, pl.paint_order, col});
                     }
                     if (samples.empty()) continue;
                     if (samples.size() > 1U) {
+                        /* Total lexicographic order on (quantized depth bucket, paint_order) satisfies C++23 SWO. */
                         std::sort(samples.begin(), samples.end(),
                                   [](const DepthSample& a, const DepthSample& b) noexcept {
-                                      if (std::fabs(a.z - b.z) > kP3DZSortEps) return a.z < b.z;
+                                      if (a.z_bucket != b.z_bucket) return a.z_bucket < b.z_bucket;
                                       return a.order < b.order;
                                   });
                     }

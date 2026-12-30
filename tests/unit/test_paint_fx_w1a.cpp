@@ -509,6 +509,16 @@ int test_w1a_transforms_2_3d_perspective_and_backface() {
     const RenderedImage ip = render_html(kInlinePerspHtml, kDim, kDim);
     /* Red z-index:-1 goes behind the green div because span did not establish a stacking context. */
     GRAVITY_TEST_CHECK(color_near(ip.at(30U, 30U), kGreen, kColorTolTight));
+
+    /* 5. CSS Transforms 2 §11: individual translate % sits OUTSIDE rotate/scale/transform (never rotated!) */
+    constexpr std::string_view kIndTrPctHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='width:40px;height:40px;background:green;"
+        "translate:100% 0;rotate:0 0 1 90deg;transform:translateZ(0px)'></div></body></html>";
+    const RenderedImage itp = render_html(kIndTrPctHtml, kDim, kDim);
+    /* 40x40 box shifted +40px in unrotated X -> occupies [40..80) x [0..40), NOT [0..40) x [40..80). */
+    GRAVITY_TEST_CHECK(color_near(itp.at(60U, 20U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(itp.at(20U, 60U), kWhite, kColorTolTight));
     return 0;
 }
 
