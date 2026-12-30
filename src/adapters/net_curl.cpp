@@ -40,7 +40,7 @@ constexpr uint16_t kHttpStatusRedirectMin = 300U;
 constexpr uint32_t kDefaultMaxAgeFallbackSec = 0U;
 constexpr int kAsciiUpperToLowerDelta = 'a' - 'A';
 constexpr int kDecimalBase = 10;
-constexpr int kMaxHttpCacheHeaderAgeDigits = 10;
+constexpr int64_t kMaxFreshnessSec = static_cast<int64_t>(UINT32_MAX);
 
 #if !defined(GRAVITY_NET_CURL_USE_LIBCURL) && defined(_WIN32)
 constexpr size_t kReadChunkBytes = 16384U;
@@ -229,21 +229,22 @@ ParsedCacheControl parse_cache_control(std::string_view raw) noexcept {
             cc.is_public = true;
         } else if (ascii_eq_ci(name, "max-age") || ascii_eq_ci(name, "s-maxage")) {
             if (!val.empty()) {
+                constexpr uint64_t kMaxU32 = static_cast<uint64_t>(UINT32_MAX);
                 uint64_t acc = 0ULL;
-                int digits = 0;
                 bool ok = true;
                 for (char ch : val) {
                     if (ch < '0' || ch > '9') {
                         ok = false;
                         break;
                     }
-                    if (digits < kMaxHttpCacheHeaderAgeDigits) {
-                        acc = acc * static_cast<uint64_t>(kDecimalBase) + static_cast<uint64_t>(ch - '0');
+                    const uint64_t digit = static_cast<uint64_t>(ch - '0');
+                    if (acc < kMaxU32) {
+                        acc = acc * static_cast<uint64_t>(kDecimalBase) + digit;
+                        if (acc > kMaxU32) acc = kMaxU32;
                     }
-                    ++digits;
                 }
-                if (ok && digits > 0) {
-                    const uint32_t clamped = (acc > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(acc);
+                if (ok) {
+                    const uint32_t clamped = static_cast<uint32_t>(acc);
                     /* RFC 9111 §5.2.2.10: private/browser caches prefer max-age over s-maxage. */
                     if (ascii_eq_ci(name, "max-age") || !cc.has_max_age) {
                         cc.has_max_age = true;
@@ -275,7 +276,8 @@ bool parse_imf_fixdate(std::string_view raw, int64_t& out_epoch_sec) noexcept {
         return t;
     };
     auto parse_int = [](std::string_view sv, int& out) noexcept -> bool {
-        if (sv.empty()) return false;
+        constexpr size_t kMaxDateFieldDigits = 4U;
+        if (sv.empty() || sv.size() > kMaxDateFieldDigits) return false;
         int acc = 0;
         for (char c : sv) {
             if (c < '0' || c > '9') return false;
@@ -439,8 +441,14 @@ int64_t compute_freshness_lifetime_ms(const std::vector<StoredHdr>& hdrs,
                 date_hdr == nullptr || !parse_imf_fixdate(date_hdr->value, ref_sec)) {
                 ref_sec = static_cast<int64_t>(std::time(nullptr));
             }
-            const int64_t delta_sec = exp_sec - ref_sec;
-            return delta_sec > 0LL ? delta_sec * kMsPerSecond : 0LL;
+            if (exp_sec <= ref_sec) return 0LL;
+            const uint64_t diff_u64 =
+                static_cast<uint64_t>(exp_sec) - static_cast<uint64_t>(ref_sec);
+            const int64_t clamped_sec =
+                (diff_u64 > static_cast<uint64_t>(kMaxFreshnessSec))
+                    ? kMaxFreshnessSec
+                    : static_cast<int64_t>(diff_u64);
+            return clamped_sec * kMsPerSecond;
         }
     }
     return 0LL;
@@ -722,7 +730,8 @@ GravityStatus execute_network_raw(const GravityNetCurlTransport* tr,
                                   const_cast<GravityNetCurlTransport*>(tr));
                 curl_share_setopt(tr->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
                 curl_share_setopt(tr->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-                curl_share_setopt(tr->curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+                /* Per CURLSHOPT_SHARE(3), CURL_LOCK_DATA_CONNECT is unsafe across concurrent
+                   threads; connection reuse is handled safely via per-easy pooled_easies. */
             }
         }
         share_handle = tr->curl_share;
@@ -1406,12 +1415,19 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
                 const StoredHdr* cc_hdr = find_stored_header(entry_it->headers, "Cache-Control");
                 const ParsedCacheControl resp_cc =
                     cc_hdr != nullptr ? parse_cache_control(cc_hdr->value) : ParsedCacheControl{};
-                populate_cache_entry_metadata(*entry_it, req, entry_it->headers, resp_cc, now);
-                tr->http_cache.lru_list.splice(tr->http_cache.lru_list.begin(),
-                                               tr->http_cache.lru_list, entry_it);
                 std::vector<StoredHdr> merged_hdrs = entry_it->headers;
                 const std::vector<uint8_t> cached_body = entry_it->body;
                 const uint16_t cached_status = entry_it->status_code;
+                if (resp_cc.no_store) {
+                    /* RFC 9111 §3.2: evict stored representation when 304 forbids caching. */
+                    tr->http_cache.total_body_bytes -= entry_it->body.size();
+                    tr->http_cache.lru_list.erase(entry_it);
+                    tr->http_cache.index.erase(it);
+                } else {
+                    populate_cache_entry_metadata(*entry_it, req, entry_it->headers, resp_cc, now);
+                    tr->http_cache.lru_list.splice(tr->http_cache.lru_list.begin(),
+                                                   tr->http_cache.lru_list, entry_it);
+                }
                 return finalize_response(tr->allocator, cached_status, std::move(merged_hdrs),
                                          cached_body, out_resp);
             }

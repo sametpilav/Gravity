@@ -2062,9 +2062,10 @@ bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
         const float exact_x = pen_x + sl.x_offset_px;
         const float frac = exact_x - std::floor(exact_x);
         const int q_raw = static_cast<int>(std::floor(frac * phase_count_f + kHalf));
-        const uint8_t phase =
-            static_cast<uint8_t>(q_raw & GRAVITY_FONT_SUBPIXEL_PHASE_MASK);
-        const int32_t carry_px = (q_raw >= GRAVITY_FONT_SUBPIXEL_PHASE_COUNT) ? 1 : 0;
+        const uint8_t phase = static_cast<uint8_t>(
+            q_raw & static_cast<int>(GRAVITY_FONT_SUBPIXEL_PHASE_MASK));
+        const int32_t carry_px =
+            (q_raw >= static_cast<int>(GRAVITY_FONT_SUBPIXEL_PHASE_COUNT)) ? 1 : 0;
 
         const CachedGlyph& cg = get_or_rasterize_gid(
             *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight, phase);

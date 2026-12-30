@@ -2748,8 +2748,18 @@ constexpr size_t kGposCursiveRecBytes = 4U;
 constexpr size_t kGposMarkAttachHdrBytes = 12U;
 constexpr size_t kGposMarkRecBytes = 4U;
 constexpr uint16_t kGposMaxAnchorFormat = 3U;
-constexpr size_t kGposMaxSubtableRecords = 65535U;
+constexpr uint16_t kGposMaxSubtableRecords = 32768U;
 constexpr size_t kGposMaxMarkClasses = 512U;
+constexpr size_t kGposHdrFeatureListOff = 6U;
+constexpr size_t kGposHdrLookupListOff = 8U;
+constexpr size_t kGposFeatureTagBytes = 4U;
+constexpr size_t kGposFeatureTblOff = 4U;
+constexpr size_t kGposFeatureTblMinBytes = 4U;
+constexpr size_t kGposFeatureLookupCntOff = 2U;
+constexpr size_t kGposFeatureLookupListOff = 4U;
+constexpr size_t kGposLookupSubtableCntOff = 4U;
+constexpr size_t kGposExtTypeOff = 2U;
+constexpr size_t kGposExtOffsetOff = 4U;
 
 GposAnchor read_gpos_anchor(const uint8_t* gp, size_t gl, size_t anchor_off) noexcept {
     GposAnchor a{};
@@ -2921,8 +2931,8 @@ GposExtendedTable* create_gpos_extended_table(const uint8_t* sfnt_bytes, size_t 
     if (!find_sfnt_tbl(sfnt_bytes, sfnt_len, "GPOS", gp, gl) || gl < kGposHeaderMinBytes) {
         return nullptr;
     }
-    const uint16_t fl_off = r_be16(gp + 6U);
-    const uint16_t ll_off = r_be16(gp + 8U);
+    const uint16_t fl_off = r_be16(gp + kGposHdrFeatureListOff);
+    const uint16_t ll_off = r_be16(gp + kGposHdrLookupListOff);
     if (fl_off + 2U > gl || ll_off + 2U > gl) return nullptr;
 
     const uint16_t fcnt = r_be16(gp + fl_off);
@@ -2935,16 +2945,19 @@ GposExtendedTable* create_gpos_extended_table(const uint8_t* sfnt_bytes, size_t 
          fi < fcnt && fl_off + 2U + static_cast<size_t>(fi + 1U) * kGposFeatureRecBytes <= gl;
          ++fi) {
         const uint8_t* fr = gp + fl_off + 2U + static_cast<size_t>(fi) * kGposFeatureRecBytes;
-        const bool is_curs = (std::memcmp(fr, "curs", 4U) == 0);
-        const bool is_mark = (std::memcmp(fr, "mark", 4U) == 0);
-        const bool is_mkmk = (std::memcmp(fr, "mkmk", 4U) == 0);
+        const bool is_curs = (std::memcmp(fr, "curs", kGposFeatureTagBytes) == 0);
+        const bool is_mark = (std::memcmp(fr, "mark", kGposFeatureTagBytes) == 0);
+        const bool is_mkmk = (std::memcmp(fr, "mkmk", kGposFeatureTagBytes) == 0);
         if (!is_curs && !is_mark && !is_mkmk) continue;
 
-        const size_t f_tbl = fl_off + r_be16(fr + 4U);
-        if (f_tbl + 4U > gl) continue;
-        const uint16_t lc = r_be16(gp + f_tbl + 2U);
-        for (uint16_t li = 0U; li < lc && f_tbl + 4U + static_cast<size_t>(li + 1U) * 2U <= gl; ++li) {
-            const uint16_t lidx = r_be16(gp + f_tbl + 4U + static_cast<size_t>(li) * 2U);
+        const size_t f_tbl = fl_off + r_be16(fr + kGposFeatureTblOff);
+        if (f_tbl + kGposFeatureTblMinBytes > gl) continue;
+        const uint16_t lc = r_be16(gp + f_tbl + kGposFeatureLookupCntOff);
+        for (uint16_t li = 0U;
+             li < lc && f_tbl + kGposFeatureLookupListOff + static_cast<size_t>(li + 1U) * 2U <= gl;
+             ++li) {
+            const uint16_t lidx =
+                r_be16(gp + f_tbl + kGposFeatureLookupListOff + static_cast<size_t>(li) * 2U);
             if (lidx >= lcnt || ll_off + 2U + static_cast<size_t>(lidx + 1U) * 2U > gl) continue;
             if (std::find(seen_lookups.begin(), seen_lookups.end(), lidx) != seen_lookups.end()) {
                 continue;
@@ -2954,7 +2967,7 @@ GposExtendedTable* create_gpos_extended_table(const uint8_t* sfnt_bytes, size_t 
             const size_t lk_off = ll_off + r_be16(gp + ll_off + 2U + static_cast<size_t>(lidx) * 2U);
             if (lk_off + kGposLookupHdrBytes > gl) continue;
             const uint16_t lk_type = r_be16(gp + lk_off);
-            const uint16_t sc = r_be16(gp + lk_off + 4U);
+            const uint16_t sc = r_be16(gp + lk_off + kGposLookupSubtableCntOff);
             for (uint16_t si = 0U;
                  si < sc && lk_off + kGposLookupHdrBytes + static_cast<size_t>(si + 1U) * 2U <= gl;
                  ++si) {
@@ -2963,8 +2976,8 @@ GposExtendedTable* create_gpos_extended_table(const uint8_t* sfnt_bytes, size_t 
                 if (lk_type == kGposExtensionLookupType) {
                     if (sub + kGposExtSubHdrBytes > gl) continue;
                     if (r_be16(gp + sub) != kGposSubtableFormat1) continue;
-                    eff_type = r_be16(gp + sub + 2U);
-                    const uint32_t ext_off = r_be32(gp + sub + 4U);
+                    eff_type = r_be16(gp + sub + kGposExtTypeOff);
+                    const uint32_t ext_off = r_be32(gp + sub + kGposExtOffsetOff);
                     if (static_cast<size_t>(ext_off) > gl - sub) continue;
                     sub += static_cast<size_t>(ext_off);
                 }

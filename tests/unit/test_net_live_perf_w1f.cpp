@@ -94,6 +94,8 @@ GravityStatus resample_rgba_image(const uint8_t* src_rgba,
 namespace {
 
 constexpr size_t kRgbaStride = 4U;
+
+#ifdef GRAVITY_HAVE_BUILTIN_CODECS
 constexpr uint8_t kChannelMax = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
 constexpr float kFloatTol = 0.05F;
 constexpr size_t kSfntHeaderBytes = 12U;
@@ -119,6 +121,7 @@ void patch_be16(std::vector<uint8_t>& out, size_t off, uint16_t v) {
     out[off] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
     out[off + 1U] = static_cast<uint8_t>(v & 0xFFU);
 }
+#endif
 
 int test_w1f_net_font_perf_smoke() {
     /* RFC 9110/9113, OpenType 1.9 GPOS, 4-phase subpixel glyph & resampling named constants */
@@ -551,25 +554,46 @@ int test_w1f_hpack_dynamic_table_and_lru_cache() {
         const std::string_view dv(dec_hdrs[i].value.data, dec_hdrs[i].value.length);
         GRAVITY_TEST_CHECK(en == dn && ev == dv);
     }
+    gravity_free_aligned(gravity_default_allocator(), dec_hdrs,
+                         dec_cnt * sizeof(GravityHttpHeaderView), alignof(GravityHttpHeaderView));
     gravity_owned_buffer_free(&arena);
     gravity_owned_buffer_free(&hpack);
 
-    /* 2. O(1) LRU eviction on GravityHttpCache: touching oldest entry keeps it alive on overflow. */
+    /* 2. O(1) LRU eviction on GravityHttpCache: touching oldest entry keeps it alive on overflow,
+          while evicting the true least-recently-used entry (item-1). */
     GravityHttpCache* cache = gravity_net_http_cache_create(nullptr);
     GRAVITY_TEST_CHECK(cache != nullptr);
     constexpr size_t kCacheCap = static_cast<size_t>(GRAVITY_NET_MAX_CACHE_ENTRIES);
-    const GravityHttpHeaderView cc_hdr[] = {
-        {GravityStrSpan{"Cache-Control", 13U}, GravityStrSpan{"max-age=600", 11U}},
+    struct CountingLruTransport {
+        uint32_t total_fetches = 0U;
+        uint32_t item0_fetches = 0U;
+        uint32_t item1_fetches = 0U;
+    } lru_ctx{};
+    GravityTransportPort count_port{};
+    count_port.user_ctx = &lru_ctx;
+    count_port.execute = [](const GravityTransportRequest* req,
+                            GravityTransportResponse* out_resp,
+                            void* uctx) -> GravityStatus {
+        auto* st = static_cast<CountingLruTransport*>(uctx);
+        if (st == nullptr || req == nullptr || req->url == nullptr || out_resp == nullptr) {
+            return GRAVITY_ERR_INVALID_ARG;
+        }
+        const GravityStrSpan sp = gravity_url_href(req->url);
+        const std::string_view href(sp.data != nullptr ? sp.data : "", sp.length);
+        ++st->total_fetches;
+        if (href == "https://lru.test/item-0") ++st->item0_fetches;
+        if (href == "https://lru.test/item-1") ++st->item1_fetches;
+        static GravityHttpHeaderView kHdr = {
+            GravityStrSpan{"Cache-Control", 13U}, GravityStrSpan{"max-age=600", 11U}};
+        static uint8_t kBody[] = {'o', 'k'};
+        std::memset(out_resp, 0, sizeof(*out_resp));
+        out_resp->status_code = static_cast<uint16_t>(GRAVITY_HTTP_STATUS_OK);
+        out_resp->headers = &kHdr;
+        out_resp->header_count = 1U;
+        out_resp->body = kBody;
+        out_resp->body_len = sizeof(kBody);
+        return GRAVITY_OK;
     };
-    auto mt = gravity::MemoryTransport::create();
-    const GravityTransportPort mt_port = mt.port();
-    for (size_t i = 0U; i <= kCacheCap; ++i) {
-        const std::string url = "https://lru.test/item-" + std::to_string(i);
-        const std::string body = "payload-" + std::to_string(i);
-        GRAVITY_TEST_CHECK(mt.add_route(
-            url, static_cast<uint16_t>(GRAVITY_HTTP_STATUS_OK), cc_hdr,
-            {reinterpret_cast<const uint8_t*>(body.data()), body.size()}) == GRAVITY_OK);
-    }
     auto fetch_cached = [&](const std::string& url) -> bool {
         GravityHttpRequest* req = nullptr;
         if (gravity_net_request_create(GRAVITY_HTTP_GET, url.data(), url.size(), nullptr, &req) !=
@@ -579,7 +603,7 @@ int test_w1f_hpack_dynamic_table_and_lru_cache() {
         gravity_net_request_set_session(
             req, nullptr, cache, GRAVITY_REFERRER_STRICT_ORIGIN_WHEN_CROSS_ORIGIN, 3U);
         GravityHttpResponse* resp = nullptr;
-        const GravityStatus st = gravity_net_fetch(req, &mt_port, nullptr, &resp);
+        const GravityStatus st = gravity_net_fetch(req, &count_port, nullptr, &resp);
         gravity_net_response_destroy(resp);
         gravity_net_request_destroy(req);
         return st == GRAVITY_OK;
@@ -588,10 +612,17 @@ int test_w1f_hpack_dynamic_table_and_lru_cache() {
         GRAVITY_TEST_CHECK(fetch_cached("https://lru.test/item-" + std::to_string(i)));
     }
     GRAVITY_TEST_CHECK(gravity_net_http_cache_count(cache) == kCacheCap);
-    /* Refresh item-0 (oldest) so item-1 becomes LRU, then insert item-kCacheCap. */
+    GRAVITY_TEST_CHECK(lru_ctx.item0_fetches == 1U && lru_ctx.item1_fetches == 1U);
+    /* Refresh item-0 (oldest -> MRU) so item-1 becomes LRU, then overflow with item-kCacheCap. */
     GRAVITY_TEST_CHECK(fetch_cached("https://lru.test/item-0"));
+    GRAVITY_TEST_CHECK(lru_ctx.item0_fetches == 1U); /* cache hit */
     GRAVITY_TEST_CHECK(fetch_cached("https://lru.test/item-" + std::to_string(kCacheCap)));
     GRAVITY_TEST_CHECK(gravity_net_http_cache_count(cache) == kCacheCap);
+    /* Verify item-0 is still cached (0 wire fetches) while item-1 was evicted (wire fetch increments). */
+    GRAVITY_TEST_CHECK(fetch_cached("https://lru.test/item-0"));
+    GRAVITY_TEST_CHECK(lru_ctx.item0_fetches == 1U);
+    GRAVITY_TEST_CHECK(fetch_cached("https://lru.test/item-1"));
+    GRAVITY_TEST_CHECK(lru_ctx.item1_fetches == 2U);
     gravity_net_http_cache_destroy(cache);
     return 0;
 }
@@ -1129,6 +1160,24 @@ int test_w1f_incremental_relayout_bitexact_equivalence() {
     /* 3. Layout geometry change (resize + move) must remain bit-exact against full relayout. */
     constexpr std::string_view kMovedStyle =
         "left:40px;top:70px;width:96px;height:64px;background:#ee8800;";
+    GRAVITY_TEST_CHECK(set_attr_utf8(
+        gravity_page_document_mut(page_inc.handle()), card_inc, "style", kMovedStyle) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(set_attr_utf8(
+        gravity_page_document_mut(page_full.handle()), card_full, "style", kMovedStyle) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(flush_and_render(page_inc.handle()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(flush_and_render(page_full.handle()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fb_bytes_equal(page_inc.handle(), page_full.handle()));
+
+    /* 3b. Box-shadow blur/spread mutation extending past cmd.rect must stay bit-exact (no ghost/clip). */
+    constexpr std::string_view kShadowStyle =
+        "left:40px;top:70px;width:96px;height:64px;background:#ee8800;box-shadow:10px 8px 12px 4px #112233;";
+    GRAVITY_TEST_CHECK(set_attr_utf8(
+        gravity_page_document_mut(page_inc.handle()), card_inc, "style", kShadowStyle) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(set_attr_utf8(
+        gravity_page_document_mut(page_full.handle()), card_full, "style", kShadowStyle) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(flush_and_render(page_inc.handle()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(flush_and_render(page_full.handle()) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fb_bytes_equal(page_inc.handle(), page_full.handle()));
     GRAVITY_TEST_CHECK(set_attr_utf8(
         gravity_page_document_mut(page_inc.handle()), card_inc, "style", kMovedStyle) == GRAVITY_OK);
     GRAVITY_TEST_CHECK(set_attr_utf8(

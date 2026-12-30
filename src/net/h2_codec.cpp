@@ -222,7 +222,7 @@ bool read_hpack_string(const uint8_t* data, size_t len, size_t& pos, std::string
     if (pos >= len) return false;
     const bool huff = (data[pos] & kH2HuffmanFlag) != 0U;
     uint64_t slen = 0U;
-    if (!read_hpack_int(data, len, pos, 7U, slen)) return false;
+    if (!read_hpack_int(data, len, pos, kH2StringPrefixBits, slen)) return false;
     if (slen > len - pos) return false;
     if (!huff) {
         out.assign(reinterpret_cast<const char*>(data + pos), static_cast<size_t>(slen));
@@ -235,7 +235,7 @@ bool read_hpack_string(const uint8_t* data, size_t len, size_t& pos, std::string
 }
 
 void append_hpack_string(std::vector<uint8_t>& out, std::string_view sv) {
-    append_hpack_int(out, 0x00U, 7U, sv.size());
+    append_hpack_int(out, 0x00U, kH2StringPrefixBits, sv.size());
     if (!sv.empty()) {
         const auto* p = reinterpret_cast<const uint8_t*>(sv.data());
         out.insert(out.end(), p, p + sv.size());

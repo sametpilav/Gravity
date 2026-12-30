@@ -2097,9 +2097,10 @@ float page_resample_kernel_weight(float x, GravityImageResampleFilter filt) noex
     constexpr double kPi = 3.14159265358979323846;
     const float ax = std::fabs(x);
     if (filt == GRAVITY_IMAGE_RESAMPLE_LANCZOS3) {
+        constexpr float kSincZeroEps = 1e-6F;
         const float a = static_cast<float>(GRAVITY_IMAGE_RESAMPLE_LANCZOS_A);
         if (ax >= a) return 0.0F;
-        if (ax < 1e-6F) return 1.0F;
+        if (ax < kSincZeroEps) return 1.0F;
         const double px = kPi * static_cast<double>(ax);
         const double pxa = px / static_cast<double>(a);
         return static_cast<float>((std::sin(px) / px) * (std::sin(pxa) / pxa));
@@ -2140,8 +2141,17 @@ bool resample_rgba_surface(const uint8_t* src,
                            std::vector<uint8_t>& out_rgba) {
     if (src == nullptr || sw == 0U || sh == 0U || dw == 0U || dh == 0U) return false;
     if (static_cast<uint64_t>(dw) * dh > kMaxResampledImagePixels) return false;
+    size_t src_px = 0U, src_bytes = 0U, dst_px = 0U, dst_bytes = 0U, tmp_px = 0U, tmp_elems = 0U;
+    if (!gravity_checked_mul_size(static_cast<size_t>(sw), static_cast<size_t>(sh), &src_px) ||
+        !gravity_checked_mul_size(src_px, kRgbaStride, &src_bytes) ||
+        !gravity_checked_mul_size(static_cast<size_t>(dw), static_cast<size_t>(dh), &dst_px) ||
+        !gravity_checked_mul_size(dst_px, kRgbaStride, &dst_bytes) ||
+        !gravity_checked_mul_size(static_cast<size_t>(sh), static_cast<size_t>(dw), &tmp_px) ||
+        !gravity_checked_mul_size(tmp_px, kRgbaStride, &tmp_elems)) {
+        return false;
+    }
     if (sw == dw && sh == dh) {
-        out_rgba.assign(src, src + static_cast<size_t>(sw) * sh * kRgbaStride);
+        out_rgba.assign(src, src + src_bytes);
         return true;
     }
     auto resolve_axis = [&](uint32_t in_n, uint32_t out_n) noexcept -> GravityImageResampleFilter {
@@ -2199,7 +2209,7 @@ bool resample_rgba_surface(const uint8_t* src,
     build_taps(sh, dh, fy, y_spans, y_w);
 
     /* Horizontal pass in premultiplied linear-alpha space */
-    std::vector<float> tmp(static_cast<size_t>(sh) * dw * kRgbaStride, 0.0F);
+    std::vector<float> tmp(tmp_elems, 0.0F);
     for (uint32_t y = 0U; y < sh; ++y) {
         const uint8_t* srow = src + static_cast<size_t>(y) * sw * kRgbaStride;
         float* drow = tmp.data() + static_cast<size_t>(y) * dw * kRgbaStride;
@@ -2221,7 +2231,7 @@ bool resample_rgba_surface(const uint8_t* src,
     }
 
     /* Vertical pass + un-premultiply */
-    out_rgba.resize(static_cast<size_t>(dw) * dh * kRgbaStride);
+    out_rgba.resize(dst_bytes);
     for (uint32_t y = 0U; y < dh; ++y) {
         const TapSpan& sp = y_spans[y];
         uint8_t* drow = out_rgba.data() + static_cast<size_t>(y) * dw * kRgbaStride;
@@ -2338,6 +2348,28 @@ void composite_video_poster_controls_overlay(std::vector<uint8_t>& rgba, uint32_
     }
 }
 
+uint64_t fnv1a_mix_rgba_bytes(uint64_t h, const uint8_t* p, uint32_t w, uint32_t h_px) noexcept {
+    if (p == nullptr || w == 0U || h_px == 0U) return h;
+    size_t px = 0U, nbytes = 0U;
+    if (!gravity_checked_mul_size(static_cast<size_t>(w), static_cast<size_t>(h_px), &px) ||
+        !gravity_checked_mul_size(px, kRgbaStride, &nbytes)) {
+        return h;
+    }
+    /* Full 64-bit word-at-a-time FNV-1a mix over entire image (zero striding blind spots). */
+    const size_t nwords = nbytes / sizeof(uint64_t);
+    for (size_t wi = 0U; wi < nwords; ++wi) {
+        uint64_t word = 0ULL;
+        std::memcpy(&word, p + wi * sizeof(uint64_t), sizeof(uint64_t));
+        h ^= word;
+        h *= kPageFnvPrime;
+    }
+    const size_t tail_off = nwords * sizeof(uint64_t);
+    if (tail_off < nbytes) {
+        h = fnv1a_mix_bytes(h, p + tail_off, nbytes - tail_off);
+    }
+    return h;
+}
+
 uint64_t hash_paint_command_full(const GravityPaintCommand& cmd) noexcept {
     uint64_t h = kPageFnvOffset;
     h = fnv1a_mix_val(h, cmd.kind);
@@ -2362,22 +2394,7 @@ uint64_t hash_paint_command_full(const GravityPaintCommand& cmd) noexcept {
     }
     h = fnv1a_mix_val(h, cmd.image_width);
     h = fnv1a_mix_val(h, cmd.image_height);
-    if (cmd.image_rgba != nullptr && cmd.image_width > 0U && cmd.image_height > 0U) {
-        const size_t nbytes = static_cast<size_t>(cmd.image_width) * cmd.image_height * kRgbaStride;
-        /* Full 64-bit word-at-a-time FNV-1a mix over entire image (zero striding blind spots). */
-        const size_t nwords = nbytes / sizeof(uint64_t);
-        const uint8_t* p = cmd.image_rgba;
-        for (size_t wi = 0U; wi < nwords; ++wi) {
-            uint64_t w = 0ULL;
-            std::memcpy(&w, p + wi * sizeof(uint64_t), sizeof(uint64_t));
-            h ^= w;
-            h *= kPageFnvPrime;
-        }
-        const size_t tail_off = nwords * sizeof(uint64_t);
-        if (tail_off < nbytes) {
-            h = fnv1a_mix_bytes(h, p + tail_off, nbytes - tail_off);
-        }
-    }
+    h = fnv1a_mix_rgba_bytes(h, cmd.image_rgba, cmd.image_width, cmd.image_height);
     h = fnv1a_mix_val(h, cmd.gradient_repeating);
     h = fnv1a_mix_val(h, cmd.gradient_cx_pct);
     h = fnv1a_mix_val(h, cmd.gradient_cy_pct);
@@ -2392,8 +2409,44 @@ uint64_t hash_paint_command_full(const GravityPaintCommand& cmd) noexcept {
     h = fnv1a_mix_val(h, cmd.text_shadow);
     h = fnv1a_mix_val(h, cmd.text_decoration_line);
     h = fnv1a_mix_val(h, cmd.has_mask);
+    if (cmd.has_mask) {
+        h = fnv1a_mix_val(h, cmd.mask_gradient);
+        h = fnv1a_mix_val(h, cmd.mask_width);
+        h = fnv1a_mix_val(h, cmd.mask_height);
+        h = fnv1a_mix_rgba_bytes(h, cmd.mask_rgba, cmd.mask_width, cmd.mask_height);
+        h = fnv1a_mix_val(h, cmd.mask_repeat);
+        h = fnv1a_mix_val(h, cmd.mask_size_kind);
+        h = fnv1a_mix_val(h, cmd.mask_pos_x_pct);
+        h = fnv1a_mix_val(h, cmd.mask_pos_y_pct);
+        h = fnv1a_mix_val(h, cmd.mask_pos_x_px);
+        h = fnv1a_mix_val(h, cmd.mask_pos_y_px);
+        h = fnv1a_mix_val(h, cmd.mask_pos_x_is_px);
+        h = fnv1a_mix_val(h, cmd.mask_pos_y_is_px);
+        h = fnv1a_mix_val(h, cmd.mask_size_w);
+        h = fnv1a_mix_val(h, cmd.mask_size_h);
+        h = fnv1a_mix_val(h, cmd.mask_mode);
+        h = fnv1a_mix_val(h, cmd.mask_composite);
+        h = fnv1a_mix_val(h, cmd.has_mask_clip);
+        h = fnv1a_mix_val(h, cmd.mask_clip);
+        h = fnv1a_mix_val(h, cmd.has_mask_origin);
+        h = fnv1a_mix_val(h, cmd.mask_origin);
+    }
     h = fnv1a_mix_val(h, cmd.bg_repeat);
     h = fnv1a_mix_val(h, cmd.bg_size_kind);
+    h = fnv1a_mix_val(h, cmd.bg_pos_x_pct);
+    h = fnv1a_mix_val(h, cmd.bg_pos_y_pct);
+    h = fnv1a_mix_val(h, cmd.bg_pos_x_px);
+    h = fnv1a_mix_val(h, cmd.bg_pos_y_px);
+    h = fnv1a_mix_val(h, cmd.bg_pos_x_is_px);
+    h = fnv1a_mix_val(h, cmd.bg_pos_y_is_px);
+    h = fnv1a_mix_val(h, cmd.bg_size_w_px);
+    h = fnv1a_mix_val(h, cmd.bg_size_h_px);
+    h = fnv1a_mix_val(h, cmd.bg_repeat_x);
+    h = fnv1a_mix_val(h, cmd.bg_repeat_y);
+    h = fnv1a_mix_val(h, cmd.bg_clip);
+    h = fnv1a_mix_val(h, cmd.has_bg_origin);
+    h = fnv1a_mix_val(h, cmd.bg_origin);
+    h = fnv1a_mix_val(h, cmd.border_image);
     h = fnv1a_mix_val(h, cmd.vertical_text);
     h = fnv1a_mix_val(h, cmd.vertical_upright);
     h = fnv1a_mix_val(h, cmd.direction);
@@ -2402,6 +2455,58 @@ uint64_t hash_paint_command_full(const GravityPaintCommand& cmd) noexcept {
     h = fnv1a_mix_val(h, cmd.backface_hidden);
     h = fnv1a_mix_val(h, cmd.preserve_3d);
     return h;
+}
+
+/* Compute conservative visual ink bounds covering shadow blur/spread, text stroke, and border outset. */
+GravityRect compute_paint_command_visual_bounds(const GravityPaintCommand& cmd) noexcept {
+    constexpr float kShadowBlurExtentFactor = 3.0F;
+    GravityRect r = cmd.rect;
+    if (cmd.kind == GRAVITY_PAINT_BOX_SHADOW && cmd.box_shadow.has_shadow && !cmd.shadow_inset) {
+        const float blur_ext = std::max(0.0F, cmd.box_shadow.blur_px) * kShadowBlurExtentFactor;
+        const float spread = std::max(0.0F, cmd.box_shadow.spread_px);
+        const float pad = blur_ext + spread;
+        const float sx0 = r.x + cmd.box_shadow.offset_x_px - pad;
+        const float sy0 = r.y + cmd.box_shadow.offset_y_px - pad;
+        const float sx1 = r.x + r.width + cmd.box_shadow.offset_x_px + pad;
+        const float sy1 = r.y + r.height + cmd.box_shadow.offset_y_px + pad;
+        const float x0 = std::min(r.x, sx0);
+        const float y0 = std::min(r.y, sy0);
+        const float x1 = std::max(r.x + r.width, sx1);
+        const float y1 = std::max(r.y + r.height, sy1);
+        r = GravityRect{x0, y0, std::max(0.0F, x1 - x0), std::max(0.0F, y1 - y0)};
+    } else if (cmd.kind == GRAVITY_PAINT_TEXT_SHADOW && cmd.text_shadow.has_shadow) {
+        const float pad = std::max(0.0F, cmd.text_shadow.blur_px) * kShadowBlurExtentFactor;
+        const float sx0 = r.x + cmd.text_shadow.offset_x_px - pad;
+        const float sy0 = r.y + cmd.text_shadow.offset_y_px - pad;
+        const float sx1 = r.x + r.width + cmd.text_shadow.offset_x_px + pad;
+        const float sy1 = r.y + r.height + cmd.text_shadow.offset_y_px + pad;
+        const float x0 = std::min(r.x, sx0);
+        const float y0 = std::min(r.y, sy0);
+        const float x1 = std::max(r.x + r.width, sx1);
+        const float y1 = std::max(r.y + r.height, sy1);
+        r = GravityRect{x0, y0, std::max(0.0F, x1 - x0), std::max(0.0F, y1 - y0)};
+    } else if (cmd.kind == GRAVITY_PAINT_DRAW_TEXT && cmd.text_stroke_width_px > 0.0F) {
+        const float pad = cmd.text_stroke_width_px;
+        r.x -= pad;
+        r.y -= pad;
+        r.width += pad * 2.0F;
+        r.height += pad * 2.0F;
+    } else if (cmd.kind == GRAVITY_PAINT_BORDER_IMAGE && cmd.border_image.active) {
+        auto outset_px = [&](size_t side, float bw) noexcept -> float {
+            const GravityCssLength ol = cmd.border_image.outset[side];
+            if (ol.unit == GRAVITY_LEN_PX) return std::max(0.0F, ol.value);
+            return std::max(0.0F, cmd.border_image.outset_mult[side] * bw);
+        };
+        const float ot = outset_px(0U, cmd.border_widths.top);
+        const float or_ = outset_px(1U, cmd.border_widths.right);
+        const float ob = outset_px(2U, cmd.border_widths.bottom);
+        const float ol = outset_px(3U, cmd.border_widths.left);
+        r.x -= ol;
+        r.y -= ot;
+        r.width += ol + or_;
+        r.height += ot + ob;
+    }
+    return r;
 }
 
 bool is_scope_stack_paint_op(GravityPaintOpKind k) noexcept {
@@ -2537,9 +2642,32 @@ void save_snapshot_file(const std::filesystem::path& path, const GravityTranspor
     if (resp.body != nullptr && resp.body_len > 0U) {
         raw.insert(raw.end(), resp.body, resp.body + resp.body_len);
     }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (ofs) {
-        ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    /* Serialize snapshot writes and commit via unique temp file + atomic rename so parallel
+       subresource fetches for the same URL can never tear or truncate .gsnap files. */
+    static std::mutex g_snapshot_io_mu;
+    static std::atomic<uint64_t> g_snapshot_tmp_seq{0ULL};
+    std::lock_guard<std::mutex> lock(g_snapshot_io_mu);
+    const uint64_t seq = g_snapshot_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+    std::filesystem::path tmp_path = path;
+    tmp_path += ".tmp." + std::to_string(seq);
+    bool wrote_ok = false;
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs.write(reinterpret_cast<const char*>(raw.data()),
+                      static_cast<std::streamsize>(raw.size()));
+            ofs.flush();
+            wrote_ok = ofs.good();
+        }
+    }
+    if (wrote_ok) {
+        std::filesystem::rename(tmp_path, path, ec);
+        if (ec) {
+            /* Windows rename may fail if destination already exists from another worker. */
+            std::filesystem::remove(tmp_path, ec);
+        }
+    } else {
+        std::filesystem::remove(tmp_path, ec);
     }
 }
 
@@ -4813,7 +4941,7 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
     const size_t pre_font_count = page->loaded_fonts.size();
     const size_t pre_ext_sheet_count = page->external_sheets.size();
     bool can_check_leaf_noop = false;
-    if (!page->config.disable_incremental_layout && !reuse_existing_styles &&
+    if (!page->config.disable_incremental_layout && !with_paint && !reuse_existing_styles &&
         page->styles != nullptr && prev_layout != nullptr && !page->style_needs_layout) {
         size_t dl_cnt = 0U;
         const GravityNodeId* dl_nodes = gravity_dom_style_dirty_leaves(doc, &dl_cnt);
@@ -4829,7 +4957,23 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                         : GRAVITY_ATOM_INVALID;
                 if (ltag == GRAVITY_ATOM_SVG || ltag == GRAVITY_ATOM_IMG ||
                     ltag == GRAVITY_ATOM_STYLE || ltag == GRAVITY_ATOM_LINK ||
-                    gravity_dom_node_namespace(doc, ln) == GRAVITY_NS_SVG) {
+                    ltag == GRAVITY_ATOM_INPUT || ltag == GRAVITY_ATOM_TEXTAREA ||
+                    ltag == GRAVITY_ATOM_SELECT || ltag == GRAVITY_ATOM_OPTION ||
+                    ltag == GRAVITY_ATOM_TD || ltag == GRAVITY_ATOM_TH ||
+                    ltag == GRAVITY_ATOM_IFRAME ||
+                    gravity_dom_node_namespace(doc, ln) == GRAVITY_NS_SVG ||
+                    gravity_css_before_style_ext_for_node(page->styles, ln) != nullptr ||
+                    gravity_css_after_style_ext_for_node(page->styles, ln) != nullptr) {
+                    can_check_leaf_noop = false;
+                    break;
+                }
+                const GravityStrSpan tag_sp = gravity_dom_node_tag_name(doc, ln);
+                if (tag_sp.data != nullptr &&
+                    (gravity_str_eq_ascii_ci(tag_sp, {"canvas", 6U}) ||
+                     gravity_str_eq_ascii_ci(tag_sp, {"details", 7U}) ||
+                     gravity_str_eq_ascii_ci(tag_sp, {"video", 5U}) ||
+                     gravity_str_eq_ascii_ci(tag_sp, {"meter", 5U}) ||
+                     gravity_str_eq_ascii_ci(tag_sp, {"progress", 8U}))) {
                     can_check_leaf_noop = false;
                     break;
                 }
@@ -4849,10 +4993,9 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
     std::vector<GravityNodeId> ordered_scopes;
     GravityCssResolveOptions copts{};
     bool svg_pixels_changed = false;
-    bool styles_recomputed = false;
     if (!reuse_existing_styles || page->styles == nullptr) {
         const GravityStatus st = resolve_page_styles_only(
-            page, owned_style_sheets, ordered_sheets, ordered_scopes, copts, &styles_recomputed);
+            page, owned_style_sheets, ordered_sheets, ordered_scopes, copts, nullptr);
         if (st != GRAVITY_OK) {
             for (GravityCssStylesheet* sh : owned_style_sheets) {
                 gravity_css_stylesheet_destroy(sh);
@@ -5414,9 +5557,10 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                             const bool no_wh =
                                 svg_frag_get_attr(ot, "width").empty() &&
                                 svg_frag_get_attr(ot, "height").empty();
+                            constexpr float kFracBoxEps = 1e-3F;
                             const bool int_box =
-                                std::fabs(iw_box - std::round(iw_box)) <= 1e-3F &&
-                                std::fabs(ih_box - std::round(ih_box)) <= 1e-3F;
+                                std::fabs(iw_box - std::round(iw_box)) <= kFracBoxEps &&
+                                std::fabs(ih_box - std::round(ih_box)) <= kFracBoxEps;
                             if (no_wh || int_box) {
                                 constexpr size_t kSvgDimFmtBufCap = 48U;
                                 char wb[kSvgDimFmtBufCap]{}, hb[kSvgDimFmtBufCap]{};
@@ -5452,9 +5596,10 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                 pdi.url_override = cache_key;
                 pdi.width = iw;
                 pdi.height = ih;
-                /* Preserve intrinsic dimensions & SVG viewBox source bytes when updating an existing image. */
+                /* Preserve intrinsic dimensions & SVG viewBox source bytes only when updating the same URL. */
                 for (const auto& ex : page->decoded_images) {
-                    if (ex.dom_node == tgt.nid && ex.pseudo_kind == tgt.role) {
+                    if (ex.dom_node == tgt.nid && ex.pseudo_kind == tgt.role &&
+                        ex.url_override == cache_key) {
                         pdi.intrinsic_width = (ex.intrinsic_width > 0U) ? ex.intrinsic_width : ex.width;
                         pdi.intrinsic_height = (ex.intrinsic_height > 0U) ? ex.intrinsic_height : ex.height;
                         pdi.is_svg_img_viewbox = ex.is_svg_img_viewbox;
@@ -5903,9 +6048,10 @@ GravityStatus rebuild_style_and_layout_impl(GravityPage* page,
                     if (bid == GRAVITY_BOX_INVALID || !gravity_layout_get_box(page->layout, bid, &bv)) {
                         continue;
                     }
+                    constexpr float kFracBoxEps = 1e-3F;
                     const bool is_frac_box =
-                        std::fabs(bv.content_box.width - std::round(bv.content_box.width)) > 1e-3F ||
-                        std::fabs(bv.content_box.height - std::round(bv.content_box.height)) > 1e-3F;
+                        std::fabs(bv.content_box.width - std::round(bv.content_box.width)) > kFracBoxEps ||
+                        std::fabs(bv.content_box.height - std::round(bv.content_box.height)) > kFracBoxEps;
                     const uint32_t lw = static_cast<uint32_t>(std::lround(bv.content_box.width));
                     const uint32_t lh = static_cast<uint32_t>(std::lround(bv.content_box.height));
                     if (is_frac_box || lw == 0U || lh == 0U || (lw == pdi.width && lh == pdi.height) ||
@@ -8023,8 +8169,10 @@ void run_single_script_node(GravityPage* page,
                                 const uint16_t hst = gravity_net_response_status(resp);
                                 size_t bl = 0U;
                                 const uint8_t* bd = gravity_net_response_body(resp, &bl);
+                                constexpr uint16_t kHttpStatusRedirectMin = 300U;
                                 const bool ok_body =
-                                    (hst >= GRAVITY_HTTP_STATUS_OK && hst < 300U && bd != nullptr && bl > 0U);
+                                    (hst >= GRAVITY_HTTP_STATUS_OK && hst < kHttpStatusRedirectMin &&
+                                     bd != nullptr && bl > 0U);
                                 if (ok_body) {
                                     source_code.assign(reinterpret_cast<const char*>(bd), bl);
                                     if (page->subresource_cache.size() < kMaxSubresourceCacheEntries &&
@@ -11461,9 +11609,17 @@ GravityStatus gravity_page_render(GravityPage* page) {
     for (size_t i = 0U; i < cmd_count; ++i) {
         GravityPaintCommand cmd{};
         if (!gravity_display_list_get_command(page->display_list, i, &cmd)) continue;
-        if (is_scope_stack_paint_op(cmd.kind)) has_scope_ops = true;
+        if (is_scope_stack_paint_op(cmd.kind) || cmd.transform.has_transform ||
+            cmd.transform_3d.has_3d || cmd.filter.blur_px > 0.0F) {
+            has_scope_ops = true;
+        }
+        constexpr float kOpaqueAlphaThreshold = 1.0F;
         if (i == 0U && cmd.kind == GRAVITY_PAINT_FILL_RECT &&
             cmd.color.a == static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX) &&
+            cmd.opacity >= kOpaqueAlphaThreshold &&
+            cmd.blend_mode == GRAVITY_BLEND_NORMAL &&
+            !cmd.has_mask && cmd.filter.blur_px <= 0.0F &&
+            !cmd.transform.has_transform && !cmd.transform_3d.has_3d &&
             cmd.radii.top_left <= 0.0F && cmd.radii.top_right <= 0.0F &&
             cmd.radii.bottom_right <= 0.0F && cmd.radii.bottom_left <= 0.0F &&
             cmd.rect.x <= 0.0F && cmd.rect.y <= 0.0F &&
@@ -11472,7 +11628,7 @@ GravityStatus gravity_page_render(GravityPage* page) {
         }
         const uint64_t ch = hash_paint_command_full(cmd);
         cur_hashes[i] = ch;
-        cur_rects[i] = cmd.rect;
+        cur_rects[i] = compute_paint_command_visual_bounds(cmd);
         dl_sig = fnv1a_mix_val(dl_sig, ch);
     }
 
