@@ -3007,6 +3007,12 @@ void collect_expanded_declaration(PropMap& map,
                                   const std::string& raw_name_lower,
                                   const std::vector<Token>& resolved_tokens,
                                   const CascadeKey& key) {
+    /* WHATWG Compat §3.1: -webkit-background-clip maps legacy border/padding/content keywords
+     * to *-box before resolving as the background-clip alias. */
+    if (raw_name_lower == "-webkit-background-clip" &&
+        expand_box_layout_shorthand(map, raw_name_lower, resolved_tokens, key)) {
+        return;
+    }
     const std::string name_lower = raw_name_lower.starts_with("--")
                                        ? raw_name_lower
                                        : std::string(resolve_css_property_alias(raw_name_lower));
