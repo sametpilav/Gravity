@@ -3038,18 +3038,176 @@ static GravityNodeId hit_test_svg_use_child(const GravityPage* page,
     return GRAVITY_NODE_INVALID;
 }
 
+constexpr std::string_view kEventMouseover = "mouseover";
+constexpr std::string_view kEventMousemove = "mousemove";
+constexpr std::string_view kEventMousedown = "mousedown";
+constexpr std::string_view kEventMouseup = "mouseup";
+constexpr std::string_view kEventClick = "click";
+constexpr std::string_view kEventSubmit = "submit";
+constexpr std::string_view kEventInvalid = "invalid";
+constexpr std::string_view kAttrOnMouseover = "onmouseover";
+constexpr std::string_view kAttrOnSubmit = "onsubmit";
+constexpr const char* kEventHandlerCancelHookUrl = "gravity:event-handler-cancel";
+
+/* WHATWG HTML §8.1.8.1.1 step 12 & §6.1.5:
+   1. Event handler IDL attributes returning `false` cancel the dispatched event via
+      `preventDefault()` while preserving getter identity.
+   2. `click()` belongs on `HTMLElement.prototype` (not `Element.prototype`), so SVG inline
+      handlers like `<rect onclick="click()">` resolve global `click()` instead of being
+      shadowed via `with(this)` per SVG 2 §5.6 / HTML §8.1.8.1. */
+constexpr std::string_view kEventHandlerReturnFalseHookJs =
+    "(function(){"
+    "var ep=globalThis.Element&&globalThis.Element.prototype;"
+    "var hp=globalThis.HTMLElement&&globalThis.HTMLElement.prototype;"
+    "if(ep&&hp&&Object.prototype.hasOwnProperty.call(ep,'click')){"
+    "var cd=Object.getOwnPropertyDescriptor(ep,'click');"
+    "if(cd&&cd.configurable){"
+    "if(!Object.prototype.hasOwnProperty.call(hp,'click'))Object.defineProperty(hp,'click',cd);"
+    "delete ep.click;"
+    "}"
+    "}"
+    "var protos=[];"
+    "if(hp)protos.push(hp);"
+    "if(globalThis.SVGElement&&globalThis.SVGElement.prototype)protos.push(globalThis.SVGElement.prototype);"
+    "if(globalThis.Document&&globalThis.Document.prototype)protos.push(globalThis.Document.prototype);"
+    "var names=['submit','reset','click','mousedown','mouseup','mousemove','mouseover'];"
+    "for(var pi=0;pi<protos.length;++pi){"
+    "var proto=protos[pi];"
+    "for(var ni=0;ni<names.length;++ni){"
+    "var prop='on'+names[ni];"
+    "var desc=Object.getOwnPropertyDescriptor(proto,prop);"
+    "if(!desc||!desc.get||!desc.set||!desc.configurable)continue;"
+    "(function(p,pr,d){"
+    "var origMap=new WeakMap();"
+    "Object.defineProperty(p,pr,{"
+    "get:function(){return origMap.has(this)?origMap.get(this):d.get.call(this);},"
+    "set:function(fn){"
+    "if(typeof fn==='function'){"
+    "origMap.set(this,fn);"
+    "d.set.call(this,function(ev){"
+    "var r=fn.call(this,ev);"
+    "if(r===false&&ev&&typeof ev.preventDefault==='function')ev.preventDefault();"
+    "return r;"
+    "});"
+    "}else{origMap.delete(this);d.set.call(this,fn);}"
+    "},"
+    "enumerable:true,configurable:true"
+    "});"
+    "})(proto,prop,desc);"
+    "}}"
+    "})();";
+
+static bool script_runtime_binds_dom_event_handlers(const GravityPage* page) noexcept {
+    return page != nullptr && page->scripts != nullptr &&
+           page->config.script_port.dispatch_window_event != nullptr &&
+           page->config.script_port.pump_microtasks != nullptr;
+}
+
+static void install_event_handler_cancel_semantics(GravityPage* page) {
+    if (!script_runtime_binds_dom_event_handlers(page)) return;
+    (void)gravity_script_execute_typed(
+        page->scripts, kEventHandlerReturnFalseHookJs.data(), kEventHandlerReturnFalseHookJs.size(),
+        kEventHandlerCancelHookUrl, false, false, false);
+}
+
+/* W3C UI Events §4.3: resolve text-node hit targets to the nearest enclosing Element. */
+static GravityNodeId resolve_pointer_element_target(const GravityDocument* doc,
+                                                    GravityNodeId node) noexcept {
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return GRAVITY_NODE_INVALID;
+    GravityNodeId cur = node;
+    while (cur != GRAVITY_NODE_INVALID &&
+           gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_TEXT) {
+        cur = gravity_dom_node_parent(doc, cur);
+    }
+    if (cur != GRAVITY_NODE_INVALID &&
+        gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT) {
+        return cur;
+    }
+    return node;
+}
+
+static bool is_ascii_ident_char(char ch) noexcept {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_' || ch == '$';
+}
+
+/* Fallback detector for inline `onsubmit="return false"` / `preventDefault()` when a minimal
+   non-DOM-binding GravityScriptRuntimePort is injected without full JS return-value bridging. */
+static bool inline_handler_has_cancel_directive(std::string_view code) noexcept {
+    constexpr std::string_view kReturnKw = "return";
+    constexpr std::string_view kFalseKw = "false";
+    constexpr std::string_view kPreventDefaultKw = "preventDefault";
+    auto is_ws = [](char ch) noexcept {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f';
+    };
+    const size_t n = code.size();
+    for (size_t i = 0U; i < n; ++i) {
+        if (i + kPreventDefaultKw.size() <= n &&
+            code.substr(i, kPreventDefaultKw.size()) == kPreventDefaultKw &&
+            (i == 0U || !is_ascii_ident_char(code[i - 1U])) &&
+            (i + kPreventDefaultKw.size() == n ||
+             !is_ascii_ident_char(code[i + kPreventDefaultKw.size()]))) {
+            return true;
+        }
+        if (i + kReturnKw.size() <= n && code.substr(i, kReturnKw.size()) == kReturnKw &&
+            (i == 0U || !is_ascii_ident_char(code[i - 1U])) &&
+            (i + kReturnKw.size() == n || !is_ascii_ident_char(code[i + kReturnKw.size()]))) {
+            size_t j = i + kReturnKw.size();
+            while (j < n && (is_ws(code[j]) || code[j] == '(')) ++j;
+            if (j + kFalseKw.size() <= n && code.substr(j, kFalseKw.size()) == kFalseKw &&
+                (j + kFalseKw.size() == n || !is_ascii_ident_char(code[j + kFalseKw.size()]))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static GravityDamageRegion make_clamped_damage_region(GravityRect raw_bounds,
+                                                      uint32_t viewport_width,
+                                                      uint32_t viewport_height) noexcept {
+    GravityDamageRegion region{};
+    region.is_empty = true;
+    if (viewport_width == 0U || viewport_height == 0U ||
+        raw_bounds.width <= 0.0F || raw_bounds.height <= 0.0F) {
+        return region;
+    }
+    const float max_w = static_cast<float>(viewport_width);
+    const float max_h = static_cast<float>(viewport_height);
+    const float x0 = std::clamp(raw_bounds.x, 0.0F, max_w);
+    const float y0 = std::clamp(raw_bounds.y, 0.0F, max_h);
+    const float x1 = std::clamp(raw_bounds.x + raw_bounds.width, 0.0F, max_w);
+    const float y1 = std::clamp(raw_bounds.y + raw_bounds.height, 0.0F, max_h);
+    const float w = std::max(0.0F, x1 - x0);
+    const float h = std::max(0.0F, y1 - y0);
+    if (w <= 0.0F || h <= 0.0F) return region;
+    const float tile = static_cast<float>(GRAVITY_PAINT_TILE_SIZE);
+    const size_t tx0 = static_cast<size_t>(std::floor(x0 / tile));
+    const size_t ty0 = static_cast<size_t>(std::floor(y0 / tile));
+    const size_t tx1 = static_cast<size_t>(std::ceil(x1 / tile));
+    const size_t ty1 = static_cast<size_t>(std::ceil(y1 / tile));
+    region.bounds = GravityRect{x0, y0, w, h};
+    region.is_empty = false;
+    region.dirty_tile_count = (tx1 > tx0 ? tx1 - tx0 : 1U) * (ty1 > ty0 ? ty1 - ty0 : 1U);
+    return region;
+}
+
 static void fire_inline_event_attr(GravityPage* page,
                                    GravityNodeId node,
                                    std::string_view attr_name) {
     if (page == nullptr || page->scripts == nullptr || page->document == nullptr ||
-        node == GRAVITY_NODE_INVALID ||
-        gravity_dom_node_kind(page->document, node) != GRAVITY_NODE_ELEMENT) {
+        node == GRAVITY_NODE_INVALID) {
         return;
     }
-    const size_t ac = gravity_dom_element_attr_count(page->document, node);
+    const GravityNodeId elem = resolve_pointer_element_target(page->document, node);
+    if (elem == GRAVITY_NODE_INVALID ||
+        gravity_dom_node_kind(page->document, elem) != GRAVITY_NODE_ELEMENT) {
+        return;
+    }
+    const size_t ac = gravity_dom_element_attr_count(page->document, elem);
     for (size_t ai = 0U; ai < ac; ++ai) {
         GravityAttrView av{};
-        if (gravity_dom_element_attr_at(page->document, node, ai, &av) &&
+        if (gravity_dom_element_attr_at(page->document, elem, ai, &av) &&
             gravity_str_eq_ascii_ci(av.name_str, {attr_name.data(), attr_name.size()}) &&
             av.value.data != nullptr && av.value.length > 0U) {
             (void)gravity_script_execute_typed(page->scripts, av.value.data, av.value.length,
@@ -11186,6 +11344,7 @@ void ensure_page_script_coordinator(GravityPage* page) {
 
     gravity_script_coordinator_create(
         &page->config.script_port, &host, page->allocator, &page->scripts);
+    install_event_handler_cancel_semantics(page);
     if (page->scripts != nullptr && page->config.has_deterministic_random_seed) {
         /* Mulberry32 deterministic PRNG bootstrap seeded from 64-bit SplitMix64 of configured seed. */
         constexpr uint64_t kSplitMixIncrement = 0x9E3779B97F4A7C15ULL;
@@ -12274,44 +12433,51 @@ GravityStatus gravity_page_render(GravityPage* page) {
         return GRAVITY_OK;
     }
 
-    if (incremental_ok && !has_scope_ops && has_opaque_root_bg &&
-        cmd_count == page->prev_dl_cmd_hashes.size() && cmd_count > 0U) {
-        float min_x = vp_w, min_y = vp_h, max_x = 0.0F, max_y = 0.0F;
+    auto compute_diff_bounds = [&]() noexcept -> GravityRect {
+        if (!incremental_ok || has_scope_ops || cmd_count == 0U ||
+            cmd_count != page->prev_dl_cmd_hashes.size()) {
+            return GravityRect{0.0F, 0.0F, 0.0F, 0.0F};
+        }
+        float min_x = vp_w;
+        float min_y = vp_h;
+        float max_x = 0.0F;
+        float max_y = 0.0F;
         bool any_diff = false;
+        auto expand = [&](const GravityRect& r) noexcept {
+            if (r.width <= 0.0F || r.height <= 0.0F) return;
+            min_x = std::min(min_x, r.x - kIncrementalDamagePadPx);
+            min_y = std::min(min_y, r.y - kIncrementalDamagePadPx);
+            max_x = std::max(max_x, r.x + r.width + kIncrementalDamagePadPx);
+            max_y = std::max(max_y, r.y + r.height + kIncrementalDamagePadPx);
+            any_diff = true;
+        };
         for (size_t i = 0U; i < cmd_count; ++i) {
             if (cur_hashes[i] == page->prev_dl_cmd_hashes[i]) continue;
-            auto expand = [&](const GravityRect& r) {
-                if (r.width <= 0.0F || r.height <= 0.0F) return;
-                min_x = std::min(min_x, r.x - kIncrementalDamagePadPx);
-                min_y = std::min(min_y, r.y - kIncrementalDamagePadPx);
-                max_x = std::max(max_x, r.x + r.width + kIncrementalDamagePadPx);
-                max_y = std::max(max_y, r.y + r.height + kIncrementalDamagePadPx);
-                any_diff = true;
-            };
             expand(cur_rects[i]);
             expand(page->prev_dl_cmd_rects[i]);
         }
-        if (any_diff) {
-            min_x = std::clamp(std::floor(min_x), 0.0F, vp_w);
-            min_y = std::clamp(std::floor(min_y), 0.0F, vp_h);
-            max_x = std::clamp(std::ceil(max_x), 0.0F, vp_w);
-            max_y = std::clamp(std::ceil(max_y), 0.0F, vp_h);
-            const float dw = std::max(0.0F, max_x - min_x);
-            const float dh = std::max(0.0F, max_y - min_y);
-            if (dw > 0.0F && dh > 0.0F &&
-                (dw * dh) < (vp_w * vp_h * kIncrementalPartialRepaintAreaRatio)) {
-                const GravityRect damage_clip{min_x, min_y, dw, dh};
-                const GravityStatus pst =
-                    gravity_paint_rasterize_ex(page->display_list, &damage_clip, &ropts, page->framebuffer);
-                if (pst == GRAVITY_OK) {
-                    page->rendered_dl_signature = dl_sig;
-                    page->prev_dl_cmd_hashes = std::move(cur_hashes);
-                    page->prev_dl_cmd_rects = std::move(cur_rects);
-                    page->last_damage = GravityDamageRegion{damage_clip, false, 1U};
-                }
-                return pst;
-            }
+        if (!any_diff) return GravityRect{0.0F, 0.0F, 0.0F, 0.0F};
+        min_x = std::clamp(std::floor(min_x), 0.0F, vp_w);
+        min_y = std::clamp(std::floor(min_y), 0.0F, vp_h);
+        max_x = std::clamp(std::ceil(max_x), 0.0F, vp_w);
+        max_y = std::clamp(std::ceil(max_y), 0.0F, vp_h);
+        return GravityRect{min_x, min_y, std::max(0.0F, max_x - min_x), std::max(0.0F, max_y - min_y)};
+    };
+
+    const GravityRect diff_clip = compute_diff_bounds();
+    if (incremental_ok && has_opaque_root_bg &&
+        diff_clip.width > 0.0F && diff_clip.height > 0.0F &&
+        (diff_clip.width * diff_clip.height) < (vp_w * vp_h * kIncrementalPartialRepaintAreaRatio)) {
+        const GravityStatus pst =
+            gravity_paint_rasterize_ex(page->display_list, &diff_clip, &ropts, page->framebuffer);
+        if (pst == GRAVITY_OK) {
+            page->rendered_dl_signature = dl_sig;
+            page->prev_dl_cmd_hashes = std::move(cur_hashes);
+            page->prev_dl_cmd_rects = std::move(cur_rects);
+            page->last_damage = make_clamped_damage_region(
+                diff_clip, page->config.viewport_width, page->config.viewport_height);
         }
+        return pst;
     }
 
     gravity_framebuffer_clear(
@@ -12320,6 +12486,19 @@ GravityStatus gravity_page_render(GravityPage* page) {
     const GravityStatus rst =
         gravity_paint_rasterize_ex(page->display_list, nullptr, &ropts, page->framebuffer);
     if (rst == GRAVITY_OK) {
+        const GravityRect full_vp_rect{0.0F, 0.0F, vp_w, vp_h};
+        if (!incremental_ok) {
+            page->last_damage = make_clamped_damage_region(
+                full_vp_rect, page->config.viewport_width, page->config.viewport_height);
+        } else if (page->last_damage.is_empty) {
+            const GravityRect effective_bounds =
+                (diff_clip.width > 0.0F && diff_clip.height > 0.0F) ? diff_clip : full_vp_rect;
+            page->last_damage = make_clamped_damage_region(
+                effective_bounds, page->config.viewport_width, page->config.viewport_height);
+        } else {
+            page->last_damage = make_clamped_damage_region(
+                page->last_damage.bounds, page->config.viewport_width, page->config.viewport_height);
+        }
         page->fb_rendered_valid = true;
         page->rendered_dl_signature = dl_sig;
         page->rendered_clear_rgba = clear_rgba;
@@ -12606,15 +12785,34 @@ GravityStatus trigger_form_submission(GravityPage* page, GravityNodeId form_node
     }
     if (!gravity_page_check_form_validity(page, form_node)) {
         GravityDomEvent inv{};
-        inv.type = "invalid"; inv.type_len = 7U;
+        inv.type = kEventInvalid.data();
+        inv.type_len = kEventInvalid.size();
         gravity_dom_dispatch_event(page->document, form_node, &inv);
         return GRAVITY_OK;
     }
     GravityDomEvent sub{};
-    sub.type = "submit"; sub.type_len = 6U;
-    sub.bubbles = true; sub.cancelable = true;
+    sub.type = kEventSubmit.data();
+    sub.type_len = kEventSubmit.size();
+    sub.bubbles = true;
+    sub.cancelable = true;
+    sub.composed = true;
     const bool not_canceled = gravity_dom_dispatch_event(page->document, form_node, &sub);
-    if (!not_canceled || page->config.transport.execute == nullptr) return GRAVITY_OK;
+    if (!not_canceled || sub.default_prevented) return GRAVITY_OK;
+
+    /* HTML §8.1.8.1: only execute inline `onsubmit` here when the injected script runtime does
+       not itself bind content-attribute event handlers onto DOM listeners. */
+    if (page->scripts != nullptr && !script_runtime_binds_dom_event_handlers(page)) {
+        GravityStrSpan onsub{};
+        if (node_get_attr_ci(page->document, form_node, kAttrOnSubmit, &onsub) &&
+            onsub.data != nullptr && onsub.length > 0U) {
+            (void)gravity_script_execute_typed(page->scripts, onsub.data, onsub.length,
+                                               nullptr, false, false, false);
+            if (inline_handler_has_cancel_directive(std::string_view(onsub.data, onsub.length))) {
+                return GRAVITY_OK;
+            }
+        }
+    }
+    if (page->config.transport.execute == nullptr) return GRAVITY_OK;
 
     GravityStrSpan action_sp{}, method_sp{};
     const bool has_action = node_get_attr_ci(page->document, form_node, "action", &action_sp);
@@ -13312,8 +13510,14 @@ size_t gravity_page_pending_task_count(const GravityPage* page) {
 GravityStatus gravity_page_dispatch_pointer_event(GravityPage* page,
                                                   const GravityPointerEvent* ev) {
     if (page == nullptr || ev == nullptr || page->document == nullptr) return GRAVITY_ERR_INVALID_ARG;
-    GravityNodeId hit = gravity_page_hit_test(page, ev->x_px, ev->y_px);
+    if (page->layout == nullptr || page->style_needs_layout) {
+        const GravityStatus lst = rebuild_style_and_layout_impl(page, false);
+        if (lst != GRAVITY_OK) return lst;
+    }
+    GravityNodeId hit = resolve_pointer_element_target(
+        page->document, gravity_page_hit_test(page, ev->x_px, ev->y_px));
     if (hit != GRAVITY_NODE_INVALID &&
+        gravity_dom_node_kind(page->document, hit) == GRAVITY_NODE_ELEMENT &&
         gravity_dom_node_local_name(page->document, hit) == GRAVITY_ATOM_SVG) {
         const GravityNodeId use_hit = hit_test_svg_use_child(page, hit, ev->x_px, ev->y_px);
         if (use_hit != GRAVITY_NODE_INVALID) hit = use_hit;
@@ -13362,37 +13566,69 @@ GravityStatus gravity_page_dispatch_pointer_event(GravityPage* page,
 
     const GravityNodeId doc_elem = gravity_document_element(page->document);
     const GravityNodeId dispatch_target = (hit != GRAVITY_NODE_INVALID) ? hit : doc_elem;
-    const char* ev_name = "mousemove";
-    if (ev->kind == GRAVITY_POINTER_DOWN) ev_name = "mousedown";
-    else if (ev->kind == GRAVITY_POINTER_UP) ev_name = "mouseup";
-    else if (ev->kind == GRAVITY_POINTER_CLICK) ev_name = "click";
+    std::string_view ev_name = kEventMousemove;
+    if (ev->kind == GRAVITY_POINTER_DOWN) ev_name = kEventMousedown;
+    else if (ev->kind == GRAVITY_POINTER_UP) ev_name = kEventMouseup;
+    else if (ev->kind == GRAVITY_POINTER_CLICK) ev_name = kEventClick;
 
     bool not_canceled = true;
     const GravityNodeId use_tgt =
         (dispatch_target != GRAVITY_NODE_INVALID)
             ? resolve_svg_use_target(page->document, dispatch_target)
             : GRAVITY_NODE_INVALID;
+    const bool has_distinct_use_tgt =
+        (use_tgt != GRAVITY_NODE_INVALID && use_tgt != dispatch_target &&
+         !gravity_dom_contains(page->document, use_tgt, dispatch_target));
+    const bool runtime_binds_inline = script_runtime_binds_dom_event_handlers(page);
+
     if (ev->kind == GRAVITY_POINTER_MOVE && hit != prev_hovered && dispatch_target != GRAVITY_NODE_INVALID) {
         GravityDomEvent ov{};
-        ov.type = "mouseover";
-        ov.type_len = 9U;
+        ov.type = kEventMouseover.data();
+        ov.type_len = kEventMouseover.size();
         ov.bubbles = true;
         ov.cancelable = true;
+        ov.composed = true;
         (void)gravity_dom_dispatch_event(page->document, dispatch_target, &ov);
-        fire_inline_event_attr(page, dispatch_target, "onmouseover");
-        if (use_tgt != GRAVITY_NODE_INVALID) fire_inline_event_attr(page, use_tgt, "onmouseover");
+        if (has_distinct_use_tgt) {
+            if (runtime_binds_inline) {
+                GravityDomEvent use_ov = ov;
+                use_ov.bubbles = false;
+                (void)gravity_dom_dispatch_event(page->document, use_tgt, &use_ov);
+            } else {
+                fire_inline_event_attr(page, use_tgt, kAttrOnMouseover);
+            }
+        }
+        if (!runtime_binds_inline) {
+            fire_inline_event_attr(page, dispatch_target, kAttrOnMouseover);
+        }
     }
     if (dispatch_target != GRAVITY_NODE_INVALID) {
         GravityDomEvent de{};
-        de.type = ev_name;
-        de.type_len = std::strlen(ev_name);
+        de.type = ev_name.data();
+        de.type_len = ev_name.size();
         de.bubbles = true;
         de.cancelable = true;
-        not_canceled = gravity_dom_dispatch_event(page->document, dispatch_target, &de);
-        std::string on_attr = "on";
-        on_attr.append(ev_name);
-        fire_inline_event_attr(page, dispatch_target, on_attr);
-        if (use_tgt != GRAVITY_NODE_INVALID) fire_inline_event_attr(page, use_tgt, on_attr);
+        de.composed = true;
+        not_canceled = gravity_dom_dispatch_event(page->document, dispatch_target, &de) &&
+                       !de.default_prevented;
+        if (has_distinct_use_tgt) {
+            if (runtime_binds_inline) {
+                GravityDomEvent use_de = de;
+                use_de.bubbles = false;
+                const bool use_ok = gravity_dom_dispatch_event(page->document, use_tgt, &use_de) &&
+                                    !use_de.default_prevented;
+                if (!use_ok) not_canceled = false;
+            } else {
+                std::string on_attr("on");
+                on_attr.append(ev_name);
+                fire_inline_event_attr(page, use_tgt, on_attr);
+            }
+        }
+        if (!runtime_binds_inline) {
+            std::string on_attr("on");
+            on_attr.append(ev_name);
+            fire_inline_event_attr(page, dispatch_target, on_attr);
+        }
     }
 
     if (not_canceled && ev->kind == GRAVITY_POINTER_CLICK && hit != GRAVITY_NODE_INVALID) {
@@ -13432,14 +13668,22 @@ GravityStatus gravity_page_dispatch_pointer_event(GravityPage* page,
                     break;
                 } else if (ctype == "submit") {
                     const GravityNodeId frm = find_owning_form(page->document, cur);
-                    if (frm != GRAVITY_NODE_INVALID) (void)trigger_form_submission(page, frm);
+                    if (frm != GRAVITY_NODE_INVALID) {
+                        const GravityDocument* const doc_before = page->document;
+                        (void)trigger_form_submission(page, frm);
+                        if (page->document != doc_before) return GRAVITY_OK;
+                    }
                     break;
                 }
             } else if (tag == GRAVITY_ATOM_BUTTON) {
                 const std::string btype = get_control_type_lower(page->document, cur);
                 if (btype != "button" && btype != "reset") {
                     const GravityNodeId frm = find_owning_form(page->document, cur);
-                    if (frm != GRAVITY_NODE_INVALID) (void)trigger_form_submission(page, frm);
+                    if (frm != GRAVITY_NODE_INVALID) {
+                        const GravityDocument* const doc_before = page->document;
+                        (void)trigger_form_submission(page, frm);
+                        if (page->document != doc_before) return GRAVITY_OK;
+                    }
                     break;
                 }
             } else if (tag == GRAVITY_ATOM_A) {
@@ -13465,9 +13709,11 @@ GravityStatus gravity_page_dispatch_pointer_event(GravityPage* page,
                                GRAVITY_DIRTY_STYLE);
     }
     if (gravity_dom_node_dirty_flags(page->document, gravity_document_root(page->document)) !=
-        GRAVITY_DIRTY_NONE) {
+            GRAVITY_DIRTY_NONE ||
+        page->style_needs_layout || page->layout_needs_paint) {
         return gravity_page_invalidate_and_relayout(page);
     }
+    page->last_damage = GravityDamageRegion{GravityRect{0.0F, 0.0F, 0.0F, 0.0F}, true, 0U};
     return GRAVITY_OK;
 }
 
@@ -13540,7 +13786,11 @@ GravityStatus gravity_page_dispatch_key_event(GravityPage* page, const GravityKe
         if (ftag == GRAVITY_ATOM_INPUT || ftag == GRAVITY_ATOM_TEXTAREA) {
             if (key_sv == "Enter" && ftag == GRAVITY_ATOM_INPUT) {
                 const GravityNodeId frm = find_owning_form(page->document, page->focused_node);
-                if (frm != GRAVITY_NODE_INVALID) (void)trigger_form_submission(page, frm);
+                if (frm != GRAVITY_NODE_INVALID) {
+                    const GravityDocument* const doc_before = page->document;
+                    (void)trigger_form_submission(page, frm);
+                    if (page->document != doc_before) return GRAVITY_OK;
+                }
             } else {
                 std::string cur_val = get_control_value(page->document, page->focused_node);
                 bool edited = false;
@@ -13580,9 +13830,11 @@ GravityStatus gravity_page_dispatch_key_event(GravityPage* page, const GravityKe
     }
 
     if (gravity_dom_node_dirty_flags(page->document, gravity_document_root(page->document)) !=
-        GRAVITY_DIRTY_NONE) {
+            GRAVITY_DIRTY_NONE ||
+        page->style_needs_layout || page->layout_needs_paint) {
         return gravity_page_invalidate_and_relayout(page);
     }
+    page->last_damage = GravityDamageRegion{GravityRect{0.0F, 0.0F, 0.0F, 0.0F}, true, 0U};
     return GRAVITY_OK;
 }
 

@@ -473,6 +473,163 @@ int test_reference_wasm_and_media_port_direct() {
     return 0;
 }
 
+int test_interactive_onsubmit_and_damage_invariants_without_quickjs() {
+    auto tr = gravity::MemoryTransport::create();
+    GRAVITY_TEST_CHECK(tr.valid());
+    static constexpr std::string_view kSubmittedHtml =
+        "<!DOCTYPE html><html><body><p id='submitted-ok'>done</p></body></html>";
+    const std::array<GravityHttpHeaderView, 1> html_hdr = {{
+        {{"Content-Type", 12U}, {"text/html; charset=utf-8", 24U}},
+    }};
+    GRAVITY_TEST_CHECK(tr.add_route("https://p19-core.local/submitted.html", kHttpOk, html_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kSubmittedHtml.data()),
+                                     kSubmittedHtml.size()}) == GRAVITY_OK);
+
+    /* 1. C++ DOM submit listener calling preventDefault cancels navigation; uncanceled submits cleanly. */
+    {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kViewportW;
+        cfg.viewport_height = kViewportH;
+        cfg.transport = tr.port();
+        cfg.enable_scripting = false;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+
+        static constexpr std::string_view kHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<div id='plain' style='width:80px;height:24px'>0</div>"
+            "<form id='f' action='/submitted.html'>"
+            "<button id='go' type='submit' style='display:block;width:90px;height:28px'>Go</button>"
+            "</form></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://p19-core.local/index.html") == GRAVITY_OK);
+
+        /* Clean relayout and no-op pointer event must report empty damage. */
+        GRAVITY_TEST_CHECK(page.invalidate_and_relayout() == GRAVITY_OK);
+        const GravityDamageRegion dmg_clean = page.last_damage();
+        GRAVITY_TEST_CHECK(dmg_clean.is_empty && dmg_clean.dirty_tile_count == 0U);
+
+        const GravityNodeId plain = page.query_selector("#plain");
+        const GravityNodeId form = page.query_selector("#f");
+        const GravityNodeId go = page.query_selector("#go");
+        GRAVITY_TEST_CHECK(plain != GRAVITY_NODE_INVALID && form != GRAVITY_NODE_INVALID &&
+                           go != GRAVITY_NODE_INVALID);
+
+        /* Text-only mutation without opaque root background must still produce non-empty clamped damage. */
+        static constexpr std::string_view kUpdatedDigit = "1";
+        GRAVITY_TEST_CHECK(gravity_dom_set_text_content(
+                               page.document_mut(), plain, kUpdatedDigit.data(),
+                               kUpdatedDigit.size()) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(page.invalidate_and_relayout() == GRAVITY_OK);
+        const GravityDamageRegion dmg_text = page.last_damage();
+        GRAVITY_TEST_CHECK(!dmg_text.is_empty && dmg_text.dirty_tile_count > 0U);
+        GRAVITY_TEST_CHECK(dmg_text.bounds.x >= 0.0F && dmg_text.bounds.y >= 0.0F &&
+                           dmg_text.bounds.x + dmg_text.bounds.width <= static_cast<float>(kViewportW) &&
+                           dmg_text.bounds.y + dmg_text.bounds.height <= static_cast<float>(kViewportH));
+
+        /* Repeated no-op click on already-hovered #plain clears stale damage. */
+        GravityLayoutBoxView plain_bv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), plain), &plain_bv));
+        constexpr float kHitInsetPx = 6.0F;
+        GravityPointerEvent pev{};
+        pev.kind = GRAVITY_POINTER_MOVE;
+        pev.x_px = plain_bv.border_box.x + kHitInsetPx;
+        pev.y_px = plain_bv.border_box.y + kHitInsetPx;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        pev.kind = GRAVITY_POINTER_CLICK;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        const GravityDamageRegion dmg_noop_click = page.last_damage();
+        GRAVITY_TEST_CHECK(dmg_noop_click.is_empty && dmg_noop_click.dirty_tile_count == 0U);
+
+        /* Register canceling submit listener -> click on submit button does NOT navigate. */
+        struct SubmitTrace {
+            int count = 0;
+            bool should_cancel = true;
+        } sub_trace{};
+        auto on_submit = +[](GravityDomEvent* ev, void* ctx) {
+            auto* st = static_cast<SubmitTrace*>(ctx);
+            ++st->count;
+            if (st->should_cancel) gravity_dom_event_prevent_default(ev);
+        };
+        GRAVITY_TEST_CHECK(gravity_dom_add_event_listener(
+                               page.document_mut(), form, "submit", 6U, on_submit, &sub_trace,
+                               false) == GRAVITY_OK);
+
+        GravityLayoutBoxView go_bv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), go), &go_bv));
+        pev.kind = GRAVITY_POINTER_CLICK;
+        pev.x_px = go_bv.border_box.x + kHitInsetPx;
+        pev.y_px = go_bv.border_box.y + kHitInsetPx;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(sub_trace.count == 1);
+        GRAVITY_TEST_CHECK(page.query_selector("#submitted-ok") == GRAVITY_NODE_INVALID);
+        GRAVITY_TEST_CHECK(page.query_selector("#f") != GRAVITY_NODE_INVALID);
+
+        /* Allow submission -> navigates to /submitted.html. */
+        sub_trace.should_cancel = false;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(sub_trace.count == 2);
+        GRAVITY_TEST_CHECK(page.query_selector("#submitted-ok") != GRAVITY_NODE_INVALID);
+    }
+
+    /* 2. Minimal non-DOM-binding mock script runtime: inline onclick & onsubmit="return false" fallback. */
+    {
+        struct MockEvalLog {
+            std::vector<std::string> evals;
+        } log{};
+        GravityScriptRuntimePort sport{};
+        sport.port_ctx = &log;
+        sport.create_vm = [](const GravityScriptHostCallbacks*, void* ctx) -> void* { return ctx; };
+        sport.destroy_vm = [](void*, void*) {};
+        sport.eval_script = [](void*, const char* src, size_t len, const char*, void* ctx)
+            -> GravityStatus {
+            static_cast<MockEvalLog*>(ctx)->evals.emplace_back(src, len);
+            return GRAVITY_OK;
+        };
+
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kViewportW;
+        cfg.viewport_height = kViewportH;
+        cfg.transport = tr.port();
+        cfg.script_port = sport;
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+
+        static constexpr std::string_view kMockHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<button id='b' type='button' style='display:block;width:90px;height:28px' "
+            "onclick='mock_click()'>Tap</button>"
+            "<form id='fm' action='/submitted.html' onsubmit='mock_sub(); return false'>"
+            "<button id='sb' type='submit' style='display:block;width:90px;height:28px'>Send</button>"
+            "</form></body></html>";
+        GRAVITY_TEST_CHECK(page.load_html(kMockHtml, "https://p19-core.local/mock.html") == GRAVITY_OK);
+
+        constexpr float kHitInsetPx = 8.0F;
+        GravityLayoutBoxView b_bv{}, sb_bv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), page.query_selector("#b")),
+            &b_bv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), page.query_selector("#sb")),
+            &sb_bv));
+
+        GravityPointerEvent pev{};
+        pev.kind = GRAVITY_POINTER_CLICK;
+        pev.x_px = b_bv.border_box.x + kHitInsetPx;
+        pev.y_px = b_bv.border_box.y + kHitInsetPx;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(log.evals.size() == 1U && log.evals[0] == "mock_click()");
+
+        pev.x_px = sb_bv.border_box.x + kHitInsetPx;
+        pev.y_px = sb_bv.border_box.y + kHitInsetPx;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(log.evals.size() == 2U && log.evals[1] == "mock_sub(); return false");
+        GRAVITY_TEST_CHECK(page.query_selector("#submitted-ok") == GRAVITY_NODE_INVALID);
+    }
+    return 0;
+}
+
 #ifdef GRAVITY_HAVE_QUICKJS
 int test_event_loop_manual_clock_modules_and_async_apis() {
     GravityManualClockState clock{};
@@ -1078,6 +1235,248 @@ int test_iframe_custom_element_pending_text_and_shadow_focus_related() {
     GRAVITY_TEST_CHECK(qjs.console_log().find("REL=true,true") != std::string::npos);
     return 0;
 }
+int test_quickjs_single_fire_onclick_text_hit_onsubmit_and_damage() {
+    auto tr = gravity::MemoryTransport::create();
+    GRAVITY_TEST_CHECK(tr.valid());
+    static constexpr std::string_view kNextHtml =
+        "<!DOCTYPE html><html><body><p id='navigated'>submitted-next</p></body></html>";
+    const std::array<GravityHttpHeaderView, 1> html_hdr = {{
+        {{"Content-Type", 12U}, {"text/html; charset=utf-8", 24U}},
+    }};
+    GRAVITY_TEST_CHECK(tr.add_route("https://p19-qjs.local/submitted.html", kHttpOk, html_hdr,
+                                    {reinterpret_cast<const uint8_t*>(kNextHtml.data()),
+                                     kNextHtml.size()}) == GRAVITY_OK);
+
+    auto get_attr_str = [](const GravityDocument* doc, GravityNodeId nid,
+                           std::string_view attr_name) -> std::string {
+        const GravityAtom a = gravity_atom_lookup(
+            gravity_document_atoms_const(doc), attr_name.data(), attr_name.size());
+        GravityStrSpan sp{};
+        if (a != GRAVITY_ATOM_INVALID && gravity_dom_element_get_attr(doc, nid, a, &sp) &&
+            sp.data != nullptr) {
+            return std::string(sp.data, sp.length);
+        }
+        return {};
+    };
+
+    /* 1. Single-fire onclick (element clear area + text area + inner child span), addEventListener,
+          onsubmit="return false", addEventListener('submit', preventDefault), and damage invariants. */
+    {
+        gravity::QuickJsRuntime qjs;
+        GRAVITY_TEST_CHECK(qjs.valid());
+
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kViewportW;
+        cfg.viewport_height = kViewportH;
+        cfg.transport = tr.port();
+        cfg.script_port = qjs.port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+
+        static constexpr std::string_view kHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+            "<button id='btn' type='button' "
+            "style='display:block;width:140px;height:32px;padding:0;border:0;background:#224466;color:#ffffff' "
+            "onclick=\"window.__clicks=(window.__clicks||0)+1;"
+            "document.getElementById('cnt').textContent=String(window.__clicks);"
+            "document.getElementById('stats').setAttribute('data-clicks',String(window.__clicks));\">"
+            "Click</button>"
+            "<button id='nested' type='button' "
+            "style='display:block;width:140px;height:32px;padding:0;border:0;background:#335544' "
+            "onclick=\"window.__nested=(window.__nested||0)+1;"
+            "document.getElementById('stats').setAttribute('data-nested',String(window.__nested));\">"
+            "<span id='inner' style='display:inline-block;width:80px;height:24px'>Inner</span>"
+            "</button>"
+            "<div id='cnt' style='width:80px;height:20px'>0</div>"
+            "<div id='stats' style='width:10px;height:10px'></div>"
+            "<form id='fRetFalse' action='/submitted.html' "
+            "onsubmit=\"window.__rf=(window.__rf||0)+1;"
+            "document.getElementById('stats').setAttribute('data-rf',String(window.__rf));return false;\">"
+            "<button id='bRetFalse' type='submit' style='display:block;width:100px;height:24px'>RF</button>"
+            "</form>"
+            "<form id='fPrevDef' action='/submitted.html'>"
+            "<button id='bPrevDef' type='submit' style='display:block;width:100px;height:24px'>PD</button>"
+            "</form>"
+            "<form id='fAllow' action='/submitted.html'>"
+            "<button id='bAllow' type='submit' style='display:block;width:100px;height:24px'>OK</button>"
+            "</form>"
+            "<script>"
+            "document.getElementById('btn').addEventListener('click', function(){"
+            "  window.__lis=(window.__lis||0)+1;"
+            "  document.getElementById('stats').setAttribute('data-lis',String(window.__lis));"
+            "});"
+            "document.getElementById('fPrevDef').addEventListener('submit', function(e){"
+            "  window.__pd=(window.__pd||0)+1;"
+            "  document.getElementById('stats').setAttribute('data-pd',String(window.__pd));"
+            "  e.preventDefault();"
+            "});"
+            "</script></body></html>";
+
+        GRAVITY_TEST_CHECK(page.load_html(kHtml, "https://p19-qjs.local/app.html") == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(qjs.last_error().empty());
+
+        const GravityNodeId btn = page.query_selector("#btn");
+        const GravityNodeId inner = page.query_selector("#inner");
+        const GravityNodeId stats = page.query_selector("#stats");
+        const GravityNodeId b_rf = page.query_selector("#bRetFalse");
+        const GravityNodeId b_pd = page.query_selector("#bPrevDef");
+        const GravityNodeId b_ok = page.query_selector("#bAllow");
+        GRAVITY_TEST_CHECK(btn != GRAVITY_NODE_INVALID && inner != GRAVITY_NODE_INVALID &&
+                           stats != GRAVITY_NODE_INVALID && b_rf != GRAVITY_NODE_INVALID &&
+                           b_pd != GRAVITY_NODE_INVALID && b_ok != GRAVITY_NODE_INVALID);
+
+        GravityLayoutBoxView btn_bv{}, inner_bv{}, rf_bv{}, pd_bv{}, ok_bv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), btn), &btn_bv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), inner), &inner_bv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), b_rf), &rf_bv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), b_pd), &pd_bv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), b_ok), &ok_bv));
+
+        constexpr float kClearRightOffsetPx = 110.0F;
+        constexpr float kTextHitOffsetX = 12.0F;
+        constexpr float kMidOffsetY = 12.0F;
+        constexpr float kBtnOffsetX = 16.0F;
+        constexpr float kBtnOffsetY = 10.0F;
+
+        /* Click #btn clear element region: onclick + addEventListener each fire exactly once. */
+        GravityPointerEvent pev{};
+        pev.kind = GRAVITY_POINTER_CLICK;
+        pev.x_px = btn_bv.border_box.x + kClearRightOffsetPx;
+        pev.y_px = btn_bv.border_box.y + kMidOffsetY;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(qjs.last_error().empty());
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-clicks") == "1");
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-lis") == "1");
+
+        /* Text mutation in #cnt produced valid, non-empty, clamped incremental damage. */
+        const GravityDamageRegion dmg_click1 = page.last_damage();
+        GRAVITY_TEST_CHECK(!dmg_click1.is_empty && dmg_click1.dirty_tile_count > 0U);
+        GRAVITY_TEST_CHECK(dmg_click1.bounds.width < static_cast<float>(kViewportW) ||
+                           dmg_click1.bounds.height < static_cast<float>(kViewportH));
+
+        /* Click #btn directly over its text region ("Click"): still increments strictly by +1. */
+        pev.x_px = btn_bv.border_box.x + kTextHitOffsetX;
+        pev.y_px = btn_bv.border_box.y + kMidOffsetY;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-clicks") == "2");
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-lis") == "2");
+
+        /* Click inner child <span> inside #nested: bubbles to #nested onclick exactly once. */
+        pev.x_px = inner_bv.border_box.x + kTextHitOffsetX;
+        pev.y_px = inner_bv.border_box.y + kBtnOffsetY;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-nested") == "1");
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-nested") == "2");
+
+        /* Second click on #nested changed only data-nested (no visual change) -> empty damage. */
+        const GravityDamageRegion dmg_nested_noop = page.last_damage();
+        GRAVITY_TEST_CHECK(dmg_nested_noop.is_empty && dmg_nested_noop.dirty_tile_count == 0U);
+
+        /* Click submit inside #fRetFalse (onsubmit="... return false"): runs once, blocks navigation. */
+        pev.x_px = rf_bv.border_box.x + kBtnOffsetX;
+        pev.y_px = rf_bv.border_box.y + kBtnOffsetY;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(qjs.last_error().empty());
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-rf") == "1");
+        GRAVITY_TEST_CHECK(page.query_selector("#navigated") == GRAVITY_NODE_INVALID);
+
+        /* Click submit inside #fPrevDef (addEventListener submit + preventDefault): blocks navigation. */
+        pev.x_px = pd_bv.border_box.x + kBtnOffsetX;
+        pev.y_px = pd_bv.border_box.y + kBtnOffsetY;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(qjs.last_error().empty());
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), stats, "data-pd") == "1");
+        GRAVITY_TEST_CHECK(page.query_selector("#navigated") == GRAVITY_NODE_INVALID);
+
+        /* Click submit inside #fAllow (no cancellation): navigates to /submitted.html. */
+        pev.x_px = ok_bv.border_box.x + kBtnOffsetX;
+        pev.y_px = ok_bv.border_box.y + kBtnOffsetY;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(page.query_selector("#navigated") != GRAVITY_NODE_INVALID);
+    }
+
+    /* 2. Scriptless-body HTML (no <script> tag, only inline onclick & onsubmit) + SVG <use> single-fire. */
+    {
+        gravity::QuickJsRuntime qjs;
+        GRAVITY_TEST_CHECK(qjs.valid());
+
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kViewportW;
+        cfg.viewport_height = kViewportH;
+        cfg.transport = tr.port();
+        cfg.script_port = qjs.port();
+        auto page = gravity::Page::create(&cfg);
+        GRAVITY_TEST_CHECK(page.valid());
+
+        static constexpr std::string_view kInlineOnlyHtml =
+            "<!DOCTYPE html><html><body style='margin:0'>"
+            "<div id='out'></div>"
+            "<button id='onlyBtn' type='button' style='display:block;width:100px;height:28px' "
+            "onclick=\"window.__o=(window.__o||0)+1;document.getElementById('out').setAttribute('data-o',String(window.__o));\">"
+            "Solo</button>"
+            "<form id='onlyForm' action='/submitted.html' "
+            "onsubmit=\"window.__s=(window.__s||0)+1;document.getElementById('out').setAttribute('data-s',String(window.__s));return false;\">"
+            "<button id='onlySub' type='submit' style='display:block;width:100px;height:28px'>Sub</button>"
+            "</form>"
+            "<svg width='80' height='40' style='display:block'>"
+            "<defs><rect id='r' width='80' height='40' "
+            "onmouseover=\"window.__mo=(window.__mo||0)+1;document.getElementById('out').setAttribute('data-mo',String(window.__mo));\" "
+            "onclick=\"window.__uc=(window.__uc||0)+1;document.getElementById('out').setAttribute('data-uc',String(window.__uc));\"/></defs>"
+            "<use href='#r'/>"
+            "</svg>"
+            "</body></html>";
+
+        GRAVITY_TEST_CHECK(page.load_html(kInlineOnlyHtml, "https://p19-qjs.local/inline.html") == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(qjs.last_error().empty());
+
+        const GravityNodeId out = page.query_selector("#out");
+        const GravityNodeId solo = page.query_selector("#onlyBtn");
+        const GravityNodeId sub = page.query_selector("#onlySub");
+        const GravityNodeId svg = page.query_selector("svg");
+        GRAVITY_TEST_CHECK(out != GRAVITY_NODE_INVALID && solo != GRAVITY_NODE_INVALID &&
+                           sub != GRAVITY_NODE_INVALID && svg != GRAVITY_NODE_INVALID);
+
+        GravityLayoutBoxView solo_bv{}, sub_bv{}, svg_bv{};
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), solo), &solo_bv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), sub), &sub_bv));
+        GRAVITY_TEST_CHECK(gravity_layout_get_box(
+            page.layout(), gravity_layout_box_for_node(page.layout(), svg), &svg_bv));
+
+        constexpr float kProbeOffsetPx = 12.0F;
+        GravityPointerEvent pev{};
+        pev.kind = GRAVITY_POINTER_CLICK;
+        pev.x_px = solo_bv.border_box.x + kProbeOffsetPx;
+        pev.y_px = solo_bv.border_box.y + kProbeOffsetPx;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), out, "data-o") == "1");
+
+        pev.x_px = sub_bv.border_box.x + kProbeOffsetPx;
+        pev.y_px = sub_bv.border_box.y + kProbeOffsetPx;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), out, "data-s") == "1");
+        GRAVITY_TEST_CHECK(page.query_selector("#navigated") == GRAVITY_NODE_INVALID);
+
+        pev.kind = GRAVITY_POINTER_MOVE;
+        pev.x_px = svg_bv.content_box.x + kProbeOffsetPx;
+        pev.y_px = svg_bv.content_box.y + kProbeOffsetPx;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), out, "data-mo") == "1");
+
+        pev.kind = GRAVITY_POINTER_CLICK;
+        GRAVITY_TEST_CHECK(page.dispatch_pointer_event(pev) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(get_attr_str(page.document(), out, "data-uc") == "1");
+        GRAVITY_TEST_CHECK(qjs.last_error().empty());
+    }
+    return 0;
+}
 #endif
 
 } /* namespace */
@@ -1087,6 +1486,7 @@ int main() {
     GRAVITY_RUN_TEST(test_forms_validation_and_urlencoded_serialization);
     GRAVITY_RUN_TEST(test_wai_aria_accessibility_tree);
     GRAVITY_RUN_TEST(test_reference_wasm_and_media_port_direct);
+    GRAVITY_RUN_TEST(test_interactive_onsubmit_and_damage_invariants_without_quickjs);
 #ifdef GRAVITY_HAVE_QUICKJS
     GRAVITY_RUN_TEST(test_event_loop_manual_clock_modules_and_async_apis);
     GRAVITY_RUN_TEST(test_quickjs_webapis_canvas_wasm_ws_and_observers);
@@ -1097,6 +1497,7 @@ int main() {
     GRAVITY_RUN_TEST(test_faz_a_defer_script_timer_and_domcontentloaded_order);
     GRAVITY_RUN_TEST(test_fazb_body_onload_attribute_runs_once_and_flex_image_cross_min_transfer);
     GRAVITY_RUN_TEST(test_iframe_custom_element_pending_text_and_shadow_focus_related);
+    GRAVITY_RUN_TEST(test_quickjs_single_fire_onclick_text_hit_onsubmit_and_damage);
 #endif
     GRAVITY_TEST_SUMMARY();
 }
