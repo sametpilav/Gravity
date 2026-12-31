@@ -2,11 +2,16 @@
 #include "gravity/core/spec_constants.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <new>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace {
+constexpr size_t kCycleGuardSlack = 2U;
+} /* namespace */
 
 struct GravityAbortSignal {
     bool aborted = false;
@@ -169,9 +174,11 @@ bool observer_target_matches(const GravityDocument* doc,
 
     if (ot.target == target) return true;
     if (ot.subtree) {
+        const size_t max_hops = gravity_document_node_count(doc) + kCycleGuardSlack;
+        size_t hops = 0U;
         for (GravityNodeId p = gravity_dom_node_parent(doc, target);
-             p != GRAVITY_NODE_INVALID;
-             p = gravity_dom_node_parent(doc, p)) {
+             p != GRAVITY_NODE_INVALID && hops < max_hops;
+             p = gravity_dom_node_parent(doc, p), ++hops) {
             if (p == ot.target) return true;
         }
     }
@@ -321,19 +328,24 @@ namespace {
 
 GravityNodeId root_of_tree(const GravityDocument* doc, GravityNodeId node) noexcept {
     GravityNodeId cur = node;
-    while (cur != GRAVITY_NODE_INVALID) {
+    const size_t max_hops = gravity_document_node_count(doc) + kCycleGuardSlack;
+    size_t hops = 0U;
+    while (cur != GRAVITY_NODE_INVALID && hops < max_hops) {
         const GravityNodeId p = gravity_dom_node_parent(doc, cur);
         if (p == GRAVITY_NODE_INVALID) return cur;
         cur = p;
+        ++hops;
     }
-    return GRAVITY_NODE_INVALID;
+    return cur;
 }
 
 bool is_shadow_including_inclusive_ancestor(const GravityDocument* doc,
                                             GravityNodeId a_root,
                                             GravityNodeId b_root) noexcept {
     GravityNodeId cur = b_root;
-    while (cur != GRAVITY_NODE_INVALID) {
+    const size_t max_hops = gravity_document_node_count(doc) + kCycleGuardSlack;
+    size_t hops = 0U;
+    while (cur != GRAVITY_NODE_INVALID && hops < max_hops) {
         if (cur == a_root) return true;
         if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_SHADOW_ROOT) {
             const GravityNodeId host = gravity_dom_shadow_host(doc, cur);
@@ -341,6 +353,7 @@ bool is_shadow_including_inclusive_ancestor(const GravityDocument* doc,
         } else {
             break;
         }
+        ++hops;
     }
     return false;
 }
@@ -350,13 +363,16 @@ GravityNodeId retarget_node(const GravityDocument* doc,
                             GravityNodeId b) noexcept {
     if (a == GRAVITY_NODE_INVALID || b == GRAVITY_NODE_INVALID) return a;
     const GravityNodeId b_root = root_of_tree(doc, b);
-    while (a != GRAVITY_NODE_INVALID) {
+    const size_t max_hops = gravity_document_node_count(doc) + kCycleGuardSlack;
+    size_t hops = 0U;
+    while (a != GRAVITY_NODE_INVALID && hops < max_hops) {
         const GravityNodeId a_root = root_of_tree(doc, a);
         if (gravity_dom_node_kind(doc, a_root) != GRAVITY_NODE_SHADOW_ROOT ||
             is_shadow_including_inclusive_ancestor(doc, a_root, b_root)) {
             return a;
         }
         a = gravity_dom_shadow_host(doc, a_root);
+        ++hops;
     }
     return a;
 }
@@ -435,9 +451,11 @@ int compare_boundary_points_internal(const GravityDocument* doc,
         return (offset_a < offset_b) ? -1 : ((offset_a > offset_b) ? 1 : 0);
     }
     /* Compute ancestor chains from root down to container */
+    const size_t max_chain_hops = gravity_document_node_count(doc) + kCycleGuardSlack;
     auto build_chain = [&](GravityNodeId n, std::vector<GravityNodeId>& out) {
-        for (GravityNodeId cur = n; cur != GRAVITY_NODE_INVALID;
-             cur = gravity_dom_node_parent(doc, cur)) {
+        size_t hops = 0U;
+        for (GravityNodeId cur = n; cur != GRAVITY_NODE_INVALID && hops < max_chain_hops;
+             cur = gravity_dom_node_parent(doc, cur), ++hops) {
             out.push_back(cur);
         }
         std::reverse(out.begin(), out.end());
@@ -599,15 +617,20 @@ bool gravity_dom_dispatch_event_ex(GravityDocument* doc,
     };
 
     const GravityNodeId origin_root = root_of_tree(doc, original_target);
+    const size_t max_path_hops = gravity_document_node_count(doc) + kCycleGuardSlack;
+    size_t path_hops = 0U;
     GravityNodeId cur = original_target;
-    while (cur != GRAVITY_NODE_INVALID) {
+    while (cur != GRAVITY_NODE_INVALID && path_hops < max_path_hops) {
+        ++path_hops;
         path.push_back(EventPathEntry{cur, closed_root_for(cur)});
 
         /* If cur is slot-eligible inside a shadow host, walk assigned slot chain before host */
         const GravityNodeId slot = internal_find_slot_unchecked(doc, cur);
         if (slot != GRAVITY_NODE_INVALID) {
             GravityNodeId scur = slot;
-            while (scur != GRAVITY_NODE_INVALID) {
+            size_t slot_hops = 0U;
+            while (scur != GRAVITY_NODE_INVALID && slot_hops < max_path_hops) {
+                ++slot_hops;
                 path.push_back(EventPathEntry{scur, closed_root_for(scur)});
                 if (gravity_dom_node_kind(doc, scur) == GRAVITY_NODE_SHADOW_ROOT) {
                     break;

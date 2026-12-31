@@ -646,6 +646,219 @@ globalThis._gravityEvalSubdocHtml(
     GRAVITY_TEST_CHECK(r.ok);
     return 0;
 }
+int test_s3_t08_forms_crashtest_nfa_selectedcontent_and_face() {
+    constexpr std::string_view kHtml = R"HTML(<!doctype html>
+<html><body>
+<div id="out">FAIL</div>
+<div id="oh_box"><span id="oh_tgt">old</span></div>
+<input id="redos_inp" pattern="(\d+)*$" value="1111111111111111111111111111111111111111!">
+<input id="emoji_inp" maxlength="10">
+<form id="face_form"><rangegroup id="rg1"><x-face-ctrl id="fc1" name="fcv"></x-face-ctrl></rangegroup></form>
+<select id="sc_sel">
+  <button><selectedcontent id="sc_out"></selectedcontent></button>
+  <option selected><span>one</span><iframe></iframe><div id="sc_host"><template shadowrootmode="open" shadowrootclonable><span>sh</span><iframe></iframe></template></div></option>
+  <option><span>two</span></option>
+</select>
+<a id="act_link" href="#nav"><label id="act_lbl"><span id="act_span">go</span></label></a>
+<input id="act_chk" type="checkbox">
+<input id="sl_inp" type="text">
+<script>
+const assert = (c, m) => { if (!c) throw new Error('ASSERT: ' + m); };
+
+/* 1. WHATWG §13.2.6.4.4 outerHTML fragment scripts are already-started (crashtest regression) */
+window.__ohRan = 0;
+document.getElementById('oh_tgt').outerHTML = '<label><input><script>window.__ohRan++;<\/script></label>';
+assert(window.__ohRan === 0, 'outerHTML fragment script must not execute');
+
+/* 2. Ken Thompson linear-time NFA prevents ReDoS & wires :invalid in querySelectorAll */
+const redos = document.getElementById('redos_inp');
+assert(redos.validity.patternMismatch === true, 'ReDoS pattern mismatch detected linearly');
+assert(redos.matches(':invalid') === true, 'matches(:invalid) true on mismatched input');
+assert(Array.from(document.querySelectorAll(':invalid')).includes(redos), 'querySelectorAll(:invalid) finds mismatched input');
+redos.value = '1234567890';
+assert(redos.validity.valid === true, 'matching digits valid');
+assert(Array.from(document.querySelectorAll(':valid')).includes(redos), 'querySelectorAll(:valid) finds valid input');
+
+/* 3. execCommand surrogate-pair-safe maxLength truncation */
+const einp = document.getElementById('emoji_inp');
+einp.focus();
+assert(document.execCommand('InsertHTML', false, '\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66') === true, 'execCommand InsertHTML');
+assert(einp.value === '\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D', 'no orphaned high surrogate at maxlength boundary');
+
+/* 4. Form-Associated Custom Element attachInternals().setFormValue + formDisabledCallback + FormData */
+const disabledLog = [];
+class XFaceCtrl extends HTMLElement {
+  static formAssociated = true;
+  constructor(){ super(); this._i = this.attachInternals(); this._i.setFormValue('face-ok'); }
+  formDisabledCallback(d){ disabledLog.push(d); }
+}
+customElements.define('x-face-ctrl', XFaceCtrl);
+const fc1 = document.getElementById('fc1');
+const rg1 = document.getElementById('rg1');
+const fd1 = new FormData(document.getElementById('face_form'));
+assert(fd1.get('fcv') === 'face-ok', 'FormData includes enabled FACE value');
+assert(fc1.matches(':enabled') === true, 'FACE initially :enabled');
+rg1.disabled = true;
+assert(fc1.matches(':disabled') === true, 'FACE inherits rangegroup disabled');
+assert(disabledLog.length === 1 && disabledLog[0] === true, 'formDisabledCallback(true) fired');
+assert(new FormData(document.getElementById('face_form')).get('fcv') === null, 'FormData excludes disabled FACE');
+rg1.disabled = false;
+assert(disabledLog.length === 2 && disabledLog[1] === false, 'formDisabledCallback(false) fired');
+
+/* 5. selectedcontent omits iframe & clones shadowrootclonable shadow tree + multiple guard */
+const scOut = document.getElementById('sc_out');
+assert(scOut.querySelector('span').textContent === 'one', 'selectedcontent cloned option');
+assert(scOut.querySelectorAll('iframe').length === 0, 'selectedcontent omitted iframe');
+const clonedSr = scOut.querySelector('#sc_host').shadowRoot;
+assert(clonedSr !== null && clonedSr.querySelector('span').textContent === 'sh', 'clonable shadow root cloned');
+assert(clonedSr.querySelectorAll('iframe').length === 0, 'iframe omitted inside cloned shadow root');
+const scSel = document.getElementById('sc_sel');
+scSel.multiple = true;
+scSel.options[1].selected = true;
+assert(scOut.querySelector('span').textContent === 'one', 'multiple select does not update selectedcontent');
+
+/* 6. Post-dispatch dynamic <label htmlFor> mutation inside <a href> */
+const actLbl = document.getElementById('act_lbl');
+const actChk = document.getElementById('act_chk');
+actLbl.addEventListener('click', () => { actLbl.htmlFor = 'act_chk'; });
+document.getElementById('act_span').click();
+assert(actChk.checked === true, 'dynamically assigned label control clicked');
+assert(location.hash === '', 'link activation suppressed by dynamic label control');
+
+/* 7. Batched select() events + input.scrollLeft preservation */
+const sl = document.getElementById('sl_inp');
+sl.value = '0123456789'.repeat(100);
+sl.scrollLeft = 33;
+sl.select();
+assert(sl.scrollLeft === 33, 'input.scrollLeft preserved across select()');
+
+document.getElementById('out').textContent = 'PASS';
+</script>
+</body></html>)HTML";
+    const JsTestRun r = run_html_script_case(kHtml);
+    GRAVITY_TEST_CHECK(r.ok);
+    return 0;
+}
+
+int test_s3_t08_canvas_raster_security_media_and_svg_offbox() {
+    constexpr std::string_view kHtml = R"HTML(<!doctype html>
+<html><body style="margin:0">
+<div id="out">FAIL</div>
+<canvas id="c1" width="16" height="16"></canvas>
+<canvas id="c2" width="16" height="16"></canvas>
+<div style="display:-webkit-box; width:50px;"><img id="svgflex" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'></svg>" style="max-width:50px;"></div>
+<video id="v_inv"></video>
+<script>
+const assert = (c, m) => { if (!c) throw new Error('ASSERT: ' + m); };
+
+/* 1. PNG & JPEG toDataURL -> drawImage pixel roundtrip + JPEG alpha black-compositing + quality scaling */
+const c1 = document.getElementById('c1');
+const ctx1 = c1.getContext('2d');
+ctx1.fillStyle = 'rgba(255, 0, 0, 0.5)';
+ctx1.fillRect(0, 0, 16, 16);
+const pngUrl = c1.toDataURL('image/png');
+const jpgHi = c1.toDataURL('image/jpeg', 0.99);
+const jpgLo = c1.toDataURL('image/jpeg', 0.01);
+assert(jpgHi.startsWith('data:image/jpeg;base64,/9j/'), 'JPEG data URL valid');
+assert(jpgHi.length > jpgLo.length, 'JPEG quality 0.99 larger than 0.01');
+
+const c2 = document.getElementById('c2');
+const ctx2 = c2.getContext('2d');
+const pImg = new Image();
+pImg.src = pngUrl;
+ctx2.drawImage(pImg, 0, 0);
+const pPx = ctx2.getImageData(4, 4, 1, 1).data;
+assert(pPx[0] === 255 && pPx[1] === 0 && pPx[2] === 0 && pPx[3] === 128, 'PNG decode roundtrip exact RGBA');
+
+ctx2.clearRect(0, 0, 16, 16);
+const jImg = new Image();
+jImg.src = jpgHi;
+ctx2.drawImage(jImg, 0, 0);
+const jPx = ctx2.getImageData(4, 4, 1, 1).data;
+assert(Math.abs(jPx[0] - 128) <= 8 && jPx[1] <= 8 && jPx[2] <= 8 && jPx[3] === 255, 'JPEG black-composited alpha roundtrip');
+
+/* 2. Canvas 2D origin-clean taint on cross-origin <img> + cross-context pattern + reset/resize clear */
+const xImg = new Image();
+xImg.src = 'https://other-origin.example/taint.png';
+ctx2.drawImage(xImg, 0, 0);
+let threwUrl = false, threwGet = false;
+try { c2.toDataURL(); } catch (e) { threwUrl = (e.name === 'SecurityError'); }
+try { ctx2.getImageData(0, 0, 1, 1); } catch (e) { threwGet = (e.name === 'SecurityError'); }
+assert(threwUrl && threwGet, 'cross-origin drawImage throws SecurityError');
+const pat = ctx1.createPattern(c2, 'repeat');
+ctx1.fillStyle = pat;
+let patThrew = false;
+try { c1.toDataURL(); } catch (e) { patThrew = (e.name === 'SecurityError'); }
+assert(patThrew, 'unclean canvas pattern taints target canvas');
+c1.width = c1.width;
+assert(c1.toDataURL().startsWith('data:image/png;base64,'), 'canvas resize resets origin-clean');
+ctx2.reset();
+assert(c2.toDataURL().startsWith('data:image/png;base64,'), 'ctx.reset() resets origin-clean');
+
+/* 3. WHATWG Encoding §10.1 windows-1252 URL query percent-encoding */
+const encUrl = globalThis._gravityEncodeUrlWin1252('https://w1e.test/img?x=\u00DF&\u20AC');
+assert(encUrl === 'https://w1e.test/img?x=%DF&%80', 'windows-1252 query encoding: ' + encUrl);
+
+/* 4. #141 _useSvgOffBox delegates SVG <img> offsetWidth to layout inside -webkit-box/flex/grid */
+const svgFlex = document.getElementById('svgflex');
+assert(svgFlex.offsetWidth <= 50, 'SVG img inside -webkit-box uses layout offsetWidth, got ' + svgFlex.offsetWidth);
+
+/* 5. WHATWG HTML §4.8.5 iframe detach ownership transfer (iframe-append-to-child-document + node-appendchild-crash UAF) */
+const selfFrame = document.createElement('iframe');
+document.body.appendChild(selfFrame);
+const childWin = selfFrame.contentWindow;
+assert(childWin && childWin.parent === window, 'childWindow.parent is window before detach');
+childWin.document.body.appendChild(selfFrame);
+assert(childWin.parent === null, 'childWindow.parent is null after moving iframe into its own document');
+assert(selfFrame.contentWindow === null, 'iframe.contentWindow is null after moving into own document');
+assert(childWin.document.body.firstChild === selfFrame, 'iframe moved into owned detached document body');
+
+/* 6. HTMLMediaElement invalid URL preserves currentSrc + post-tick detached iframe document survival */
+const vInv = document.getElementById('v_inv');
+vInv.src = 'data:video/mp4;base64,AAAAGGZ0eXBpc29t';
+Promise.resolve().then(() => {
+  const prevSrc = vInv.currentSrc;
+  assert(prevSrc.startsWith('data:video/mp4'), 'initial valid currentSrc set');
+  vInv.src = 'https://test:test/';
+  Promise.resolve().then(() => {
+    assert(vInv.currentSrc === prevSrc, 'invalid URL load preserves previous currentSrc');
+    setTimeout(() => {
+      assert(childWin.document.body.firstChild === selfFrame, 'owned detached iframe doc survives subframe GC tick');
+      document.getElementById('out').textContent = 'PASS';
+    }, 0);
+  });
+});
+</script>
+</body></html>)HTML";
+    const JsTestRun r = run_html_script_case(kHtml);
+    GRAVITY_TEST_CHECK(r.ok);
+
+    /* 7. Adopting document.body (containing live iframe) into iframe.contentDocument.body survives post-tick GC */
+    static constexpr std::string_view kBodySelfAdoptHtml = R"HTML(<!doctype html>
+<html><body>
+<div id="out">PENDING</div>
+<iframe id="f"></iframe>
+<select>Text<option id="opt"></option></select>
+<script>
+const f = document.getElementById('f');
+const opt = document.getElementById('opt');
+const fDoc = f.contentDocument;
+opt.remove();
+fDoc.body.appendChild(document.body);
+setTimeout(() => {
+  if (fDoc.body.querySelector('#f') === f) {
+    const out = document.createElement('div');
+    out.id = 'out';
+    out.textContent = 'PASS';
+    document.documentElement.appendChild(out);
+  }
+}, 0);
+</script>
+</body></html>)HTML";
+    const JsTestRun r_adopt = run_html_script_case(kBodySelfAdoptHtml);
+    GRAVITY_TEST_CHECK(r_adopt.ok);
+    return 0;
+}
 #endif
 
 } /* namespace */
@@ -659,6 +872,8 @@ int main() {
     GRAVITY_RUN_TEST(test_w1e_embedded_images_picture_maps);
     GRAVITY_RUN_TEST(test_w1e_media_state_machine_and_tracks);
     GRAVITY_RUN_TEST(test_w2_forms_media_vtt_and_placeholder_regressions);
+    GRAVITY_RUN_TEST(test_s3_t08_forms_crashtest_nfa_selectedcontent_and_face);
+    GRAVITY_RUN_TEST(test_s3_t08_canvas_raster_security_media_and_svg_offbox);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

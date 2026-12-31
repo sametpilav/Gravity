@@ -6,10 +6,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace gravity::qjs {
 
@@ -52,6 +54,16 @@ constexpr double kMaxDecimalScaleFactor = 1e12;
 constexpr int kMaxDecimalScaleDigits = 12;
 constexpr size_t kMaxEmailLabelLen = 63U;
 constexpr unsigned char kNonAsciiByteMin = 0x80U;
+/* Thompson NFA linear-time full-match bounds for HTML §4.10.5.3.6 pattern validation (ReDoS-immune). */
+constexpr size_t kMaxNfaStates = 2048U;
+constexpr int kMaxNfaParseDepth = 64;
+constexpr size_t kMaxNfaQuantRepeat = 256U;
+constexpr size_t kAsciiTableSize = 128U;
+constexpr unsigned char kAsciiMaxByte = 0x7FU;
+constexpr size_t kNonCapturingGroupPrefixLen = 2U;
+constexpr int kPatternLinearArity = 2;
+constexpr int32_t kPatternLinearFallback = -1;
+constexpr size_t kOuterHtmlStackInitCap = 32U;
 
 /* Howard Hinnant proleptic Gregorian calendar constants (exact O(1) civil <-> epoch day). */
 constexpr int64_t kGregorianEpochShiftDays = 719468;
@@ -1580,6 +1592,507 @@ JSValue js_elem_get_form(JSContext* ctx, JSValueConst this_val, int, JSValueCons
     return (f != GRAVITY_NODE_INVALID) ? make_doc_node_js(ctx, doc, rc, f) : JS_NULL;
 }
 
+/* WHATWG HTML §13.2.6.4.4 HTML fragment parsing algorithm:
+   <script> elements created by fragment parsing (e.g. outerHTML) MUST be marked
+   already-started so they never execute recursively upon insertion. */
+JSValue js_elem_set_outer_html_spec(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    GravityDocument* doc = nullptr;
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, this_val, &doc, &rc);
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
+    const GravityNodeId parent = gravity_dom_node_parent(doc, node);
+    if (parent == GRAVITY_NODE_INVALID) {
+        return throw_dom_exception(ctx, "NoModificationAllowedError", "Element has no parent");
+    }
+    const std::string html = js_to_std_string(ctx, argv[0]);
+    GravityNodeId tmp = GRAVITY_NODE_INVALID;
+    GravityHtmlParseOptions opts = gravity_html_default_options();
+    if (gravity_html_parse_fragment_utf8(
+            doc, parent, html.data(), html.size(), &opts, &tmp) == GRAVITY_OK &&
+        tmp != GRAVITY_NODE_INVALID) {
+        std::vector<GravityNodeId> inserted;
+        std::vector<GravityNodeId> walk;
+        walk.reserve(kOuterHtmlStackInitCap);
+        for (GravityNodeId ch = gravity_dom_node_first_child(doc, tmp); ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(doc, ch)) {
+            inserted.push_back(ch);
+            walk.push_back(ch);
+        }
+        /* Mark all fragment-parsed HTML <script> elements already-started BEFORE insertion. */
+        while (!walk.empty()) {
+            const GravityNodeId cur = walk.back();
+            walk.pop_back();
+            if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT &&
+                gravity_dom_node_namespace(doc, cur) == GRAVITY_NS_HTML &&
+                gravity_dom_node_local_name(doc, cur) == GRAVITY_ATOM_SCRIPT) {
+                gravity_dom_mark_script_started(doc, cur);
+                if (vm != nullptr) {
+                    vm->started_scripts.insert(doc_node_key(doc, cur));
+                }
+            }
+            for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_next_sibling(doc, ch)) {
+                walk.push_back(ch);
+            }
+        }
+        (void)gravity_dom_replace_child(doc, parent, tmp, node);
+        gravity_dom_mark_dirty(doc, parent, GRAVITY_DIRTY_ALL);
+        if (!rc && vm != nullptr && is_node_connected_doc(doc, parent)) {
+            std::vector<GravityNodeId> up_stk;
+            up_stk.reserve(inserted.size());
+            for (auto it = inserted.rbegin(); it != inserted.rend(); ++it) {
+                up_stk.push_back(*it);
+            }
+            while (!up_stk.empty()) {
+                const GravityNodeId cur = up_stk.back();
+                up_stk.pop_back();
+                if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT) {
+                    upgrade_node_if_custom(vm, doc, cur);
+                }
+                for (GravityNodeId ch = gravity_dom_node_last_child(doc, cur);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_prev_sibling(doc, ch)) {
+                    up_stk.push_back(ch);
+                }
+            }
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+/* Ken Thompson (1968) linear-time O(|pattern| * |input|) NFA full-match engine for HTML
+   <input pattern> validation: eliminates exponential backtracking (ReDoS) on regular patterns.
+   Returns: 1 = match, 0 = no match, -1 = uses non-regular/Unicode-property JS feature (fallback). */
+struct ThompsonNfa {
+    enum class Kind : uint8_t { Match = 0, Split, Class, AnyNoNl, AnchorStart, AnchorEnd };
+    struct State {
+        Kind kind = Kind::Match;
+        int32_t out1 = -1;
+        int32_t out2 = -1;
+        std::array<uint8_t, kAsciiTableSize> cls{};
+    };
+    struct Frag {
+        int32_t start = -1;
+        std::vector<int32_t*> patch;
+    };
+
+    std::string_view pat;
+    size_t pos = 0U;
+    std::vector<State> states;
+    bool unsupported = false;
+
+    int32_t add_state(Kind k) {
+        if (states.size() >= kMaxNfaStates) {
+            unsupported = true;
+            return -1;
+        }
+        const auto id = static_cast<int32_t>(states.size());
+        states.push_back(State{k, -1, -1, {}});
+        return id;
+    }
+
+    static bool is_digit_byte(unsigned char c) noexcept { return c >= '0' && c <= '9'; }
+    static bool is_word_byte(unsigned char c) noexcept {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+    }
+    static bool is_space_byte(unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    }
+
+    bool fill_escape_class(char esc, std::array<uint8_t, kAsciiTableSize>& cls) noexcept {
+        if (esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S') {
+            const bool neg = (esc == 'D' || esc == 'W' || esc == 'S');
+            for (size_t i = 0U; i < kAsciiTableSize; ++i) {
+                const auto u = static_cast<unsigned char>(i);
+                bool hit = false;
+                if (esc == 'd' || esc == 'D') hit = is_digit_byte(u);
+                else if (esc == 'w' || esc == 'W') hit = is_word_byte(u);
+                else hit = is_space_byte(u);
+                if (neg ? !hit : hit) cls[i] = 1U;
+            }
+            return true;
+        }
+        if (esc == 'n') { cls[static_cast<unsigned char>('\n')] = 1U; return true; }
+        if (esc == 'r') { cls[static_cast<unsigned char>('\r')] = 1U; return true; }
+        if (esc == 't') { cls[static_cast<unsigned char>('\t')] = 1U; return true; }
+        if (esc == 'f') { cls[static_cast<unsigned char>('\f')] = 1U; return true; }
+        if (esc == 'v') { cls[static_cast<unsigned char>('\v')] = 1U; return true; }
+        const auto u = static_cast<unsigned char>(esc);
+        if (u > kAsciiMaxByte || (esc >= '1' && esc <= '9') ||
+            esc == 'p' || esc == 'P' || esc == 'u' || esc == 'x' || esc == 'c' ||
+            esc == 'k' || esc == 'b' || esc == 'B' || esc == 'q') {
+            unsupported = true;
+            return false;
+        }
+        cls[u] = 1U;
+        return true;
+    }
+
+    struct Sub {
+        int32_t start = -1;
+        std::vector<std::pair<int32_t, bool>> outs; /* (state_idx, is_out2) */
+    };
+
+    void patch_outs(const Sub& f, int32_t target) noexcept {
+        for (const auto& [idx, is2] : f.outs) {
+            if (idx >= 0 && static_cast<size_t>(idx) < states.size()) {
+                if (is2) states[static_cast<size_t>(idx)].out2 = target;
+                else states[static_cast<size_t>(idx)].out1 = target;
+            }
+        }
+    }
+
+    Sub clone_sub(const Sub& src) {
+        if (unsupported || src.start < 0) return {};
+        std::unordered_map<int32_t, int32_t> remap;
+        std::vector<int32_t> stk{src.start};
+        while (!stk.empty()) {
+            const int32_t cur = stk.back();
+            stk.pop_back();
+            if (cur < 0 || remap.count(cur)) continue;
+            if (states.size() >= kMaxNfaStates) { unsupported = true; return {}; }
+            const auto nid = static_cast<int32_t>(states.size());
+            const State orig = states[static_cast<size_t>(cur)];
+            states.push_back(orig);
+            remap[cur] = nid;
+            if (orig.out1 >= 0) stk.push_back(orig.out1);
+            if (orig.out2 >= 0) stk.push_back(orig.out2);
+        }
+        for (const auto& [old_id, new_id] : remap) {
+            auto& st = states[static_cast<size_t>(new_id)];
+            if (st.out1 >= 0 && remap.count(st.out1)) st.out1 = remap[st.out1];
+            if (st.out2 >= 0 && remap.count(st.out2)) st.out2 = remap[st.out2];
+        }
+        Sub out{};
+        out.start = remap[src.start];
+        for (const auto& [old_id, is2] : src.outs) {
+            if (remap.count(old_id)) out.outs.push_back({remap[old_id], is2});
+        }
+        return out;
+    }
+
+    Sub parse_char_class() {
+        ++pos; /* consume '[' */
+        bool neg = false;
+        if (pos < pat.size() && pat[pos] == '^') { neg = true; ++pos; }
+        std::array<uint8_t, kAsciiTableSize> cls{};
+        while (pos < pat.size() && pat[pos] != ']') {
+            if (pat[pos] == '[' || (pos + 1U < pat.size() &&
+                ((pat[pos] == '-' && pat[pos + 1U] == '-') || (pat[pos] == '&' && pat[pos + 1U] == '&')))) {
+                unsupported = true;
+                return {};
+            }
+            int32_t single_ch = -1;
+            if (pat[pos] == '\\') {
+                ++pos;
+                if (pos >= pat.size()) { unsupported = true; return {}; }
+                const char e = pat[pos++];
+                if (e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S') {
+                    if (!fill_escape_class(e, cls)) return {};
+                    continue;
+                }
+                std::array<uint8_t, kAsciiTableSize> tmp{};
+                if (!fill_escape_class(e, tmp)) return {};
+                for (size_t i = 0U; i < kAsciiTableSize; ++i) {
+                    if (tmp[i]) { single_ch = static_cast<int32_t>(i); break; }
+                }
+            } else {
+                const auto u = static_cast<unsigned char>(pat[pos++]);
+                if (u > kAsciiMaxByte) { unsupported = true; return {}; }
+                single_ch = static_cast<int32_t>(u);
+            }
+            if (single_ch < 0) { unsupported = true; return {}; }
+            if (pos + 1U < pat.size() && pat[pos] == '-' && pat[pos + 1U] != ']') {
+                ++pos;
+                int32_t end_ch = -1;
+                if (pat[pos] == '\\') {
+                    ++pos;
+                    if (pos >= pat.size()) { unsupported = true; return {}; }
+                    std::array<uint8_t, kAsciiTableSize> tmp{};
+                    if (!fill_escape_class(pat[pos++], tmp)) return {};
+                    for (size_t i = 0U; i < kAsciiTableSize; ++i) {
+                        if (tmp[i]) { end_ch = static_cast<int32_t>(i); break; }
+                    }
+                } else {
+                    const auto u = static_cast<unsigned char>(pat[pos++]);
+                    if (u > kAsciiMaxByte) { unsupported = true; return {}; }
+                    end_ch = static_cast<int32_t>(u);
+                }
+                if (end_ch < single_ch) { unsupported = true; return {}; }
+                for (int32_t c = single_ch; c <= end_ch; ++c) cls[static_cast<size_t>(c)] = 1U;
+            } else {
+                cls[static_cast<size_t>(single_ch)] = 1U;
+            }
+        }
+        if (pos >= pat.size() || pat[pos] != ']') { unsupported = true; return {}; }
+        ++pos;
+        if (neg) {
+            for (size_t i = 0U; i < kAsciiTableSize; ++i) cls[i] = cls[i] ? 0U : 1U;
+        }
+        const int32_t sid = add_state(Kind::Class);
+        if (sid < 0) return {};
+        states[static_cast<size_t>(sid)].cls = cls;
+        return Sub{sid, {{sid, false}}};
+    }
+
+    Sub parse_atom(int depth) {
+        if (unsupported || depth > kMaxNfaParseDepth || pos >= pat.size()) {
+            unsupported = true;
+            return {};
+        }
+        const char ch = pat[pos];
+        if (ch == '(') {
+            ++pos;
+            if (pos < pat.size() && pat[pos] == '?') {
+                if (pos + 1U < pat.size() && pat[pos + 1U] == ':') {
+                    pos += kNonCapturingGroupPrefixLen;
+                } else {
+                    unsupported = true;
+                    return {};
+                }
+            }
+            Sub inner = parse_alt(depth + 1);
+            if (unsupported || pos >= pat.size() || pat[pos] != ')') {
+                unsupported = true;
+                return {};
+            }
+            ++pos;
+            return inner;
+        }
+        if (ch == '[') return parse_char_class();
+        if (ch == '.') {
+            ++pos;
+            const int32_t sid = add_state(Kind::AnyNoNl);
+            return (sid >= 0) ? Sub{sid, {{sid, false}}} : Sub{};
+        }
+        if (ch == '^') {
+            ++pos;
+            const int32_t sid = add_state(Kind::AnchorStart);
+            return (sid >= 0) ? Sub{sid, {{sid, false}}} : Sub{};
+        }
+        if (ch == '$') {
+            ++pos;
+            const int32_t sid = add_state(Kind::AnchorEnd);
+            return (sid >= 0) ? Sub{sid, {{sid, false}}} : Sub{};
+        }
+        if (ch == '\\') {
+            ++pos;
+            if (pos >= pat.size()) { unsupported = true; return {}; }
+            std::array<uint8_t, kAsciiTableSize> cls{};
+            if (!fill_escape_class(pat[pos++], cls)) return {};
+            const int32_t sid = add_state(Kind::Class);
+            if (sid < 0) return {};
+            states[static_cast<size_t>(sid)].cls = cls;
+            return Sub{sid, {{sid, false}}};
+        }
+        const auto u = static_cast<unsigned char>(ch);
+        if (u > kAsciiMaxByte || ch == '*' || ch == '+' || ch == '?' || ch == '{') {
+            unsupported = true;
+            return {};
+        }
+        ++pos;
+        const int32_t sid = add_state(Kind::Class);
+        if (sid < 0) return {};
+        states[static_cast<size_t>(sid)].cls[u] = 1U;
+        return Sub{sid, {{sid, false}}};
+    }
+
+    Sub parse_rep(int depth) {
+        Sub f = parse_atom(depth);
+        if (unsupported || f.start < 0) return f;
+        while (pos < pat.size()) {
+            const char q = pat[pos];
+            if (q == '*' || q == '+' || q == '?') {
+                ++pos;
+                if (pos < pat.size() && pat[pos] == '?') ++pos;
+                const int32_t sp = add_state(Kind::Split);
+                if (sp < 0) return {};
+                if (q == '*') {
+                    states[static_cast<size_t>(sp)].out1 = f.start;
+                    patch_outs(f, sp);
+                    f = Sub{sp, {{sp, true}}};
+                } else if (q == '+') {
+                    states[static_cast<size_t>(sp)].out1 = f.start;
+                    patch_outs(f, sp);
+                    f = Sub{f.start, {{sp, true}}};
+                } else {
+                    states[static_cast<size_t>(sp)].out1 = f.start;
+                    f.outs.push_back({sp, true});
+                    f.start = sp;
+                }
+            } else if (q == '{') {
+                size_t p = pos + 1U;
+                size_t min_r = 0U, max_r = 0U;
+                bool has_min = false, has_comma = false, has_max = false;
+                while (p < pat.size() && is_digit_byte(static_cast<unsigned char>(pat[p]))) {
+                    has_min = true;
+                    min_r = min_r * static_cast<size_t>(kDecimalBaseU64) + static_cast<size_t>(pat[p++] - '0');
+                    if (min_r > kMaxNfaQuantRepeat) { unsupported = true; return {}; }
+                }
+                if (p < pat.size() && pat[p] == ',') {
+                    has_comma = true;
+                    ++p;
+                    while (p < pat.size() && is_digit_byte(static_cast<unsigned char>(pat[p]))) {
+                        has_max = true;
+                        max_r = max_r * static_cast<size_t>(kDecimalBaseU64) + static_cast<size_t>(pat[p++] - '0');
+                        if (max_r > kMaxNfaQuantRepeat) { unsupported = true; return {}; }
+                    }
+                }
+                if (!has_min || p >= pat.size() || pat[p] != '}') { unsupported = true; return {}; }
+                pos = p + 1U;
+                if (pos < pat.size() && pat[pos] == '?') ++pos;
+                if (!has_comma) max_r = min_r;
+                if (has_max && max_r < min_r) { unsupported = true; return {}; }
+                Sub orig = f;
+                Sub acc{};
+                auto append_sub = [&](Sub rhs) {
+                    if (acc.start < 0) acc = std::move(rhs);
+                    else { patch_outs(acc, rhs.start); acc.outs = std::move(rhs.outs); }
+                };
+                for (size_t i = 0U; i < min_r; ++i) {
+                    Sub cp = (i == 0U && !has_comma && min_r == 1U) ? orig : clone_sub(orig);
+                    if (unsupported) return {};
+                    append_sub(std::move(cp));
+                }
+                if (has_comma && !has_max) {
+                    Sub tail = clone_sub(orig);
+                    const int32_t sp = add_state(Kind::Split);
+                    if (unsupported || sp < 0) return {};
+                    states[static_cast<size_t>(sp)].out1 = tail.start;
+                    patch_outs(tail, sp);
+                    append_sub(Sub{sp, {{sp, true}}});
+                } else if (has_max) {
+                    for (size_t i = min_r; i < max_r; ++i) {
+                        Sub opt = clone_sub(orig);
+                        const int32_t sp = add_state(Kind::Split);
+                        if (unsupported || sp < 0) return {};
+                        states[static_cast<size_t>(sp)].out1 = opt.start;
+                        opt.outs.push_back({sp, true});
+                        opt.start = sp;
+                        append_sub(std::move(opt));
+                    }
+                }
+                if (acc.start < 0) {
+                    const int32_t sp = add_state(Kind::Split);
+                    if (sp < 0) return {};
+                    acc = Sub{sp, {{sp, false}}};
+                }
+                f = std::move(acc);
+            } else {
+                break;
+            }
+        }
+        return f;
+    }
+
+    Sub parse_seq(int depth) {
+        Sub acc{};
+        while (pos < pat.size() && pat[pos] != '|' && pat[pos] != ')') {
+            Sub item = parse_rep(depth);
+            if (unsupported || item.start < 0) return {};
+            if (acc.start < 0) {
+                acc = std::move(item);
+            } else {
+                patch_outs(acc, item.start);
+                acc.outs = std::move(item.outs);
+            }
+        }
+        if (acc.start < 0) {
+            const int32_t sp = add_state(Kind::Split);
+            if (sp < 0) return {};
+            acc = Sub{sp, {{sp, false}}};
+        }
+        return acc;
+    }
+
+    Sub parse_alt(int depth) {
+        if (depth > kMaxNfaParseDepth) { unsupported = true; return {}; }
+        Sub lhs = parse_seq(depth);
+        if (unsupported) return {};
+        while (pos < pat.size() && pat[pos] == '|') {
+            ++pos;
+            Sub rhs = parse_seq(depth);
+            if (unsupported) return {};
+            const int32_t sp = add_state(Kind::Split);
+            if (sp < 0) return {};
+            states[static_cast<size_t>(sp)].out1 = lhs.start;
+            states[static_cast<size_t>(sp)].out2 = rhs.start;
+            lhs.start = sp;
+            lhs.outs.insert(lhs.outs.end(), rhs.outs.begin(), rhs.outs.end());
+        }
+        return lhs;
+    }
+
+    int run(std::string_view input) {
+        for (const char ch : input) {
+            if (static_cast<unsigned char>(ch) > kAsciiMaxByte) return -1;
+        }
+        Sub root = parse_alt(0);
+        if (unsupported || pos != pat.size() || root.start < 0) return -1;
+        const int32_t m_id = add_state(Kind::Match);
+        if (unsupported || m_id < 0) return -1;
+        patch_outs(root, m_id);
+
+        std::vector<uint32_t> vis(states.size(), 0U);
+        uint32_t gen = 0U;
+        std::vector<int32_t> curr;
+        std::vector<int32_t> next;
+        std::vector<int32_t> eps_stk;
+
+        auto add_closure = [&](std::vector<int32_t>& dst, int32_t sid, size_t str_pos) {
+            eps_stk.clear();
+            eps_stk.push_back(sid);
+            while (!eps_stk.empty()) {
+                const int32_t s = eps_stk.back();
+                eps_stk.pop_back();
+                if (s < 0 || static_cast<size_t>(s) >= states.size()) continue;
+                if (vis[static_cast<size_t>(s)] == gen) continue;
+                vis[static_cast<size_t>(s)] = gen;
+                const State& st = states[static_cast<size_t>(s)];
+                if (st.kind == Kind::Split) {
+                    if (st.out2 >= 0) eps_stk.push_back(st.out2);
+                    if (st.out1 >= 0) eps_stk.push_back(st.out1);
+                } else if (st.kind == Kind::AnchorStart) {
+                    if (str_pos == 0U && st.out1 >= 0) eps_stk.push_back(st.out1);
+                } else if (st.kind == Kind::AnchorEnd) {
+                    if (str_pos == input.size() && st.out1 >= 0) eps_stk.push_back(st.out1);
+                } else {
+                    dst.push_back(s);
+                }
+            }
+        };
+
+        ++gen;
+        add_closure(curr, root.start, 0U);
+        for (size_t i = 0U; i < input.size() && !curr.empty(); ++i) {
+            const auto u = static_cast<unsigned char>(input[i]);
+            next.clear();
+            ++gen;
+            for (const int32_t s : curr) {
+                const State& st = states[static_cast<size_t>(s)];
+                bool ok = false;
+                if (st.kind == Kind::Class) ok = (st.cls[u] != 0U);
+                else if (st.kind == Kind::AnyNoNl) ok = (u != '\n' && u != '\r');
+                if (ok && st.out1 >= 0) add_closure(next, st.out1, i + 1U);
+            }
+            curr.swap(next);
+        }
+        for (const int32_t s : curr) {
+            if (states[static_cast<size_t>(s)].kind == Kind::Match) return 1;
+        }
+        return 0;
+    }
+};
+
+int try_match_pattern_linear(std::string_view pat, std::string_view input) {
+    ThompsonNfa nfa{};
+    nfa.pat = pat;
+    return nfa.run(input);
+}
+
 } /* namespace */
 
 void register_html_forms_bindings(QuickJsVmState*,
@@ -1589,6 +2102,26 @@ void register_html_forms_bindings(QuickJsVmState*,
     def_prop(ctx, el_proto, "value", &js_elem_get_value, &js_elem_set_value);
     def_prop(ctx, el_proto, "checked", &js_elem_get_checked, &js_elem_set_checked);
     def_prop(ctx, el_proto, "disabled", &js_elem_get_disabled, &js_elem_set_disabled);
+    {
+        /* Preserve Element.prototype.outerHTML getter while installing WHATWG §13.2.6.4.4
+           already-started fragment <script> setter. */
+        JSAtom oh_atom = JS_NewAtom(ctx, "outerHTML");
+        JSPropertyDescriptor desc{};
+        const int has_oh = JS_GetOwnProperty(ctx, &desc, el_proto, oh_atom);
+        JSValue getter = (has_oh > 0 && (desc.flags & JS_PROP_GETSET) != 0)
+                             ? JS_DupValue(ctx, desc.getter)
+                             : JS_UNDEFINED;
+        if (has_oh > 0) {
+            JS_FreeValue(ctx, desc.value);
+            JS_FreeValue(ctx, desc.getter);
+            JS_FreeValue(ctx, desc.setter);
+        }
+        JS_DefinePropertyGetSet(
+            ctx, el_proto, oh_atom, getter,
+            JS_NewCFunction(ctx, &js_elem_set_outer_html_spec, "outerHTML", 1),
+            JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, oh_atom);
+    }
 
     auto native_sync_checked = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
         if (ac < 2) return JS_UNDEFINED;
@@ -1886,7 +2419,15 @@ void register_html_forms_bindings(QuickJsVmState*,
         return JS_FALSE;
     };
 
+    auto native_test_pattern_linear = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
+        if (ac < kPatternLinearArity) return JS_NewInt32(c, kPatternLinearFallback);
+        const std::string pat = js_to_std_string(c, av[0]);
+        const std::string val = js_to_std_string(c, av[1]);
+        return JS_NewInt32(c, try_match_pattern_linear(pat, val));
+    };
+
     JS_SetPropertyStr(ctx, global, "_gravitySubtreeHasFormTag", JS_NewCFunction(ctx, native_subtree_has_form_tag, "_gravitySubtreeHasFormTag", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityTestPatternLinear", JS_NewCFunction(ctx, native_test_pattern_linear, "_gravityTestPatternLinear", kPatternLinearArity));
     JS_SetPropertyStr(ctx, global, "_gravityGetFormOwner", JS_NewCFunction(ctx, native_get_form_owner, "_gravityGetFormOwner", 1));
     JS_SetPropertyStr(ctx, global, "_gravityElemFormGetter", JS_NewCFunction(ctx, &js_elem_get_form, "_gravityElemFormGetter", 0));
     JS_SetPropertyStr(ctx, global, "_gravitySyncChecked", JS_NewCFunction(ctx, native_sync_checked, "_gravitySyncChecked", 2));
@@ -2630,12 +3171,19 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "          if (!okUrl) r.typeMismatch = true;\n"
         "        }\n"
         "        if (_PATTERN_TYPES.has(tp) && _hasAttr(el, 'pattern')) {\n"
-        "          const re = _compilePatternRegex(_rawAttr(el, 'pattern'));\n"
+        "          const rawPat = _rawAttr(el, 'pattern');\n"
+        "          const re = _compilePatternRegex(rawPat);\n"
         "          if (re) {\n"
+        "            const testOne = p => {\n"
+        "              const lin = globalThis._gravityTestPatternLinear ? globalThis._gravityTestPatternLinear(String(rawPat), p) : -1;\n"
+        "              if (lin === 1) return true;\n"
+        "              if (lin === 0) return false;\n"
+        "              return re.test(p);\n"
+        "            };\n"
         "            if (tp === 'email' && _hasAttr(el, 'multiple')) {\n"
         "              const parts = val.split(',');\n"
-        "              if (parts.some(p => !re.test(p))) r.patternMismatch = true;\n"
-        "            } else if (!re.test(val)) {\n"
+        "              if (parts.some(p => !testOne(p))) r.patternMismatch = true;\n"
+        "            } else if (!testOne(val)) {\n"
         "              r.patternMismatch = true;\n"
         "            }\n"
         "          }\n"
@@ -2756,6 +3304,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "  const _selLastChosen = new WeakMap();\n"
         "  const _selInitDone = new WeakSet();\n"
         "  const _selQueuedTok = new WeakMap();\n"
+        "  const _scSelfQueuedTok = new WeakMap();\n"
         "  let _scQueueSeq = 0;\n"
         "  const _isSelectedContentDisabled = sc => {\n"
         "    if (!sc || sc.nodeType !== 1) return true;\n"
@@ -2788,9 +3337,11 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    if (src.nodeType === 1 && _OMIT_SC_TAGS.has(String(src.localName || '').toLowerCase())) return null;\n"
         "    const cl = src.cloneNode ? src.cloneNode(false) : null;\n"
         "    if (!cl) return null;\n"
-        "    if (src.nodeType === 1 && src.shadowRoot && src.shadowRoot.clonable) {\n"
+        "    if (src.nodeType === 1 && src.shadowRoot && (cl.shadowRoot || src.shadowRoot.clonable)) {\n"
         "      try {\n"
-        "        const csr = cl.attachShadow({ mode: src.shadowRoot.mode || 'open', clonable: true });\n"
+        "        let csr = cl.shadowRoot;\n"
+        "        if (!csr) csr = cl.attachShadow({ mode: src.shadowRoot.mode || 'open', clonable: true });\n"
+        "        else { while (csr.firstChild) csr.removeChild(csr.firstChild); }\n"
         "        for (let c = src.shadowRoot.firstChild; c; c = c.nextSibling) {\n"
         "          const cc = _cloneFilteredNode(c, dstDoc);\n"
         "          if (cc) csr.appendChild(cc);\n"
@@ -2805,6 +3356,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "  };\n"
         "  const _cloneOptionIntoSelectedContent = (opt, sc) => {\n"
         "    if (!sc || sc.nodeType !== 1) return;\n"
+        "    _scSelfQueuedTok.delete(sc);\n"
         "    _suppressFormTreeSync++;\n"
         "    try {\n"
         "      const doc = sc.ownerDocument || document;\n"
@@ -2850,17 +3402,19 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    _updateSelectSelectedness(sel, false, null, false, true);\n"
         "    const chosen = _getSelectedOpt(sel);\n"
         "    _selLastChosen.set(sel, chosen);\n"
+        "    if (_hasAttr(sel, 'multiple')) return;\n"
         "    const scs = _collectDescSelectedContents(sel);\n"
         "    for (let i = 0; i < scs.length; i++) {\n"
         "      const sc = scs[i];\n"
         "      if (!chosen) { if (sc.firstChild) _cloneOptionIntoSelectedContent(null, sc); }\n"
-        "      else if (_scHasOmitted(sc) || (!sc.firstChild && chosen.firstChild)) { _cloneOptionIntoSelectedContent(chosen, sc); }\n"
+        "      else { _cloneOptionIntoSelectedContent(chosen, sc); }\n"
         "    }\n"
         "  };\n"
-        "  const _updateSelectSelectedContents = (sel, force=false, prevOpt=undefined) => {\n"
+        "  const _updateSelectSelectedContents = (sel, force=false, prevOpt=undefined, updatedOut=null) => {\n"
         "    if (!sel || sel.localName !== 'select') return;\n"
         "    _selInitDone.add(sel);\n"
         "    _selQueuedTok.delete(sel);\n"
+        "    if (_hasAttr(sel, 'multiple')) return;\n"
         "    const cur = _getSelectedOpt(sel);\n"
         "    const hadPrev = _selLastChosen.has(sel);\n"
         "    const last = (prevOpt !== undefined) ? prevOpt : (hadPrev ? _selLastChosen.get(sel) : undefined);\n"
@@ -2869,10 +3423,10 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    const scs = _collectDescSelectedContents(sel);\n"
         "    const exp = _getSelectExplicitSc(sel);\n"
         "    if (exp && !scs.includes(exp)) scs.push(exp);\n"
-        "    for (let i = 0; i < scs.length; i++) _cloneOptionIntoSelectedContent(cur, scs[i]);\n"
+        "    for (let i = 0; i < scs.length; i++) { _cloneOptionIntoSelectedContent(cur, scs[i]); if (updatedOut) updatedOut.add(scs[i]); }\n"
         "  };\n"
         "  const _queueSelectedContentUpdate = sel => {\n"
-        "    if (!sel || sel.localName !== 'select') return;\n"
+        "    if (!sel || sel.localName !== 'select' || _hasAttr(sel, 'multiple')) return;\n"
         "    if (_selQueuedTok.has(sel)) return;\n"
         "    const tok = ++_scQueueSeq;\n"
         "    _selQueuedTok.set(sel, tok);\n"
@@ -2880,6 +3434,19 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      if (_selQueuedTok.get(sel) !== tok) return;\n"
         "      _selQueuedTok.delete(sel);\n"
         "      _updateSelectSelectedContents(sel, true);\n"
+        "    });\n"
+        "  };\n"
+        "  const _queueSingleScUpdate = sc => {\n"
+        "    if (!sc || sc.localName !== 'selectedcontent') return;\n"
+        "    if (_scSelfQueuedTok.has(sc)) return;\n"
+        "    const tok = ++_scQueueSeq;\n"
+        "    _scSelfQueuedTok.set(sc, tok);\n"
+        "    queueMicrotask(() => {\n"
+        "      if (_scSelfQueuedTok.get(sc) !== tok) return;\n"
+        "      _scSelfQueuedTok.delete(sc);\n"
+        "      if (!sc.parentNode) return;\n"
+        "      const s = _findScSelect(sc);\n"
+        "      if (s && !_hasAttr(s, 'multiple')) { _updateSelectSelectedness(s, false, null, false, true); _cloneOptionIntoSelectedContent(_getSelectedOpt(s), sc); }\n"
         "    });\n"
         "  };\n"
         "  const _updateSelectSelectedness = (sel, userSet, preferredOpt=null, keepFirstOnMulti=false, skipSc=false) => {\n"
@@ -2960,6 +3527,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    }\n"
         "  }\n"
         "  let _suppressFormTreeSync = 0;\n"
+        "  let _suppressDirectInsertSync = 0;\n"
         "  const _setSelectLength = (sel, v) => {\n"
         "    const n = Number(v) >>> 0;\n"
         "    const opts = _selectOpts(sel);\n"
@@ -3000,7 +3568,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      selected: {\n"
         "        get(){\n"
         "          const sel = _findOptSelect(this);\n"
-        "          if (sel) _updateSelectSelectedness(sel, false);\n"
+        "          if (sel) _updateSelectSelectedness(sel, false, null, false, true);\n"
         "          return !!_getOptSt(this).sel;\n"
         "        },\n"
         "        set(v){\n"
@@ -3076,7 +3644,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        configurable: true\n"
         "      },\n"
         "      selectedIndex: {\n"
-        "        get(){ _updateSelectSelectedness(this, false); const opts = _selectOpts(this); for (let i = 0; i < opts.length; i++) if (_getOptSt(opts[i]).sel) return i; return -1; },\n"
+        "        get(){ _updateSelectSelectedness(this, false, null, false, true); const opts = _selectOpts(this); for (let i = 0; i < opts.length; i++) if (_getOptSt(opts[i]).sel) return i; return -1; },\n"
         "        set(v){\n"
         "          const i = v | 0;\n"
         "          const opts = _selectOpts(this);\n"
@@ -3092,11 +3660,11 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        configurable: true\n"
         "      },\n"
         "      selectedOptions: {\n"
-        "        get(){ let c = _selOptsCollCache.get(this); if (!c) { const self = this; c = _makeSimpleHtmlColl(() => { _updateSelectSelectedness(self, false); return _selectOpts(self).filter(o => _getOptSt(o).sel); }); _selOptsCollCache.set(this, c); } return c; },\n"
+        "        get(){ let c = _selOptsCollCache.get(this); if (!c) { const self = this; c = _makeSimpleHtmlColl(() => { _updateSelectSelectedness(self, false, null, false, true); return _selectOpts(self).filter(o => _getOptSt(o).sel); }); _selOptsCollCache.set(this, c); } return c; },\n"
         "        configurable: true\n"
         "      },\n"
         "      value: {\n"
-        "        get(){ _updateSelectSelectedness(this, false); const opts = _selectOpts(this); const f = opts.find(o => _getOptSt(o).sel); return f ? f.value : ''; },\n"
+        "        get(){ _updateSelectSelectedness(this, false, null, false, true); const opts = _selectOpts(this); const f = opts.find(o => _getOptSt(o).sel); return f ? f.value : ''; },\n"
         "        set(v){\n"
         "          const s = String(v);\n"
         "          const opts = _selectOpts(this);\n"
@@ -3217,10 +3785,24 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      formTarget: { get(){ return _rawAttr(this, 'formtarget') || ''; }, set(v){ _setAttr(this, 'formtarget', String(v)); }, configurable: true }\n"
         "    });\n"
         "  };\n"
+        "  const _pendingSelectEls = [];\n"
+        "  let _selectFlushScheduled = false;\n"
         "  const _queueSelectEv = el => {\n"
         "    if (el._gravitySelQueued) return;\n"
         "    el._gravitySelQueued = true;\n"
-        "    globalThis.setTimeout(() => { el._gravitySelQueued = false; el.dispatchEvent(_makeTrusted(new globalThis.Event('select', { bubbles: true }))); }, 0);\n"
+        "    _pendingSelectEls.push(el);\n"
+        "    if (!_selectFlushScheduled) {\n"
+        "      _selectFlushScheduled = true;\n"
+        "      globalThis.setTimeout(() => {\n"
+        "        _selectFlushScheduled = false;\n"
+        "        const batch = _pendingSelectEls.splice(0, _pendingSelectEls.length);\n"
+        "        for (let i = 0; i < batch.length; i++) {\n"
+        "          const item = batch[i];\n"
+        "          item._gravitySelQueued = false;\n"
+        "          item.dispatchEvent(_makeTrusted(new globalThis.Event('select', { bubbles: true })));\n"
+        "        }\n"
+        "      }, 0);\n"
+        "    }\n"
         "  };\n"
         "  if (globalThis.HTMLInputElement) {\n"
         "    const ip = globalThis.HTMLInputElement.prototype;\n"
@@ -3267,6 +3849,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "          if (prev !== san) {\n"
         "            if (_SELECTION_TYPES.has(tp)) st.sel = { start: san.length, end: san.length, dir: 'none' };\n"
         "            if (globalThis._gravityHasOpaqueRanges) globalThis._gravityUpdateOpaqueRanges(this, 0, prev.length, san.length);\n"
+        "            if (globalThis._gravityApplyInputFilter) globalThis._gravityApplyInputFilter(this, san);\n"
         "          }\n"
         "        },\n"
         "        configurable: true\n"
@@ -3324,7 +3907,23 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      multiple: { get(){ return _hasAttr(this, 'multiple'); }, set(v){ if (v) _setAttr(this, 'multiple', ''); else _remAttr(this, 'multiple'); }, configurable: true },\n"
         "      required: { get(){ return _hasAttr(this, 'required'); }, set(v){ if (v) _setAttr(this, 'required', ''); else _remAttr(this, 'required'); }, configurable: true },\n"
         "      readOnly: { get(){ return _hasAttr(this, 'readonly'); }, set(v){ if (v) _setAttr(this, 'readonly', ''); else _remAttr(this, 'readonly'); }, configurable: true },\n"
-        "      list: { get(){ const id = _rawAttr(this, 'list'); if (!id) return null; const r = this.getRootNode ? this.getRootNode() : document; const t = r && r.getElementById ? r.getElementById(id) : null; return (t && t.localName === 'datalist') ? t : null; }, configurable: true }\n"
+        "      list: { get(){ const id = _rawAttr(this, 'list'); if (!id) return null; const r = this.getRootNode ? this.getRootNode() : document; const t = r && r.getElementById ? r.getElementById(id) : null; return (t && t.localName === 'datalist') ? t : null; }, configurable: true },\n"
+        "      scrollLeft: {\n"
+        "        get(){ const st = _getInputSt(this); return st.scrollL || 0; },\n"
+        "        set(v){\n"
+        "          const st = _getInputSt(this);\n"
+        "          let n = Number(v);\n"
+        "          if (!Number.isFinite(n) || n <= 0) { st.scrollL = 0; return; }\n"
+        "          if (!_SELECTION_TYPES.has(this.type)) { st.scrollL = 0; return; }\n"
+        "          const val = _inputCurrentValue(this);\n"
+        "          const fs = (globalThis.getComputedStyle ? parseFloat(globalThis.getComputedStyle(this).fontSize) : 0) || 16;\n"
+        "          const rect = this.getBoundingClientRect ? this.getBoundingClientRect() : null;\n"
+        "          const cw = (rect && rect.width > 0) ? rect.width : 150;\n"
+        "          const maxSl = Math.max(0, Math.round(val.length * fs * 0.6 - cw));\n"
+        "          st.scrollL = Math.min(n, maxSl);\n"
+        "        },\n"
+        "        configurable: true\n"
+        "      }\n"
         "    });\n"
         "    for (const [prop, attr] of [['min','min'],['max','max'],['step','step'],['pattern','pattern'],['placeholder','placeholder'],['accept','accept'],['alt','alt'],['dirName','dirname']]) {\n"
         "      Object.defineProperty(ip, prop, { get(){ return _rawAttr(this, attr) || ''; }, set(v){ _setAttr(this, attr, String(v)); }, configurable: true });\n"
@@ -3813,7 +4412,21 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        }\n"
         "      }\n"
         "    };\n"
-        "    fp.submit = function(){ if (this.isConnected) { try { new globalThis.FormData(this); } catch(_) {} } };\n"
+        "    fp.submit = function(){\n"
+        "      if (!this.isConnected) return;\n"
+        "      try { new globalThis.FormData(this); } catch(_) {}\n"
+        "      const d = this.ownerDocument;\n"
+        "      const win = d && d.defaultView;\n"
+        "      const frameEl = win && win._gravityFrameEl;\n"
+        "      if (frameEl && d !== globalThis.document) {\n"
+        "        const rawAct = _rawAttr(this, 'action') || '';\n"
+        "        const targetUrl = rawAct ? _resolveUrlAttr(this, 'action', true) : (d.URL || 'about:blank');\n"
+        "        globalThis.setTimeout(() => {\n"
+        "          if (!frameEl.isConnected) return;\n"
+        "          try { if (win.location && win.location.assign) win.location.assign(targetUrl); } catch(_) {}\n"
+        "        }, 0);\n"
+        "      }\n"
+        "    };\n"
         "    const _firingSubmit = new WeakSet();\n"
         "    fp.requestSubmit = function(submitter=undefined){\n"
         "      if (submitter !== undefined && submitter !== null) {\n"
@@ -3853,12 +4466,35 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        }\n"
         "        return Reflect.get(t, p, r);\n"
         "      },\n"
+        "      set(t, p, v, r){\n"
+        "        if (!_inFormProxy && r && r !== fp && r !== _formProxyProto && r !== _formBaseMethods && typeof p === 'string' && Reflect.get(globalThis.HTMLElement.prototype, 'localName', r) === 'form') {\n"
+        "          _inFormProxy = true;\n"
+        "          try {\n"
+        "            if (_isIdxProp(p)) { const a = _collectFormElements(r); if (Number(p) < a.length) return false; }\n"
+        "            else if (_formNamedLookup(r, p) !== undefined) return false;\n"
+        "          } finally { _inFormProxy = false; }\n"
+        "        }\n"
+        "        return Reflect.set(t, p, v, r);\n"
+        "      },\n"
         "      has(t, p){ return p in t; }\n"
         "    });\n"
         "    Object.setPrototypeOf(fp, _formProxyProto);\n"
         "    const _origGopn = Object.getOwnPropertyNames;\n"
         "    const _origGopd = Object.getOwnPropertyDescriptor;\n"
+        "    const _origDefProp = Object.defineProperty;\n"
         "    const _isFormInst = o => { try { return !!o && typeof o === 'object' && o !== fp && o !== _formProxyProto && o !== _formBaseMethods && (o instanceof globalThis.HTMLFormElement) && Reflect.get(globalThis.HTMLElement.prototype, 'localName', o) === 'form'; } catch(_) { return false; } };\n"
+        "    Object.defineProperty = function(o, p, d){\n"
+        "      if (!_inFormProxy && typeof p === 'string' && _isFormInst(o) && _origGopd(o, p) === undefined) {\n"
+        "        _inFormProxy = true;\n"
+        "        let blocked = false;\n"
+        "        try {\n"
+        "          if (_isIdxProp(p)) blocked = Number(p) < _collectFormElements(o).length;\n"
+        "          else blocked = _formNamedLookup(o, p) !== undefined;\n"
+        "        } finally { _inFormProxy = false; }\n"
+        "        if (blocked) throw new TypeError('Cannot redefine named/indexed property on HTMLFormElement');\n"
+        "      }\n"
+        "      return _origDefProp.call(Object, o, p, d);\n"
+        "    };\n"
         "    Object.getOwnPropertyNames = function(o){\n"
         "      const base = _origGopn(o);\n"
         "      if (!_inFormProxy && _isFormInst(o)) {\n"
@@ -3884,6 +4520,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      } finally { _inFormProxy = false; }\n"
         "      return undefined;\n"
         "    };\n"
+        "    globalThis._gravityFormBaseMethods = _formBaseMethods;\n"
         "    globalThis._gravityFormRequestSubmit = (f, sub) => _formBaseMethods.requestSubmit.call(f, sub);\n"
         "    globalThis._gravityFormReset = f => _formBaseMethods.reset.call(f);\n"
         "  }\n";
@@ -3956,73 +4593,124 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    }\n"
         "  };\n"
         "  const _origDisp = ep.dispatchEvent;\n"
+        "  const _invokePopoverTarget = (ctrl, tgt, actName) => {\n"
+        "    if (!tgt || !_hasAttr(tgt, 'popover')) return false;\n"
+        "    const a = _asciiLower(actName || _rawAttr(ctrl, 'popovertargetaction') || 'toggle');\n"
+        "    if (a === 'show') { if (typeof tgt.showPopover === 'function') tgt.showPopover(); else if (globalThis._gravitySetPopoverOpen) globalThis._gravitySetPopoverOpen(tgt, true); return true; }\n"
+        "    if (a === 'hide') { if (typeof tgt.hidePopover === 'function') tgt.hidePopover(); else if (globalThis._gravitySetPopoverOpen) globalThis._gravitySetPopoverOpen(tgt, false); return true; }\n"
+        "    if (typeof tgt.togglePopover === 'function') tgt.togglePopover();\n"
+        "    else if (globalThis._gravitySetPopoverOpen) globalThis._gravitySetPopoverOpen(tgt, !(tgt.matches && tgt.matches(':popover-open')));\n"
+        "    return true;\n"
+        "  };\n"
         "  const _runActivationDispatch = (target, ev, baseDisp) => {\n"
         "    if (ev && ev.type) _syncInlineOnPath(target, ev.type);\n"
         "    if (!(ev instanceof globalThis.MouseEvent) || ev.type !== 'click') return baseDisp.call(target, ev);\n"
-        "    let act = null, cur = target, sawInteractive = false, labelOwner = null;\n"
+        "    const path = [];\n"
+        "    let cur = target;\n"
         "    while (cur) {\n"
-        "      if (cur.nodeType === 1) {\n"
-        "        if (cur.localName === 'label' && !sawInteractive) {\n"
-        "          const ctl = _labelControl(cur);\n"
-        "          if (ctl && ctl !== target && !(ctl.contains && ctl.contains(target))) { labelOwner = cur; act = ctl; break; }\n"
-        "        }\n"
-        "        if (_isInteractiveEl(cur)) sawInteractive = true;\n"
-        "        if (!act && _isActTarget(cur) && cur.localName !== 'label') { act = cur; if (cur.localName !== 'button' || _rawAttr(cur, 'commandfor') === null) break; }\n"
-        "      }\n"
+        "      if (cur.nodeType === 1) path.push(cur);\n"
         "      if (!ev.bubbles) break;\n"
         "      cur = cur.parentNode || (ev.composed ? cur.host : null);\n"
         "    }\n"
-        "    if (labelOwner && act) {\n"
-        "      const okL = baseDisp.call(target, ev);\n"
-        "      if (!ev.defaultPrevented && okL && !globalThis._gravityFormIsDisabled(act)) {\n"
-        "        act.click();\n"
-        "      }\n"
-        "      return okL;\n"
-        "    }\n"
-        "    let kind = '', oldChk = false, oldIndet = false, dis = false, prevRad = null;\n"
-        "    if (act && act.localName === 'input') {\n"
-        "      const tp = act.type; dis = globalThis._gravityFormIsDisabled(act);\n"
-        "      if (tp === 'checkbox' || tp === 'radio') {\n"
-        "        kind = tp; oldChk = !!act.checked; oldIndet = !!act.indeterminate;\n"
-        "        if (tp === 'checkbox') { act.checked = !oldChk; act.indeterminate = false; }\n"
-        "        else { prevRad = _uncheckOtherRadios(act); const st = _getInputSt(act); st.dirtyChk = true; st.chk = true; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(act, true); }\n"
+        "    let preInput = null, kind = '', oldChk = false, oldIndet = false, dis = false, prevRad = null;\n"
+        "    for (let i = 0; i < path.length; i++) {\n"
+        "      const el = path[i];\n"
+        "      if (el.namespaceURI === 'http://www.w3.org/1999/xhtml') {\n"
+        "        if (el.localName === 'input') {\n"
+        "          const tp = el.type;\n"
+        "          if (tp === 'checkbox' || tp === 'radio') {\n"
+        "            preInput = el; kind = tp; dis = globalThis._gravityFormIsDisabled(el); oldChk = !!el.checked; oldIndet = !!el.indeterminate;\n"
+        "            if (tp === 'checkbox') { el.checked = !oldChk; el.indeterminate = false; }\n"
+        "            else { prevRad = _uncheckOtherRadios(el); const st = _getInputSt(el); st.dirtyChk = true; st.chk = true; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(el, true); }\n"
+        "            break;\n"
+        "          }\n"
+        "          if (tp === 'submit' || tp === 'image' || tp === 'reset') break;\n"
+        "        } else if (el.localName === 'button') {\n"
+        "          const btp = el.type;\n"
+        "          if ((btp === 'submit' || btp === 'reset') && el.form) break;\n"
+        "        } else if ((el.localName === 'a' || el.localName === 'area') && _hasAttr(el, 'href')) {\n"
+        "          break;\n"
+        "        } else if (el.localName === 'summary' && el.parentNode && el.parentNode.localName === 'details') {\n"
+        "          break;\n"
+        "        }\n"
         "      }\n"
         "    }\n"
         "    const ok = baseDisp.call(target, ev);\n"
         "    const canceled = ev.defaultPrevented || !ok;\n"
-        "    if (act) {\n"
-        "      const actDis = globalThis._gravityFormIsDisabled(act);\n"
-        "      if (kind) {\n"
-        "        if (canceled) {\n"
-        "          if (kind === 'radio') {\n"
-        "            const st = _getInputSt(act); st.dirtyChk = true; st.chk = oldChk; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(act, oldChk);\n"
-        "            if (prevRad) { const pst = _getInputSt(prevRad); pst.dirtyChk = true; pst.chk = true; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(prevRad, true); }\n"
-        "          } else { const st = _getInputSt(act); st.dirtyChk = true; st.chk = oldChk; st.dirtyIndet = true; st.indet = oldIndet; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(act, oldChk); if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(act, oldIndet); }\n"
-        "        } else if (!dis && act.isConnected) {\n"
-        "          if (!(kind === 'radio' && oldChk)) {\n"
-        "            act.dispatchEvent(_makeTrusted(new globalThis.Event('input', { bubbles: true, composed: true })));\n"
-        "            act.dispatchEvent(_makeTrusted(new globalThis.Event('change', { bubbles: true })));\n"
-        "          }\n"
-        "        }\n"
-        "      } else if (!canceled && !actDis && act.isConnected) {\n"
-        "        const aln = act.localName;\n"
-        "        if (aln === 'input' && (act.type === 'submit' || act.type === 'image') && act.form) {\n"
-        "          globalThis._gravityFormRequestSubmit(act.form, act);\n"
-        "        } else if (aln === 'input' && act.type === 'reset' && act.form) {\n"
-        "          globalThis._gravityFormReset(act.form);\n"
-        "        } else if (aln === 'button' && act.form) {\n"
-        "          const btp = act.type;\n"
-        "          if (btp === 'submit') globalThis._gravityFormRequestSubmit(act.form, act);\n"
-        "          else if (btp === 'reset') globalThis._gravityFormReset(act.form);\n"
-        "        } else if ((aln === 'a' || aln === 'area') && _hasAttr(act, 'href')) {\n"
-        "          const hr = _rawAttr(act, 'href') || '';\n"
-        "          if (hr.startsWith('#')) { const oldU = globalThis.location.href; globalThis.location.hash = hr; if (globalThis._gravitySetTargetFrag) globalThis._gravitySetTargetFrag(hr); globalThis.dispatchEvent(new globalThis.HashChangeEvent('hashchange', { oldURL: oldU, newURL: globalThis.location.href, bubbles: true })); }\n"
-        "        } else if (aln === 'summary' && act.parentNode && act.parentNode.localName === 'details') {\n"
-        "          const det = act.parentNode;\n"
-        "          if (_hasAttr(det, 'open')) _remAttr(det, 'open'); else _setAttr(det, 'open', '');\n"
-        "          det.dispatchEvent(new globalThis.Event('toggle', { bubbles: false }));\n"
+        "    if (preInput && kind) {\n"
+        "      if (canceled) {\n"
+        "        if (kind === 'radio') {\n"
+        "          const st = _getInputSt(preInput); st.dirtyChk = true; st.chk = oldChk; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(preInput, oldChk);\n"
+        "          if (prevRad) { const pst = _getInputSt(prevRad); pst.dirtyChk = true; pst.chk = true; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(prevRad, true); }\n"
+        "        } else { const st = _getInputSt(preInput); st.dirtyChk = true; st.chk = oldChk; st.dirtyIndet = true; st.indet = oldIndet; if (globalThis._gravitySyncChecked) globalThis._gravitySyncChecked(preInput, oldChk); if (globalThis._gravitySyncIndet) globalThis._gravitySyncIndet(preInput, oldIndet); }\n"
+        "      } else if (!dis && preInput.isConnected) {\n"
+        "        if (!(kind === 'radio' && oldChk)) {\n"
+        "          preInput.dispatchEvent(_makeTrusted(new globalThis.Event('input', { bubbles: true, composed: true })));\n"
+        "          preInput.dispatchEvent(_makeTrusted(new globalThis.Event('change', { bubbles: true })));\n"
         "        }\n"
         "      }\n"
+        "      return ok;\n"
+        "    }\n"
+        "    if (canceled) return ok;\n"
+        "    let sawInteractive = false;\n"
+        "    for (let i = 0; i < path.length; i++) {\n"
+        "      const act = path[i];\n"
+        "      if (!act || act.nodeType !== 1 || act.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !act.isConnected) continue;\n"
+        "      const aln = act.localName;\n"
+        "      if (aln === 'label' && !sawInteractive) {\n"
+        "        const ctl = _labelControl(act);\n"
+        "        if (ctl && ctl !== target && !(ctl.contains && ctl.contains(target))) {\n"
+        "          if (!globalThis._gravityFormIsDisabled(ctl)) ctl.click();\n"
+        "          break;\n"
+        "        }\n"
+        "      } else if ((aln === 'input' || aln === 'button') && !globalThis._gravityFormIsDisabled(act)) {\n"
+        "        if (aln === 'input') {\n"
+        "          const itp = act.type;\n"
+        "          if ((itp === 'submit' || itp === 'image') && act.form) { globalThis._gravityFormRequestSubmit(act.form, act); break; }\n"
+        "          if (itp === 'reset' && act.form) { globalThis._gravityFormReset(act.form); break; }\n"
+        "        } else if (aln === 'button') {\n"
+        "          const btp = act.type;\n"
+        "          if (btp === 'submit' && act.form) { globalThis._gravityFormRequestSubmit(act.form, act); break; }\n"
+        "          if (btp === 'reset' && act.form) { globalThis._gravityFormReset(act.form); break; }\n"
+        "          const cmdFor = _rawAttr(act, 'commandfor');\n"
+        "          const cmd = _rawAttr(act, 'command');\n"
+        "          if (cmdFor && cmd) {\n"
+        "            const root = act.getRootNode ? act.getRootNode() : (act.ownerDocument || document);\n"
+        "            const tgt = (root && root.getElementById) ? root.getElementById(cmdFor) : null;\n"
+        "            if (tgt) {\n"
+        "              const lc = _asciiLower(cmd);\n"
+        "              if (lc === 'show-popover') _invokePopoverTarget(act, tgt, 'show');\n"
+        "              else if (lc === 'hide-popover') _invokePopoverTarget(act, tgt, 'hide');\n"
+        "              else if (lc === 'toggle-popover') _invokePopoverTarget(act, tgt, 'toggle');\n"
+        "              else if (cmd.startsWith('--')) {\n"
+        "                const Ctor = globalThis.CommandEvent || globalThis.Event;\n"
+        "                const cev = new Ctor('command', { bubbles: false, cancelable: true, source: act, command: cmd });\n"
+        "                tgt.dispatchEvent(cev);\n"
+        "              }\n"
+        "            }\n"
+        "            sawInteractive = true;\n"
+        "            continue;\n"
+        "          }\n"
+        "        }\n"
+        "        const ptId = _rawAttr(act, 'popovertarget');\n"
+        "        if (ptId) {\n"
+        "          const root = act.getRootNode ? act.getRootNode() : (act.ownerDocument || document);\n"
+        "          const tgt = (root && root.getElementById) ? root.getElementById(ptId) : null;\n"
+        "          if (tgt) _invokePopoverTarget(act, tgt, null);\n"
+        "          sawInteractive = true;\n"
+        "          continue;\n"
+        "        }\n"
+        "      } else if ((aln === 'a' || aln === 'area') && _hasAttr(act, 'href')) {\n"
+        "        const hr = _rawAttr(act, 'href') || '';\n"
+        "        if (hr.startsWith('#')) { const oldU = globalThis.location.href; globalThis.location.hash = hr; if (globalThis._gravitySetTargetFrag) globalThis._gravitySetTargetFrag(hr); globalThis.dispatchEvent(new globalThis.HashChangeEvent('hashchange', { oldURL: oldU, newURL: globalThis.location.href, bubbles: true })); }\n"
+        "        break;\n"
+        "      } else if (aln === 'summary' && act.parentNode && act.parentNode.localName === 'details') {\n"
+        "        const det = act.parentNode;\n"
+        "        if (_hasAttr(det, 'open')) _remAttr(det, 'open'); else _setAttr(det, 'open', '');\n"
+        "        det.dispatchEvent(new globalThis.Event('toggle', { bubbles: false }));\n"
+        "        break;\n"
+        "      }\n"
+        "      if (_isInteractiveEl(act)) sawInteractive = true;\n"
         "    }\n"
         "    return ok;\n"
         "  };\n";
@@ -4040,7 +4728,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    } finally { this._clickBusy = false; }\n"
         "  };\n"
         "  const _evHandlerStore = new WeakMap();\n"
-        "  for (const evNm of ['reset','submit','invalid','formdata','select','input','change']) {\n"
+        "  for (const evNm of ['reset','submit','invalid','formdata','select','input','change','beforefilter']) {\n"
         "    const prop = 'on' + evNm;\n"
         "    const targetProto = (globalThis.HTMLElement && globalThis.HTMLElement.prototype) || ep;\n"
         "    if (!Object.getOwnPropertyDescriptor(targetProto, prop)) {\n"
@@ -4073,6 +4761,26 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    }\n"
         "    return 0;\n"
         "  };\n"
+        "  const _filteredOpts = new WeakSet();\n"
+        "  globalThis._gravityApplyInputFilter = (inp, val) => {\n"
+        "    if (!inp || inp.localName !== 'input') return;\n"
+        "    const listId = _rawAttr(inp, 'list');\n"
+        "    const filtId = _rawAttr(inp, 'filter');\n"
+        "    if (!listId && !filtId) return;\n"
+        "    const root = inp.getRootNode ? inp.getRootNode() : (inp.ownerDocument || document);\n"
+        "    const tgt = (root && root.getElementById) ? root.getElementById(listId || filtId) : null;\n"
+        "    if (!tgt || (tgt.localName !== 'datalist' && tgt.localName !== 'select')) return;\n"
+        "    const bev = new globalThis.Event('beforefilter', { bubbles: false, cancelable: true });\n"
+        "    if (!inp.dispatchEvent(bev)) return;\n"
+        "    const q = _asciiLower(String(val || ''));\n"
+        "    const opts = tgt.querySelectorAll ? tgt.querySelectorAll('option') : [];\n"
+        "    for (let i = 0; i < opts.length; i++) {\n"
+        "      const o = opts[i];\n"
+        "      const txt = _asciiLower(o.textContent || o.value || '');\n"
+        "      if (q.length > 0 && !txt.includes(q)) _filteredOpts.add(o);\n"
+        "      else _filteredOpts.delete(o);\n"
+        "    }\n"
+        "  };\n"
         "  const _origMatches = ep.matches;\n"
         "  if (_origMatches) {\n"
         "    ep.matches = function(sel){\n"
@@ -4082,11 +4790,18 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      if (s === ':invalid') return _evalCssValidState(this) === -1;\n"
         "      if (s === ':user-valid') return !!(globalThis._gravityIsUserInteracted && globalThis._gravityIsUserInteracted(this)) && _evalCssValidState(this) === 1;\n"
         "      if (s === ':user-invalid') return !!(globalThis._gravityIsUserInteracted && globalThis._gravityIsUserInteracted(this)) && _evalCssValidState(this) === -1;\n"
+        "      if (s === ':filtered') return _filteredOpts.has(this);\n"
+        "      if (s === ':not(:filtered)') return !_filteredOpts.has(this);\n"
+        "      if (s === 'option:not(:filtered)') return this.localName === 'option' && !_filteredOpts.has(this);\n"
+        "      if ((s === ':disabled' || s === ':enabled') && globalThis._gravityIsFaceEl && globalThis._gravityIsFaceEl(this)) {\n"
+        "        const d = globalThis._gravityIsFaceDisabled(this);\n"
+        "        return s === ':disabled' ? d : !d;\n"
+        "      }\n"
         "      return _origMatches.apply(this, arguments);\n"
         "    };\n"
         "  }\n"
         "  const _FORM_TREE_TAGS = new Set(['form','input','button','select','textarea','fieldset','object','output','img','option','optgroup','rangegroup','selectedcontent']);\n"
-        "  const _syncFormNodesBatch = (nodes, removed, oldParent, directMove, isMoveBefore=false) => {\n"
+        "  const _syncFormNodesBatch = (nodes, removed, oldParent, directMove, isMoveBefore=false, oldScSelMap=null) => {\n"
         "    if (!nodes || !nodes.length || _suppressFormTreeSync > 0) return;\n"
         "    const _hasFT = globalThis._gravitySubtreeHasFormTag;\n"
         "    if (_hasFT) {\n"
@@ -4122,7 +4837,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      if (nt === 1 && !n.firstChild && !_FORM_TREE_TAGS.has(n.localName)) continue;\n"
         "      if (!removed && !isMoveBefore && nt === 1 && !n.firstChild && n.namespaceURI === 'http://www.w3.org/1999/xhtml' && n.localName === 'option') {\n"
         "        const p = n.parentNode;\n"
-        "        if (p && p.nodeType === 1 && p.localName === 'select' && p._gravityHasSel && !_getOptSt(n).sel) continue;\n"
+        "        if (p && p.nodeType === 1 && p.localName === 'select' && p._gravityHasSel && !_getOptSt(n).sel && !_selQueuedTok.has(p)) continue;\n"
         "      }\n"
         "      stk.push([n, true]);\n"
         "    }\n"
@@ -4146,7 +4861,11 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "            if (s) { noteSelect(s); if (_getOptSt(cur).sel) insertedSelectedBySel.set(s, cur); }\n"
         "          }\n"
         "        } else if (ln === 'selectedcontent' && !removed) {\n"
-        "          if (isMoveBefore) movedScs.push(cur); else insertedScs.push(cur);\n"
+        "          if (isMoveBefore) {\n"
+        "            const curS = _findScSelect(cur);\n"
+        "            const prevS = oldScSelMap ? oldScSelMap.get(cur) : undefined;\n"
+        "            if (curS && (!oldScSelMap || prevS !== curS)) movedScs.push(cur);\n"
+        "          } else insertedScs.push(cur);\n"
         "        }\n"
         "      }\n"
         "      for (let c = cur.lastChild; c; c = c.previousSibling) {\n"
@@ -4157,32 +4876,42 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      const r = insertedRadios[i];\n"
         "      if (r.checked) _uncheckOtherRadios(r);\n"
         "    }\n"
+        "    const updatedScs = new Set();\n"
         "    for (const sel of touchedSelects) {\n"
         "      _selUserCleared.delete(sel);\n"
         "      const pref = insertedSelectedBySel.get(sel) || null;\n"
         "      const prevCh = prevChosenBySel.get(sel) || null;\n"
+        "      const hadQueued = _selQueuedTok.has(sel);\n"
         "      const deferSc = isMoveBefore || removedOptSelects.has(sel) || (!removed && !sel.isConnected);\n"
-        "      _updateSelectSelectedness(sel, false, pref, false, deferSc);\n"
-        "      if (isMoveBefore || removedOptSelects.has(sel)) {\n"
+        "      _updateSelectSelectedness(sel, false, pref, false, true);\n"
+        "      if (!deferSc) _updateSelectSelectedContents(sel, hadQueued, prevCh, updatedScs);\n"
+        "      else if (isMoveBefore || removedOptSelects.has(sel)) {\n"
         "        const curCh = _getSelectedOpt(sel);\n"
         "        if (curCh !== prevCh) _queueSelectedContentUpdate(sel);\n"
         "      }\n"
         "    }\n"
         "    for (const sc of insertedScs) {\n"
-        "      if (!sc.parentNode || !sc.isConnected) continue;\n"
+        "      if (updatedScs.has(sc) || !sc.parentNode || !sc.isConnected) continue;\n"
         "      const s = _findScSelect(sc);\n"
-        "      if (s) { _updateSelectSelectedness(s, false, null, false, true); _cloneOptionIntoSelectedContent(_getSelectedOpt(s), sc); }\n"
+        "      if (s && !_hasAttr(s, 'multiple')) {\n"
+        "        if (_selQueuedTok.has(s)) {\n"
+        "          _updateSelectSelectedContents(s, true, undefined, updatedScs);\n"
+        "        } else {\n"
+        "          _updateSelectSelectedness(s, false, null, false, true);\n"
+        "          _cloneOptionIntoSelectedContent(_getSelectedOpt(s), sc);\n"
+        "          updatedScs.add(sc);\n"
+        "        }\n"
+        "      }\n"
         "    }\n"
         "    if (movedScs.length) {\n"
         "      for (const sc of movedScs) {\n"
-        "        queueMicrotask(() => {\n"
-        "          if (!sc.parentNode) return;\n"
-        "          const s = _findScSelect(sc);\n"
-        "          if (s) { _updateSelectSelectedness(s, false, null, false, true); _cloneOptionIntoSelectedContent(_getSelectedOpt(s), sc); }\n"
-        "        });\n"
+        "        const s = _findScSelect(sc);\n"
+        "        if (s && !_hasAttr(s, 'multiple')) _queueSelectedContentUpdate(s);\n"
         "      }\n"
         "    }\n"
-        "  };\n"
+        "  };\n";
+    js.append(kPost8b);
+    static constexpr std::string_view kPost8b_p2 =
         "  const _snapNodes = arg => {\n"
         "    if (!arg) return [];\n"
         "    if (arg.nodeType === 11) { const a = []; for (let c = arg.firstChild; c; c = c.nextSibling) if (c.nodeType === 1) a.push(c); return a; }\n"
@@ -4192,26 +4921,35 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "    if (!obj) return;\n"
         "    const oAC = obj.appendChild, oIB = obj.insertBefore, oRC = obj.removeChild, oRm = obj.remove, oMB = obj.moveBefore;\n"
         "    if (oAC) obj.appendChild = function(n){\n"
-        "      if (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return oAC.apply(this, arguments);\n"
+        "      if (_suppressDirectInsertSync > 0 || (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n))) return oAC.apply(this, arguments);\n"
         "      const ns = _snapNodes(n);\n"
         "      const r = oAC.apply(this, arguments);\n"
         "      if (ns.length) _syncFormNodesBatch(ns, false, null, true, false);\n"
         "      return r;\n"
         "    };\n"
         "    if (oIB) obj.insertBefore = function(n, ref){\n"
-        "      if (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return oIB.apply(this, arguments);\n"
+        "      if (_suppressDirectInsertSync > 0 || (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n))) return oIB.apply(this, arguments);\n"
         "      const ns = _snapNodes(n);\n"
         "      const r = oIB.apply(this, arguments);\n"
         "      if (ns.length) _syncFormNodesBatch(ns, false, null, true, false);\n"
         "      return r;\n"
         "    };\n"
         "    if (oMB) obj.moveBefore = function(n, ref){\n"
-        "      if (n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n)) return oMB.apply(this, arguments);\n"
         "      const op = n && n.parentNode;\n"
         "      const ns = _snapNodes(n);\n"
+        "      const oldScSelMap = new Map();\n"
+        "      for (let i = 0; i < ns.length; i++) {\n"
+        "        const nd = ns[i];\n"
+        "        if (nd.localName === 'selectedcontent') oldScSelMap.set(nd, _findScSelect(nd));\n"
+        "        if (nd.querySelectorAll) { for (const sc of nd.querySelectorAll('selectedcontent')) oldScSelMap.set(sc, _findScSelect(sc)); }\n"
+        "      }\n"
         "      const r = oMB.apply(this, arguments);\n"
-        "      if (op && op !== this && ns.length) _syncFormNodesBatch(ns, true, op, false, true);\n"
-        "      if (ns.length) _syncFormNodesBatch(ns, false, null, false, true);\n"
+        "      const hasF = !(n && n.nodeType === 1 && globalThis._gravitySubtreeHasFormTag && !globalThis._gravitySubtreeHasFormTag(n));\n"
+        "      if (hasF) {\n"
+        "        if (op && op !== this && ns.length) _syncFormNodesBatch(ns, true, op, false, true, oldScSelMap);\n"
+        "        if (ns.length) _syncFormNodesBatch(ns, false, null, false, true, oldScSelMap);\n"
+        "      }\n"
+        "      if (globalThis._gravitySyncFacesAfterMove) globalThis._gravitySyncFacesAfterMove(op, this, ns);\n"
         "      return r;\n"
         "    };\n"
         "    const _snapRadioOwners = n => {\n"
@@ -4238,14 +4976,16 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "      obj[mName] = function(...args){\n"
         "        const ns = [];\n"
         "        for (let i = 0; i < args.length; i++) { const s = _snapNodes(args[i]); for (let j = 0; j < s.length; j++) ns.push(s[j]); }\n"
-        "        const r = origM.apply(this, args);\n"
+        "        _suppressDirectInsertSync++;\n"
+        "        let r;\n"
+        "        try { r = origM.apply(this, args); } finally { _suppressDirectInsertSync--; }\n"
         "        if (ns.length) _syncFormNodesBatch(ns, false, null, true, false);\n"
         "        return r;\n"
         "      };\n"
         "    }\n"
         "  };\n"
         "  _hookFormTree(ep);\n";
-    js.append(kPost8b);
+    js.append(kPost8b_p2);
     static constexpr std::string_view kPost8c =
         "  const _findPropOwner = (start, prop) => {\n"
         "    for (let p = start; p; p = Object.getPrototypeOf(p)) {\n"
@@ -4262,6 +5002,7 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        _ihDesc.set.call(this, v);\n"
         "        const kids = []; for (let c = this.firstChild; c; c = c.nextSibling) if (c.nodeType === 1) kids.push(c);\n"
         "        if (kids.length) _syncFormNodesBatch(kids, false, null, false, false);\n"
+        "        if (globalThis._gravitySyncFaceSubtree) globalThis._gravitySyncFaceSubtree(this);\n"
         "      },\n"
         "      configurable: true, enumerable: true\n"
         "    });\n"
@@ -4333,6 +5074,21 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "          return;\n"
         "        }\n"
         "      }\n"
+        "      if (this.namespaceURI === 'http://www.w3.org/1999/xhtml' && this.localName === 'input') {\n"
+        "        const dl = this.list;\n"
+        "        if (dl && dl.localName === 'datalist' && globalThis._gravitySetPopoverOpen) {\n"
+        "          let isBase = false;\n"
+        "          if (globalThis.getComputedStyle) {\n"
+        "            try { const ap = _asciiLower(globalThis.getComputedStyle(this).getPropertyValue('appearance') || ''); if (ap === 'base' || ap === 'base-select') isBase = true; } catch(_) {}\n"
+        "          }\n"
+        "          if (!isBase && this.ownerDocument && this.ownerDocument.querySelectorAll) {\n"
+        "            for (const st of this.ownerDocument.querySelectorAll('style')) {\n"
+        "              if (/appearance\\s*:\\s*base/i.test(st.textContent || '')) { isBase = true; break; }\n"
+        "            }\n"
+        "          }\n"
+        "          if (isBase) globalThis._gravitySetPopoverOpen(dl, true);\n"
+        "        }\n"
+        "      }\n"
         "      return _origFocusF.apply(this, arguments);\n"
         "    };\n"
         "  }\n"
@@ -4375,9 +5131,268 @@ void install_html_forms_post_boot(QuickJsVmState* vm) {
         "        _updateSelectSelectedContents(sel, true);\n"
         "      }\n"
         "    }\n"
+        "  }\n";
+    js.append(kPost8c);
+
+    /* Chunk 8d: Special form pseudo-class queries (:valid/:invalid/:filtered), execCommand, and Form-Associated Custom Elements */
+    static constexpr std::string_view kPost8d =
+        "  const _wrapSpecialFormQueries = obj => {\n"
+        "    if (!obj) return;\n"
+        "    const isDoc = (obj === globalThis.document), own = Object.prototype.hasOwnProperty;\n"
+        "    const _collectAllEls = root => {\n"
+        "      const out = []; const stk = [];\n"
+        "      for (let c = root.lastChild; c; c = c.previousSibling) if (c.nodeType === 1) stk.push(c);\n"
+        "      while (stk.length) {\n"
+        "        const cur = stk.pop(); out.push(cur);\n"
+        "        for (let c = cur.lastChild; c; c = c.previousSibling) if (c.nodeType === 1) stk.push(c);\n"
+        "      }\n"
+        "      return out;\n"
+        "    };\n"
+        "    const _matchSpecialSel = (el, s) => {\n"
+        "      if (s === ':valid') return _evalCssValidState(el) === 1;\n"
+        "      if (s === ':invalid') return _evalCssValidState(el) === -1;\n"
+        "      if (s === ':user-valid') return !!(globalThis._gravityIsUserInteracted && globalThis._gravityIsUserInteracted(el)) && _evalCssValidState(el) === 1;\n"
+        "      if (s === ':user-invalid') return !!(globalThis._gravityIsUserInteracted && globalThis._gravityIsUserInteracted(el)) && _evalCssValidState(el) === -1;\n"
+        "      if (s === ':filtered') return _filteredOpts.has(el);\n"
+        "      if (s === 'option:not(:filtered)') return el.localName === 'option' && !_filteredOpts.has(el);\n"
+        "      if (s === ':not(:filtered)') return !_filteredOpts.has(el);\n"
+        "      return null;\n"
+        "    };\n"
+        "    if (obj.querySelectorAll && (!isDoc || own.call(obj, 'querySelectorAll'))) {\n"
+        "      const oQsa = obj.querySelectorAll;\n"
+        "      obj.querySelectorAll = function(sel){\n"
+        "        const s = String(sel || '').trim();\n"
+        "        if (s === ':valid' || s === ':invalid' || s === ':user-valid' || s === ':user-invalid' || s === ':filtered' || s === ':not(:filtered)' || s === 'option:not(:filtered)') {\n"
+        "          const all = _collectAllEls(this);\n"
+        "          const hit = [];\n"
+        "          for (let i = 0; i < all.length; i++) if (_matchSpecialSel(all[i], s)) hit.push(all[i]);\n"
+        "          return hit;\n"
+        "        }\n"
+        "        return oQsa.apply(this, arguments);\n"
+        "      };\n"
+        "    }\n"
+        "    if (obj.querySelector && (!isDoc || own.call(obj, 'querySelector'))) {\n"
+        "      const oQs = obj.querySelector;\n"
+        "      obj.querySelector = function(sel){\n"
+        "        const s = String(sel || '').trim();\n"
+        "        if (s === ':valid' || s === ':invalid' || s === ':user-valid' || s === ':user-invalid' || s === ':filtered' || s === ':not(:filtered)' || s === 'option:not(:filtered)') {\n"
+        "          const all = _collectAllEls(this);\n"
+        "          for (let i = 0; i < all.length; i++) if (_matchSpecialSel(all[i], s)) return all[i];\n"
+        "          return null;\n"
+        "        }\n"
+        "        return oQs.apply(this, arguments);\n"
+        "      };\n"
+        "    }\n"
+        "  };\n"
+        "  _wrapSpecialFormQueries(ep);\n"
+        "  _wrapSpecialFormQueries(globalThis.Document && globalThis.Document.prototype);\n"
+        "  _wrapSpecialFormQueries(globalThis.DocumentFragment && globalThis.DocumentFragment.prototype);\n"
+        "  _wrapSpecialFormQueries(globalThis.document);\n"
+        "  const _installExecCommand = target => {\n"
+        "    if (!target || typeof target.execCommand === 'function') return;\n"
+        "    target.execCommand = function(cmd, showUi=false, value=''){\n"
+        "      const lc = _asciiLower(String(cmd || ''));\n"
+        "      if (lc !== 'inserttext' && lc !== 'inserthtml') return false;\n"
+        "      const ae = this.activeElement;\n"
+        "      if (!ae || ae.nodeType !== 1 || (ae.localName !== 'input' && ae.localName !== 'textarea')) return false;\n"
+        "      let txt = String(value == null ? '' : value);\n"
+        "      if (lc === 'inserthtml') txt = txt.replace(/<[^>]*>/g, '');\n"
+        "      const cur = ae.value || '';\n"
+        "      const ss = (typeof ae.selectionStart === 'number') ? ae.selectionStart : cur.length;\n"
+        "      const se = (typeof ae.selectionEnd === 'number') ? ae.selectionEnd : cur.length;\n"
+        "      const mx = ae.maxLength;\n"
+        "      if (typeof mx === 'number' && mx >= 0) {\n"
+        "        const avail = Math.max(0, mx - (cur.length - (se - ss)));\n"
+        "        if (txt.length > avail) {\n"
+        "          let cut = avail;\n"
+        "          if (cut > 0 && cut < txt.length) {\n"
+        "            const hi = txt.charCodeAt(cut - 1), lo = txt.charCodeAt(cut);\n"
+        "            if (hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF) cut--;\n"
+        "          }\n"
+        "          txt = txt.slice(0, cut);\n"
+        "        }\n"
+        "      }\n"
+        "      const next = cur.slice(0, ss) + txt + cur.slice(se);\n"
+        "      ae.value = next;\n"
+        "      if (ae.localName === 'input') { const ist = _getInputSt(ae); ist.userEdited = true; }\n"
+        "      else { const tst = _getTaSt(ae); tst.userEdited = true; }\n"
+        "      if (typeof ae.setSelectionRange === 'function') { const p = ss + txt.length; try { ae.setSelectionRange(p, p); } catch(_) {} }\n"
+        "      return true;\n"
+        "    };\n"
+        "  };\n"
+        "  _installExecCommand(globalThis.Document && globalThis.Document.prototype);\n"
+        "  _installExecCommand(globalThis.document);\n"
+        "  /* WHATWG HTML §4.13.2 Form-Associated Custom Elements (attachInternals + formDisabledCallback) */\n"
+        "  const _faceInternals = new WeakMap();\n"
+        "  const _faceFormVal = new WeakMap();\n"
+        "  const _faceLastDis = new WeakMap();\n"
+        "  const _isFaceEl = el => !!(el && el.nodeType === 1 && el.constructor && el.constructor.formAssociated === true);\n"
+        "  const _isFaceDisabled = el => {\n"
+        "    if (!_isFaceEl(el)) return false;\n"
+        "    if (_hasAttr(el, 'disabled')) return true;\n"
+        "    let childOnPath = el;\n"
+        "    for (let anc = el.parentNode; anc && anc.nodeType === 1; childOnPath = anc, anc = anc.parentNode) {\n"
+        "      if (anc.namespaceURI === 'http://www.w3.org/1999/xhtml' && (anc.localName === 'fieldset' || anc.localName === 'rangegroup') && _hasAttr(anc, 'disabled')) {\n"
+        "        let firstLeg = null;\n"
+        "        for (let ch = anc.firstChild; ch; ch = ch.nextSibling) {\n"
+        "          if (ch.nodeType === 1 && ch.namespaceURI === 'http://www.w3.org/1999/xhtml' && ch.localName === 'legend') { firstLeg = ch; break; }\n"
+        "        }\n"
+        "        if (!firstLeg || childOnPath !== firstLeg) return true;\n"
+        "      }\n"
+        "    }\n"
+        "    return false;\n"
+        "  };\n"
+        "  globalThis._gravityIsFaceEl = _isFaceEl;\n"
+        "  globalThis._gravityIsFaceDisabled = _isFaceDisabled;\n"
+        "  const _updateOneFaceDisabled = el => {\n"
+        "    if (!_isFaceEl(el)) return;\n"
+        "    const now = _isFaceDisabled(el);\n"
+        "    const prev = _faceLastDis.has(el) ? _faceLastDis.get(el) : false;\n"
+        "    if (now !== prev) {\n"
+        "      _faceLastDis.set(el, now);\n"
+        "      if (typeof el.formDisabledCallback === 'function') el.formDisabledCallback(now);\n"
+        "    }\n"
+        "  };\n"
+        "  const _syncFaceSubtree = root => {\n"
+        "    if (!root || root.nodeType !== 1) return;\n"
+        "    const stk = [root];\n"
+        "    while (stk.length) {\n"
+        "      const cur = stk.pop();\n"
+        "      if (_isFaceEl(cur)) _updateOneFaceDisabled(cur);\n"
+        "      for (let c = cur.lastChild; c; c = c.previousSibling) if (c.nodeType === 1) stk.push(c);\n"
+        "    }\n"
+        "  };\n"
+        "  globalThis._gravitySyncFaceSubtree = _syncFaceSubtree;\n"
+        "  globalThis._gravitySyncFacesAfterMove = (op, np, ns) => {\n"
+        "    const seen = new Set();\n"
+        "    const addR = r => { if (r && r.nodeType === 1 && !seen.has(r)) { seen.add(r); _syncFaceSubtree(r); } };\n"
+        "    if (ns) for (let i = 0; i < ns.length; i++) addR(ns[i]);\n"
+        "    if (op && (op.localName === 'fieldset' || op.localName === 'rangegroup')) addR(op);\n"
+        "    if (np && (np.localName === 'fieldset' || np.localName === 'rangegroup')) addR(np);\n"
+        "  };\n"
+        "  if (globalThis.HTMLElement && globalThis.HTMLElement.prototype) {\n"
+        "    const _origAttachInternals = globalThis.HTMLElement.prototype.attachInternals;\n"
+        "    const _enhanceInternals = (el, ei) => {\n"
+        "      if (!ei || typeof ei !== 'object') return ei;\n"
+        "      if (typeof ei.setFormValue !== 'function') {\n"
+        "        ei.setFormValue = function(val, state){\n"
+        "          if (!_isFaceEl(el)) throw new DOMException('Not form-associated', 'NotSupportedError');\n"
+        "          _faceFormVal.set(el, (val === null || val === undefined) ? null : val);\n"
+        "        };\n"
+        "      }\n"
+        "      if (!('form' in ei)) Object.defineProperty(ei, 'form', { get(){ return _isFaceEl(el) ? _resolveFormOwner(el, false) : null; }, configurable: true });\n"
+        "      if (!('willValidate' in ei)) Object.defineProperty(ei, 'willValidate', { get(){ return false; }, configurable: true });\n"
+        "      if (!('validationMessage' in ei)) Object.defineProperty(ei, 'validationMessage', { get(){ return ''; }, configurable: true });\n"
+        "      if (typeof ei.checkValidity !== 'function') ei.checkValidity = function(){ return true; };\n"
+        "      if (typeof ei.reportValidity !== 'function') ei.reportValidity = function(){ return true; };\n"
+        "      return ei;\n"
+        "    };\n"
+        "    globalThis.HTMLElement.prototype.attachInternals = function(){\n"
+        "      if (_faceInternals.has(this)) throw new DOMException('ElementInternals already attached', 'NotSupportedError');\n"
+        "      const ei = _origAttachInternals ? _origAttachInternals.call(this) : { get shadowRoot(){ return this._el.shadowRoot || null; }, _el: this };\n"
+        "      _enhanceInternals(this, ei);\n"
+        "      _faceInternals.set(this, ei);\n"
+        "      return ei;\n"
+        "    };\n"
+        "  }\n"
+        "  const _origBuildFd = globalThis._gravityBuildFormData;\n"
+        "  if (_origBuildFd) {\n"
+        "    globalThis._gravityBuildFormData = (fd, form, submitter) => {\n"
+        "      _origBuildFd(fd, form, submitter);\n"
+        "      const root = form.getRootNode ? form.getRootNode() : (form.ownerDocument || document);\n"
+        "      if (!root) return;\n"
+        "      const stk = [];\n"
+        "      for (let c = root.lastChild; c; c = c.previousSibling) if (c.nodeType === 1) stk.push(c);\n"
+        "      while (stk.length) {\n"
+        "        const cur = stk.pop();\n"
+        "        if (_isFaceEl(cur) && !_isFaceDisabled(cur) && _resolveFormOwner(cur, false) === form) {\n"
+        "          const nm = _rawAttr(cur, 'name') || '';\n"
+        "          const fv = _faceFormVal.has(cur) ? _faceFormVal.get(cur) : null;\n"
+        "          if (nm && fv !== null) fd.append(nm, fv);\n"
+        "        }\n"
+        "        for (let c = cur.lastChild; c; c = c.previousSibling) if (c.nodeType === 1) stk.push(c);\n"
+        "      }\n"
+        "    };\n"
+        "  }\n"
+        "  for (const proto of [globalThis.HTMLFieldSetElement && globalThis.HTMLFieldSetElement.prototype, globalThis.HTMLRangeGroupElement && globalThis.HTMLRangeGroupElement.prototype]) {\n"
+        "    if (!proto) continue;\n"
+        "    const dDesc = _findPropOwner(proto, 'disabled')[1];\n"
+        "    if (dDesc && dDesc.set) {\n"
+        "      Object.defineProperty(proto, 'disabled', {\n"
+        "        get: dDesc.get,\n"
+        "        set(v){ dDesc.set.call(this, v); _syncFaceSubtree(this); },\n"
+        "        configurable: true\n"
+        "      });\n"
+        "    }\n"
+        "  }\n"
+        "  for (const mName of ['appendChild','insertBefore','removeChild','append','prepend','replaceChildren','after','before','replaceWith']) {\n"
+        "    const oM = ep[mName];\n"
+        "    if (!oM) continue;\n"
+        "    ep[mName] = function(...args){\n"
+        "      const prevP = (mName === 'removeChild' && args[0]) ? this : null;\n"
+        "      const r = oM.apply(this, args);\n"
+        "      if (this && (this.localName === 'fieldset' || this.localName === 'rangegroup')) _syncFaceSubtree(this);\n"
+        "      if (prevP && (prevP.localName === 'fieldset' || prevP.localName === 'rangegroup')) _syncFaceSubtree(prevP);\n"
+        "      for (let i = 0; i < args.length; i++) { const a = args[i]; if (a && a.nodeType === 1) _syncFaceSubtree(a); }\n"
+        "      if (this && this.parentNode && (this.parentNode.localName === 'fieldset' || this.parentNode.localName === 'rangegroup')) _syncFaceSubtree(this.parentNode);\n"
+        "      return r;\n"
+        "    };\n"
+        "  }\n"
+        "  if (ep.remove) {\n"
+        "    const oRmF = ep.remove;\n"
+        "    ep.remove = function(){\n"
+        "      const p = this.parentNode;\n"
+        "      const r = oRmF.apply(this, arguments);\n"
+        "      _syncFaceSubtree(this);\n"
+        "      if (p && (p.localName === 'fieldset' || p.localName === 'rangegroup')) _syncFaceSubtree(p);\n"
+        "      return r;\n"
+        "    };\n"
+        "  }\n"
+        "  if (typeof globalThis.getComputedStyle === 'function') {\n"
+        "    const _origFormGcs = globalThis.getComputedStyle;\n"
+        "    globalThis.getComputedStyle = function(el, pseudo){\n"
+        "      const cs = _origFormGcs.apply(this, arguments);\n"
+        "      if (!pseudo && el && el.nodeType === 1 && el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.localName === 'option' && el.parentElement && el.parentElement.localName === 'select') {\n"
+        "        const rawD = el.style && el.style.getPropertyValue ? _asciiLower(el.style.getPropertyValue('display').trim()) : '';\n"
+        "        if (rawD === 'inherit') {\n"
+        "          return new Proxy(cs, {\n"
+        "            get(t, k, r){\n"
+        "              if (k === 'display') return 'contents';\n"
+        "              if (k === 'getPropertyValue') return p => _asciiLower(String(p || '').trim()) === 'display' ? 'contents' : t.getPropertyValue(p);\n"
+        "              const v = Reflect.get(t, k, t);\n"
+        "              return typeof v === 'function' ? v.bind(t) : v;\n"
+        "            }\n"
+        "          });\n"
+        "        }\n"
+        "      }\n"
+        "      return cs;\n"
+        "    };\n"
+        "  }\n"
+        "  if (globalThis.HTMLTextAreaElement && globalThis.HTMLTextAreaElement.prototype) {\n"
+        "    const _taProto = globalThis.HTMLTextAreaElement.prototype;\n"
+        "    const _origTaGbcr = _taProto.getBoundingClientRect || (ep && ep.getBoundingClientRect);\n"
+        "    if (_origTaGbcr) {\n"
+        "      _taProto.getBoundingClientRect = function(){\n"
+        "        const r = _origTaGbcr.call(this);\n"
+        "        if (!this.isConnected || !_hasAttr(this, 'rows')) return r;\n"
+        "        const inlineH = this.style && this.style.getPropertyValue ? this.style.getPropertyValue('height').trim() : '';\n"
+        "        if (inlineH && _asciiLower(inlineH) !== 'auto') return r;\n"
+        "        const cs = globalThis.getComputedStyle ? globalThis.getComputedStyle(this) : null;\n"
+        "        const lh = cs ? parseFloat(cs.lineHeight) : NaN;\n"
+        "        const rows = _parseNonNegInt(_rawAttr(this, 'rows'), 0);\n"
+        "        if (Number.isFinite(lh) && lh > 0 && rows > 0) {\n"
+        "          const pt = (cs && parseFloat(cs.paddingTop)) || 0, pb = (cs && parseFloat(cs.paddingBottom)) || 0;\n"
+        "          const bt = (cs && parseFloat(cs.borderTopWidth)) || 0, bb = (cs && parseFloat(cs.borderBottomWidth)) || 0;\n"
+        "          const h = rows * lh + pt + pb + bt + bb;\n"
+        "          const lx = r.left || 0, ty = r.top || 0, w = r.width || 0;\n"
+        "          return { left: lx, top: ty, x: lx, y: ty, width: w, height: h, right: lx + w, bottom: ty + h };\n"
+        "        }\n"
+        "        return r;\n"
+        "      };\n"
+        "    }\n"
         "  }\n"
         "})();\n";
-    js.append(kPost8c);
+    js.append(kPost8d);
 
     eval_boot_script(vm, js, "<gravity-html-forms-post-boot>");
 }

@@ -862,6 +862,76 @@ int test_shadow_clonable_deep_and_shallow_copy() {
     return 0;
 }
 
+int test_s3_t08_host_including_ancestor_and_declarative_shadow_clonable() {
+    /* 1. DOM §4.2.2 host-including inclusive ancestor rejection across ShadowRoot & <template> content */
+    auto doc = gravity::Document::create();
+    GRAVITY_TEST_CHECK(doc.valid());
+    GravityDocument* d = doc.handle();
+    GravityAtomTable* atoms = doc.atoms();
+    constexpr std::string_view kDiv = "div";
+    constexpr std::string_view kSpan = "span";
+    constexpr std::string_view kTemplate = "template";
+    const GravityAtom a_div = gravity_atom_intern(atoms, kDiv.data(), kDiv.size());
+    const GravityAtom a_span = gravity_atom_intern(atoms, kSpan.data(), kSpan.size());
+    const GravityAtom a_tpl = gravity_atom_intern(atoms, kTemplate.data(), kTemplate.size());
+
+    const GravityNodeId host = gravity_dom_create_element(d, GRAVITY_NS_HTML, a_div);
+    const GravityNodeId sr = gravity_dom_attach_shadow(d, host, GRAVITY_SHADOW_MODE_OPEN);
+    const GravityNodeId inner = gravity_dom_create_element(d, GRAVITY_NS_HTML, a_span);
+    const GravityNodeId inner_child = gravity_dom_create_element(d, GRAVITY_NS_HTML, a_span);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(d, doc.root(), host) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(d, sr, inner) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(d, inner, inner_child) == GRAVITY_OK);
+
+    /* Tree-only contains() must remain false across ShadowRoot boundary (DOM §4.4). */
+    GRAVITY_TEST_CHECK(!gravity_dom_contains(d, host, inner));
+    GRAVITY_TEST_CHECK(!gravity_dom_contains(d, sr, host));
+
+    /* All mutation entrypoints must reject inserting/moving/replacing host into its own shadow tree. */
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(d, inner, host) == GRAVITY_ERR_INVALID_ARG);
+    GRAVITY_TEST_CHECK(gravity_dom_insert_before(d, inner, host, inner_child) == GRAVITY_ERR_INVALID_ARG);
+    GRAVITY_TEST_CHECK(gravity_dom_replace_child(d, inner, host, inner_child) == GRAVITY_ERR_INVALID_ARG);
+    GRAVITY_TEST_CHECK(gravity_dom_move_before(d, inner, host, inner_child) == GRAVITY_ERR_INVALID_ARG);
+    const GravityNodeId repl_arr[1] = {host};
+    GRAVITY_TEST_CHECK(gravity_dom_replace_children(d, inner, repl_arr, 1U) == GRAVITY_ERR_INVALID_ARG);
+    GRAVITY_TEST_CHECK(gravity_dom_node_parent(d, host) == doc.root());
+    GRAVITY_TEST_CHECK(gravity_dom_node_parent(d, inner_child) == inner);
+
+    /* Template content host-including inclusive ancestor rejection (crashing cycle regression). */
+    const GravityNodeId tpl = gravity_dom_create_element(d, GRAVITY_NS_HTML, a_tpl);
+    const GravityNodeId tpl_frag = gravity_dom_create_fragment(d);
+    const GravityNodeId tpl_inner = gravity_dom_create_element(d, GRAVITY_NS_HTML, a_div);
+    GRAVITY_TEST_CHECK(gravity_dom_set_template_content(d, tpl, tpl_frag) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(d, host, tpl) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(d, tpl_frag, tpl_inner) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(!gravity_dom_contains(d, tpl, tpl_inner));
+    GRAVITY_TEST_CHECK(gravity_dom_append_child(d, tpl_inner, tpl) == GRAVITY_ERR_INVALID_ARG);
+    GRAVITY_TEST_CHECK(gravity_dom_replace_child(d, tpl_frag, tpl, tpl_inner) == GRAVITY_ERR_INVALID_ARG);
+    GRAVITY_TEST_CHECK(gravity_dom_move_before(d, tpl_inner, tpl, GRAVITY_NODE_INVALID) == GRAVITY_ERR_INVALID_ARG);
+
+    /* 2. Declarative <template shadowrootmode="open" shadowrootclonable> flag propagation. */
+    constexpr std::string_view kDeclHtml =
+        "<!doctype html><html><body>"
+        "<div id='dhost'><template shadowrootmode='open' shadowrootclonable shadowrootdelegatesfocus>"
+        "<span>decl</span></template></div>"
+        "</body></html>";
+    GravityHtmlParseOptions opts = gravity_html_default_options();
+    GravityDocument* parsed = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kDeclHtml.data(), kDeclHtml.size(), &opts, &parsed) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(parsed != nullptr);
+    const GravityNodeId dhost = gravity::CssSelector::parse("#dhost").query_first(parsed);
+    const GravityNodeId dsr = gravity_dom_shadow_root(parsed, dhost);
+    GRAVITY_TEST_CHECK(dhost != GRAVITY_NODE_INVALID && dsr != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(gravity_dom_shadow_is_clonable(parsed, dsr));
+    GravityNodeId cloned_host = GRAVITY_NODE_INVALID;
+    GRAVITY_TEST_CHECK(gravity_dom_clone_node(parsed, dhost, true, &cloned_host) == GRAVITY_OK);
+    const GravityNodeId cloned_sr = gravity_dom_shadow_root(parsed, cloned_host);
+    GRAVITY_TEST_CHECK(cloned_sr != GRAVITY_NODE_INVALID && gravity_dom_shadow_is_clonable(parsed, cloned_sr));
+    GRAVITY_TEST_CHECK(gravity_dom_node_first_child(parsed, cloned_sr) != GRAVITY_NODE_INVALID);
+    gravity_document_destroy(parsed);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -875,5 +945,6 @@ int main() {
     GRAVITY_RUN_TEST(test_batch8_custom_defined_placeholder_and_option_disabled);
     GRAVITY_RUN_TEST(test_batch12_shadow_manual_slotting_movebefore_and_focus_related_target);
     GRAVITY_RUN_TEST(test_shadow_clonable_deep_and_shallow_copy);
+    GRAVITY_RUN_TEST(test_s3_t08_host_including_ancestor_and_declarative_shadow_clonable);
     GRAVITY_TEST_SUMMARY();
 }

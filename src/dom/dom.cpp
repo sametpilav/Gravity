@@ -2,6 +2,7 @@
 #include "gravity/core/spec_constants.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <new>
 #include <string>
@@ -32,6 +33,7 @@ struct DomNodeRecord {
     GravityNodeId prev_sibling;
     GravityNodeId next_sibling;
     GravityNodeId template_content;
+    GravityNodeId template_host;
     GravityNodeId shadow_root;
     GravityNodeId shadow_host;
     GravityShadowMode shadow_mode;
@@ -70,6 +72,9 @@ struct DomAttrSlot {
 
 constexpr uint32_t kInvalidAttrIdx = UINT32_MAX;
 constexpr uint32_t kMaxIncrementalStyleDirtyLeaves = 1024U;
+/* WHATWG HTML §13.2.6.4.7 declarative shadow root boolean attributes on <template> */
+constexpr std::string_view kDeclarativeShadowClonableAttr = "shadowrootclonable";
+constexpr std::string_view kDeclarativeShadowDelegatesFocusAttr = "shadowrootdelegatesfocus";
 
 } /* namespace */
 
@@ -191,7 +196,10 @@ static void mark_dirty_preserve_style_tracking(GravityDocument* doc,
     if (doc == nullptr) return;
     doc->mutation_version += 1U;
     GravityNodeId cur = node;
-    while (cur != GRAVITY_NODE_INVALID && cur < doc->node_count) {
+    const size_t max_hops = doc->node_count + 1U;
+    size_t hops = 0U;
+    while (cur != GRAVITY_NODE_INVALID && cur < doc->node_count && hops < max_hops) {
+        ++hops;
         doc->nodes[cur].dirty_flags |= dirty_flags;
         if (doc->nodes[cur].kind == GRAVITY_NODE_SHADOW_ROOT &&
             doc->nodes[cur].shadow_host != GRAVITY_NODE_INVALID &&
@@ -222,6 +230,9 @@ namespace {
 
 bool is_valid_node(const GravityDocument* doc, GravityNodeId id) noexcept;
 bool is_ancestor(const GravityDocument* doc, GravityNodeId candidate, GravityNodeId node) noexcept;
+bool is_host_including_inclusive_ancestor(const GravityDocument* doc,
+                                          GravityNodeId candidate,
+                                          GravityNodeId node) noexcept;
 
 size_t compute_child_index(const GravityDocument* doc,
                            GravityNodeId parent,
@@ -342,7 +353,7 @@ bool can_insert_fragment_children(const GravityDocument* doc,
     bool saw_elem_in_frag = false;
     for (GravityNodeId gc = doc->nodes[fragment].first_child; gc != GRAVITY_NODE_INVALID;
          gc = doc->nodes[gc].next_sibling) {
-        if (is_ancestor(doc, gc, parent) ||
+        if (is_host_including_inclusive_ancestor(doc, gc, parent) ||
             !can_insert_into_parent(doc, parent, gc, ref_child, ignore_existing)) {
             return false;
         }
@@ -457,7 +468,8 @@ GravityStatus insert_before_internal(GravityDocument* doc,
                                      GravityNodeId ref_child,
                                      bool emit_observer,
                                      std::vector<GravityNodeId>* out_added_nodes = nullptr) {
-    if (!is_valid_node(doc, parent) || !is_valid_node(doc, child) || is_ancestor(doc, child, parent)) {
+    if (!is_valid_node(doc, parent) || !is_valid_node(doc, child) ||
+        is_host_including_inclusive_ancestor(doc, child, parent)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
     if (ref_child != GRAVITY_NODE_INVALID &&
@@ -830,11 +842,39 @@ GravityNodeId alloc_node(GravityDocument* doc, GravityNodeKind kind) {
 
 bool is_ancestor(const GravityDocument* doc, GravityNodeId candidate, GravityNodeId node) noexcept {
     GravityNodeId cur = node;
-    while (cur != GRAVITY_NODE_INVALID) {
+    const size_t max_hops = doc->node_count + 1U;
+    size_t hops = 0U;
+    while (cur != GRAVITY_NODE_INVALID && cur < doc->node_count && hops < max_hops) {
         if (cur == candidate) {
             return true;
         }
         cur = doc->nodes[cur].parent;
+        ++hops;
+    }
+    return false;
+}
+
+/* WHATWG DOM §4.2.1: host-including inclusive ancestor walks parent, shadow root host,
+   and <template> content DocumentFragment host to prevent cyclic cross-tree graphs. */
+bool is_host_including_inclusive_ancestor(const GravityDocument* doc,
+                                          GravityNodeId candidate,
+                                          GravityNodeId node) noexcept {
+    GravityNodeId cur = node;
+    const size_t max_hops = doc->node_count + 1U;
+    size_t hops = 0U;
+    while (cur != GRAVITY_NODE_INVALID && cur < doc->node_count && hops < max_hops) {
+        if (cur == candidate) {
+            return true;
+        }
+        const DomNodeRecord& r = doc->nodes[cur];
+        if (r.kind == GRAVITY_NODE_SHADOW_ROOT && is_valid_node(doc, r.shadow_host)) {
+            cur = r.shadow_host;
+        } else if (r.kind == GRAVITY_NODE_DOCUMENT_FRAGMENT && is_valid_node(doc, r.template_host)) {
+            cur = r.template_host;
+        } else {
+            cur = r.parent;
+        }
+        ++hops;
     }
     return false;
 }
@@ -1103,7 +1143,7 @@ GravityStatus gravity_dom_replace_child(GravityDocument* doc,
                                         GravityNodeId old_child) {
     if (!is_valid_node(doc, parent) || !is_valid_node(doc, new_child) ||
         !is_valid_node(doc, old_child) || doc->nodes[old_child].parent != parent ||
-        is_ancestor(doc, new_child, parent)) {
+        is_host_including_inclusive_ancestor(doc, new_child, parent)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
     const GravityNodeId raw_ref_after = doc->nodes[old_child].next_sibling;
@@ -1173,7 +1213,7 @@ GravityStatus gravity_dom_replace_children(GravityDocument* doc,
     }
     for (size_t i = 0U; i < count; ++i) {
         const GravityNodeId n = nodes[i];
-        if (!is_valid_node(doc, n) || is_ancestor(doc, n, parent)) {
+        if (!is_valid_node(doc, n) || is_host_including_inclusive_ancestor(doc, n, parent)) {
             return GRAVITY_ERR_INVALID_ARG;
         }
         const GravityNodeKind nk = doc->nodes[n].kind;
@@ -1257,7 +1297,8 @@ GravityStatus gravity_dom_move_before(GravityDocument* doc,
                                       GravityNodeId parent,
                                       GravityNodeId node,
                                       GravityNodeId child) {
-    if (!is_valid_node(doc, parent) || !is_valid_node(doc, node) || is_ancestor(doc, node, parent)) {
+    if (!is_valid_node(doc, parent) || !is_valid_node(doc, node) ||
+        is_host_including_inclusive_ancestor(doc, node, parent)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
     const GravityNodeKind nk = doc->nodes[node].kind;
@@ -1499,6 +1540,24 @@ GravityStatus gravity_dom_set_template_content(GravityDocument* doc,
         return GRAVITY_ERR_INVALID_ARG;
     }
     doc->nodes[template_elem].template_content = fragment;
+    doc->nodes[fragment].template_host = template_elem;
+    /* WHATWG HTML §13.2.6.4.7: declarative shadow root templates carry boolean
+       shadowrootclonable and shadowrootdelegatesfocus flags onto the attached ShadowRoot. */
+    if (doc->nodes[fragment].kind == GRAVITY_NODE_SHADOW_ROOT && doc->atoms != nullptr) {
+        GravityStrSpan attr_dummy{};
+        const GravityAtom clonable_a = gravity_atom_lookup(
+            doc->atoms, kDeclarativeShadowClonableAttr.data(), kDeclarativeShadowClonableAttr.size());
+        if (clonable_a != GRAVITY_ATOM_INVALID &&
+            gravity_dom_element_get_attr(doc, template_elem, clonable_a, &attr_dummy)) {
+            doc->nodes[fragment].shadow_clonable = true;
+        }
+        const GravityAtom focus_a = gravity_atom_lookup(
+            doc->atoms, kDeclarativeShadowDelegatesFocusAttr.data(), kDeclarativeShadowDelegatesFocusAttr.size());
+        if (focus_a != GRAVITY_ATOM_INVALID &&
+            gravity_dom_element_get_attr(doc, template_elem, focus_a, &attr_dummy)) {
+            doc->nodes[fragment].shadow_delegates_focus = true;
+        }
+    }
     return GRAVITY_OK;
 }
 
@@ -2552,7 +2611,10 @@ void gravity_dom_mark_dirty(GravityDocument* doc, GravityNodeId node, uint32_t d
     doc->style_dirty_all = true;
     doc->style_dirty_leaf_count = 0U;
     GravityNodeId cur = node;
-    while (is_valid_node(doc, cur)) {
+    const size_t max_hops = doc->node_count + 1U;
+    size_t hops = 0U;
+    while (is_valid_node(doc, cur) && hops < max_hops) {
+        ++hops;
         doc->nodes[cur].dirty_flags |= dirty_flags;
         if (doc->nodes[cur].kind == GRAVITY_NODE_SHADOW_ROOT &&
             is_valid_node(doc, doc->nodes[cur].shadow_host)) {
