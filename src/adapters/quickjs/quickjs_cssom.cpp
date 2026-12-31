@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -619,7 +620,9 @@ JSValue js_probe_computed_style_prop(JSContext* ctx, JSValueConst, int argc, JSV
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_NULL;
     GravityDocument* elem_doc = nullptr;
-    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc, &rc);
+    if (rc != nullptr && (!rc->has_browsing_context || rc->owns)) return JS_NULL;
     if (elem_doc == nullptr) elem_doc = get_host_doc(vm);
     if (elem_doc == nullptr || node == GRAVITY_NODE_INVALID ||
         gravity_dom_node_kind(elem_doc, node) != GRAVITY_NODE_ELEMENT) {
@@ -679,11 +682,13 @@ JSValue js_probe_computed_style_prop(JSContext* ctx, JSValueConst, int argc, JSV
             }
         }
     }
-    if (had_style) {
-        (void)gravity_dom_element_set_attr(elem_doc, node, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID,
-                                           GRAVITY_ATOM_ATTR_STYLE, saved_style.data(), saved_style.size());
-    } else {
-        (void)gravity_dom_element_remove_attr(elem_doc, node, GRAVITY_ATOM_ATTR_STYLE);
+    if (rc == nullptr || (rc->has_browsing_context && rc->doc == elem_doc)) {
+        if (had_style) {
+            (void)gravity_dom_element_set_attr(elem_doc, node, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID,
+                                               GRAVITY_ATOM_ATTR_STYLE, saved_style.data(), saved_style.size());
+        } else {
+            (void)gravity_dom_element_remove_attr(elem_doc, node, GRAVITY_ATOM_ATTR_STYLE);
+        }
     }
     if (result.empty()) return JS_NULL;
     return JS_NewStringLen(ctx, result.data(), result.size());
@@ -696,7 +701,8 @@ JSValue js_raw_style_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_NULL;
     GravityDocument* elem_doc = nullptr;
-    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc, &rc);
     if (elem_doc == nullptr) elem_doc = get_host_doc(vm);
     if (elem_doc == nullptr || node == GRAVITY_NODE_INVALID ||
         gravity_dom_node_kind(elem_doc, node) != GRAVITY_NODE_ELEMENT) {
@@ -715,7 +721,8 @@ JSValue js_raw_style_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_FALSE;
     GravityDocument* elem_doc = nullptr;
-    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc, &rc);
     if (elem_doc == nullptr) elem_doc = get_host_doc(vm);
     if (elem_doc == nullptr || node == GRAVITY_NODE_INVALID ||
         gravity_dom_node_kind(elem_doc, node) != GRAVITY_NODE_ELEMENT) {
@@ -992,7 +999,8 @@ JSValue js_sync_live_control_value(JSContext* ctx, JSValueConst, int argc, JSVal
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_UNDEFINED;
     GravityDocument* elem_doc = nullptr;
-    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityNodeId node = resolve_doc_node(vm, argv[0], &elem_doc, &rc);
     if (elem_doc == nullptr) elem_doc = get_host_doc(vm);
     if (elem_doc != nullptr && node != GRAVITY_NODE_INVALID) {
         const std::string s = js_to_std_string(ctx, argv[1]);
@@ -10055,6 +10063,7 @@ void append_cssom_boot_trav_anim_interp_js(std::string& out) {
         "      return out.join(', ');\n"
         "    };\n"
         "    const TF_EPS = 1e-12, TF_SMALL_EPS = 1e-6, TF_RAD_TO_DEG = 180 / Math.PI, TF_DEG_TO_RAD = Math.PI / 180;\n"
+        "    const _isSafeNumExpr = expr => { const s = String(expr || '').trim(); if (!s) return false; return /^[0+\\-*/\\s()]+$/.test(s.replace(/(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?/g, '0')); };\n"
         "    const _angToDeg = (s, fPx = 16) => {\n"
         "      const raw = String(s||'').trim();\n"
         "      const cm = raw.match(/^calc\\(([\\s\\S]*)\\)$/i);\n"
@@ -10062,11 +10071,11 @@ void append_cssom_boot_trav_anim_interp_js(std::string& out) {
         "        const _uP = { px:1, em:fPx, rem:16, in:96, cm:96/2.54, mm:96/25.4, pt:96/72, pc:16, q:96/101.6 };\n"
         "        let ex = cm[1].replace(/sign\\(\\s*([^()]+?)\\s*\\)/gi, (_, arg) => {\n"
         "          const lr = arg.replace(/(-?\\d*\\.?\\d+(?:e[+-]?\\d+)?)(px|em|rem|in|cm|mm|pt|pc|q)\\b/gi, (__, nv, uv) => String(parseFloat(nv) * (_uP[uv.toLowerCase()] || 1)));\n"
-        "          if (/^[\\d.+\\-*/\\s()eE]+$/.test(lr)) { try { const lv = Function('return (' + lr + ')')(); if (Number.isFinite(lv)) return String(lv > 0 ? 1 : (lv < 0 ? -1 : 0)); } catch (_) {} }\n"
+        "          if (_isSafeNumExpr(lr)) { try { const lv = Function('return (' + lr + ')')(); if (Number.isFinite(lv)) return String(lv > 0 ? 1 : (lv < 0 ? -1 : 0)); } catch (_) {} }\n"
         "          return 'sign(' + arg + ')';\n"
         "        });\n"
         "        ex = ex.replace(/(-?\\d*\\.?\\d+(?:e[+-]?\\d+)?)(deg|rad|grad|turn)\\b/gi, (_, nv, uv) => { const n = parseFloat(nv), ul = uv.toLowerCase(); return String(ul==='deg'?n:(ul==='rad'?n*TF_RAD_TO_DEG:(ul==='grad'?n*0.9:n*360))); });\n"
-        "        if (/^[\\d.+\\-*/\\s()eE]+$/.test(ex)) { try { const v = Function('return (' + ex + ')')(); if (Number.isFinite(v)) return v; } catch(_) {} }\n"
+        "        if (_isSafeNumExpr(ex)) { try { const v = Function('return (' + ex + ')')(); if (Number.isFinite(v)) return v; } catch(_) {} }\n"
         "        return null;\n"
         "      }\n"
         "      const m = raw.match(/^(-?\\d*\\.?\\d+(?:e[+-]?\\d+)?)(deg|rad|grad|turn)?$/i);\n"
@@ -10397,7 +10406,7 @@ void append_cssom_boot_trav_anim_interp_js(std::string& out) {
         "      const numOnly = x => {\n"
         "        const s = String(x == null ? '' : x).trim();\n"
         "        const cm = s.match(/^calc\\(([\\s\\S]*)\\)$/i);\n"
-        "        if (cm && /^[\\d.+\\-*/\\s()eE]+$/.test(cm[1])) { try { const v = Function('return (' + cm[1] + ')')(); if (Number.isFinite(v)) return v; } catch(_) {} }\n"
+        "        if (cm && _isSafeNumExpr(cm[1])) { try { const v = Function('return (' + cm[1] + ')')(); if (Number.isFinite(v)) return v; } catch(_) {} }\n"
         "        const n = Number(s); return Number.isFinite(n) ? n : null;\n"
         "      };\n"
         "      if (fn === 'matrix') { const n = a.map(numOnly); return (n.length===6 && n.every(v=>v!==null)) ? [n[0],n[1],0,0, n[2],n[3],0,0, 0,0,1,0, n[4],n[5],0,1] : null; }\n"
