@@ -4158,13 +4158,18 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                                 float ref_cy = kGradDefaultCenterPct;
                                 for (CrossFadeItem& it_cf : items) {
                                     if (!it_cf.is_grad) continue;
-                                    if (!it_cf.grad.has_gradient || it_cf.grad.stop_count == 0U) {
+                                    if (!it_cf.grad.has_gradient || it_cf.grad.stop_count == 0U ||
+                                        !std::isfinite(it_cf.grad.angle_deg) ||
+                                        !std::isfinite(it_cf.cx) || !std::isfinite(it_cf.cy)) {
                                         compatible = false;
                                         break;
                                     }
                                     for (uint8_t si = 0U; si < it_cf.grad.stop_count; ++si) {
                                         if (it_cf.grad.stops[si].is_length_px ||
-                                            std::fabs(it_cf.grad.stops[si].offset_px) > kCrossFadeCompatEps) {
+                                            !std::isfinite(it_cf.grad.stops[si].offset_px) ||
+                                            std::fabs(it_cf.grad.stops[si].offset_px) > kCrossFadeCompatEps ||
+                                            (it_cf.grad.stops[si].has_position &&
+                                             !std::isfinite(it_cf.grad.stops[si].position))) {
                                             compatible = false;
                                             break;
                                         }
@@ -4184,11 +4189,19 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                                         compatible = false;
                                         break;
                                     }
-                                    /* Resolve missing stop positions into [0, 1]. */
+                                    /* CSS Images 4 §3.4.3: assign endpoint defaults, enforce monotonic
+                                       non-decreasing positions on explicit stops, then interpolate omitted stops. */
                                     GravityCssGradient& g = it_cf.grad;
                                     if (!g.stops[0].has_position) { g.stops[0].position = 0.0F; g.stops[0].has_position = true; }
                                     const uint8_t last_s = static_cast<uint8_t>(g.stop_count - 1U);
                                     if (!g.stops[last_s].has_position) { g.stops[last_s].position = 1.0F; g.stops[last_s].has_position = true; }
+                                    float mp = g.stops[0].position;
+                                    for (uint8_t si = 1U; si < g.stop_count; ++si) {
+                                        if (g.stops[si].has_position) {
+                                            if (g.stops[si].position < mp) g.stops[si].position = mp;
+                                            else mp = g.stops[si].position;
+                                        }
+                                    }
                                     for (uint8_t si = 1U; si < last_s; ++si) {
                                         if (g.stops[si].has_position) continue;
                                         uint8_t ns = static_cast<uint8_t>(si + 1U);
@@ -4200,11 +4213,6 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                                             g.stops[k].position = p0 + (p1 - p0) * (static_cast<float>(k - (si - 1U)) / span);
                                             g.stops[k].has_position = true;
                                         }
-                                    }
-                                    float mp = g.stops[0].position;
-                                    for (uint8_t si = 1U; si < g.stop_count; ++si) {
-                                        if (g.stops[si].position < mp) g.stops[si].position = mp;
-                                        else mp = g.stops[si].position;
                                     }
                                 }
                                 if (compatible && has_ref) {

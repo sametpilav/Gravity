@@ -825,18 +825,21 @@ int test_s3_t03_gradients_crossfade_shadow_clip_and_oversized_scale() {
     const GravityCssColor split_r = ph.at(55U, 75U);
     GRAVITY_TEST_CHECK(split_l.r > kHighRedMin && split_r.r < kLowRedMax);
 
-    /* 4. CSS Images 4 §4.1: cross-fade() weighted gradient compositing & <100% target alpha */
+    /* 4. CSS Images 4 §4.1: cross-fade() weighted gradient compositing, <100% target alpha, & non-finite stop guard */
     constexpr std::string_view kCrossFadeHtml =
         "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
-        "<div style='width:100px;height:40px;"
+        "<div style='width:100px;height:30px;"
         "background:cross-fade(linear-gradient(to right, #ff0000, #ff0000) 50%, "
         "linear-gradient(to right, #0000ff, #0000ff) 50%)'></div>"
-        "<div style='width:100px;height:40px;"
+        "<div style='width:100px;height:30px;"
         "background:cross-fade(linear-gradient(#008000, #008000) 25%, linear-gradient(#008000, #008000) 25%)'></div>"
+        "<div style='width:100px;height:30px;"
+        "background:cross-fade(linear-gradient(to right, #ff0000 calc(Infinity * 1%), #008000, #0000ff) 50%, #008000 50%)'></div>"
         "</body></html>";
     const RenderedImage cf = render_html(kCrossFadeHtml, kDim100, kDim100);
-    GRAVITY_TEST_CHECK(color_near(cf.at(50U, 20U), kPurple, kColorTolTight));
-    GRAVITY_TEST_CHECK(color_near(cf.at(50U, 60U), kHalfGreenOverWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(cf.at(50U, 15U), kPurple, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(cf.at(50U, 45U), kHalfGreenOverWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(cf.at(50U, 75U), kWhite, kColorTolTight));
 
     /* 5. CSS Backgrounds 3 §7.1: strict box-shadow rejection, currentcolor inheritance, CSSWG #7103 spread radius */
     constexpr std::string_view kShadowHtml =
