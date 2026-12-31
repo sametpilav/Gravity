@@ -5,6 +5,14 @@
 #include <cstring>
 #include <string>
 
+extern "C" {
+void gravity_css_selectors_set_live_control_value(const GravityDocument* doc,
+                                                  GravityNodeId node,
+                                                  const char* value_utf8,
+                                                  size_t value_len);
+void gravity_css_selectors_reset_doc_live_values(const GravityDocument* doc);
+}
+
 namespace {
 
 bool approx(float a, float b) {
@@ -3127,6 +3135,136 @@ int test_visual_parity_90_ex_cap_font_metric_callbacks() {
     return 0;
 }
 
+int test_s3_t09_css_parser_selectors_and_values() {
+    constexpr size_t kCanonBufCap = 256U;
+    constexpr uint8_t kChannelZero = 0U;
+    constexpr uint8_t kChannelFull = 255U;
+    constexpr float kTestViewportW = 800.0f;
+    constexpr float kTestViewportH = 600.0f;
+
+    auto validate_prop = [&](std::string_view prop, std::string_view val, std::string& out) -> bool {
+        char buf[kCanonBufCap]{};
+        size_t len = 0U;
+        if (!gravity_css_validate_inline_property(prop.data(), prop.size(),
+                                                  val.data(), val.size(),
+                                                  buf, sizeof(buf), &len)) {
+            return false;
+        }
+        out.assign(buf, len);
+        return true;
+    };
+
+    std::string canon;
+
+    /* 1. CSS Values 4 §10.9.1: leading-dot literals and product operand sorting in relative-color calc(). */
+    GRAVITY_TEST_CHECK(validate_prop("color", "rgb(from currentcolor calc(r * .5 + 10) g b)", canon));
+    GRAVITY_TEST_CHECK(canon.find("0.5 * r") != std::string::npos);
+
+    /* 2. CSS Values 5 §10.10: sibling-index() inside color()/oklch() channels and xyz -> xyz-d65 normalization. */
+    GRAVITY_TEST_CHECK(validate_prop("color", "oklch(0.5 0.2 calc(sibling-index() * 30deg))", canon));
+    GRAVITY_TEST_CHECK(canon.find("sibling-index()") != std::string::npos);
+    GRAVITY_TEST_CHECK(validate_prop("color", "color(xyz calc(sibling-index() * 0.1) 0.2 0.3)", canon));
+    GRAVITY_TEST_CHECK(canon.find("xyz-d65") != std::string::npos);
+    GRAVITY_TEST_CHECK(canon.find("sibling-index()") != std::string::npos);
+
+    /* 3. CSS Values 4 §10.2: rgb() with clamp(none, ...) / clamp(..., none) unbounded limits, rejecting none as preferred value. */
+    GRAVITY_TEST_CHECK(validate_prop("color", "rgb(clamp(none, 128, 255) 128 64)", canon));
+    GRAVITY_TEST_CHECK(validate_prop("color", "rgb(clamp(0, 128, none) 128 64)", canon));
+    GRAVITY_TEST_CHECK(!validate_prop("color", "rgb(clamp(0, none, 255) 128 64)", canon));
+
+    /* 4. CSS Fonts 4: oblique angle range [-90deg, 90deg], calc() font-weight in font shorthand, palette-mix(). */
+    GRAVITY_TEST_CHECK(validate_prop("font", "oblique 20deg 16px sans-serif", canon));
+    GRAVITY_TEST_CHECK(canon.find("oblique 20deg") != std::string::npos);
+    GRAVITY_TEST_CHECK(!validate_prop("font", "oblique 91deg 16px sans-serif", canon));
+    GRAVITY_TEST_CHECK(validate_prop("font", "calc(400 + 300) 16px sans-serif", canon));
+    GRAVITY_TEST_CHECK(validate_prop("font-palette", "palette-mix(in oklab, 30% light, dark)", canon));
+    GRAVITY_TEST_CHECK(canon == "palette-mix(light 30%, dark 70%)");
+
+    /* 5. CSS Syntax 3 §5.4.8: EOF auto-close for mask gradients & opacity: auto rejection. */
+    GRAVITY_TEST_CHECK(validate_prop("mask", "linear-gradient(red, blue", canon));
+    GRAVITY_TEST_CHECK(canon.ends_with(")"));
+    GRAVITY_TEST_CHECK(!validate_prop("opacity", "auto", canon));
+
+    /* 6. CSS Writing Modes 4: text-combine-upright digits calc() integer domain [2, 4]. */
+    GRAVITY_TEST_CHECK(validate_prop("text-combine-upright", "digits calc(1 + 2)", canon));
+    GRAVITY_TEST_CHECK(canon == "digits 3");
+    GRAVITY_TEST_CHECK(!validate_prop("text-combine-upright", "digits calc(1.5 + 1.5)", canon));
+    GRAVITY_TEST_CHECK(!validate_prop("text-combine-upright", "digits calc(2 + 5)", canon));
+
+    /* 7. CSS Images 3 §3.2.1: default linear-gradient direction / radial-gradient size+position omission & sRGB color canon. */
+    GRAVITY_TEST_CHECK(validate_prop("background-image", "linear-gradient(to bottom, #ff0000, rgb(0, 0, 255))", canon));
+    GRAVITY_TEST_CHECK(canon == "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))");
+    GRAVITY_TEST_CHECK(validate_prop("background-image", "radial-gradient(farthest-corner at center, red, blue)", canon));
+    GRAVITY_TEST_CHECK(canon == "radial-gradient(red, blue)");
+
+    /* 8. CSS Values 5 §10.4: @container style() must disallow random() and random-item(). */
+    {
+        const std::string_view kContainerHtml =
+            "<!doctype html><html><head><style>"
+            "#c { container-name: box; --x: 5px; }"
+            "#t { color: rgb(255, 0, 0); }"
+            "@container box style(--x: random(1px, 10px)) { #t { color: rgb(0, 128, 0); } }"
+            "@container box style(--x: random-item(--k, 5px, 10px)) { #t { color: rgb(0, 0, 255); } }"
+            "</style></head><body><div id='c'><div id='t'></div></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kContainerHtml.data(), kContainerHtml.size(), nullptr, &doc) == GRAVITY_OK);
+        GravityCssResolveOptions opts = gravity_css_default_resolve_options();
+        opts.viewport_width_px = kTestViewportW;
+        opts.viewport_height_px = kTestViewportH;
+        GravityStyleTree* tree = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &opts, nullptr, &tree) == GRAVITY_OK && tree != nullptr);
+        const GravityNodeId tn = gravity::CssSelector::parse("#t").query_first(doc);
+        const GravityComputedStyle* ts = gravity_css_style_for_node(tree, tn);
+        GRAVITY_TEST_CHECK(ts != nullptr);
+        GRAVITY_TEST_CHECK(ts->color.r == kChannelFull && ts->color.g == kChannelZero && ts->color.b == kChannelZero);
+        gravity_css_style_tree_destroy(tree);
+        gravity_document_destroy(doc);
+    }
+
+    /* 9. Selectors 4: live control value updates drive :placeholder-shown, :out-of-range, :invalid, and :dir(rtl). */
+    {
+        const std::string_view kLiveHtml =
+            "<!doctype html><html><body>"
+            "<input id='inp' type='number' min='1' max='10' placeholder='num' dir='auto' required>"
+            "<textarea id='ta' dir='auto' placeholder='txt'></textarea>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kLiveHtml.data(), kLiveHtml.size(), nullptr, &doc) == GRAVITY_OK);
+        const GravityNodeId inp = gravity::CssSelector::parse("#inp").query_first(doc);
+        const GravityNodeId ta = gravity::CssSelector::parse("#ta").query_first(doc);
+        GRAVITY_TEST_CHECK(inp != GRAVITY_NODE_INVALID && ta != GRAVITY_NODE_INVALID);
+
+        const auto sel_ph = gravity::CssSelector::parse(":placeholder-shown");
+        const auto sel_inv = gravity::CssSelector::parse(":invalid");
+        const auto sel_oor = gravity::CssSelector::parse(":out-of-range");
+        const auto sel_rtl = gravity::CssSelector::parse(":dir(rtl)");
+
+        GRAVITY_TEST_CHECK(sel_ph.matches(doc, inp));
+        GRAVITY_TEST_CHECK(sel_inv.matches(doc, inp));
+        GRAVITY_TEST_CHECK(!sel_oor.matches(doc, inp));
+        GRAVITY_TEST_CHECK(sel_ph.matches(doc, ta));
+        GRAVITY_TEST_CHECK(!sel_rtl.matches(doc, ta));
+
+        const std::string_view kOutOfRangeVal = "20";
+        gravity_css_selectors_set_live_control_value(doc, inp, kOutOfRangeVal.data(), kOutOfRangeVal.size());
+        GRAVITY_TEST_CHECK(!sel_ph.matches(doc, inp));
+        GRAVITY_TEST_CHECK(sel_oor.matches(doc, inp));
+
+        const std::string_view kHebrewAlefUtf8 = "\xD7\x90";
+        gravity_css_selectors_set_live_control_value(doc, ta, kHebrewAlefUtf8.data(), kHebrewAlefUtf8.size());
+        GRAVITY_TEST_CHECK(!sel_ph.matches(doc, ta));
+        GRAVITY_TEST_CHECK(sel_rtl.matches(doc, ta));
+
+        gravity_css_selectors_reset_doc_live_values(doc);
+        GRAVITY_TEST_CHECK(sel_ph.matches(doc, inp));
+        GRAVITY_TEST_CHECK(sel_ph.matches(doc, ta));
+        GRAVITY_TEST_CHECK(!sel_rtl.matches(doc, ta));
+        gravity_document_destroy(doc);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3167,5 +3305,6 @@ int main() {
     GRAVITY_RUN_TEST(test_faz_a_d_color_anchor_columns_and_scroll_button);
     GRAVITY_RUN_TEST(test_visual_parity_scrollbar_gutter_font_face_pseudo_and_ua);
     GRAVITY_RUN_TEST(test_visual_parity_90_ex_cap_font_metric_callbacks);
+    GRAVITY_RUN_TEST(test_s3_t09_css_parser_selectors_and_values);
     GRAVITY_TEST_SUMMARY();
 }

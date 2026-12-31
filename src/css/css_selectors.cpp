@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <unordered_map>
 
 namespace gravity::css_internal {
 namespace {
@@ -16,6 +19,70 @@ constexpr uint64_t kBloomBits = 64ULL;
 constexpr uint64_t kBloomShift2 = 31U;
 constexpr uint64_t kSpecShiftA = 32U;
 constexpr uint64_t kSpecShiftB = 16U;
+constexpr size_t kMaxLiveControlValueEntries = 4096U;
+
+struct LiveControlValueKey {
+    const GravityDocument* doc = nullptr;
+    GravityNodeId node = GRAVITY_NODE_INVALID;
+    bool operator==(const LiveControlValueKey& o) const noexcept {
+        return doc == o.doc && node == o.node;
+    }
+};
+
+struct LiveControlValueKeyHash {
+    size_t operator()(const LiveControlValueKey& k) const noexcept {
+        const uint64_t h1 = reinterpret_cast<uintptr_t>(k.doc);
+        const uint64_t h2 = static_cast<uint64_t>(k.node);
+        return static_cast<size_t>((h1 ^ (h2 * kFnvPrime)) * kFnvPrime);
+    }
+};
+
+std::mutex& live_control_value_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<LiveControlValueKey, std::string, LiveControlValueKeyHash>& live_control_values() {
+    static std::unordered_map<LiveControlValueKey, std::string, LiveControlValueKeyHash> tbl;
+    return tbl;
+}
+
+bool get_elem_attr_ci(const GravityDocument* doc, GravityNodeId elem,
+                      std::string_view attr_lower, std::string_view& out_val);
+
+bool get_effective_control_value(const GravityDocument* doc,
+                                 GravityNodeId node,
+                                 bool is_textarea,
+                                 std::string& out_val) {
+    {
+        std::lock_guard<std::mutex> lk(live_control_value_mutex());
+        const auto& tbl = live_control_values();
+        const auto it = tbl.find(LiveControlValueKey{doc, node});
+        if (it != tbl.end()) {
+            out_val = it->second;
+            return true;
+        }
+    }
+    if (is_textarea) {
+        out_val.clear();
+        for (GravityNodeId ch = gravity_dom_node_first_child(doc, node);
+             ch != GRAVITY_NODE_INVALID;
+             ch = gravity_dom_node_next_sibling(doc, ch)) {
+            if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_TEXT) {
+                const GravityStrSpan tv = gravity_dom_node_text(doc, ch);
+                if (tv.data != nullptr && tv.length > 0U) out_val.append(tv.data, tv.length);
+            }
+        }
+        return true;
+    }
+    std::string_view av;
+    if (get_elem_attr_ci(doc, node, "value", av)) {
+        out_val.assign(av.data(), av.size());
+        return true;
+    }
+    out_val.clear();
+    return false;
+}
 
 GravityStrSpan to_span(std::string_view sv) noexcept {
     return GravityStrSpan{sv.data(), sv.size()};
@@ -1758,13 +1825,20 @@ bool detect_auto_dir_rtl(const GravityDocument* doc, GravityNodeId node, bool& o
                 tlow == "url" || tlow == "email" || tlow == "password" ||
                 tlow == "submit" || tlow == "reset" || tlow == "button" ||
                 tlow == "hidden" || tlow.empty()) {
-                std::string_view val;
-                if (get_elem_attr_ci(doc, node, "value", val)) {
-                    const bool res = scan_strong_dir_utf8(val, out_decided);
+                std::string val_buf;
+                if (get_effective_control_value(doc, node, false, val_buf)) {
+                    const bool res = scan_strong_dir_utf8(val_buf, out_decided);
                     if (out_decided) return res;
                 }
                 return false;
             }
+        } else if (tag == "textarea") {
+            std::string val_buf;
+            if (get_effective_control_value(doc, node, true, val_buf)) {
+                const bool res = scan_strong_dir_utf8(val_buf, out_decided);
+                if (out_decided) return res;
+            }
+            return false;
         }
     }
     std::vector<GravityNodeId> stack{node};
@@ -2260,14 +2334,14 @@ bool match_compound_ctx(const CompoundSelector& comp,
                             return false;
                         }
                     }
-                    std::string_view val;
-                    if (get_elem_attr_ci(doc, element, "value", val) && !val.empty()) return false;
+                    std::string val_buf;
+                    if (get_effective_control_value(doc, element, false, val_buf) && !val_buf.empty()) {
+                        return false;
+                    }
                 } else {
-                    const GravityNodeId fc = gravity_dom_node_first_child(doc, element);
-                    if (fc != GRAVITY_NODE_INVALID &&
-                        gravity_dom_node_kind(doc, fc) == GRAVITY_NODE_TEXT) {
-                        const GravityStrSpan tv = gravity_dom_node_text(doc, fc);
-                        if (tv.length > 0U) return false;
+                    std::string val_buf;
+                    if (get_effective_control_value(doc, element, true, val_buf) && !val_buf.empty()) {
+                        return false;
                     }
                 }
                 break;
@@ -2669,8 +2743,9 @@ bool match_compound_ctx(const CompoundSelector& comp,
                             }
                             return (grp_req && !grp_chk) ? 1 : 0;
                         }
-                        std::string_view val;
-                        get_elem_attr_ci(doc, n, "value", val);
+                        std::string val_buf;
+                        (void)get_effective_control_value(doc, n, t == "textarea", val_buf);
+                        const std::string_view val(val_buf);
                         if (is_req && val.empty()) return 1;
                         if (t == "input" && tp_low == "email" && !val.empty() &&
                             val.find('@') == std::string_view::npos) {
@@ -2728,7 +2803,9 @@ bool match_compound_ctx(const CompoundSelector& comp,
                 const bool has_min = get_elem_attr_ci(doc, element, "min", min_v) && !min_v.empty();
                 const bool has_max = get_elem_attr_ci(doc, element, "max", max_v) && !max_v.empty();
                 if (!has_min && !has_max) return false;
-                if (!get_elem_attr_ci(doc, element, "value", val_v) || val_v.empty()) return false;
+                std::string val_buf;
+                if (!get_effective_control_value(doc, element, false, val_buf) || val_buf.empty()) return false;
+                val_v = val_buf;
                 bool out_of_range = false;
                 if (tp_low == "number" || tp_low == "range") {
                     auto parse_f = [](std::string_view sv, double& out_d) -> bool {
@@ -4048,6 +4125,31 @@ void gravity_css_node_list_free(const GravityAllocator* allocator, GravityNodeId
     const GravityAllocator* alloc =
         allocator != nullptr ? allocator : gravity_default_allocator();
     gravity_free_aligned(alloc, nodes, 0U, alignof(GravityNodeId));
+}
+
+void gravity_css_selectors_set_live_control_value(const GravityDocument* doc,
+                                                  GravityNodeId node,
+                                                  const char* value_utf8,
+                                                  size_t value_len) {
+    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return;
+    std::lock_guard<std::mutex> lk(gravity::css_internal::live_control_value_mutex());
+    auto& tbl = gravity::css_internal::live_control_values();
+    if (tbl.size() >= gravity::css_internal::kMaxLiveControlValueEntries &&
+        tbl.find(gravity::css_internal::LiveControlValueKey{doc, node}) == tbl.end()) {
+        tbl.clear();
+    }
+    tbl[gravity::css_internal::LiveControlValueKey{doc, node}] =
+        (value_utf8 != nullptr && value_len > 0U) ? std::string(value_utf8, value_len) : std::string{};
+}
+
+void gravity_css_selectors_reset_doc_live_values(const GravityDocument* doc) {
+    if (doc == nullptr) return;
+    std::lock_guard<std::mutex> lk(gravity::css_internal::live_control_value_mutex());
+    auto& tbl = gravity::css_internal::live_control_values();
+    for (auto it = tbl.begin(); it != tbl.end();) {
+        if (it->first.doc == doc) it = tbl.erase(it);
+        else ++it;
+    }
 }
 
 } /* extern "C" */

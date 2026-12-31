@@ -1044,7 +1044,9 @@ constexpr double kCmPerInch =
     static_cast<double>(GRAVITY_CSS_CM_PER_INCH_NUM) /
     static_cast<double>(GRAVITY_CSS_CM_PER_INCH_DEN);
 constexpr double kDppxPerDpi = static_cast<double>(GRAVITY_CSS_DPI_BASE);
-constexpr double kCanonRoundScale = 1000000.0;
+constexpr double kCanonSubUnitRoundScale = 1000000.0;
+constexpr double kCanonUnitRoundScale = 100000.0;
+constexpr double kCanonSubUnitThreshold = 1.0;
 constexpr double kCanonIntEps = 1e-6;
 constexpr double kCanonMaxExactInt = 1e15;
 constexpr size_t kCalcNumFmtBufSize = 48U;
@@ -2625,7 +2627,9 @@ std::string fmt_ast_number(double v) {
     if (std::isinf(v)) return (v > 0.0) ? "infinity" : "-infinity";
     constexpr double kZeroSnapEps = 1e-12;
     if (std::fabs(v) < kZeroSnapEps) return std::signbit(v) ? "-0" : "0";
-    const double rv = std::round(v * kCanonRoundScale) / kCanonRoundScale;
+    const double round_scale =
+        (std::fabs(v) < kCanonSubUnitThreshold) ? kCanonSubUnitRoundScale : kCanonUnitRoundScale;
+    const double rv = std::round(v * round_scale) / round_scale;
     if (std::fabs(rv) < kCanonIntEps) return "0";
     if (std::fabs(rv - std::round(rv)) < kCanonIntEps && std::fabs(rv) < kCanonMaxExactInt) {
         return std::to_string(static_cast<long long>(std::llround(rv)));
@@ -4520,6 +4524,19 @@ bool parse_color_with_scheme(const std::vector<Token>& tokens,
                 out_color = css_color_to_u8(cv);
                 return true;
             }
+            /* CSS Values 4 §10.2: fallback to CalcParser-backed rgb()/rgba() when clamp(..., none, ...) is used. */
+            if (fn_lw == "rgb" || fn_lw == "rgba") {
+                bool has_clamp = false;
+                for (size_t ci = first_idx + 1U; ci < tokens.size(); ++ci) {
+                    if (tokens[ci].kind == TokenKind::Function && ascii_lower(tokens[ci].text) == "clamp") {
+                        has_clamp = true;
+                        break;
+                    }
+                }
+                if (has_clamp) {
+                    return parse_color_function(tokens, first_idx, current_color, prefers_dark, out_color, calc_ctx);
+                }
+            }
             return false;
         }
         return parse_color_function(tokens, first_idx, current_color, prefers_dark, out_color, calc_ctx);
@@ -5427,11 +5444,14 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
                 else if (go_bottom && go_right) out.angle_deg = kGradAngleBottomRightDeg;
                 else if (go_bottom && go_left) out.angle_deg = kGradAngleBottomLeftDeg;
                 else if (go_top && go_left) out.angle_deg = kGradAngleTopLeftDeg;
-                spec_parts.push_back(to_str);
+                /* CSS Images 3 §3.2.1: default linear-gradient direction "to bottom" is omitted in serialization. */
+                if (is_webkit_legacy || to_str != "to bottom") {
+                    spec_parts.push_back(to_str);
+                }
             } else {
                 return false;
             }
-            out.has_specifier = true;
+            out.has_specifier = !spec_parts.empty();
         } else if (is_rad) {
             bool has_shape = false;
             std::string shape_kw;
@@ -5487,6 +5507,14 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
                 if (!resolve_grad_len_or_pct_str(words[wi], ctx, resolve_computed, ls)) {
                     return false;
                 }
+                if (resolve_computed && !ls.empty() && ls[0] == '-') {
+                    /* CSS Images 3 §3.2.1: computed explicit radial-gradient radii clamp negative lengths/percentages to 0. */
+                    if (ls.ends_with("px")) {
+                        ls = "0px";
+                    } else if (ls.ends_with("%")) {
+                        ls = "0%";
+                    }
+                }
                 size_parts.push_back(ls);
                 ++wi;
             }
@@ -5505,10 +5533,12 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
                 }
             }
             for (const auto& sp : size_parts) {
-                if (resolve_computed && size_parts.size() == 1U && sp == "farthest-corner") continue;
+                if (size_parts.size() == 1U && sp == "farthest-corner") continue;
                 spec_parts.push_back(sp);
             }
-            if (has_pos && !(resolve_computed && pos_str == "at 50% 50%")) {
+            if (has_pos &&
+                !(pos_str == "at center" || pos_str == "at center center" ||
+                  (resolve_computed && (pos_str == "at 50% 50%" || pos_str == "at 50%")))) {
                 spec_parts.push_back(pos_str);
             }
             out.has_specifier = !spec_parts.empty();
@@ -5560,7 +5590,9 @@ bool parse_gradient_prelude(const std::vector<Token>& first_arg,
             }
             if (!has_from && !has_pos) return false;
             if (has_from) spec_parts.push_back(from_str);
-            if (has_pos && !(resolve_computed && pos_str == "at 50% 50%")) {
+            if (has_pos &&
+                !(pos_str == "at center" || pos_str == "at center center" ||
+                  (resolve_computed && (pos_str == "at 50% 50%" || pos_str == "at 50%")))) {
                 spec_parts.push_back(pos_str);
             }
             out.has_specifier = !spec_parts.empty();
@@ -6067,13 +6099,40 @@ bool format_gradient_string_impl(const std::vector<Token>& tokens,
                     }
                 }
             }
-            if (!resolve_computed && !p.empty() && p[0].kind == TokenKind::Function &&
-                is_css_math_function_name(ascii_lower(p[0].text))) {
-                std::string math_canon;
-                const CalcValueDomain mdom = is_con ? CalcValueDomain::Angle : CalcValueDomain::LengthPercentage;
-                if (canonicalize_css_math_value(p, mdom, true, true, math_canon)) {
-                    out_str.append(math_canon);
-                    continue;
+            if (!resolve_computed && !p.empty()) {
+                const bool is_spec_non_kw_srgb =
+                    (p.size() == 1U && p[0].kind == TokenKind::Hash) ||
+                    (p[0].kind == TokenKind::Function && [&]() {
+                        const std::string cfn = ascii_lower(p[0].text);
+                        if (cfn != "rgb" && cfn != "rgba" && cfn != "hsl" && cfn != "hsla" && cfn != "hwb") {
+                            return false;
+                        }
+                        for (size_t ci = 1U; ci < p.size(); ++ci) {
+                            if (p[ci].kind == TokenKind::Function &&
+                                is_css_math_function_name(ascii_lower(p[ci].text))) {
+                                return false;
+                            }
+                            if (p[ci].kind == TokenKind::Ident && ascii_lower(p[ci].text) == "from") {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }());
+                if (is_spec_non_kw_srgb) {
+                    std::string col_s;
+                    if (fmt_col(p, col_s)) {
+                        out_str.append(col_s);
+                        continue;
+                    }
+                }
+                if (p[0].kind == TokenKind::Function &&
+                    is_css_math_function_name(ascii_lower(p[0].text))) {
+                    std::string math_canon;
+                    const CalcValueDomain mdom = is_con ? CalcValueDomain::Angle : CalcValueDomain::LengthPercentage;
+                    if (canonicalize_css_math_value(p, mdom, true, true, math_canon)) {
+                        out_str.append(math_canon);
+                        continue;
+                    }
                 }
             }
             out_str.append(serialize_token_slice(p, 0U, p.size()));
