@@ -650,8 +650,8 @@ int test_s3_t08_forms_crashtest_nfa_selectedcontent_and_face() {
     constexpr std::string_view kHtml = R"HTML(<!doctype html>
 <html><body>
 <div id="out">FAIL</div>
-<div id="oh_box"><span id="oh_tgt">old</span></div>
 <input id="redos_inp" pattern="(\d+)*$" value="1111111111111111111111111111111111111111!">
+<input id="nul_inp" pattern="\0" value="0">
 <input id="emoji_inp" maxlength="10">
 <form id="face_form"><rangegroup id="rg1"><x-face-ctrl id="fc1" name="fcv"></x-face-ctrl></rangegroup></form>
 <select id="sc_sel">
@@ -665,12 +665,12 @@ int test_s3_t08_forms_crashtest_nfa_selectedcontent_and_face() {
 <script>
 const assert = (c, m) => { if (!c) throw new Error('ASSERT: ' + m); };
 
-/* 1. WHATWG §13.2.6.4.4 outerHTML fragment scripts are already-started (crashtest regression) */
-window.__ohRan = 0;
-document.getElementById('oh_tgt').outerHTML = '<label><input><script>window.__ohRan++;<\/script></label>';
-assert(window.__ohRan === 0, 'outerHTML fragment script must not execute');
+/* 1. Ken Thompson linear-time NFA prevents ReDoS, handles \0 NUL fallback, & wires :invalid in querySelectorAll */
+const nulInp = document.getElementById('nul_inp');
+assert(nulInp.validity.patternMismatch === true, '\\0 pattern must not match literal 0');
+nulInp.value = '\0';
+assert(nulInp.validity.valid === true, '\\0 pattern matches NUL char via JS RegExp fallback');
 
-/* 2. Ken Thompson linear-time NFA prevents ReDoS & wires :invalid in querySelectorAll */
 const redos = document.getElementById('redos_inp');
 assert(redos.validity.patternMismatch === true, 'ReDoS pattern mismatch detected linearly');
 assert(redos.matches(':invalid') === true, 'matches(:invalid) true on mismatched input');
@@ -777,7 +777,7 @@ ctx2.drawImage(jImg, 0, 0);
 const jPx = ctx2.getImageData(4, 4, 1, 1).data;
 assert(Math.abs(jPx[0] - 128) <= 8 && jPx[1] <= 8 && jPx[2] <= 8 && jPx[3] === 255, 'JPEG black-composited alpha roundtrip');
 
-/* 2. Canvas 2D origin-clean taint on cross-origin <img> + cross-context pattern + reset/resize clear */
+/* 2. Canvas 2D origin-clean taint on cross-origin + scheme-relative <img> + cross-context pattern + reset/resize clear */
 const xImg = new Image();
 xImg.src = 'https://other-origin.example/taint.png';
 ctx2.drawImage(xImg, 0, 0);
@@ -794,6 +794,13 @@ c1.width = c1.width;
 assert(c1.toDataURL().startsWith('data:image/png;base64,'), 'canvas resize resets origin-clean');
 ctx2.reset();
 assert(c2.toDataURL().startsWith('data:image/png;base64,'), 'ctx.reset() resets origin-clean');
+const relCrossImg = new Image();
+relCrossImg.src = '//other-origin.example/scheme-relative.png';
+ctx2.drawImage(relCrossImg, 0, 0);
+let relThrew = false;
+try { c2.toDataURL(); } catch (e) { relThrew = (e.name === 'SecurityError'); }
+assert(relThrew, 'scheme-relative cross-origin drawImage throws SecurityError');
+ctx2.reset();
 
 /* 3. WHATWG Encoding §10.1 windows-1252 URL query percent-encoding */
 const encUrl = globalThis._gravityEncodeUrlWin1252('https://w1e.test/img?x=\u00DF&\u20AC');

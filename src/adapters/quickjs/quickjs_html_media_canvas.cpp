@@ -339,6 +339,9 @@ constexpr size_t kJpegSofCompStride = 3U;
 constexpr uint8_t kJpegMaxSamplingFactor = 2U;
 constexpr size_t kJpegSosCompStride = 2U;
 constexpr size_t kJpegSosSpectralTailBytes = 3U;
+constexpr int kJpegDcMaxDiff = 2047;
+constexpr int kJpegAcMaxCoeff = 1023;
+constexpr int64_t kJpegDecDcPredMax = 32768;
 constexpr uint32_t kWin1252C1Min = 0x80U;
 constexpr uint32_t kWin1252C1Max = 0x9FU;
 constexpr uint32_t kWin1252Latin1Max = 0xFFU;
@@ -3009,6 +3012,9 @@ bool decode_png_rgba_native(const uint8_t* data, size_t len, uint32_t& out_w, ui
         } else if (std::memcmp(ctype, "tRNS", kFourCcLen) == 0) {
             trns.assign(data + pos, data + pos + clen);
         } else if (std::memcmp(ctype, "IDAT", kFourCcLen) == 0) {
+            if (clen > kPngMaxDecompressedBytes || idat.size() > kPngMaxDecompressedBytes - clen) {
+                return false;
+            }
             idat.insert(idat.end(), data + pos, data + pos + clen);
         } else if (std::memcmp(ctype, "IEND", kFourCcLen) == 0) {
             break;
@@ -3330,8 +3336,8 @@ bool encode_jpeg_rgba_native(uint32_t width, uint32_t height, const uint8_t* rgb
         }
         std::array<int, kJpegBlockSize> coeff{};
         for (size_t i = 0U; i < kJpegBlockSize; ++i) coeff[i] = zz[kJpegZigZag[i]];
-        const int diff = coeff[0] - prev_dc;
-        prev_dc = coeff[0];
+        const int diff = std::clamp(coeff[0] - prev_dc, -kJpegDcMaxDiff, kJpegDcMaxDiff);
+        prev_dc += diff;
         uint32_t vbits = 0U, vcat = 0U;
         encode_val_cat(diff, vbits, vcat);
         bw.put_bits(dc_h.code[vcat], dc_h.bits[vcat]);
@@ -3341,14 +3347,15 @@ bool encode_jpeg_rgba_native(uint32_t width, uint32_t height, const uint8_t* rgb
         while (last_nz > 0U && coeff[last_nz] == 0) --last_nz;
         size_t run = 0U;
         for (size_t i = 1U; i <= last_nz; ++i) {
-            if (coeff[i] == 0) {
+            const int ac_v = std::clamp(coeff[i], -kJpegAcMaxCoeff, kJpegAcMaxCoeff);
+            if (ac_v == 0) {
                 ++run;
             } else {
                 while (run >= kJpegZrlRunLen) {
                     bw.put_bits(ac_h.code[kJpegZrlSymbol], ac_h.bits[kJpegZrlSymbol]);
                     run -= kJpegZrlRunLen;
                 }
-                encode_val_cat(coeff[i], vbits, vcat);
+                encode_val_cat(ac_v, vbits, vcat);
                 const uint8_t sym = static_cast<uint8_t>((run << kJpegNibbleShift) | vcat);
                 bw.put_bits(ac_h.code[sym], ac_h.bits[sym]);
                 bw.put_bits(vbits, vcat);
@@ -3464,7 +3471,7 @@ bool decode_jpeg_rgba_native(const uint8_t* data, size_t len, uint32_t& out_w, u
     std::array<bool, kJpegMaxTables> qvalid{};
     std::array<JpegDecHuff, kJpegMaxTables> dc_tabs{};
     std::array<JpegDecHuff, kJpegMaxTables> ac_tabs{};
-    struct Comp { uint8_t id = 0U, hs = 1U, vs = 1U, qid = 0U, dc_id = 0U, ac_id = 0U; int dc_pred = 0; };
+    struct Comp { uint8_t id = 0U, hs = 1U, vs = 1U, qid = 0U, dc_id = 0U, ac_id = 0U; int64_t dc_pred = 0; };
     std::array<Comp, kJpegMaxComponents> comps{};
     uint32_t ncomp = 0U, w = 0U, h = 0U, max_h = 1U, max_v = 1U;
     uint16_t restart_interval = 0U;
@@ -3583,7 +3590,7 @@ bool decode_jpeg_rgba_native(const uint8_t* data, size_t len, uint32_t& out_w, u
             if (!br.read_bits(dc_cat, bits)) return false;
             diff = (bits < (1U << (dc_cat - 1U))) ? (static_cast<int>(bits) - ((1 << dc_cat) - 1)) : static_cast<int>(bits);
         }
-        c.dc_pred += diff;
+        c.dc_pred = std::clamp(c.dc_pred + static_cast<int64_t>(diff), -kJpegDecDcPredMax, kJpegDecDcPredMax);
         coef[0] = static_cast<double>(c.dc_pred) * static_cast<double>(qtabs[c.qid][0]);
         for (size_t k = 1U; k < kJpegBlockSize; ) {
             if (!br.decode_huff(ac_tabs[c.ac_id], sym)) return false;
@@ -3670,9 +3677,13 @@ bool decode_jpeg_rgba_native(const uint8_t* data, size_t len, uint32_t& out_w, u
                         b = yv + kBt601InvBu * cb;
                     }
                     const size_t off = (static_cast<size_t>(py) * w + px) * kRgbaBytesPerPixel;
-                    out_rgba[off] = static_cast<uint8_t>(std::clamp(std::lround(r), 0L, static_cast<long>(kAlphaOpaque)));
-                    out_rgba[off + kPngChannelGOff] = static_cast<uint8_t>(std::clamp(std::lround(g), 0L, static_cast<long>(kAlphaOpaque)));
-                    out_rgba[off + kPngChannelBOff] = static_cast<uint8_t>(std::clamp(std::lround(b), 0L, static_cast<long>(kAlphaOpaque)));
+                    auto clamp_byte = [](double v) noexcept -> uint8_t {
+                        if (!std::isfinite(v)) return 0U;
+                        return static_cast<uint8_t>(std::lround(std::clamp(v, 0.0, kRgbaChannelMax)));
+                    };
+                    out_rgba[off] = clamp_byte(r);
+                    out_rgba[off + kPngChannelGOff] = clamp_byte(g);
+                    out_rgba[off + kPngChannelBOff] = clamp_byte(b);
                     out_rgba[off + kPngChannelAOff] = kAlphaOpaque;
                 }
             }
@@ -3733,10 +3744,6 @@ bool is_image_source_origin_clean(JSContext* ctx, JSValueConst img_obj, std::str
     if (low_p == "data:") return true; /* HTML §4.12.5.1.1: data: URIs never taint canvas */
     QuickJsVmState* vm = vm_from_ctx(ctx);
     const GravityAllocator* alloc = (vm != nullptr && vm->adapter != nullptr) ? vm->adapter->allocator : nullptr;
-    GravityUrl* img_u = nullptr;
-    if (gravity_url_parse(url.data(), url.size(), nullptr, alloc, &img_u) != GRAVITY_OK || img_u == nullptr) {
-        return true;
-    }
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue loc = JS_GetPropertyStr(ctx, g, "location");
     JSValue href_v = JS_IsObject(loc) ? JS_GetPropertyStr(ctx, loc, "href") : JS_UNDEFINED;
@@ -3745,30 +3752,38 @@ bool is_image_source_origin_clean(JSContext* ctx, JSValueConst img_obj, std::str
     JS_FreeValue(ctx, loc);
     JS_FreeValue(ctx, g);
     GravityUrl* page_u = nullptr;
-    bool clean = true;
-    if (!page_href.empty() &&
-        gravity_url_parse(page_href.data(), page_href.size(), nullptr, alloc, &page_u) == GRAVITY_OK &&
-        page_u != nullptr) {
-        const GravityOrigin po = gravity_url_origin(page_u);
-        const GravityOrigin io = gravity_url_origin(img_u);
-        if ((po.is_opaque != io.is_opaque) || (!po.is_opaque && !io.is_opaque && !gravity_origin_same(&po, &io))) {
-            clean = false;
-            /* Cross-origin image with CORS crossOrigin attribute is clean only if CORS succeeded. */
-            JSValue co_v = JS_GetPropertyStr(ctx, img_obj, "crossOrigin");
-            const bool has_cors = JS_IsString(co_v);
-            JS_FreeValue(ctx, co_v);
-            if (has_cors && vm != nullptr && vm->host.fetch_url != nullptr) {
-                uint16_t status = 0U;
-                GravityOwnedBuffer buf{};
-                const GravityStatus st = vm->host.fetch_url(
-                    url.data(), url.size(), "GET", kHttpGetMethodLen, nullptr, 0U, &status, alloc, &buf, vm->host.host_ctx);
-                if (st == GRAVITY_OK && status >= kHttpOkMin && status <= kHttpOkMax) clean = true;
-                gravity_owned_buffer_free(&buf);
-            }
-        }
+    if (page_href.empty() ||
+        gravity_url_parse(page_href.data(), page_href.size(), nullptr, alloc, &page_u) != GRAVITY_OK ||
+        page_u == nullptr) {
+        return false;
+    }
+    GravityUrl* img_u = nullptr;
+    if (gravity_url_parse(url.data(), url.size(), page_u, alloc, &img_u) != GRAVITY_OK || img_u == nullptr) {
         gravity_url_destroy(page_u);
+        return false;
+    }
+    const GravityOrigin po = gravity_url_origin(page_u);
+    const GravityOrigin io = gravity_url_origin(img_u);
+    bool clean = !po.is_opaque && !io.is_opaque && gravity_origin_same(&po, &io);
+    if (!clean) {
+        /* Cross-origin / opaque image with CORS crossOrigin attribute is clean only if CORS succeeded. */
+        JSValue co_v = JS_GetPropertyStr(ctx, img_obj, "crossOrigin");
+        const bool has_cors = JS_IsString(co_v);
+        JS_FreeValue(ctx, co_v);
+        if (has_cors && vm != nullptr && vm->host.fetch_url != nullptr) {
+            const GravityStrSpan resolved = gravity_url_href(img_u);
+            const char* req_ptr = (resolved.data != nullptr && resolved.length > 0U) ? resolved.data : url.data();
+            const size_t req_len = (resolved.data != nullptr && resolved.length > 0U) ? resolved.length : url.size();
+            uint16_t status = 0U;
+            GravityOwnedBuffer buf{};
+            const GravityStatus st = vm->host.fetch_url(
+                req_ptr, req_len, "GET", kHttpGetMethodLen, nullptr, 0U, &status, alloc, &buf, vm->host.host_ctx);
+            if (st == GRAVITY_OK && status >= kHttpOkMin && status <= kHttpOkMax) clean = true;
+            gravity_owned_buffer_free(&buf);
+        }
     }
     gravity_url_destroy(img_u);
+    gravity_url_destroy(page_u);
     return clean;
 }
 
@@ -7475,7 +7490,7 @@ void install_html_media_canvas_post_boot(QuickJsVmState* vm) {
         "    const _useSvgOffBox = el => {\n"
         "      if (_isImgEmptyReq(el) || !_ensureImgProbed(el).isSvg || _resolveInlineStyleProp(el, 'width') || _resolveInlineStyleProp(el, 'height') || _resolveInlineStyleProp(el, 'min-width') || _resolveInlineStyleProp(el, 'min-height')) return false;\n"
         "      const pe = el.parentElement;\n"
-        "      if (pe && globalThis.getComputedStyle) {\n"
+        "      if (pe && pe.isConnected !== false && (!pe.ownerDocument || pe.ownerDocument.defaultView !== null) && globalThis.getComputedStyle) {\n"
         "        try {\n"
         "          const pd = _asciiLower(globalThis.getComputedStyle(pe).display || '');\n"
         "          if (pd === 'flex' || pd === 'inline-flex' || pd === 'grid' || pd === 'inline-grid' || pd === '-webkit-box' || pd === '-webkit-inline-box') return false;\n"

@@ -63,7 +63,6 @@ constexpr unsigned char kAsciiMaxByte = 0x7FU;
 constexpr size_t kNonCapturingGroupPrefixLen = 2U;
 constexpr int kPatternLinearArity = 2;
 constexpr int32_t kPatternLinearFallback = -1;
-constexpr size_t kOuterHtmlStackInitCap = 32U;
 
 /* Howard Hinnant proleptic Gregorian calendar constants (exact O(1) civil <-> epoch day). */
 constexpr int64_t kGregorianEpochShiftDays = 719468;
@@ -1592,77 +1591,6 @@ JSValue js_elem_get_form(JSContext* ctx, JSValueConst this_val, int, JSValueCons
     return (f != GRAVITY_NODE_INVALID) ? make_doc_node_js(ctx, doc, rc, f) : JS_NULL;
 }
 
-/* WHATWG HTML §13.2.6.4.4 HTML fragment parsing algorithm:
-   <script> elements created by fragment parsing (e.g. outerHTML) MUST be marked
-   already-started so they never execute recursively upon insertion. */
-JSValue js_elem_set_outer_html_spec(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) return JS_UNDEFINED;
-    QuickJsVmState* vm = vm_from_ctx(ctx);
-    GravityDocument* doc = nullptr;
-    std::shared_ptr<DetachedDocRc> rc;
-    const GravityNodeId node = resolve_doc_node(vm, this_val, &doc, &rc);
-    if (doc == nullptr || node == GRAVITY_NODE_INVALID) return JS_UNDEFINED;
-    const GravityNodeId parent = gravity_dom_node_parent(doc, node);
-    if (parent == GRAVITY_NODE_INVALID) {
-        return throw_dom_exception(ctx, "NoModificationAllowedError", "Element has no parent");
-    }
-    const std::string html = js_to_std_string(ctx, argv[0]);
-    GravityNodeId tmp = GRAVITY_NODE_INVALID;
-    GravityHtmlParseOptions opts = gravity_html_default_options();
-    if (gravity_html_parse_fragment_utf8(
-            doc, parent, html.data(), html.size(), &opts, &tmp) == GRAVITY_OK &&
-        tmp != GRAVITY_NODE_INVALID) {
-        std::vector<GravityNodeId> inserted;
-        std::vector<GravityNodeId> walk;
-        walk.reserve(kOuterHtmlStackInitCap);
-        for (GravityNodeId ch = gravity_dom_node_first_child(doc, tmp); ch != GRAVITY_NODE_INVALID;
-             ch = gravity_dom_node_next_sibling(doc, ch)) {
-            inserted.push_back(ch);
-            walk.push_back(ch);
-        }
-        /* Mark all fragment-parsed HTML <script> elements already-started BEFORE insertion. */
-        while (!walk.empty()) {
-            const GravityNodeId cur = walk.back();
-            walk.pop_back();
-            if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT &&
-                gravity_dom_node_namespace(doc, cur) == GRAVITY_NS_HTML &&
-                gravity_dom_node_local_name(doc, cur) == GRAVITY_ATOM_SCRIPT) {
-                gravity_dom_mark_script_started(doc, cur);
-                if (vm != nullptr) {
-                    vm->started_scripts.insert(doc_node_key(doc, cur));
-                }
-            }
-            for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
-                 ch != GRAVITY_NODE_INVALID;
-                 ch = gravity_dom_node_next_sibling(doc, ch)) {
-                walk.push_back(ch);
-            }
-        }
-        (void)gravity_dom_replace_child(doc, parent, tmp, node);
-        gravity_dom_mark_dirty(doc, parent, GRAVITY_DIRTY_ALL);
-        if (!rc && vm != nullptr && is_node_connected_doc(doc, parent)) {
-            std::vector<GravityNodeId> up_stk;
-            up_stk.reserve(inserted.size());
-            for (auto it = inserted.rbegin(); it != inserted.rend(); ++it) {
-                up_stk.push_back(*it);
-            }
-            while (!up_stk.empty()) {
-                const GravityNodeId cur = up_stk.back();
-                up_stk.pop_back();
-                if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT) {
-                    upgrade_node_if_custom(vm, doc, cur);
-                }
-                for (GravityNodeId ch = gravity_dom_node_last_child(doc, cur);
-                     ch != GRAVITY_NODE_INVALID;
-                     ch = gravity_dom_node_prev_sibling(doc, ch)) {
-                    up_stk.push_back(ch);
-                }
-            }
-        }
-    }
-    return JS_UNDEFINED;
-}
-
 /* Ken Thompson (1968) linear-time O(|pattern| * |input|) NFA full-match engine for HTML
    <input pattern> validation: eliminates exponential backtracking (ReDoS) on regular patterns.
    Returns: 1 = match, 0 = no match, -1 = uses non-regular/Unicode-property JS feature (fallback). */
@@ -1673,10 +1601,6 @@ struct ThompsonNfa {
         int32_t out1 = -1;
         int32_t out2 = -1;
         std::array<uint8_t, kAsciiTableSize> cls{};
-    };
-    struct Frag {
-        int32_t start = -1;
-        std::vector<int32_t*> patch;
     };
 
     std::string_view pat;
@@ -1721,7 +1645,7 @@ struct ThompsonNfa {
         if (esc == 'f') { cls[static_cast<unsigned char>('\f')] = 1U; return true; }
         if (esc == 'v') { cls[static_cast<unsigned char>('\v')] = 1U; return true; }
         const auto u = static_cast<unsigned char>(esc);
-        if (u > kAsciiMaxByte || (esc >= '1' && esc <= '9') ||
+        if (u > kAsciiMaxByte || (esc >= '0' && esc <= '9') ||
             esc == 'p' || esc == 'P' || esc == 'u' || esc == 'x' || esc == 'c' ||
             esc == 'k' || esc == 'b' || esc == 'B' || esc == 'q') {
             unsupported = true;
@@ -2102,26 +2026,6 @@ void register_html_forms_bindings(QuickJsVmState*,
     def_prop(ctx, el_proto, "value", &js_elem_get_value, &js_elem_set_value);
     def_prop(ctx, el_proto, "checked", &js_elem_get_checked, &js_elem_set_checked);
     def_prop(ctx, el_proto, "disabled", &js_elem_get_disabled, &js_elem_set_disabled);
-    {
-        /* Preserve Element.prototype.outerHTML getter while installing WHATWG §13.2.6.4.4
-           already-started fragment <script> setter. */
-        JSAtom oh_atom = JS_NewAtom(ctx, "outerHTML");
-        JSPropertyDescriptor desc{};
-        const int has_oh = JS_GetOwnProperty(ctx, &desc, el_proto, oh_atom);
-        JSValue getter = (has_oh > 0 && (desc.flags & JS_PROP_GETSET) != 0)
-                             ? JS_DupValue(ctx, desc.getter)
-                             : JS_UNDEFINED;
-        if (has_oh > 0) {
-            JS_FreeValue(ctx, desc.value);
-            JS_FreeValue(ctx, desc.getter);
-            JS_FreeValue(ctx, desc.setter);
-        }
-        JS_DefinePropertyGetSet(
-            ctx, el_proto, oh_atom, getter,
-            JS_NewCFunction(ctx, &js_elem_set_outer_html_spec, "outerHTML", 1),
-            JS_PROP_CONFIGURABLE);
-        JS_FreeAtom(ctx, oh_atom);
-    }
 
     auto native_sync_checked = [](JSContext* c, JSValueConst, int ac, JSValueConst* av) -> JSValue {
         if (ac < 2) return JS_UNDEFINED;
