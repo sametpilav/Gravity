@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -32,12 +34,15 @@ enum class DeferredColorSlot : size_t {
     TextDecorationColor = 6U,
     AccentColor = 7U,
     BackgroundImage = 8U,
-    Count = 9U
+    BoxShadow = 9U,
+    Count = 10U
 };
 
 struct DeferredNodeColorEntry {
     uint16_t implicit_cc_mask = 0U;
+    uint32_t box_shadow_cc_mask = 0U;
     std::array<std::vector<Token>, static_cast<size_t>(DeferredColorSlot::Count)> expr_tokens{};
+    std::array<std::vector<Token>, static_cast<size_t>(GRAVITY_CSS_MAX_SHADOWS) + 1U> box_shadow_color_tokens{};
 };
 
 struct DeferredCurrentColorCache {
@@ -309,6 +314,7 @@ uint8_t legacy_bg_clip_from_box_area(GravityCssBoxArea a) noexcept {
 
 bool parse_gradient_at_pos(const std::vector<std::vector<Token>>& pos_parts,
                            const GravityCssCalcContext& calc_ctx,
+                           const CssFontMetricHint* font_hint,
                            float basis_w_px,
                            float basis_h_px,
                            float& out_cx_pct,
@@ -333,14 +339,42 @@ bool parse_gradient_at_pos(const std::vector<std::vector<Token>>& pos_parts,
         pctx.percentage_basis_px = (basis > 0.0F) ? basis : -1.0F;
         GravityCssLength lv{};
         bool is_def = false;
-        if (parse_length_or_deferred_calc(t, pctx, false, lv, is_def)) {
-            if (lv.unit == GRAVITY_LEN_PERCENT) { out_pct = lv.value; return true; }
+        if (parse_length_or_deferred_calc(t, pctx, false, lv, is_def, font_hint)) {
+            if (lv.unit == GRAVITY_LEN_PERCENT) {
+                if (std::isnan(lv.value)) return false;
+                out_pct = lv.value;
+                return true;
+            }
             if (lv.unit == GRAVITY_LEN_PX) {
-                out_pct = (basis > 0.0F) ? ((lv.value / basis) * kGradFullPct) : kGradDefaultCenterPct;
+                if (std::isnan(lv.value)) return false;
+                if (std::isinf(lv.value)) {
+                    out_pct = (lv.value > 0.0F) ? std::numeric_limits<float>::infinity()
+                                                : -std::numeric_limits<float>::infinity();
+                    return true;
+                }
+                out_pct = (basis > 0.0F)
+                              ? static_cast<float>((static_cast<double>(lv.value) / static_cast<double>(basis)) *
+                                                   static_cast<double>(kGradFullPct))
+                              : kGradDefaultCenterPct;
                 return true;
             }
             if (lv.unit == GRAVITY_LEN_CALC) {
-                out_pct = (basis > 0.0F) ? (lv.percent + (lv.value / basis) * kGradFullPct) : lv.percent;
+                if (std::isnan(lv.value) || std::isnan(lv.percent)) return false;
+                if (std::isinf(lv.value) || std::isinf(lv.percent)) {
+                    if (std::isinf(lv.value) && std::isinf(lv.percent) &&
+                        std::signbit(lv.value) != std::signbit(lv.percent)) {
+                        return false;
+                    }
+                    const float sig = std::isinf(lv.value) ? lv.value : lv.percent;
+                    out_pct = (sig > 0.0F) ? std::numeric_limits<float>::infinity()
+                                           : -std::numeric_limits<float>::infinity();
+                    return true;
+                }
+                out_pct = (basis > 0.0F)
+                              ? static_cast<float>(static_cast<double>(lv.percent) +
+                                                   (static_cast<double>(lv.value) / static_cast<double>(basis)) *
+                                                       static_cast<double>(kGradFullPct))
+                              : lv.percent;
                 return true;
             }
         }
@@ -383,7 +417,8 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                               float& out_cx_pct,
                               float& out_cy_pct,
                               float basis_w_px = 0.0F,
-                              float basis_h_px = 0.0F) {
+                              float basis_h_px = 0.0F,
+                              const CssFontMetricHint* font_hint = nullptr) {
     out_grad = GravityCssGradient{};
     out_kind = GRAVITY_GRADIENT_LINEAR;
     out_repeating = false;
@@ -551,7 +586,7 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                     break;
                 }
                 GravityCssLength lv{};
-                if (parse_length_from_tokens(rem[k], calc_ctx, false, lv)) {
+                if (parse_length_from_tokens(rem[k], calc_ctx, false, lv, font_hint)) {
                     saw_radial_kw = true;
                     continue;
                 }
@@ -559,7 +594,7 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                 break;
             }
             if (ok_rad && saw_radial_kw) {
-                if (in_at && !parse_gradient_at_pos(at_pos, calc_ctx, basis_w_px, basis_h_px, out_cx_pct, out_cy_pct)) {
+                if (in_at && !parse_gradient_at_pos(at_pos, calc_ctx, font_hint, basis_w_px, basis_h_px, out_cx_pct, out_cy_pct)) {
                     return false;
                 }
                 out_grad.angle_deg = (is_circle ? kGradRadCircleBit : 0.0F) + extent_code;
@@ -592,7 +627,7 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                 break;
             }
             if (ok_conic && saw_conic_kw) {
-                if (in_at && !parse_gradient_at_pos(at_pos, calc_ctx, basis_w_px, basis_h_px, out_cx_pct, out_cy_pct)) {
+                if (in_at && !parse_gradient_at_pos(at_pos, calc_ctx, font_hint, basis_w_px, basis_h_px, out_cx_pct, out_cy_pct)) {
                     return false;
                 }
                 prelude_matched = true;
@@ -680,24 +715,41 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
         }
         GravityCssLength lv{};
         bool is_def = false;
-        if (!parse_length_or_deferred_calc(pt, calc_ctx, false, lv, is_def)) {
+        if (!parse_length_or_deferred_calc(pt, calc_ctx, false, lv, is_def, font_hint)) {
             return false;
         }
         if (lv.unit == GRAVITY_LEN_PERCENT) {
+            if (std::isnan(lv.value)) return false;
             out_pos = std::isfinite(lv.value) ? (lv.value / kGradFullPct)
-                                              : (lv.value > 0.0F ? kGradInfStopClamp : -kGradInfStopClamp);
+                                              : (lv.value > 0.0F ? std::numeric_limits<float>::infinity()
+                                                                 : -std::numeric_limits<float>::infinity());
             out_is_px = false;
             return true;
         }
         if (lv.unit == GRAVITY_LEN_PX) {
+            if (std::isnan(lv.value)) return false;
             out_pos = std::isfinite(lv.value) ? lv.value
-                                              : (lv.value > 0.0F ? kGradInfStopClamp : -kGradInfStopClamp);
+                                              : (lv.value > 0.0F ? std::numeric_limits<float>::infinity()
+                                                                 : -std::numeric_limits<float>::infinity());
             out_is_px = true;
             return true;
         }
         if (lv.unit == GRAVITY_LEN_CALC) {
-            out_pos = std::isfinite(lv.percent) ? (lv.percent / kGradFullPct) : 0.0F;
-            out_off_px = std::isfinite(lv.value) ? lv.value : 0.0F;
+            if (std::isnan(lv.value) || std::isnan(lv.percent)) return false;
+            if (std::isinf(lv.value) || std::isinf(lv.percent)) {
+                if (std::isinf(lv.value) && std::isinf(lv.percent) &&
+                    std::signbit(lv.value) != std::signbit(lv.percent)) {
+                    return false;
+                }
+                const float sig = std::isinf(lv.percent) ? lv.percent : lv.value;
+                out_pos = (sig > 0.0F) ? std::numeric_limits<float>::infinity()
+                                       : -std::numeric_limits<float>::infinity();
+                out_off_px = 0.0F;
+                out_is_px = std::isinf(lv.value) && !std::isinf(lv.percent);
+                return true;
+            }
+            out_pos = lv.percent / kGradFullPct;
+            out_off_px = lv.value;
             out_is_px = false;
             return true;
         }
@@ -763,38 +815,6 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
     out_grad.hue_interpolation = explicit_hue;
     out_grad.srgb_linear = (final_space == GRAVITY_COLOR_SPACE_SRGB_LINEAR);
 
-    /* CSS Color 4 §12.2: carry forward missing components (`none` / powerless analogous channels)
-       between adjacent stops in the interpolation space before quantizing into C11 stop slots. */
-    if (any_missing_channel && raw_stops.size() >= 2U) {
-        const CssColorSpace interp_sp = to_internal_color_space(final_space);
-        std::vector<CssColorValue> conv(raw_stops.size());
-        for (size_t i = 0U; i < raw_stops.size(); ++i) {
-            if (!raw_stops[i].is_hint) {
-                conv[i] = convert_css_color(raw_stops[i].cv, interp_sp, true);
-            }
-        }
-        for (size_t i = 0U; i < raw_stops.size(); ++i) {
-            if (raw_stops[i].is_hint || !conv[i].has_missing_channel()) continue;
-            size_t neighbor = i;
-            if (i + 1U < raw_stops.size() && !raw_stops[i + 1U].is_hint) neighbor = i + 1U;
-            else if (i > 0U && !raw_stops[i - 1U].is_hint) neighbor = i - 1U;
-            if (neighbor != i) {
-                CssColorValue filled = conv[i];
-                for (size_t ch = 0U; ch < 3U; ++ch) {
-                    if (filled.missing[ch] && !conv[neighbor].missing[ch]) {
-                        filled.c[ch] = conv[neighbor].c[ch];
-                        filled.missing[ch] = false;
-                    }
-                }
-                if (filled.missing_alpha && !conv[neighbor].missing_alpha) {
-                    filled.alpha = conv[neighbor].alpha;
-                    filled.missing_alpha = false;
-                }
-                raw_stops[i].color = css_color_to_u8(filled);
-            }
-        }
-    }
-
     /* Fold color hints into stop list (if hint sits between two percentage/implicit stops, emit midpoint). */
     std::vector<RawStop> final_stops;
     final_stops.reserve(raw_stops.size());
@@ -822,61 +842,170 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                 mid.color.b = static_cast<uint8_t>(std::clamp(std::lround((a.color.b * aa + b.color.b * ab) * inv), 0L, kChanMaxL));
                 mid.color.a = static_cast<uint8_t>(std::clamp(std::lround(am * static_cast<float>(GRAVITY_CSS_CHANNEL_MAX)), 0L, kChanMaxL));
             }
+            mid.cv = css_color_from_u8(mid.color);
             final_stops.push_back(mid);
         }
     }
 
-    /* CSS Color 4 §12: when stops are non-legacy / wide-gamut or interpolated in a polar/wide-gamut
-       space with relative positions, pre-sample intermediate stops in full double-precision CssColorSpace
-       before sRGB gamut mapping so wide-gamut chroma and polar hue arcs are preserved accurately within
-       the 16-stop C11 ABI without post-quantization hue drift. */
     constexpr float kGradOffsetEps = 1.0e-4F;
     constexpr float kGradSegSpanEps = 1.0e-5F;
     constexpr double kGradPremulAlphaEps = 1.0e-7;
     constexpr double kGradOpaqueAlphaEps = 1.0e-6;
+    constexpr double kGradChannelDiffEps = 1.0e-9;
+
     const bool all_relative_stops = [&]() noexcept {
         for (const RawStop& rs : final_stops) {
-            if (rs.is_length_px || std::fabs(rs.offset_px) > kGradOffsetEps) return false;
+            if (rs.is_length_px || std::fabs(rs.offset_px) > kGradOffsetEps ||
+                (rs.has_position && !std::isfinite(rs.position))) {
+                return false;
+            }
+        }
+        return !final_stops.empty();
+    }();
+    const bool all_px_stops = [&]() noexcept {
+        if (final_stops.size() < 2U) return false;
+        if (!final_stops.front().has_position || !final_stops.back().has_position) return false;
+        for (const RawStop& rs : final_stops) {
+            if (rs.has_position && (!rs.is_length_px || !std::isfinite(rs.position))) return false;
+            if (std::fabs(rs.offset_px) > kGradOffsetEps) return false;
         }
         return true;
     }();
-    const bool is_polar_interp =
-        (final_space == GRAVITY_COLOR_SPACE_LCH || final_space == GRAVITY_COLOR_SPACE_OKLCH ||
-         final_space == GRAVITY_COLOR_SPACE_HSL || final_space == GRAVITY_COLOR_SPACE_HWB);
-    if (all_relative_stops && (any_non_legacy || is_polar_interp) &&
-        final_stops.size() >= 2U && final_stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS)) {
-        /* Resolve CSS Images 4 §3.4.3 stop positions before densification. */
-        std::vector<float> pos(final_stops.size(), 0.0F);
-        for (size_t i = 0U; i < final_stops.size(); ++i) {
-            pos[i] = final_stops[i].position;
+    const bool can_resolve_positions = (all_relative_stops || all_px_stops);
+    auto resolve_uniform_stop_positions = [&](std::vector<RawStop>& stops) {
+        if (stops.empty()) return;
+        std::vector<float> pos(stops.size(), 0.0F);
+        for (size_t i = 0U; i < stops.size(); ++i) {
+            pos[i] = stops[i].position;
         }
-        if (!final_stops[0].has_position) { pos[0] = 0.0F; final_stops[0].has_position = true; }
-        const size_t last_i = final_stops.size() - 1U;
-        if (!final_stops[last_i].has_position) { pos[last_i] = 1.0F; final_stops[last_i].has_position = true; }
+        if (!stops[0].has_position) { pos[0] = 0.0F; stops[0].has_position = true; }
+        const size_t last_i = stops.size() - 1U;
+        if (!stops[last_i].has_position) { pos[last_i] = 1.0F; stops[last_i].has_position = true; }
         float max_so_far = pos[0];
-        for (size_t i = 1U; i < final_stops.size(); ++i) {
-            if (final_stops[i].has_position) {
+        for (size_t i = 1U; i < stops.size(); ++i) {
+            if (stops[i].has_position) {
                 if (pos[i] < max_so_far) pos[i] = max_so_far;
                 else max_so_far = pos[i];
             }
         }
-        for (size_t i = 0U; i < final_stops.size(); ++i) {
-            if (final_stops[i].has_position) continue;
+        for (size_t i = 0U; i < stops.size(); ++i) {
+            if (stops[i].has_position) continue;
             const size_t prev = i - 1U;
             size_t next = i + 1U;
-            while (next < final_stops.size() && !final_stops[next].has_position) ++next;
-            if (next < final_stops.size()) {
+            while (next < stops.size() && !stops[next].has_position) ++next;
+            if (next < stops.size()) {
                 const float span = pos[next] - pos[prev];
                 const size_t gap = next - prev;
                 for (size_t k = 1U; k < gap; ++k) {
                     pos[prev + k] = pos[prev] + span * (static_cast<float>(k) / static_cast<float>(gap));
-                    final_stops[prev + k].has_position = true;
+                    stops[prev + k].has_position = true;
+                    stops[prev + k].is_length_px = all_px_stops;
                 }
             }
         }
-        for (size_t i = 0U; i < final_stops.size(); ++i) final_stops[i].position = pos[i];
+        for (size_t i = 0U; i < stops.size(); ++i) stops[i].position = pos[i];
+    };
 
-        const CssColorSpace interp_sp = to_internal_color_space(final_space);
+    /* CSS Color 4 §12.2: carry forward missing (`none`) and powerless analogous components
+       in the interpolation color space, splitting interior stops whose left/right neighbors
+       supply different values for a missing channel. */
+    const CssColorSpace interp_sp = to_internal_color_space(final_space);
+    bool any_conv_missing = any_missing_channel;
+    std::vector<CssColorValue> conv(final_stops.size());
+    for (size_t i = 0U; i < final_stops.size(); ++i) {
+        conv[i] = convert_css_color(final_stops[i].cv, interp_sp, true);
+        if (conv[i].has_missing_channel()) any_conv_missing = true;
+    }
+    if (any_conv_missing && final_stops.size() >= 2U) {
+        if (can_resolve_positions) {
+            resolve_uniform_stop_positions(final_stops);
+        }
+        auto fill_from_neighbor = [](const CssColorValue& base, const CssColorValue& nb) noexcept -> CssColorValue {
+            CssColorValue r = base;
+            for (size_t ch = 0U; ch < 3U; ++ch) {
+                if (r.missing[ch]) {
+                    r.c[ch] = nb.missing[ch] ? 0.0 : nb.c[ch];
+                    r.missing[ch] = false;
+                }
+            }
+            if (r.missing_alpha) {
+                r.alpha = nb.missing_alpha ? 0.0 : nb.alpha;
+                r.missing_alpha = false;
+            }
+            return r;
+        };
+        auto filled_differs = [&](const CssColorValue& orig,
+                                  const CssColorValue& a,
+                                  const CssColorValue& b) noexcept -> bool {
+            for (size_t ch = 0U; ch < 3U; ++ch) {
+                if (orig.missing[ch] && std::fabs(a.c[ch] - b.c[ch]) > kGradChannelDiffEps) return true;
+            }
+            if (orig.missing_alpha && std::fabs(a.alpha - b.alpha) > kGradChannelDiffEps) return true;
+            return false;
+        };
+        std::vector<RawStop> split_stops;
+        split_stops.reserve(final_stops.size() * 2U);
+        for (size_t i = 0U; i < final_stops.size(); ++i) {
+            if (!conv[i].has_missing_channel()) {
+                split_stops.push_back(final_stops[i]);
+                continue;
+            }
+            if (i == 0U) {
+                RawStop rs = final_stops[i];
+                rs.cv = fill_from_neighbor(conv[i], conv[1U]);
+                rs.color = css_color_to_u8(rs.cv);
+                split_stops.push_back(rs);
+            } else if (i + 1U == final_stops.size()) {
+                RawStop rs = final_stops[i];
+                rs.cv = fill_from_neighbor(conv[i], conv[i - 1U]);
+                rs.color = css_color_to_u8(rs.cv);
+                split_stops.push_back(rs);
+            } else {
+                const CssColorValue left_cv = fill_from_neighbor(conv[i], conv[i - 1U]);
+                const CssColorValue right_cv = fill_from_neighbor(conv[i], conv[i + 1U]);
+                RawStop ls = final_stops[i];
+                ls.cv = left_cv;
+                ls.color = css_color_to_u8(left_cv);
+                split_stops.push_back(ls);
+                if (filled_differs(conv[i], left_cv, right_cv) && final_stops[i].has_position) {
+                    RawStop rs = final_stops[i];
+                    rs.cv = right_cv;
+                    rs.color = css_color_to_u8(right_cv);
+                    split_stops.push_back(rs);
+                }
+            }
+        }
+        final_stops = std::move(split_stops);
+    }
+
+    /* CSS Color 4 §12: pre-sample intermediate stops in full double-precision CssColorSpace
+       before sRGB gamut mapping when stops have non-legacy wide-gamut values, missing channels,
+       or relative polar interpolation; keep in-gamut legacy px-stop polar gradients (e.g. HSL/HWB)
+       on the exact per-pixel rasterizer evaluator to avoid piecewise chord approximation error. */
+    const bool is_polar_interp =
+        (final_space == GRAVITY_COLOR_SPACE_LCH || final_space == GRAVITY_COLOR_SPACE_OKLCH ||
+         final_space == GRAVITY_COLOR_SPACE_HSL || final_space == GRAVITY_COLOR_SPACE_HWB);
+    const bool any_out_of_srgb_gamut = [&]() noexcept {
+        constexpr double kSrgbGamutSlack = 1.0e-5;
+        for (const RawStop& rs : final_stops) {
+            if (rs.cv.is_legacy_srgb) continue;
+            const CssColorValue srgb_c = convert_css_color(rs.cv, CssColorSpace::Srgb, false);
+            for (size_t ch = 0U; ch < 3U; ++ch) {
+                if (!srgb_c.missing[ch] &&
+                    (srgb_c.c[ch] < -kSrgbGamutSlack || srgb_c.c[ch] > 1.0 + kSrgbGamutSlack)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }();
+    const bool need_dense_presample =
+        (all_relative_stops && (any_non_legacy || is_polar_interp || any_conv_missing)) ||
+        (all_px_stops && (any_out_of_srgb_gamut || any_missing_channel));
+    if (need_dense_presample &&
+        final_stops.size() >= 2U && final_stops.size() < static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS)) {
+        resolve_uniform_stop_positions(final_stops);
+
         const int hue_idx =
             (interp_sp == CssColorSpace::Hsl || interp_sp == CssColorSpace::Hwb)
                 ? 0
@@ -950,32 +1079,43 @@ bool parse_gradient_visual_fx(const std::vector<Token>& raw_tokens,
                         if (m0 && m1) {
                             mid_cv.c[ch] = 0.0;
                             mid_cv.missing[ch] = true;
-                        } else if (m0) {
-                            mid_cv.c[ch] = c1.c[ch];
-                        } else if (m1) {
-                            mid_cv.c[ch] = c0.c[ch];
-                        } else if (static_cast<int>(ch) == hue_idx) {
-                            mid_cv.c[ch] = interp_hue_d(c0.c[ch], c1.c[ch], u);
-                        } else if (out_a > kGradPremulAlphaEps &&
-                                   (a0 < 1.0 - kGradOpaqueAlphaEps || a1 < 1.0 - kGradOpaqueAlphaEps)) {
-                            mid_cv.c[ch] = (c0.c[ch] * a0 * w0 + c1.c[ch] * a1 * u) / out_a;
                         } else {
-                            mid_cv.c[ch] = c0.c[ch] * w0 + c1.c[ch] * u;
+                            /* CSS Color 4 §12.2 & §12.4: carry forward missing channel before hue/linear interp. */
+                            const double v0 = m0 ? c1.c[ch] : c0.c[ch];
+                            const double v1 = m1 ? c0.c[ch] : c1.c[ch];
+                            if (static_cast<int>(ch) == hue_idx) {
+                                mid_cv.c[ch] = interp_hue_d(v0, v1, u);
+                            } else if (out_a > kGradPremulAlphaEps &&
+                                       (a0 < 1.0 - kGradOpaqueAlphaEps || a1 < 1.0 - kGradOpaqueAlphaEps)) {
+                                mid_cv.c[ch] = (v0 * a0 * w0 + v1 * a1 * u) / out_a;
+                            } else {
+                                mid_cv.c[ch] = v0 * w0 + v1 * u;
+                            }
                         }
                     }
                     RawStop ms{};
                     ms.cv = mid_cv;
                     ms.color = css_color_to_u8(mid_cv);
                     ms.position = p0 + (p1 - p0) * static_cast<float>(u);
+                    ms.is_length_px = all_px_stops;
                     ms.has_position = true;
                     dense.push_back(ms);
                 }
             }
             final_stops = std::move(dense);
-            /* Use Cartesian OKLab between dense gamut-mapped samples to prevent polar hue-wrap artifacts. */
-            out_grad.color_space = GRAVITY_COLOR_SPACE_OKLAB;
+            /* Preserve linear sRGB/sRGB-linear interpolation when requested; use Cartesian OKLab
+               between dense gamut-mapped wide-gamut/polar samples to prevent polar hue-wrap artifacts. */
+            if (final_space == GRAVITY_COLOR_SPACE_SRGB) {
+                out_grad.color_space = GRAVITY_COLOR_SPACE_SRGB;
+                out_grad.srgb_linear = false;
+            } else if (final_space == GRAVITY_COLOR_SPACE_SRGB_LINEAR) {
+                out_grad.color_space = GRAVITY_COLOR_SPACE_SRGB_LINEAR;
+                out_grad.srgb_linear = true;
+            } else {
+                out_grad.color_space = GRAVITY_COLOR_SPACE_OKLAB;
+                out_grad.srgb_linear = false;
+            }
             out_grad.hue_interpolation = GRAVITY_HUE_INTERP_SHORTER;
-            out_grad.srgb_linear = false;
         }
     }
 
@@ -1021,6 +1161,25 @@ constexpr float kClipRadModeFarthestSide = 2.0F;
 constexpr float kClipRadModeClosestCorner = 3.0F;
 constexpr float kClipRadModeFarthestCorner = 4.0F;
 constexpr float kClipDefaultCenterFrac = 0.5F;
+constexpr float kClipHalfBorderBoxFlag = 1.0F;
+constexpr float kClipHalfFactor = 0.5F;
+constexpr float kClipSqrt2 = 1.4142135623730950488F;
+constexpr size_t kClipInsetTopPctIdx = 0U;
+constexpr size_t kClipInsetTopPxIdx = 1U;
+constexpr size_t kClipInsetRightPctIdx = 2U;
+constexpr size_t kClipInsetRightPxIdx = 3U;
+constexpr size_t kClipInsetBottomPctIdx = 4U;
+constexpr size_t kClipInsetBottomPxIdx = 5U;
+constexpr size_t kClipInsetLeftPctIdx = 6U;
+constexpr size_t kClipInsetLeftPxIdx = 7U;
+constexpr size_t kClipInsetRxBaseIdx = 8U;
+constexpr size_t kClipInsetRyBaseIdx = 16U;
+constexpr size_t kClipInsetHasRadIdx = 24U;
+constexpr size_t kClipHbTopIdx = 10U;
+constexpr size_t kClipHbRightIdx = 11U;
+constexpr size_t kClipHbBottomIdx = 12U;
+constexpr size_t kClipHbLeftIdx = 13U;
+constexpr size_t kClipHbFlagIdx = 14U;
 constexpr size_t kMaskMetaSig0Idx = static_cast<size_t>(GRAVITY_CSS_URL_MAX) - 5U;
 constexpr size_t kMaskMetaSig1Idx = static_cast<size_t>(GRAVITY_CSS_URL_MAX) - 4U;
 constexpr size_t kMaskMetaRepXIdx = static_cast<size_t>(GRAVITY_CSS_URL_MAX) - 3U;
@@ -1536,8 +1695,10 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
                                const GravityCssCalcContext& calc_ctx,
                                const CssFontMetricHint& font_hint,
                                const GravityComputedStyle& style,
+                               GravityCssBoxSizing eff_box_sizing,
                                float effective_zoom,
-                               GravityCssClipPath& out_cp) {
+                               GravityCssClipPath& out_cp,
+                               const std::array<GravityStyleTree::BorderRadiusPair, 4>* corner_pairs = nullptr) {
     out_cp = GravityCssClipPath{};
     const auto toks = trim_ws_token_edges(raw_tokens);
     if (toks.empty()) return false;
@@ -1548,11 +1709,20 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
 
     GravityCssBoxArea ref_box = GRAVITY_BOX_AREA_BORDER_BOX;
     bool has_ref_box = false;
+    bool is_half_border_box = false;
     const std::vector<Token>* shape_grp = nullptr;
     for (const auto& g : groups) {
         if (g.size() == 1U && g[0].kind == TokenKind::Ident) {
+            const std::string lw = ascii_lower(g[0].text);
+            if (lw == "half-border-box") {
+                if (has_ref_box) return false;
+                ref_box = GRAVITY_BOX_AREA_BORDER_BOX;
+                has_ref_box = true;
+                is_half_border_box = true;
+                continue;
+            }
             GravityCssBoxArea b{};
-            if (parse_clip_geometry_box_kw(ascii_lower(g[0].text), b)) {
+            if (parse_clip_geometry_box_kw(lw, b)) {
                 if (has_ref_box) return false;
                 ref_box = b;
                 has_ref_box = true;
@@ -1568,12 +1738,96 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
         return false;
     }
 
+    const float hb_t = is_half_border_box && style.border_width.top.unit == GRAVITY_LEN_PX
+                           ? (std::max(0.0F, style.border_width.top.value) * kClipHalfFactor)
+                           : 0.0F;
+    const float hb_r = is_half_border_box && style.border_width.right.unit == GRAVITY_LEN_PX
+                           ? (std::max(0.0F, style.border_width.right.value) * kClipHalfFactor)
+                           : 0.0F;
+    const float hb_b = is_half_border_box && style.border_width.bottom.unit == GRAVITY_LEN_PX
+                           ? (std::max(0.0F, style.border_width.bottom.value) * kClipHalfFactor)
+                           : 0.0F;
+    const float hb_l = is_half_border_box && style.border_width.left.unit == GRAVITY_LEN_PX
+                           ? (std::max(0.0F, style.border_width.left.value) * kClipHalfFactor)
+                           : 0.0F;
+
     out_cp.reference_box = ref_box;
     if (shape_grp == nullptr) {
         if (!has_ref_box) return false;
+        if (is_half_border_box) {
+            /* CSS Shapes 1 §2.2 / CSS Masking 1: half-border-box is inset by half each border width,
+               with corner radii reduced by half the corresponding adjacent border width, clamped to 0. */
+            out_cp.kind = GRAVITY_CLIP_PATH_INSET;
+            out_cp.point_count = kClipExtParamsTag;
+            out_cp.poly_xy[kClipInsetTopPctIdx] = 0.0F;    out_cp.poly_xy[kClipInsetTopPxIdx] = hb_t;
+            out_cp.poly_xy[kClipInsetRightPctIdx] = 0.0F;  out_cp.poly_xy[kClipInsetRightPxIdx] = hb_r;
+            out_cp.poly_xy[kClipInsetBottomPctIdx] = 0.0F; out_cp.poly_xy[kClipInsetBottomPxIdx] = hb_b;
+            out_cp.poly_xy[kClipInsetLeftPctIdx] = 0.0F;   out_cp.poly_xy[kClipInsetLeftPxIdx] = hb_l;
+            const float adj_h[4]{hb_l, hb_r, hb_r, hb_l};
+            const float adj_v[4]{hb_t, hb_t, hb_b, hb_b};
+            const float br_fallback[4]{
+                style.border_radius.top_left, style.border_radius.top_right,
+                style.border_radius.bottom_right, style.border_radius.bottom_left};
+            bool any_r = false;
+            for (size_t c = 0U; c < 4U; ++c) {
+                float rh_pct = 0.0F, rh_px = br_fallback[c];
+                float rv_pct = 0.0F, rv_px = br_fallback[c];
+                if (corner_pairs != nullptr) {
+                    const GravityCssLength& lh = (*corner_pairs)[c].horiz;
+                    const GravityCssLength& lv = (*corner_pairs)[c].vert;
+                    if (lh.unit == GRAVITY_LEN_PERCENT) { rh_pct = lh.value / kGradFullPct; rh_px = 0.0F; }
+                    else if (lh.unit == GRAVITY_LEN_CALC) { rh_pct = lh.percent / kGradFullPct; rh_px = lh.value; }
+                    else if (lh.unit == GRAVITY_LEN_PX) { rh_pct = 0.0F; rh_px = lh.value; }
+                    if (lv.unit == GRAVITY_LEN_PERCENT) { rv_pct = lv.value / kGradFullPct; rv_px = 0.0F; }
+                    else if (lv.unit == GRAVITY_LEN_CALC) { rv_pct = lv.percent / kGradFullPct; rv_px = lv.value; }
+                    else if (lv.unit == GRAVITY_LEN_PX) { rv_pct = 0.0F; rv_px = lv.value; }
+                }
+                const float eff_rh_px = (rh_pct > 0.0F) ? (rh_px - adj_h[c]) : std::max(0.0F, rh_px - adj_h[c]);
+                const float eff_rv_px = (rv_pct > 0.0F) ? (rv_px - adj_v[c]) : std::max(0.0F, rv_px - adj_v[c]);
+                out_cp.poly_xy[kClipInsetRxBaseIdx + c * 2U + 0U] = rh_pct;
+                out_cp.poly_xy[kClipInsetRxBaseIdx + c * 2U + 1U] = eff_rh_px;
+                out_cp.poly_xy[kClipInsetRyBaseIdx + c * 2U + 0U] = rv_pct;
+                out_cp.poly_xy[kClipInsetRyBaseIdx + c * 2U + 1U] = eff_rv_px;
+                out_cp.inset_radii[c] = std::max(0.0F, eff_rh_px);
+                if (rh_pct > 0.0F || eff_rh_px > 0.0F || rv_pct > 0.0F || eff_rv_px > 0.0F) {
+                    any_r = true;
+                }
+            }
+            out_cp.poly_xy[kClipInsetHasRadIdx] = any_r ? 1.0F : 0.0F;
+            return true;
+        }
         out_cp.kind = GRAVITY_CLIP_PATH_BOX_ONLY;
         return true;
     }
+
+    auto resolve_shape_ref_box_px = [&](float& out_ref_w, float& out_ref_h) noexcept {
+        const float bw = (style.width.unit == GRAVITY_LEN_PX && style.width.value > 0.0F) ? style.width.value : 0.0F;
+        const float bh = (style.height.unit == GRAVITY_LEN_PX && style.height.value > 0.0F) ? style.height.value : 0.0F;
+        const float pl = (style.padding.left.unit == GRAVITY_LEN_PX) ? style.padding.left.value : 0.0F;
+        const float pr = (style.padding.right.unit == GRAVITY_LEN_PX) ? style.padding.right.value : 0.0F;
+        const float pt = (style.padding.top.unit == GRAVITY_LEN_PX) ? style.padding.top.value : 0.0F;
+        const float pb = (style.padding.bottom.unit == GRAVITY_LEN_PX) ? style.padding.bottom.value : 0.0F;
+        const float bl = (style.border_width.left.unit == GRAVITY_LEN_PX) ? style.border_width.left.value : 0.0F;
+        const float br = (style.border_width.right.unit == GRAVITY_LEN_PX) ? style.border_width.right.value : 0.0F;
+        const float bt = (style.border_width.top.unit == GRAVITY_LEN_PX) ? style.border_width.top.value : 0.0F;
+        const float bb = (style.border_width.bottom.unit == GRAVITY_LEN_PX) ? style.border_width.bottom.value : 0.0F;
+        out_ref_w = bw;
+        out_ref_h = bh;
+        if (bw > 0.0F && bh > 0.0F) {
+            const float pad_w = (eff_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? std::max(0.0F, bw - bl - br) : (bw + pl + pr);
+            const float pad_h = (eff_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? std::max(0.0F, bh - bt - bb) : (bh + pt + pb);
+            const float border_w = (eff_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? bw : (bw + pl + pr + bl + br);
+            const float border_h = (eff_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? bh : (bh + pt + pb + bt + bb);
+            const float content_w = std::max(0.0F, pad_w - pl - pr);
+            const float content_h = std::max(0.0F, pad_h - pt - pb);
+            if (is_half_border_box) {
+                out_ref_w = std::max(0.0F, border_w - hb_l - hb_r);
+                out_ref_h = std::max(0.0F, border_h - hb_t - hb_b);
+            } else if (ref_box == GRAVITY_BOX_AREA_PADDING_BOX) { out_ref_w = pad_w; out_ref_h = pad_h; }
+            else if (ref_box == GRAVITY_BOX_AREA_CONTENT_BOX) { out_ref_w = content_w; out_ref_h = content_h; }
+            else { out_ref_w = border_w; out_ref_h = border_h; }
+        }
+    };
 
     const std::string fn = ascii_lower((*shape_grp)[0].text);
     std::vector<Token> inner(shape_grp->begin() + 1U, shape_grp->end() - 1U);
@@ -1640,10 +1894,23 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
             bottom = ClipAffineCoord{1.0F - y.pct_frac - h.pct_frac, -(y.px + h.px)};
         }
 
+        if (is_half_border_box) {
+            top = ClipAffineCoord{top.pct_frac, hb_t + top.px - top.pct_frac * (hb_t + hb_b)};
+            bottom = ClipAffineCoord{bottom.pct_frac, hb_b + bottom.px - bottom.pct_frac * (hb_t + hb_b)};
+            left = ClipAffineCoord{left.pct_frac, hb_l + left.px - left.pct_frac * (hb_l + hb_r)};
+            right = ClipAffineCoord{right.pct_frac, hb_r + right.px - right.pct_frac * (hb_l + hb_r)};
+        }
+
         std::array<ClipAffineCoord, 4> rx{}, ry{};
         bool any_r = false;
         if (in_round) {
             if (!parse_clip_round_radii(round_parts, calc_ctx, font_hint, rx, ry, any_r)) return false;
+            if (is_half_border_box) {
+                for (size_t c = 0U; c < 4U; ++c) {
+                    rx[c].px -= rx[c].pct_frac * (hb_l + hb_r);
+                    ry[c].px -= ry[c].pct_frac * (hb_t + hb_b);
+                }
+            }
         }
         out_cp.kind = GRAVITY_CLIP_PATH_INSET;
         out_cp.point_count = kClipExtParamsTag;
@@ -1707,6 +1974,11 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
             out_cp.poly_xy[2] = cy.pct_frac; out_cp.poly_xy[3] = cy.px;
             out_cp.poly_xy[4] = rmode;
             out_cp.poly_xy[5] = rc.pct_frac; out_cp.poly_xy[6] = rc.px;
+            if (is_half_border_box) {
+                out_cp.poly_xy[kClipHbTopIdx] = hb_t; out_cp.poly_xy[kClipHbRightIdx] = hb_r;
+                out_cp.poly_xy[kClipHbBottomIdx] = hb_b; out_cp.poly_xy[kClipHbLeftIdx] = hb_l;
+                out_cp.poly_xy[kClipHbFlagIdx] = kClipHalfBorderBoxFlag;
+            }
             return true;
         }
         /* ellipse() */
@@ -1725,6 +1997,11 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
         out_cp.poly_xy[2] = cy.pct_frac; out_cp.poly_xy[3] = cy.px;
         out_cp.poly_xy[4] = rx_mode; out_cp.poly_xy[5] = rxc.pct_frac; out_cp.poly_xy[6] = rxc.px;
         out_cp.poly_xy[7] = ry_mode; out_cp.poly_xy[8] = ryc.pct_frac; out_cp.poly_xy[9] = ryc.px;
+        if (is_half_border_box) {
+            out_cp.poly_xy[kClipHbTopIdx] = hb_t; out_cp.poly_xy[kClipHbRightIdx] = hb_r;
+            out_cp.poly_xy[kClipHbBottomIdx] = hb_b; out_cp.poly_xy[kClipHbLeftIdx] = hb_l;
+            out_cp.poly_xy[kClipHbFlagIdx] = kClipHalfBorderBoxFlag;
+        }
         return true;
     }
 
@@ -1732,15 +2009,44 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
         const auto args = split_tokens_by_comma(inner);
         if (args.empty()) return false;
         size_t start_arg = 0U;
-        const auto a0 = trim_ws_token_edges(args[0]);
-        if (a0.size() == 1U && a0[0].kind == TokenKind::Ident) {
-            const std::string fr = ascii_lower(a0[0].text);
-            if (fr == "evenodd") { out_cp.evenodd = true; start_arg = 1U; }
-            else if (fr == "nonzero") { out_cp.evenodd = false; start_arg = 1U; }
-            else return false;
+        bool has_round = false;
+        ClipAffineCoord round_rad{};
+        {
+            /* CSS Shapes 1 & 2 §3.1: optional [<fill-rule>]? [round <length>]? prelude before vertex list. */
+            const auto p0 = split_tokens_by_space(args[0]);
+            size_t pi = 0U;
+            bool saw_fill = false;
+            bool saw_round = false;
+            bool ok_pre = true;
+            while (pi < p0.size()) {
+                if (!saw_fill && p0[pi].size() == 1U && p0[pi][0].kind == TokenKind::Ident) {
+                    const std::string fr = ascii_lower(p0[pi][0].text);
+                    if (fr == "evenodd") { out_cp.evenodd = true; saw_fill = true; ++pi; continue; }
+                    if (fr == "nonzero") { out_cp.evenodd = false; saw_fill = true; ++pi; continue; }
+                }
+                if (!saw_round && p0[pi].size() == 1U && p0[pi][0].kind == TokenKind::Ident &&
+                    ascii_lower(p0[pi][0].text) == "round" && pi + 1U < p0.size()) {
+                    ClipAffineCoord rr{};
+                    if (parse_clip_affine_length(p0[pi + 1U], calc_ctx, font_hint, rr) &&
+                        !(rr.pct_frac < 0.0F && rr.px <= 0.0F) && !(rr.px < 0.0F && rr.pct_frac <= 0.0F)) {
+                        round_rad = rr;
+                        saw_round = true;
+                        pi += 2U;
+                        continue;
+                    }
+                    return false;
+                }
+                ok_pre = false;
+                break;
+            }
+            if (ok_pre && (saw_fill || saw_round)) {
+                start_arg = 1U;
+                has_round = saw_round;
+            }
         }
         constexpr size_t kMaxPolyVerts = static_cast<size_t>(GRAVITY_CSS_CLIP_PATH_MAX_SEGMENTS) / 2U;
-        size_t vcount = 0U;
+        std::vector<std::pair<ClipAffineCoord, ClipAffineCoord>> verts;
+        verts.reserve(args.size());
         for (size_t ai = start_arg; ai < args.size(); ++ai) {
             const auto pts = split_tokens_by_space(args[ai]);
             if (pts.size() != 2U) return false;
@@ -1749,15 +2055,152 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
                 !parse_clip_affine_length(pts[1], calc_ctx, font_hint, vy)) {
                 return false;
             }
-            if (vcount < kMaxPolyVerts) {
-                out_cp.path_xy[vcount * 4U + 0U] = vx.pct_frac;
-                out_cp.path_xy[vcount * 4U + 1U] = vx.px;
-                out_cp.path_xy[vcount * 4U + 2U] = vy.pct_frac;
-                out_cp.path_xy[vcount * 4U + 3U] = vy.px;
-                ++vcount;
+            if (is_half_border_box) {
+                vx = ClipAffineCoord{vx.pct_frac, hb_l + vx.px - vx.pct_frac * (hb_l + hb_r)};
+                vy = ClipAffineCoord{vy.pct_frac, hb_t + vy.px - vy.pct_frac * (hb_t + hb_b)};
+            }
+            verts.emplace_back(vx, vy);
+        }
+        if (verts.size() < 3U) return false;
+        if (has_round) {
+            float ref_w = 0.0F, ref_h = 0.0F;
+            resolve_shape_ref_box_px(ref_w, ref_h);
+            constexpr float kPolyMinEdgeEps = 1.0e-4F;
+            constexpr double kPolyMinSinEps = 1.0e-5;
+            /* CSS Shapes 2: an axis-aligned 4-vertex polygon(round R, ...) is geometrically
+               identical to inset(t r b l round R); emit exact analytical rounded-box SDF. */
+            if (verts.size() == 4U) {
+                auto coord_eq = [&](const ClipAffineCoord& a, const ClipAffineCoord& b) noexcept -> bool {
+                    return std::fabs(a.pct_frac - b.pct_frac) <= kPolyMinEdgeEps &&
+                           std::fabs(a.px - b.px) <= kPolyMinEdgeEps;
+                };
+                const bool case_a =
+                    coord_eq(verts[0].second, verts[1].second) &&
+                    coord_eq(verts[1].first, verts[2].first) &&
+                    coord_eq(verts[2].second, verts[3].second) &&
+                    coord_eq(verts[3].first, verts[0].first);
+                const bool case_b =
+                    coord_eq(verts[0].first, verts[1].first) &&
+                    coord_eq(verts[1].second, verts[2].second) &&
+                    coord_eq(verts[2].first, verts[3].first) &&
+                    coord_eq(verts[3].second, verts[0].second);
+                if (case_a || case_b) {
+                    const ClipAffineCoord xa = verts[0].first;
+                    const ClipAffineCoord xb = case_a ? verts[1].first : verts[2].first;
+                    const ClipAffineCoord ya = verts[0].second;
+                    const ClipAffineCoord yb = case_a ? verts[2].second : verts[1].second;
+                    const float box_w = is_half_border_box ? (ref_w + hb_l + hb_r) : ref_w;
+                    const float box_h = is_half_border_box ? (ref_h + hb_t + hb_b) : ref_h;
+                    auto order_axis = [&](const ClipAffineCoord& a, const ClipAffineCoord& b,
+                                          float dim_px, ClipAffineCoord& out_lo,
+                                          ClipAffineCoord& out_hi) noexcept -> bool {
+                        if (coord_eq(a, b)) return false;
+                        if (a.pct_frac <= b.pct_frac + kPolyMinEdgeEps && a.px <= b.px + kPolyMinEdgeEps) {
+                            out_lo = a; out_hi = b; return true;
+                        }
+                        if (b.pct_frac <= a.pct_frac + kPolyMinEdgeEps && b.px <= a.px + kPolyMinEdgeEps) {
+                            out_lo = b; out_hi = a; return true;
+                        }
+                        if (dim_px > 0.0F) {
+                            const float va = a.pct_frac * dim_px + a.px;
+                            const float vb = b.pct_frac * dim_px + b.px;
+                            if (va <= vb) { out_lo = a; out_hi = b; }
+                            else { out_lo = b; out_hi = a; }
+                            return true;
+                        }
+                        return false;
+                    };
+                    ClipAffineCoord x_lo{}, x_hi{}, y_lo{}, y_hi{};
+                    if (order_axis(xa, xb, box_w, x_lo, x_hi) && order_axis(ya, yb, box_h, y_lo, y_hi)) {
+                        const ClipAffineCoord in_top = y_lo;
+                        const ClipAffineCoord in_left = x_lo;
+                        const ClipAffineCoord in_right{1.0F - x_hi.pct_frac, -x_hi.px};
+                        const ClipAffineCoord in_bottom{1.0F - y_hi.pct_frac, -y_hi.px};
+                        ClipAffineCoord cr = round_rad;
+                        if (cr.pct_frac > 0.0F && ref_w > 0.0F && ref_h > 0.0F) {
+                            cr = ClipAffineCoord{0.0F, std::max(0.0F, cr.pct_frac * std::min(ref_w, ref_h) + cr.px)};
+                        }
+                        const bool any_r = (cr.pct_frac > 0.0F || cr.px > 0.0F);
+                        out_cp.kind = GRAVITY_CLIP_PATH_INSET;
+                        out_cp.point_count = kClipExtParamsTag;
+                        out_cp.poly_xy[kClipInsetTopPctIdx] = in_top.pct_frac;    out_cp.poly_xy[kClipInsetTopPxIdx] = in_top.px;
+                        out_cp.poly_xy[kClipInsetRightPctIdx] = in_right.pct_frac;  out_cp.poly_xy[kClipInsetRightPxIdx] = in_right.px;
+                        out_cp.poly_xy[kClipInsetBottomPctIdx] = in_bottom.pct_frac; out_cp.poly_xy[kClipInsetBottomPxIdx] = in_bottom.px;
+                        out_cp.poly_xy[kClipInsetLeftPctIdx] = in_left.pct_frac;   out_cp.poly_xy[kClipInsetLeftPxIdx] = in_left.px;
+                        for (size_t c = 0U; c < 4U; ++c) {
+                            out_cp.poly_xy[kClipInsetRxBaseIdx + c * 2U + 0U] = cr.pct_frac;
+                            out_cp.poly_xy[kClipInsetRxBaseIdx + c * 2U + 1U] = cr.px;
+                            out_cp.poly_xy[kClipInsetRyBaseIdx + c * 2U + 0U] = cr.pct_frac;
+                            out_cp.poly_xy[kClipInsetRyBaseIdx + c * 2U + 1U] = cr.px;
+                            out_cp.inset_radii[c] = cr.px;
+                        }
+                        out_cp.poly_xy[kClipInsetHasRadIdx] = any_r ? 1.0F : 0.0F;
+                        return true;
+                    }
+                }
+            }
+            const float box_w = is_half_border_box ? (ref_w + hb_l + hb_r) : ref_w;
+            const float box_h = is_half_border_box ? (ref_h + hb_t + hb_b) : ref_h;
+            const float r_px = std::max(0.0F, round_rad.pct_frac * std::min(ref_w, ref_h) + round_rad.px);
+            if (r_px > kPolyMinEdgeEps && box_w > 0.0F && box_h > 0.0F) {
+                const size_t n = verts.size();
+                std::vector<std::pair<float, float>> pts_px(n);
+                for (size_t i = 0U; i < n; ++i) {
+                    pts_px[i] = {verts[i].first.pct_frac * box_w + verts[i].first.px,
+                                 verts[i].second.pct_frac * box_h + verts[i].second.px};
+                }
+                out_cp.kind = GRAVITY_CLIP_PATH_PATH;
+                FlattenedClipPathBuilder b{out_cp};
+                bool started = false;
+                for (size_t i = 0U; i < n; ++i) {
+                    const auto [px, py] = pts_px[(i + n - 1U) % n];
+                    const auto [cx, cy] = pts_px[i];
+                    const auto [nx, ny] = pts_px[(i + 1U) % n];
+                    const double v1x = static_cast<double>(px - cx);
+                    const double v1y = static_cast<double>(py - cy);
+                    const double v2x = static_cast<double>(nx - cx);
+                    const double v2y = static_cast<double>(ny - cy);
+                    const double l1 = std::hypot(v1x, v1y);
+                    const double l2 = std::hypot(v2x, v2y);
+                    if (l1 < static_cast<double>(kPolyMinEdgeEps) || l2 < static_cast<double>(kPolyMinEdgeEps)) {
+                        if (!started) { b.move_to(cx, cy); started = true; }
+                        else b.line_to(cx, cy);
+                        continue;
+                    }
+                    const double u1x = v1x / l1, u1y = v1y / l1;
+                    const double u2x = v2x / l2, u2y = v2y / l2;
+                    const double dot = std::clamp(u1x * u2x + u1y * u2y, -1.0, 1.0);
+                    const double cross = u1x * u2y - u1y * u2x;
+                    const double half_ang = 0.5 * std::acos(dot);
+                    const double tan_half = std::tan(half_ang);
+                    if (std::fabs(cross) < kPolyMinSinEps || tan_half < kPolyMinSinEps) {
+                        if (!started) { b.move_to(cx, cy); started = true; }
+                        else b.line_to(cx, cy);
+                        continue;
+                    }
+                    const double max_d = 0.5 * std::min(l1, l2);
+                    const double d = std::min(static_cast<double>(r_px) / tan_half, max_d);
+                    const float r_eff = static_cast<float>(d * tan_half);
+                    const float in_x = static_cast<float>(static_cast<double>(cx) + u1x * d);
+                    const float in_y = static_cast<float>(static_cast<double>(cy) + u1y * d);
+                    const float out_x = static_cast<float>(static_cast<double>(cx) + u2x * d);
+                    const float out_y = static_cast<float>(static_cast<double>(cy) + u2y * d);
+                    if (!started) { b.move_to(in_x, in_y); started = true; }
+                    else b.line_to(in_x, in_y);
+                    const bool sweep_cw = (cross < 0.0);
+                    b.arc_to(r_eff, r_eff, 0.0F, false, sweep_cw, out_x, out_y);
+                }
+                b.close_subpath();
+                if (out_cp.path_subpath_count > 0U) return true;
             }
         }
-        if (vcount < 3U) return false;
+        const size_t vcount = std::min(verts.size(), kMaxPolyVerts);
+        for (size_t i = 0U; i < vcount; ++i) {
+            out_cp.path_xy[i * 4U + 0U] = verts[i].first.pct_frac;
+            out_cp.path_xy[i * 4U + 1U] = verts[i].first.px;
+            out_cp.path_xy[i * 4U + 2U] = verts[i].second.pct_frac;
+            out_cp.path_xy[i * 4U + 3U] = verts[i].second.px;
+        }
         out_cp.kind = GRAVITY_CLIP_PATH_POLYGON;
         out_cp.point_count = static_cast<uint8_t>(vcount);
         out_cp.path_point_count = static_cast<uint16_t>(vcount);
@@ -1787,32 +2230,14 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
         /* CSS Shapes 2 §3.1: shape([nonzero|evenodd] from <pos>, <shape-command>#) */
         const auto args = split_tokens_by_comma(inner);
         if (args.size() < 2U) return false;
-        /* Resolve reference box px basis from explicit width/height/padding/border when known. */
-        float bw = (style.width.unit == GRAVITY_LEN_PX && style.width.value > 0.0F) ? style.width.value : 0.0F;
-        float bh = (style.height.unit == GRAVITY_LEN_PX && style.height.value > 0.0F) ? style.height.value : 0.0F;
-        const float pl = (style.padding.left.unit == GRAVITY_LEN_PX) ? style.padding.left.value : 0.0F;
-        const float pr = (style.padding.right.unit == GRAVITY_LEN_PX) ? style.padding.right.value : 0.0F;
-        const float pt = (style.padding.top.unit == GRAVITY_LEN_PX) ? style.padding.top.value : 0.0F;
-        const float pb = (style.padding.bottom.unit == GRAVITY_LEN_PX) ? style.padding.bottom.value : 0.0F;
-        const float bl = (style.border_width.left.unit == GRAVITY_LEN_PX) ? style.border_width.left.value : 0.0F;
-        const float br = (style.border_width.right.unit == GRAVITY_LEN_PX) ? style.border_width.right.value : 0.0F;
-        const float bt = (style.border_width.top.unit == GRAVITY_LEN_PX) ? style.border_width.top.value : 0.0F;
-        const float bb = (style.border_width.bottom.unit == GRAVITY_LEN_PX) ? style.border_width.bottom.value : 0.0F;
-        float ref_w = bw;
-        float ref_h = bh;
-        if (bw > 0.0F && bh > 0.0F) {
-            const float pad_w = (style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? std::max(0.0F, bw - bl - br) : (bw + pl + pr);
-            const float pad_h = (style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? std::max(0.0F, bh - bt - bb) : (bh + pt + pb);
-            const float border_w = (style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? bw : (bw + pl + pr + bl + br);
-            const float border_h = (style.box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) ? bh : (bh + pt + pb + bt + bb);
-            const float content_w = std::max(0.0F, pad_w - pl - pr);
-            const float content_h = std::max(0.0F, pad_h - pt - pb);
-            if (ref_box == GRAVITY_BOX_AREA_PADDING_BOX) { ref_w = pad_w; ref_h = pad_h; }
-            else if (ref_box == GRAVITY_BOX_AREA_CONTENT_BOX) { ref_w = content_w; ref_h = content_h; }
-            else { ref_w = border_w; ref_h = border_h; }
-        }
+        float ref_w = 0.0F, ref_h = 0.0F;
+        resolve_shape_ref_box_px(ref_w, ref_h);
+        const float orig_off_x = is_half_border_box ? hb_l : 0.0F;
+        const float orig_off_y = is_half_border_box ? hb_t : 0.0F;
         auto eval_x = [&](const ClipAffineCoord& c) noexcept { return c.pct_frac * ref_w + c.px; };
         auto eval_y = [&](const ClipAffineCoord& c) noexcept { return c.pct_frac * ref_h + c.px; };
+        auto abs_x = [&](const ClipAffineCoord& c) noexcept { return orig_off_x + eval_x(c); };
+        auto abs_y = [&](const ClipAffineCoord& c) noexcept { return orig_off_y + eval_y(c); };
 
         const auto head = split_tokens_by_space(args[0]);
         size_t hi = 0U;
@@ -1829,22 +2254,77 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
 
         out_cp.kind = GRAVITY_CLIP_PATH_PATH;
         FlattenedClipPathBuilder b{out_cp};
-        b.move_to(eval_x(fx), eval_y(fy));
+        b.move_to(abs_x(fx), abs_y(fy));
+
+        enum class ShapeLastCurve : uint8_t { None, Quad, Cubic };
+        ShapeLastCurve last_curve = ShapeLastCurve::None;
+        float last_cx = b.cur_x;
+        float last_cy = b.cur_y;
 
         auto parse_hv_val = [&](const std::vector<Token>& t, bool is_x, bool is_rel, float& out_v) -> bool {
             if (t.size() == 1U && t[0].kind == TokenKind::Ident) {
                 const std::string kw = ascii_lower(t[0].text);
                 if (is_rel) return false;
-                if (kw == "center") { out_v = kClipDefaultCenterFrac * (is_x ? ref_w : ref_h); return true; }
-                if (is_x && (kw == "left" || kw == "x-start")) { out_v = 0.0F; return true; }
-                if (is_x && (kw == "right" || kw == "x-end")) { out_v = ref_w; return true; }
-                if (!is_x && (kw == "top" || kw == "y-start")) { out_v = 0.0F; return true; }
-                if (!is_x && (kw == "bottom" || kw == "y-end")) { out_v = ref_h; return true; }
+                if (kw == "center") { out_v = (is_x ? orig_off_x : orig_off_y) + kClipDefaultCenterFrac * (is_x ? ref_w : ref_h); return true; }
+                if (is_x && (kw == "left" || kw == "x-start")) { out_v = orig_off_x; return true; }
+                if (is_x && (kw == "right" || kw == "x-end")) { out_v = orig_off_x + ref_w; return true; }
+                if (!is_x && (kw == "top" || kw == "y-start")) { out_v = orig_off_y; return true; }
+                if (!is_x && (kw == "bottom" || kw == "y-end")) { out_v = orig_off_y + ref_h; return true; }
                 return false;
             }
             ClipAffineCoord c{};
             if (!parse_clip_affine_length(t, calc_ctx, font_hint, c)) return false;
-            out_v = is_x ? eval_x(c) : eval_y(c);
+            out_v = is_rel ? (is_x ? eval_x(c) : eval_y(c)) : (is_x ? abs_x(c) : abs_y(c));
+            return true;
+        };
+
+        /* CSS Shapes 2 §3.1: <control-point> = <position> | <coordinate-pair> [from [start|end|origin]]? */
+        auto parse_shape_control_point = [&](const std::vector<std::vector<Token>>& cp_toks,
+                                             bool default_rel,
+                                             float seg_sx, float seg_sy,
+                                             float seg_ex, float seg_ey,
+                                             float& out_px, float& out_py) -> bool {
+            if (cp_toks.empty()) return false;
+            enum class CpOrigin : uint8_t { Start, End, Origin };
+            CpOrigin orig = default_rel ? CpOrigin::Start : CpOrigin::Origin;
+            bool explicit_from = false;
+            size_t coord_end = cp_toks.size();
+            if (cp_toks.size() >= 3U &&
+                cp_toks[cp_toks.size() - 2U].size() == 1U &&
+                cp_toks[cp_toks.size() - 2U][0].kind == TokenKind::Ident &&
+                ascii_lower(cp_toks[cp_toks.size() - 2U][0].text) == "from" &&
+                cp_toks.back().size() == 1U && cp_toks.back()[0].kind == TokenKind::Ident) {
+                const std::string okw = ascii_lower(cp_toks.back()[0].text);
+                if (okw == "start") orig = CpOrigin::Start;
+                else if (okw == "end") orig = CpOrigin::End;
+                else if (okw == "origin") orig = CpOrigin::Origin;
+                else return false;
+                explicit_from = true;
+                coord_end = cp_toks.size() - 2U;
+            }
+            std::vector<std::vector<Token>> coords(cp_toks.begin(),
+                                                   cp_toks.begin() + static_cast<std::ptrdiff_t>(coord_end));
+            ClipAffineCoord cx{}, cy{};
+            if (!explicit_from && orig == CpOrigin::Origin) {
+                if (!parse_clip_position(coords, calc_ctx, font_hint, cx, cy)) return false;
+                out_px = abs_x(cx);
+                out_py = abs_y(cy);
+                return true;
+            }
+            if (coords.size() != 2U || !parse_clip_affine_length(coords[0], calc_ctx, font_hint, cx) ||
+                !parse_clip_affine_length(coords[1], calc_ctx, font_hint, cy)) {
+                return false;
+            }
+            if (orig == CpOrigin::Start) {
+                out_px = seg_sx + eval_x(cx);
+                out_py = seg_sy + eval_y(cy);
+            } else if (orig == CpOrigin::End) {
+                out_px = seg_ex + eval_x(cx);
+                out_py = seg_ey + eval_y(cy);
+            } else {
+                out_px = abs_x(cx);
+                out_py = abs_y(cy);
+            }
             return true;
         };
 
@@ -1852,7 +2332,11 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
             const auto ws = split_tokens_by_space(args[ai]);
             if (ws.empty() || ws[0].size() != 1U || ws[0][0].kind != TokenKind::Ident) return false;
             const std::string cmd = ascii_lower(ws[0][0].text);
-            if (cmd == "close") { b.close_subpath(); continue; }
+            if (cmd == "close") {
+                b.close_subpath();
+                last_curve = ShapeLastCurve::None;
+                continue;
+            }
             if (ws.size() < 3U || ws[1].size() != 1U || ws[1][0].kind != TokenKind::Ident) return false;
             const std::string mode = ascii_lower(ws[1][0].text);
             const bool is_rel = (mode == "by");
@@ -1861,10 +2345,12 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
                 float v = 0.0F;
                 if (!parse_hv_val(ws[2], true, is_rel, v)) return false;
                 b.line_to(is_rel ? (b.cur_x + v) : v, b.cur_y);
+                last_curve = ShapeLastCurve::None;
             } else if (cmd == "vline" && ws.size() == 3U) {
                 float v = 0.0F;
                 if (!parse_hv_val(ws[2], false, is_rel, v)) return false;
                 b.line_to(b.cur_x, is_rel ? (b.cur_y + v) : v);
+                last_curve = ShapeLastCurve::None;
             } else if ((cmd == "line" || cmd == "move") && ws.size() >= 3U) {
                 std::vector<std::vector<Token>> pp(ws.begin() + 2U, ws.end());
                 ClipAffineCoord px{}, py{};
@@ -1877,39 +2363,75 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
                     else b.line_to(nx, ny);
                 } else {
                     if (!parse_clip_position(pp, calc_ctx, font_hint, px, py)) return false;
-                    if (cmd == "move") b.move_to(eval_x(px), eval_y(py));
-                    else b.line_to(eval_x(px), eval_y(py));
+                    if (cmd == "move") b.move_to(abs_x(px), abs_y(py));
+                    else b.line_to(abs_x(px), abs_y(py));
                 }
+                last_curve = ShapeLastCurve::None;
             } else if (cmd == "curve") {
                 size_t wi = 2U;
                 while (wi < ws.size() && !(ws[wi].size() == 1U && ws[wi][0].kind == TokenKind::Ident && ascii_lower(ws[wi][0].text) == "with")) ++wi;
-                if (wi <= 2U || wi + 2U >= ws.size()) return false;
+                if (wi <= 2U || wi + 1U >= ws.size()) return false;
                 ClipAffineCoord ex{}, ey{};
                 std::vector<std::vector<Token>> ep(ws.begin() + 2U, ws.begin() + static_cast<std::ptrdiff_t>(wi));
                 if (is_rel) {
                     if (ep.size() != 2U || !parse_clip_affine_length(ep[0], calc_ctx, font_hint, ex) ||
                         !parse_clip_affine_length(ep[1], calc_ctx, font_hint, ey)) return false;
                 } else if (!parse_clip_position(ep, calc_ctx, font_hint, ex, ey)) return false;
+                const float sx = b.cur_x;
+                const float sy = b.cur_y;
+                const float x2 = is_rel ? (sx + eval_x(ex)) : abs_x(ex);
+                const float y2 = is_rel ? (sy + eval_y(ey)) : abs_y(ey);
                 size_t sl = wi + 1U;
                 while (sl < ws.size() && !(ws[sl].size() == 1U && ws[sl][0].kind == TokenKind::Delim && ws[sl][0].delim == '/')) ++sl;
-                ClipAffineCoord c1x{}, c1y{};
                 std::vector<std::vector<Token>> cp1(ws.begin() + static_cast<std::ptrdiff_t>(wi + 1U), ws.begin() + static_cast<std::ptrdiff_t>(sl));
-                if (cp1.size() != 2U || !parse_clip_affine_length(cp1[0], calc_ctx, font_hint, c1x) ||
-                    !parse_clip_affine_length(cp1[1], calc_ctx, font_hint, c1y)) return false;
-                const float x2 = is_rel ? (b.cur_x + eval_x(ex)) : eval_x(ex);
-                const float y2 = is_rel ? (b.cur_y + eval_y(ey)) : eval_y(ey);
-                const float p1x = is_rel ? (b.cur_x + eval_x(c1x)) : eval_x(c1x);
-                const float p1y = is_rel ? (b.cur_y + eval_y(c1y)) : eval_y(c1y);
+                float p1x = 0.0F, p1y = 0.0F;
+                if (!parse_shape_control_point(cp1, is_rel, sx, sy, x2, y2, p1x, p1y)) return false;
                 if (sl < ws.size()) {
-                    ClipAffineCoord c2x{}, c2y{};
                     std::vector<std::vector<Token>> cp2(ws.begin() + static_cast<std::ptrdiff_t>(sl + 1U), ws.end());
-                    if (cp2.size() != 2U || !parse_clip_affine_length(cp2[0], calc_ctx, font_hint, c2x) ||
-                        !parse_clip_affine_length(cp2[1], calc_ctx, font_hint, c2y)) return false;
-                    const float p2x = is_rel ? (b.cur_x + eval_x(c2x)) : eval_x(c2x);
-                    const float p2y = is_rel ? (b.cur_y + eval_y(c2y)) : eval_y(c2y);
+                    float p2x = 0.0F, p2y = 0.0F;
+                    if (!parse_shape_control_point(cp2, is_rel, sx, sy, x2, y2, p2x, p2y)) return false;
                     b.cubic_to(p1x, p1y, p2x, p2y, x2, y2);
+                    last_cx = p2x;
+                    last_cy = p2y;
+                    last_curve = ShapeLastCurve::Cubic;
                 } else {
                     b.quad_to(p1x, p1y, x2, y2);
+                    last_cx = p1x;
+                    last_cy = p1y;
+                    last_curve = ShapeLastCurve::Quad;
+                }
+            } else if (cmd == "smooth") {
+                size_t wi = 2U;
+                while (wi < ws.size() && !(ws[wi].size() == 1U && ws[wi][0].kind == TokenKind::Ident && ascii_lower(ws[wi][0].text) == "with")) ++wi;
+                if (wi <= 2U) return false;
+                ClipAffineCoord ex{}, ey{};
+                std::vector<std::vector<Token>> ep(ws.begin() + 2U, ws.begin() + static_cast<std::ptrdiff_t>(wi));
+                if (is_rel) {
+                    if (ep.size() != 2U || !parse_clip_affine_length(ep[0], calc_ctx, font_hint, ex) ||
+                        !parse_clip_affine_length(ep[1], calc_ctx, font_hint, ey)) return false;
+                } else if (!parse_clip_position(ep, calc_ctx, font_hint, ex, ey)) return false;
+                const float sx = b.cur_x;
+                const float sy = b.cur_y;
+                const float x2 = is_rel ? (sx + eval_x(ex)) : abs_x(ex);
+                const float y2 = is_rel ? (sy + eval_y(ey)) : abs_y(ey);
+                if (wi < ws.size()) {
+                    if (wi + 1U >= ws.size()) return false;
+                    std::vector<std::vector<Token>> cp2(ws.begin() + static_cast<std::ptrdiff_t>(wi + 1U), ws.end());
+                    float p2x = 0.0F, p2y = 0.0F;
+                    if (!parse_shape_control_point(cp2, is_rel, sx, sy, x2, y2, p2x, p2y)) return false;
+                    const float c1x = (last_curve == ShapeLastCurve::Cubic) ? (2.0F * sx - last_cx) : sx;
+                    const float c1y = (last_curve == ShapeLastCurve::Cubic) ? (2.0F * sy - last_cy) : sy;
+                    b.cubic_to(c1x, c1y, p2x, p2y, x2, y2);
+                    last_cx = p2x;
+                    last_cy = p2y;
+                    last_curve = ShapeLastCurve::Cubic;
+                } else {
+                    const float qx = (last_curve == ShapeLastCurve::Quad) ? (2.0F * sx - last_cx) : sx;
+                    const float qy = (last_curve == ShapeLastCurve::Quad) ? (2.0F * sy - last_cy) : sy;
+                    b.quad_to(qx, qy, x2, y2);
+                    last_cx = qx;
+                    last_cy = qy;
+                    last_curve = ShapeLastCurve::Quad;
                 }
             } else if (cmd == "arc") {
                 size_t of_i = 2U;
@@ -1924,8 +2446,16 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
                 ClipAffineCoord rx{}, ry{};
                 size_t ri = of_i + 1U;
                 if (!parse_clip_affine_length(ws[ri++], calc_ctx, font_hint, rx)) return false;
+                bool single_radius = true;
                 ry = rx;
-                if (ri < ws.size() && parse_clip_affine_length(ws[ri], calc_ctx, font_hint, ry)) ++ri;
+                if (ri < ws.size()) {
+                    ClipAffineCoord tmp_ry{};
+                    if (parse_clip_affine_length(ws[ri], calc_ctx, font_hint, tmp_ry)) {
+                        ry = tmp_ry;
+                        single_radius = false;
+                        ++ri;
+                    }
+                }
                 bool sweep = false, large_arc = false;
                 float rot_deg = 0.0F;
                 while (ri < ws.size()) {
@@ -1946,9 +2476,18 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
                     }
                     return false;
                 }
-                const float x2 = is_rel ? (b.cur_x + eval_x(ex)) : eval_x(ex);
-                const float y2 = is_rel ? (b.cur_y + eval_y(ey)) : eval_y(ey);
-                b.arc_to(eval_x(rx), eval_y(ry), rot_deg, large_arc, sweep, x2, y2);
+                const float x2 = is_rel ? (b.cur_x + eval_x(ex)) : abs_x(ex);
+                const float y2 = is_rel ? (b.cur_y + eval_y(ey)) : abs_y(ey);
+                /* CSS Shapes 2 §3.1: single-radius arc percentage resolves against normalized diagonal
+                   hypot(ref_w, ref_h) / sqrt(2) and sets both rx and ry equally. */
+                if (single_radius) {
+                    const float diag_basis = std::hypot(ref_w, ref_h) / kClipSqrt2;
+                    const float r_px = rx.pct_frac * diag_basis + rx.px;
+                    b.arc_to(r_px, r_px, rot_deg, large_arc, sweep, x2, y2);
+                } else {
+                    b.arc_to(eval_x(rx), eval_y(ry), rot_deg, large_arc, sweep, x2, y2);
+                }
+                last_curve = ShapeLastCurve::None;
             } else {
                 return false;
             }
@@ -1958,6 +2497,116 @@ bool parse_clip_path_visual_fx(const std::vector<Token>& raw_tokens,
     }
 
     return false;
+}
+
+/* CSS Backgrounds 3 §7.1: strict box-shadow parser validating exclusive `none` vs `<shadow>#`,
+   2..4 contiguous lengths (non-negative blur), optional `inset`, CSS Color 4/5 color, and
+   tracking which shadow slots depend on `currentcolor` (explicit or omitted) for `inherit`. */
+bool parse_box_shadow_visual_fx(const std::vector<Token>& raw_tokens,
+                                const CssColorValue& current_color_val,
+                                GravityCssColor current_color_u8,
+                                bool prefers_dark,
+                                const GravityCssCalcContext& elem_ctx,
+                                const CssFontMetricHint& font_hint,
+                                GravityCssBoxShadow& out_first,
+                                bool& out_first_inset,
+                                uint8_t& out_extra_count,
+                                GravityCssBoxShadow* out_extra,
+                                bool* out_extra_inset,
+                                uint32_t& out_cc_mask,
+                                std::array<std::vector<Token>, static_cast<size_t>(GRAVITY_CSS_MAX_SHADOWS) + 1U>& out_cc_toks) {
+    out_first = GravityCssBoxShadow{};
+    out_first_inset = false;
+    out_extra_count = 0U;
+    out_cc_mask = 0U;
+    for (auto& vt : out_cc_toks) vt.clear();
+
+    const auto toks = trim_ws_token_edges(raw_tokens);
+    if (toks.empty()) return false;
+    if (is_keyword_token(toks, "none")) return true;
+
+    const auto items = split_tokens_by_comma(toks);
+    if (items.empty()) return false;
+    constexpr size_t kMaxAllShadows = static_cast<size_t>(GRAVITY_CSS_MAX_SHADOWS) + 1U;
+    size_t idx = 0U;
+    for (const auto& raw_item : items) {
+        const auto parts = split_tokens_by_space(raw_item);
+        if (parts.empty()) return false;
+        std::array<float, 4> dims{0.0F, 0.0F, 0.0F, 0.0F};
+        size_t dim_count = 0U;
+        bool in_lengths = false;
+        bool done_lengths = false;
+        bool is_inset = false;
+        bool has_col = false;
+        bool col_uses_cc = false;
+        std::vector<Token> col_toks;
+        GravityCssColor col = current_color_u8;
+
+        for (const auto& grp : parts) {
+            if (grp.empty()) continue;
+            if (grp.size() == 1U && grp[0].kind == TokenKind::Ident &&
+                ascii_lower(grp[0].text) == "inset") {
+                if (is_inset) return false;
+                if (in_lengths) done_lengths = true;
+                is_inset = true;
+                continue;
+            }
+            GravityCssLength lv{};
+            if (!done_lengths && dim_count < dims.size() &&
+                parse_length_from_tokens(grp, elem_ctx, false, lv, &font_hint) &&
+                lv.unit == GRAVITY_LEN_PX && std::isfinite(lv.value)) {
+                dims[dim_count++] = lv.value;
+                in_lengths = true;
+                continue;
+            }
+            if (in_lengths) done_lengths = true;
+            if (!has_col) {
+                CssColorValue cv{};
+                GravityCssColor legacy_c{};
+                if (parse_css_color_value(grp, current_color_val, prefers_dark, cv, &elem_ctx)) {
+                    col = css_color_to_u8(cv);
+                    has_col = true;
+                    if (tokens_contain_currentcolor(grp)) {
+                        col_uses_cc = true;
+                        col_toks = grp;
+                    }
+                    continue;
+                }
+                if (parse_color_with_scheme(grp, current_color_u8, prefers_dark, legacy_c, &elem_ctx)) {
+                    col = legacy_c;
+                    has_col = true;
+                    if (tokens_contain_currentcolor(grp)) {
+                        col_uses_cc = true;
+                        col_toks = grp;
+                    }
+                    continue;
+                }
+            }
+            return false;
+        }
+        /* CSS Backgrounds 3 §7.1: 2..4 lengths required; negative blur radius (3rd length) is invalid. */
+        if (dim_count < 2U || (dim_count >= 3U && dims[2] < 0.0F)) return false;
+        if (!has_col) {
+            col = current_color_u8;
+            col_uses_cc = true;
+        }
+        const GravityCssBoxShadow sh{true, dims[0], dims[1], dims[2], dims[3], col};
+        if (idx < kMaxAllShadows && col_uses_cc) {
+            out_cc_mask |= (1U << idx);
+            out_cc_toks[idx] = std::move(col_toks);
+        }
+        if (idx == 0U) {
+            out_first = sh;
+            out_first_inset = is_inset;
+        } else if (out_extra != nullptr && out_extra_inset != nullptr &&
+                   out_extra_count < static_cast<uint8_t>(GRAVITY_CSS_MAX_SHADOWS)) {
+            out_extra[out_extra_count] = sh;
+            out_extra_inset[out_extra_count] = is_inset;
+            ++out_extra_count;
+        }
+        ++idx;
+    }
+    return idx > 0U;
 }
 
 } /* namespace */
@@ -3102,22 +3751,110 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
         return false;
     };
 
-    if (auto it = prop_map.find("background-image"); it != prop_map.end()) {
-        /* Compute explicit CSS px basis for radial/conic `at calc(... + ...%)` positioning when known. */
-        float grad_basis_w_px = 0.0F;
-        float grad_basis_h_px = 0.0F;
-        if (style.width.unit == GRAVITY_LEN_PX && style.width.value > 0.0F) {
-            grad_basis_w_px = style.width.value;
-            if (style.box_sizing == GRAVITY_BOX_SIZING_CONTENT_BOX) {
-                if (style.padding.left.unit == GRAVITY_LEN_PX) grad_basis_w_px += style.padding.left.value;
-                if (style.padding.right.unit == GRAVITY_LEN_PX) grad_basis_w_px += style.padding.right.value;
+    /* Note: Phase 9 resolves style.box_sizing & ext.aspect_ratio after Phase 7; preview both from
+       prop_map here so Phase 7 gradient basis & clip-path reference boxes see exact box geometry. */
+    GravityCssBoxSizing phase7_box_sizing = style.box_sizing;
+    if (auto bs_it = prop_map.find("box-sizing"); bs_it != prop_map.end()) {
+        const CandidateDecl* bsw = select_winning_candidate(bs_it->second);
+        const int bsm = eval_keyword("box-sizing", false, bsw);
+        if (bsm == 1) phase7_box_sizing = parent_style.box_sizing;
+        else if (bsm == 2) phase7_box_sizing = initial_style.box_sizing;
+        else if (bsw != nullptr) {
+            const std::string kw = ident_lower(bsw->tokens);
+            if (kw == "border-box") phase7_box_sizing = GRAVITY_BOX_SIZING_BORDER_BOX;
+            else if (kw == "content-box") phase7_box_sizing = GRAVITY_BOX_SIZING_CONTENT_BOX;
+        }
+    }
+    bool phase7_has_aspect_ratio = ext.has_aspect_ratio;
+    float phase7_aspect_ratio = ext.aspect_ratio;
+    if (auto ar_it = prop_map.find("aspect-ratio"); ar_it != prop_map.end()) {
+        if (const CandidateDecl* arw = select_winning_candidate(ar_it->second)) {
+            const int arm = eval_keyword("aspect-ratio", false, arw);
+            if (arm == 1) {
+                phase7_has_aspect_ratio = parent_ext.has_aspect_ratio;
+                phase7_aspect_ratio = parent_ext.aspect_ratio;
+            } else if (arm == 2) {
+                phase7_has_aspect_ratio = false;
+                phase7_aspect_ratio = 0.0F;
+            } else {
+                const auto parts = split_tokens_by_space(arw->tokens);
+                std::vector<const std::vector<Token>*> ratio_parts;
+                ratio_parts.reserve(parts.size());
+                for (const auto& p : parts) {
+                    if (p.size() == 1U && p[0].kind == TokenKind::Ident && ascii_lower(p[0].text) == "auto") {
+                        continue;
+                    }
+                    ratio_parts.push_back(&p);
+                }
+                auto eval_pos_num = [&](const std::vector<Token>& vt, double& out_v) -> bool {
+                    if (vt.size() == 1U && vt[0].kind == TokenKind::Number &&
+                        std::isfinite(vt[0].number_value) && vt[0].number_value > 0.0) {
+                        out_v = vt[0].number_value;
+                        return true;
+                    }
+                    bool is_pct = false;
+                    double mv = 0.0;
+                    if (evaluate_scalar_or_pct_calc_ex(vt, 0U, vt.size(), elem_ctx, true, false, is_pct, mv) &&
+                        !is_pct && std::isfinite(mv) && mv > 0.0) {
+                        out_v = mv;
+                        return true;
+                    }
+                    return false;
+                };
+                if (ratio_parts.size() == 1U) {
+                    double num = 0.0;
+                    if (eval_pos_num(*ratio_parts[0], num)) {
+                        phase7_has_aspect_ratio = true;
+                        phase7_aspect_ratio = static_cast<float>(num);
+                    }
+                } else if (ratio_parts.size() == 3U && ratio_parts[1]->size() == 1U &&
+                           (*ratio_parts[1])[0].kind == TokenKind::Delim && (*ratio_parts[1])[0].delim == '/') {
+                    double num = 0.0, den = 0.0;
+                    if (eval_pos_num(*ratio_parts[0], num) && eval_pos_num(*ratio_parts[2], den)) {
+                        phase7_has_aspect_ratio = true;
+                        phase7_aspect_ratio = static_cast<float>(num / den);
+                    }
+                }
             }
         }
+    }
+
+    if (auto it = prop_map.find("background-image"); it != prop_map.end()) {
+        /* Compute explicit CSS px basis for radial/conic `at <position>` positioning when known,
+           including CSS Sizing 4 §5.1 aspect-ratio derivation when one axis is auto. */
+        float grad_basis_w_px = 0.0F;
+        float grad_basis_h_px = 0.0F;
+        const float pad_l = (style.padding.left.unit == GRAVITY_LEN_PX) ? style.padding.left.value : 0.0F;
+        const float pad_r = (style.padding.right.unit == GRAVITY_LEN_PX) ? style.padding.right.value : 0.0F;
+        const float pad_t = (style.padding.top.unit == GRAVITY_LEN_PX) ? style.padding.top.value : 0.0F;
+        const float pad_b = (style.padding.bottom.unit == GRAVITY_LEN_PX) ? style.padding.bottom.value : 0.0F;
+        const float brd_l = (style.border_width.left.unit == GRAVITY_LEN_PX) ? style.border_width.left.value : 0.0F;
+        const float brd_r = (style.border_width.right.unit == GRAVITY_LEN_PX) ? style.border_width.right.value : 0.0F;
+        const float brd_t = (style.border_width.top.unit == GRAVITY_LEN_PX) ? style.border_width.top.value : 0.0F;
+        const float brd_b = (style.border_width.bottom.unit == GRAVITY_LEN_PX) ? style.border_width.bottom.value : 0.0F;
+        if (style.width.unit == GRAVITY_LEN_PX && style.width.value > 0.0F) {
+            grad_basis_w_px = (phase7_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                                  ? std::max(0.0F, style.width.value - brd_l - brd_r)
+                                  : (style.width.value + pad_l + pad_r);
+        }
         if (style.height.unit == GRAVITY_LEN_PX && style.height.value > 0.0F) {
-            grad_basis_h_px = style.height.value;
-            if (style.box_sizing == GRAVITY_BOX_SIZING_CONTENT_BOX) {
-                if (style.padding.top.unit == GRAVITY_LEN_PX) grad_basis_h_px += style.padding.top.value;
-                if (style.padding.bottom.unit == GRAVITY_LEN_PX) grad_basis_h_px += style.padding.bottom.value;
+            grad_basis_h_px = (phase7_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX)
+                                  ? std::max(0.0F, style.height.value - brd_t - brd_b)
+                                  : (style.height.value + pad_t + pad_b);
+        }
+        if (phase7_has_aspect_ratio && phase7_aspect_ratio > 0.0F && std::isfinite(phase7_aspect_ratio)) {
+            if (grad_basis_w_px > 0.0F && grad_basis_h_px <= 0.0F) {
+                if (phase7_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) {
+                    grad_basis_h_px = std::max(0.0F, (style.width.value / phase7_aspect_ratio) - brd_t - brd_b);
+                } else {
+                    grad_basis_h_px = (style.width.value / phase7_aspect_ratio) + pad_t + pad_b;
+                }
+            } else if (grad_basis_h_px > 0.0F && grad_basis_w_px <= 0.0F) {
+                if (phase7_box_sizing == GRAVITY_BOX_SIZING_BORDER_BOX) {
+                    grad_basis_w_px = std::max(0.0F, (style.height.value * phase7_aspect_ratio) - brd_l - brd_r);
+                } else {
+                    grad_basis_w_px = (style.height.value * phase7_aspect_ratio) + pad_l + pad_r;
+                }
             }
         }
         struct ParsedBgImageState {
@@ -3271,11 +4008,23 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                         std::vector<Token> inner_cf(layer_toks.begin() + 1U, layer_toks.end() - 1U);
                         const auto cf_items = split_tokens_by_comma(inner_cf);
                         if (cf_items.empty()) return false;
+                        struct CrossFadeItem {
+                            bool is_solid = false;
+                            bool is_grad = false;
+                            GravityCssColor col{};
+                            GravityCssGradient grad{};
+                            GravityCssGradientKind kind = GRAVITY_GRADIENT_LINEAR;
+                            bool repeating = false;
+                            float cx = kGradDefaultCenterPct;
+                            float cy = kGradDefaultCenterPct;
+                            double pct = 0.0;
+                            bool has_pct = false;
+                        };
                         std::string cf_ser = "cross-fade(";
                         bool all_solid_colors = true;
-                        std::vector<GravityCssColor> cf_cols;
-                        std::vector<double> cf_pcts;
-                        std::vector<bool> cf_has_pct;
+                        bool all_grads_or_solids = true;
+                        std::vector<CrossFadeItem> items;
+                        items.reserve(cf_items.size());
                         for (size_t ci = 0U; ci < cf_items.size(); ++ci) {
                             const auto parts = split_tokens_by_space(cf_items[ci]);
                             if (parts.empty()) return false;
@@ -3283,8 +4032,7 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                             bool has_p = false;
                             double p_val = 0.0;
                             bool got_item = false;
-                            GravityCssColor item_col{};
-                            bool item_is_col = false;
+                            CrossFadeItem cf_it{};
                             for (const auto& p : parts) {
                                 const auto pt = trim_ws_token_edges(p);
                                 if (pt.empty()) continue;
@@ -3306,43 +4054,50 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                                 if (extract_src_or_url(pt, false, iu, &fs)) {
                                     item_s = !fs.empty() ? fs : ("url(\"" + iu + "\")");
                                     all_solid_colors = false;
+                                    all_grads_or_solids = false;
                                     got_item = true;
                                 } else if (pt.size() >= 2U && pt[0].kind == TokenKind::Function &&
                                            ascii_lower(pt[0].text) == "image" &&
                                            pt.back().kind == TokenKind::RightParen) {
                                     std::vector<Token> ii(pt.begin() + 1U, pt.end() - 1U);
                                     if (parse_css_color_value(ii, resolved_color_val, elem_prefers_dark, cv, &elem_ctx)) {
-                                        item_col = css_color_to_u8(cv);
-                                        item_is_col = true;
-                                        item_s = "image(" + format_css_color_srgb(item_col) + ")";
+                                        cf_it.col = css_color_to_u8(cv);
+                                        cf_it.is_solid = true;
+                                        item_s = "image(" + format_css_color_srgb(cf_it.col) + ")";
                                         got_item = true;
                                     } else {
                                         return false;
                                     }
                                 } else if (parse_gradient_visual_fx(pt, resolved_color_val, elem_prefers_dark,
-                                                                    elem_ctx, ig, igk, irep, icx, icy)) {
+                                                                    elem_ctx, ig, igk, irep, icx, icy,
+                                                                    grad_basis_w_px, grad_basis_h_px,
+                                                                    &font_metric_hint)) {
                                     if (format_gradient_computed_string(pt, style.color, elem_prefers_dark, &elem_ctx, gs)) {
                                         item_s = std::move(gs);
                                     } else {
                                         item_s = "linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))";
                                     }
+                                    cf_it.is_grad = true;
+                                    cf_it.grad = ig;
+                                    cf_it.kind = igk;
+                                    cf_it.repeating = irep;
+                                    cf_it.cx = icx;
+                                    cf_it.cy = icy;
                                     all_solid_colors = false;
                                     got_item = true;
                                 } else if (parse_css_color_value(pt, resolved_color_val, elem_prefers_dark, cv, &elem_ctx)) {
-                                    item_col = css_color_to_u8(cv);
-                                    item_is_col = true;
-                                    item_s = format_css_color_srgb(item_col);
+                                    cf_it.col = css_color_to_u8(cv);
+                                    cf_it.is_solid = true;
+                                    item_s = format_css_color_srgb(cf_it.col);
                                     got_item = true;
                                 } else {
                                     return false;
                                 }
                             }
                             if (!got_item) return false;
-                            if (item_is_col) {
-                                cf_cols.push_back(item_col);
-                                cf_pcts.push_back(p_val);
-                                cf_has_pct.push_back(has_p);
-                            }
+                            cf_it.pct = p_val;
+                            cf_it.has_pct = has_p;
+                            items.push_back(cf_it);
                             if (ci > 0U) cf_ser.append(", ");
                             cf_ser.append(item_s);
                             if (!pct_s.empty()) { cf_ser.push_back(' '); cf_ser.append(pct_s); }
@@ -3350,45 +4105,197 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                         cf_ser.push_back(')');
                         if (!st.ser.empty()) st.ser.append(", ");
                         st.ser.append(cf_ser);
-                        if (all_solid_colors && !cf_cols.empty()) {
-                            /* CSS Images 4 §4.1 percentage normalization + premultiplied blending */
-                            double sum_spec = 0.0;
-                            size_t num_omitted = 0U;
-                            for (size_t i = 0U; i < cf_cols.size(); ++i) {
-                                if (cf_has_pct[i]) sum_spec += cf_pcts[i];
-                                else ++num_omitted;
-                            }
+                        if (all_grads_or_solids && !items.empty()) {
+                            /* CSS Images 4 §4.1 percentage normalization + weighted premultiplied blending. */
                             constexpr double kCrossFadeFullPct = 100.0;
                             constexpr double kCrossFadeAlphaEps = 1.0e-6;
+                            constexpr float kCrossFadeCompatEps = 1.0e-3F;
                             constexpr long kChanMaxL = static_cast<long>(GRAVITY_CSS_CHANNEL_MAX);
+                            double sum_spec = 0.0;
+                            size_t num_omitted = 0U;
+                            for (const CrossFadeItem& it_cf : items) {
+                                if (it_cf.has_pct) sum_spec += it_cf.pct;
+                                else ++num_omitted;
+                            }
                             if (num_omitted > 0U) {
                                 const double each = std::max(0.0, kCrossFadeFullPct - sum_spec) / static_cast<double>(num_omitted);
-                                for (size_t i = 0U; i < cf_cols.size(); ++i) {
-                                    if (!cf_has_pct[i]) cf_pcts[i] = each;
+                                for (CrossFadeItem& it_cf : items) {
+                                    if (!it_cf.has_pct) it_cf.pct = each;
                                 }
                             }
                             double total = 0.0;
-                            for (double p : cf_pcts) total += p;
+                            for (const CrossFadeItem& it_cf : items) total += it_cf.pct;
                             const double denom = (total > kCrossFadeFullPct) ? total : kCrossFadeFullPct;
-                            double pr = 0.0, pg = 0.0, pb = 0.0, pa = 0.0;
-                            for (size_t i = 0U; i < cf_cols.size(); ++i) {
-                                const double w = cf_pcts[i] / denom;
-                                const double a = static_cast<double>(cf_cols[i].a) / kCssAlphaChannelMax;
-                                pr += static_cast<double>(cf_cols[i].r) * a * w;
-                                pg += static_cast<double>(cf_cols[i].g) * a * w;
-                                pb += static_cast<double>(cf_cols[i].b) * a * w;
-                                pa += a * w;
+
+                            if (all_solid_colors) {
+                                double pr = 0.0, pg = 0.0, pb = 0.0, pa = 0.0;
+                                for (const CrossFadeItem& it_cf : items) {
+                                    const double w = it_cf.pct / denom;
+                                    const double a = static_cast<double>(it_cf.col.a) / kCssAlphaChannelMax;
+                                    pr += static_cast<double>(it_cf.col.r) * a * w;
+                                    pg += static_cast<double>(it_cf.col.g) * a * w;
+                                    pb += static_cast<double>(it_cf.col.b) * a * w;
+                                    pa += a * w;
+                                }
+                                GravityCssColor blended{};
+                                if (pa > kCrossFadeAlphaEps) {
+                                    blended.r = static_cast<uint8_t>(std::clamp(std::lround(pr / pa), 0L, kChanMaxL));
+                                    blended.g = static_cast<uint8_t>(std::clamp(std::lround(pg / pa), 0L, kChanMaxL));
+                                    blended.b = static_cast<uint8_t>(std::clamp(std::lround(pb / pa), 0L, kChanMaxL));
+                                    blended.a = static_cast<uint8_t>(std::clamp(std::lround(pa * kCssAlphaChannelMax), 0L, kChanMaxL));
+                                }
+                                push_grad_layer(make_solid_color_gradient(blended),
+                                                GRAVITY_GRADIENT_LINEAR, false,
+                                                kGradDefaultCenterPct, kGradDefaultCenterPct);
+                            } else {
+                                /* Composite compatible relative-stop gradients & solids analytically. */
+                                bool has_ref = false;
+                                bool compatible = true;
+                                GravityCssGradientKind ref_kind = GRAVITY_GRADIENT_LINEAR;
+                                bool ref_rep = false;
+                                float ref_ang = kGradDefaultLinearDeg;
+                                float ref_cx = kGradDefaultCenterPct;
+                                float ref_cy = kGradDefaultCenterPct;
+                                for (CrossFadeItem& it_cf : items) {
+                                    if (!it_cf.is_grad) continue;
+                                    if (!it_cf.grad.has_gradient || it_cf.grad.stop_count == 0U) {
+                                        compatible = false;
+                                        break;
+                                    }
+                                    for (uint8_t si = 0U; si < it_cf.grad.stop_count; ++si) {
+                                        if (it_cf.grad.stops[si].is_length_px ||
+                                            std::fabs(it_cf.grad.stops[si].offset_px) > kCrossFadeCompatEps) {
+                                            compatible = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!compatible) break;
+                                    if (!has_ref) {
+                                        ref_kind = it_cf.kind;
+                                        ref_rep = it_cf.repeating;
+                                        ref_ang = it_cf.grad.angle_deg;
+                                        ref_cx = it_cf.cx;
+                                        ref_cy = it_cf.cy;
+                                        has_ref = true;
+                                    } else if (it_cf.kind != ref_kind || it_cf.repeating != ref_rep ||
+                                               std::fabs(it_cf.grad.angle_deg - ref_ang) > kCrossFadeCompatEps ||
+                                               std::fabs(it_cf.cx - ref_cx) > kCrossFadeCompatEps ||
+                                               std::fabs(it_cf.cy - ref_cy) > kCrossFadeCompatEps) {
+                                        compatible = false;
+                                        break;
+                                    }
+                                    /* Resolve missing stop positions into [0, 1]. */
+                                    GravityCssGradient& g = it_cf.grad;
+                                    if (!g.stops[0].has_position) { g.stops[0].position = 0.0F; g.stops[0].has_position = true; }
+                                    const uint8_t last_s = static_cast<uint8_t>(g.stop_count - 1U);
+                                    if (!g.stops[last_s].has_position) { g.stops[last_s].position = 1.0F; g.stops[last_s].has_position = true; }
+                                    for (uint8_t si = 1U; si < last_s; ++si) {
+                                        if (g.stops[si].has_position) continue;
+                                        uint8_t ns = static_cast<uint8_t>(si + 1U);
+                                        while (ns < last_s && !g.stops[ns].has_position) ++ns;
+                                        const float p0 = g.stops[si - 1U].position;
+                                        const float p1 = g.stops[ns].position;
+                                        const float span = static_cast<float>(ns - (si - 1U));
+                                        for (uint8_t k = si; k < ns; ++k) {
+                                            g.stops[k].position = p0 + (p1 - p0) * (static_cast<float>(k - (si - 1U)) / span);
+                                            g.stops[k].has_position = true;
+                                        }
+                                    }
+                                    float mp = g.stops[0].position;
+                                    for (uint8_t si = 1U; si < g.stop_count; ++si) {
+                                        if (g.stops[si].position < mp) g.stops[si].position = mp;
+                                        else mp = g.stops[si].position;
+                                    }
+                                }
+                                if (compatible && has_ref) {
+                                    std::vector<float> u_pos;
+                                    u_pos.reserve(static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS) * 2U);
+                                    for (const CrossFadeItem& it_cf : items) {
+                                        if (!it_cf.is_grad) continue;
+                                        for (uint8_t si = 0U; si < it_cf.grad.stop_count; ++si) {
+                                            u_pos.push_back(it_cf.grad.stops[si].position);
+                                        }
+                                    }
+                                    std::sort(u_pos.begin(), u_pos.end());
+                                    std::vector<float> stops_pos;
+                                    stops_pos.reserve(u_pos.size());
+                                    for (float pv : u_pos) {
+                                        if (stops_pos.empty() || std::fabs(pv - stops_pos.back()) > kCrossFadeCompatEps) {
+                                            stops_pos.push_back(pv);
+                                        }
+                                    }
+                                    if (stops_pos.size() > static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS)) {
+                                        const float pmin = stops_pos.front();
+                                        const float pmax = stops_pos.back();
+                                        stops_pos.resize(static_cast<size_t>(GRAVITY_CSS_MAX_GRADIENT_STOPS));
+                                        for (size_t k = 0U; k < stops_pos.size(); ++k) {
+                                            const float frac = static_cast<float>(k) / static_cast<float>(stops_pos.size() - 1U);
+                                            stops_pos[k] = pmin + (pmax - pmin) * frac;
+                                        }
+                                    }
+                                    auto eval_grad_srgb = [](const GravityCssGradient& g, float t) noexcept -> GravityCssColor {
+                                        constexpr double kGradSpanEps = 1.0e-7;
+                                        constexpr double kGradAlphaEps = 1.0e-6;
+                                        constexpr long kMaxChL = static_cast<long>(GRAVITY_CSS_CHANNEL_MAX);
+                                        if (g.stop_count == 0U) return GravityCssColor{};
+                                        if (g.stop_count == 1U || t <= g.stops[0].position) return g.stops[0].color;
+                                        const uint8_t last_s = static_cast<uint8_t>(g.stop_count - 1U);
+                                        if (t >= g.stops[last_s].position) return g.stops[last_s].color;
+                                        for (uint8_t si = 0U; si < last_s; ++si) {
+                                            const float p0 = g.stops[si].position;
+                                            const float p1 = g.stops[si + 1U].position;
+                                            if (t >= p0 && t <= p1) {
+                                                const double span = static_cast<double>(p1 - p0);
+                                                const double u = (span > kGradSpanEps) ? std::clamp((static_cast<double>(t) - p0) / span, 0.0, 1.0) : 1.0;
+                                                const double w0 = 1.0 - u;
+                                                const double a0 = static_cast<double>(g.stops[si].color.a) / kCssAlphaChannelMax;
+                                                const double a1 = static_cast<double>(g.stops[si + 1U].color.a) / kCssAlphaChannelMax;
+                                                const double oa = a0 * w0 + a1 * u;
+                                                if (oa <= kGradAlphaEps) return GravityCssColor{0U, 0U, 0U, 0U};
+                                                const double inv = 1.0 / oa;
+                                                return GravityCssColor{
+                                                    static_cast<uint8_t>(std::clamp(std::lround((g.stops[si].color.r * a0 * w0 + g.stops[si + 1U].color.r * a1 * u) * inv), 0L, kMaxChL)),
+                                                    static_cast<uint8_t>(std::clamp(std::lround((g.stops[si].color.g * a0 * w0 + g.stops[si + 1U].color.g * a1 * u) * inv), 0L, kMaxChL)),
+                                                    static_cast<uint8_t>(std::clamp(std::lround((g.stops[si].color.b * a0 * w0 + g.stops[si + 1U].color.b * a1 * u) * inv), 0L, kMaxChL)),
+                                                    static_cast<uint8_t>(std::clamp(std::lround(oa * kCssAlphaChannelMax), 0L, kMaxChL))};
+                                            }
+                                        }
+                                        return g.stops[last_s].color;
+                                    };
+                                    GravityCssGradient out_cf_g{};
+                                    out_cf_g.has_gradient = !stops_pos.empty();
+                                    out_cf_g.angle_deg = ref_ang;
+                                    out_cf_g.color_space = GRAVITY_COLOR_SPACE_SRGB;
+                                    out_cf_g.hue_interpolation = GRAVITY_HUE_INTERP_SHORTER;
+                                    out_cf_g.stop_count = static_cast<uint8_t>(stops_pos.size());
+                                    for (size_t si = 0U; si < stops_pos.size(); ++si) {
+                                        const float t = stops_pos[si];
+                                        double pr = 0.0, pg = 0.0, pb = 0.0, pa = 0.0;
+                                        for (const CrossFadeItem& it_cf : items) {
+                                            const double w = it_cf.pct / denom;
+                                            const GravityCssColor c = it_cf.is_grad ? eval_grad_srgb(it_cf.grad, t) : it_cf.col;
+                                            const double a = static_cast<double>(c.a) / kCssAlphaChannelMax;
+                                            pr += static_cast<double>(c.r) * a * w;
+                                            pg += static_cast<double>(c.g) * a * w;
+                                            pb += static_cast<double>(c.b) * a * w;
+                                            pa += a * w;
+                                        }
+                                        GravityCssColor blended{};
+                                        if (pa > kCrossFadeAlphaEps) {
+                                            blended.r = static_cast<uint8_t>(std::clamp(std::lround(pr / pa), 0L, kChanMaxL));
+                                            blended.g = static_cast<uint8_t>(std::clamp(std::lround(pg / pa), 0L, kChanMaxL));
+                                            blended.b = static_cast<uint8_t>(std::clamp(std::lround(pb / pa), 0L, kChanMaxL));
+                                            blended.a = static_cast<uint8_t>(std::clamp(std::lround(pa * kCssAlphaChannelMax), 0L, kChanMaxL));
+                                        }
+                                        out_cf_g.stops[si].color = blended;
+                                        out_cf_g.stops[si].position = t;
+                                        out_cf_g.stops[si].has_position = true;
+                                        out_cf_g.stops[si].is_length_px = false;
+                                        out_cf_g.stops[si].offset_px = 0.0F;
+                                    }
+                                    push_grad_layer(out_cf_g, ref_kind, ref_rep, ref_cx, ref_cy);
+                                }
                             }
-                            GravityCssColor blended{};
-                            if (pa > kCrossFadeAlphaEps) {
-                                blended.r = static_cast<uint8_t>(std::clamp(std::lround(pr / pa), 0L, kChanMaxL));
-                                blended.g = static_cast<uint8_t>(std::clamp(std::lround(pg / pa), 0L, kChanMaxL));
-                                blended.b = static_cast<uint8_t>(std::clamp(std::lround(pb / pa), 0L, kChanMaxL));
-                                blended.a = static_cast<uint8_t>(std::clamp(std::lround(pa * kCssAlphaChannelMax), 0L, kChanMaxL));
-                            }
-                            push_grad_layer(make_solid_color_gradient(blended),
-                                            GRAVITY_GRADIENT_LINEAR, false,
-                                            kGradDefaultCenterPct, kGradDefaultCenterPct);
                         }
                         continue;
                     }
@@ -3453,7 +4360,9 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                                         continue;
                                     }
                                     if (parse_gradient_visual_fx(pt, resolved_color_val, elem_prefers_dark,
-                                                                 elem_ctx, ig, igk, irep, icx, icy)) {
+                                                                 elem_ctx, ig, igk, irep, icx, icy,
+                                                                 grad_basis_w_px, grad_basis_h_px,
+                                                                 &font_metric_hint)) {
                                         if (!format_gradient_computed_string(pt, style.color, elem_prefers_dark, &elem_ctx, ig_ser)) {
                                             ig_ser = "linear-gradient(rgb(0, 0, 0), rgb(0, 0, 0))";
                                         }
@@ -3579,7 +4488,7 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                 if (grad_has_tainted_url ||
                     (!parse_gradient_visual_fx(layer_toks, resolved_color_val, elem_prefers_dark,
                                                elem_ctx, g, gk, rep, cx, cy,
-                                               grad_basis_w_px, grad_basis_h_px) &&
+                                               grad_basis_w_px, grad_basis_h_px, &font_metric_hint) &&
                      !parse_gradient_ex_from_tokens(layer_toks, style.color, g, gk, rep, cx, cy,
                                                     &elem_ctx))) {
                     return false;
@@ -4154,8 +5063,21 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
         }
     }
     if (auto it = prop_map.find("box-shadow"); it != prop_map.end()) {
-        const CandidateDecl* w = select_winning_candidate(it->second);
-        const int mode = eval_keyword("box-shadow", false, w);
+        int mode = 2;
+        GravityCssBoxShadow parsed_first{};
+        bool parsed_first_inset = false;
+        uint8_t parsed_extra_cnt = 0U;
+        GravityCssBoxShadow parsed_extra[GRAVITY_CSS_MAX_SHADOWS]{};
+        bool parsed_extra_inset[GRAVITY_CSS_MAX_SHADOWS]{};
+        uint32_t parsed_cc_mask = 0U;
+        std::array<std::vector<Token>, static_cast<size_t>(GRAVITY_CSS_MAX_SHADOWS) + 1U> parsed_cc_toks{};
+        (void)select_valid_candidate_or_unset(
+            it->second, "box-shadow", false, mode, [&](const CandidateDecl& cand) -> bool {
+                return parse_box_shadow_visual_fx(
+                    cand.tokens, resolved_color_val, style.color, elem_prefers_dark, elem_ctx,
+                    font_metric_hint, parsed_first, parsed_first_inset, parsed_extra_cnt,
+                    parsed_extra, parsed_extra_inset, parsed_cc_mask, parsed_cc_toks);
+            });
         if (mode == 1) {
             style.box_shadow = parent_style.box_shadow;
             ext.box_shadow_inset = parent_ext.box_shadow_inset;
@@ -4164,14 +5086,58 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                 ext.extra_shadows[k] = parent_ext.extra_shadows[k];
                 ext.extra_shadows_inset[k] = parent_ext.extra_shadows_inset[k];
             }
+            /* Re-fetch parent entry safely (cc_cache.nodes may have rehashed after color props). */
+            if (cc_parent_node != GRAVITY_NODE_INVALID) {
+                if (const auto pit = cc_cache.nodes.find(cc_parent_node);
+                    pit != cc_cache.nodes.end() && pit->second.box_shadow_cc_mask != 0U) {
+                    const uint32_t pmask = pit->second.box_shadow_cc_mask;
+                    const auto ptoks = pit->second.box_shadow_color_tokens;
+                    auto resolve_inh_sh_color = [&](size_t si) -> GravityCssColor {
+                        if (!ptoks[si].empty()) {
+                            CssColorValue cv{};
+                            GravityCssColor lc{};
+                            if (parse_css_color_value(ptoks[si], resolved_color_val, elem_prefers_dark, cv, &elem_ctx)) {
+                                return css_color_to_u8(cv);
+                            }
+                            if (parse_color_with_scheme(ptoks[si], style.color, elem_prefers_dark, lc, &elem_ctx)) {
+                                return lc;
+                            }
+                        }
+                        return style.color;
+                    };
+                    if ((pmask & 1U) != 0U && style.box_shadow.has_shadow) {
+                        style.box_shadow.color = resolve_inh_sh_color(0U);
+                    }
+                    for (size_t k = 0U; k < static_cast<size_t>(ext.extra_shadow_count) &&
+                                       k < static_cast<size_t>(GRAVITY_CSS_MAX_SHADOWS); ++k) {
+                        if ((pmask & (1U << (k + 1U))) != 0U && ext.extra_shadows[k].has_shadow) {
+                            ext.extra_shadows[k].color = resolve_inh_sh_color(k + 1U);
+                        }
+                    }
+                    if (node != GRAVITY_NODE_INVALID) {
+                        auto& ne = cc_cache.nodes[node];
+                        ne.box_shadow_cc_mask = pmask;
+                        ne.box_shadow_color_tokens = ptoks;
+                    }
+                }
+            }
         } else if (mode == 2) {
             style.box_shadow = initial_style.box_shadow;
             ext.box_shadow_inset = false;
             ext.extra_shadow_count = 0U;
         } else {
-            parse_box_shadow_list_from_tokens(
-                w->tokens, style.color, elem_ctx, style.box_shadow, ext.box_shadow_inset,
-                ext.extra_shadow_count, ext.extra_shadows, ext.extra_shadows_inset);
+            style.box_shadow = parsed_first;
+            ext.box_shadow_inset = parsed_first_inset;
+            ext.extra_shadow_count = parsed_extra_cnt;
+            for (size_t k = 0U; k < static_cast<size_t>(GRAVITY_CSS_MAX_SHADOWS); ++k) {
+                ext.extra_shadows[k] = parsed_extra[k];
+                ext.extra_shadows_inset[k] = parsed_extra_inset[k];
+            }
+            if (node != GRAVITY_NODE_INVALID && parsed_cc_mask != 0U) {
+                auto& ne = cc_cache.nodes[node];
+                ne.box_shadow_cc_mask = parsed_cc_mask;
+                ne.box_shadow_color_tokens = std::move(parsed_cc_toks);
+            }
         }
     }
     if (auto it = prop_map.find("text-shadow"); it != prop_map.end()) {
@@ -4210,10 +5176,17 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
     if (auto it = prop_map.find("clip-path"); it != prop_map.end()) {
         int mode = 2;
         GravityCssClipPath parsed_cp{};
+        const std::array<GravityStyleTree::BorderRadiusPair, 4>* cp_br_pairs = nullptr;
+        if (out_tree != nullptr && node != GRAVITY_NODE_INVALID) {
+            if (const auto brit = out_tree->border_radius_pairs.find(node);
+                brit != out_tree->border_radius_pairs.end()) {
+                cp_br_pairs = &brit->second;
+            }
+        }
         (void)select_valid_candidate_or_unset(
             it->second, "clip-path", false, mode, [&](const CandidateDecl& cand) -> bool {
                 if (parse_clip_path_visual_fx(cand.tokens, elem_ctx, font_metric_hint, style,
-                                              ext.effective_zoom, parsed_cp)) {
+                                              phase7_box_sizing, ext.effective_zoom, parsed_cp, cp_br_pairs)) {
                     return true;
                 }
                 return parse_clip_path_from_tokens(cand.tokens, elem_ctx, parsed_cp);
@@ -4391,7 +5364,8 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                     bool mrep = false;
                     float mcx = kGradDefaultCenterPct, mcy = kGradDefaultCenterPct;
                     if (parse_gradient_visual_fx(tr, resolved_color_val, elem_prefers_dark, elem_ctx,
-                                                 tmp_grad, mk, mrep, mcx, mcy) ||
+                                                 tmp_grad, mk, mrep, mcx, mcy,
+                                                 0.0F, 0.0F, &font_metric_hint) ||
                         parse_gradient_ex_from_tokens(tr, style.color, tmp_grad, mk, mrep,
                                                       mcx, mcy, &elem_ctx)) {
                         if (!ext.has_mask_gradient) {
@@ -5514,7 +6488,8 @@ void apply_visual_fx_properties(CascadeApplyContext& ctx) {
                     bool rep = false;
                     float cx = kGradDefaultCenterPct, cy = kGradDefaultCenterPct;
                     if (parse_gradient_visual_fx(tr, resolved_color_val, elem_prefers_dark,
-                                                 elem_ctx, bi_grad, gk, rep, cx, cy)) {
+                                                 elem_ctx, bi_grad, gk, rep, cx, cy,
+                                                 0.0F, 0.0F, &font_metric_hint)) {
                         bi_has_grad = true;
                         return true;
                     }

@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -386,6 +388,198 @@ int main() {
         check(d_vs <= 1, "w1a_3d_fx_simd_matches_scalar");
         check(d_nt == 0, "w1a_3d_fx_parallel_bitexact");
         gravity_document_destroy(w1doc);
+    }
+
+    /* Track T03: Non-finite & extreme projective coordinates safety + scalar-vs-AVX2 parity */
+    {
+        constexpr uint32_t kSrcW = 16U;
+        constexpr uint32_t kSrcH = 16U;
+        constexpr size_t kSpanN = 19U;
+        constexpr size_t kRgbaBpp = static_cast<size_t>(GRAVITY_PAINT_RGBA_BYTES_PER_PIXEL);
+        constexpr uint8_t kInitBg = 180U;
+        constexpr uint8_t kChMaxU8 = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+        std::vector<uint8_t> src(static_cast<size_t>(kSrcW) * static_cast<size_t>(kSrcH) * kRgbaBpp, kChMaxU8);
+        const float kNanF = std::numeric_limits<float>::quiet_NaN();
+        const float kInfF = std::numeric_limits<float>::infinity();
+        const float kHugeF = 1.0e12F;
+        struct ExtremeCase {
+            float u0; float du; float v0; float dv; float w0; float dw;
+        };
+        const ExtremeCase kCases[] = {
+            {0.0F, 1.0F, 0.0F, 1.0F, kNanF, 0.0F},
+            {kInfF, 0.0F, 4.0F, 0.5F, 1.0F, 0.0F},
+            {4.0F, 0.5F, -kInfF, 0.0F, 1.0F, 0.0F},
+            {kHugeF, kHugeF, kHugeF, -kHugeF, 1.0F, 0.0F},
+        };
+        const bool has_avx2 = gravity_paint_cpu_has_avx2();
+        bool all_safe = true;
+        for (const ExtremeCase& ec : kCases) {
+            std::vector<uint8_t> dst_s(kSpanN * kRgbaBpp, kInitBg);
+            std::vector<uint8_t> dst_v = dst_s;
+            gravity::paint_internal::projective_sample_blend_span_scalar(
+                dst_s.data(), src.data(), kSrcW, kSrcH, kSrcW, kSpanN,
+                ec.u0, ec.du, ec.v0, ec.dv, ec.w0, ec.dw, 0.0F, 0.0F);
+            for (const uint8_t b : dst_s) {
+                if (b != kInitBg) { all_safe = false; break; }
+            }
+            if (has_avx2) {
+                gravity::paint_internal::projective_sample_blend_span_simd(
+                    dst_v.data(), src.data(), kSrcW, kSrcH, kSrcW, kSpanN,
+                    ec.u0, ec.du, ec.v0, ec.dv, ec.w0, ec.dw, 0.0F, 0.0F);
+                if (max_pixel_diff(dst_s, dst_v) != 0) all_safe = false;
+            }
+        }
+        check(all_safe, "projective_span_nonfinite_and_extreme_parity");
+    }
+
+    /* Track T03: HQ resampled DRAW_IMAGE (Lanczos-3 downscale, thin-strip zero-ringing, 1T/NT + SIMD parity) */
+    {
+        constexpr uint32_t kVpW = 140U;
+        constexpr uint32_t kVpH = 100U;
+        constexpr uint32_t kSqDim = 100U;
+        constexpr uint32_t kStripW = 4U;
+        constexpr uint32_t kStripH = 64U;
+        constexpr size_t kRgbaBpp = static_cast<size_t>(GRAVITY_PAINT_RGBA_BYTES_PER_PIXEL);
+        constexpr uint8_t kChMaxU8 = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+        constexpr uint8_t kOrangeG = 165U;
+
+        std::vector<uint8_t> sq_rgba(static_cast<size_t>(kSqDim) * kSqDim * kRgbaBpp, kChMaxU8);
+        for (uint32_t y = 0U; y < kSqDim; ++y) {
+            for (uint32_t x = 0U; x < kSqDim; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kSqDim + x) * kRgbaBpp;
+                const bool blue_cell = (((x / 25U) + (y / 25U)) & 1U) == 0U;
+                sq_rgba[o + 0U] = blue_cell ? 0U : kChMaxU8;
+                sq_rgba[o + 1U] = blue_cell ? 0U : kOrangeG;
+                sq_rgba[o + 2U] = blue_cell ? kChMaxU8 : 0U;
+                sq_rgba[o + 3U] = kChMaxU8;
+            }
+        }
+        std::vector<uint8_t> strip_rgba(static_cast<size_t>(kStripW) * kStripH * kRgbaBpp, kChMaxU8);
+        for (uint32_t y = 0U; y < kStripH; ++y) {
+            const bool top_lime = (y < kStripH / 2U);
+            for (uint32_t x = 0U; x < kStripW; ++x) {
+                const size_t o = (static_cast<size_t>(y) * kStripW + x) * kRgbaBpp;
+                strip_rgba[o + 0U] = 0U;
+                strip_rgba[o + 1U] = kChMaxU8;
+                strip_rgba[o + 2U] = top_lime ? 0U : kChMaxU8;
+                strip_rgba[o + 3U] = kChMaxU8;
+            }
+        }
+
+        constexpr std::string_view kImgHtml =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+            "<img id='sq' style='position:absolute;left:10px;top:10px;width:50px;height:50px'>"
+            "<img id='st' style='position:absolute;left:80px;top:10px;width:2px;height:32px'>"
+            "</body></html>";
+        GravityDocument* idoc = nullptr;
+        check(gravity_html_parse_utf8(kImgHtml.data(), kImgHtml.size(), nullptr, &idoc) == GRAVITY_OK &&
+                  idoc != nullptr,
+              "parse_t03_resample_html");
+        auto ist = gravity::StyleTree::resolve_document(idoc);
+        GravityLayoutOptions ilo = gravity_layout_default_options();
+        ilo.viewport_width_px = static_cast<float>(kVpW);
+        ilo.viewport_height_px = static_cast<float>(kVpH);
+        auto ilay = gravity::LayoutTree::compute(idoc, ist.handle(), &ilo);
+
+        GravityCssSelectorList* sq_sel = nullptr;
+        GravityCssSelectorList* st_sel = nullptr;
+        check(gravity_css_parse_selector("#sq", 3U, nullptr, &sq_sel) == GRAVITY_OK &&
+                  gravity_css_parse_selector("#st", 3U, nullptr, &st_sel) == GRAVITY_OK,
+              "parse_t03_img_selectors");
+        const GravityNodeId sq_n = gravity_css_query_selector(sq_sel, idoc, gravity_document_root(idoc));
+        const GravityNodeId st_n = gravity_css_query_selector(st_sel, idoc, gravity_document_root(idoc));
+        gravity_css_selector_destroy(sq_sel);
+        gravity_css_selector_destroy(st_sel);
+        check(sq_n != GRAVITY_NODE_INVALID && st_n != GRAVITY_NODE_INVALID, "find_t03_img_nodes");
+
+        GravityNodeImageBinding bindings[2]{};
+        bindings[0].dom_node = sq_n;
+        bindings[0].rgba = sq_rgba.data();
+        bindings[0].rgba_len = sq_rgba.size();
+        bindings[0].width = kSqDim;
+        bindings[0].height = kSqDim;
+        bindings[1].dom_node = st_n;
+        bindings[1].rgba = strip_rgba.data();
+        bindings[1].rgba_len = strip_rgba.size();
+        bindings[1].width = kStripW;
+        bindings[1].height = kStripH;
+
+        GravityDisplayList* raw_idl = nullptr;
+        check(gravity_paint_build_display_list_ex(ilay.handle(), bindings, 2U, nullptr, &raw_idl) == GRAVITY_OK &&
+                  raw_idl != nullptr,
+              "build_t03_resample_dl");
+
+        GravityRasterizeOptions ro_s1{};
+        ro_s1.disable_simd = true;
+        ro_s1.image_resample_filter = GRAVITY_IMAGE_RESAMPLE_AUTO;
+
+        GravityRasterizeOptions ro_v1{};
+        ro_v1.disable_simd = false;
+        ro_v1.image_resample_filter = GRAVITY_IMAGE_RESAMPLE_AUTO;
+
+        GravityRasterizeOptions ro_vn{};
+        ro_vn.disable_simd = false;
+        ro_vn.image_resample_filter = GRAVITY_IMAGE_RESAMPLE_AUTO;
+        ro_vn.job_system = pool.port();
+
+        const auto rs1 = rasterize_to_vec(raw_idl, kVpW, kVpH, ro_s1);
+        const auto rv1 = rasterize_to_vec(raw_idl, kVpW, kVpH, ro_v1);
+        const auto rvn = rasterize_to_vec(raw_idl, kVpW, kVpH, ro_vn);
+        check(max_pixel_diff(rs1, rv1) <= 1, "t03_hq_resample_simd_matches_scalar");
+        check(max_pixel_diff(rv1, rvn) == 0, "t03_hq_resample_parallel_bitexact");
+
+        /* Thin 2x32 strip row y=25 (local y=15, last lime row before aqua): AUTO filter must NOT ring blue > 0. */
+        const size_t strip_px_off = (static_cast<size_t>(25U) * kVpW + 80U) * kRgbaBpp;
+        check(rv1[strip_px_off + 0U] == 0U && rv1[strip_px_off + 1U] == kChMaxU8 && rv1[strip_px_off + 2U] == 0U,
+              "t03_thin_strip_auto_no_lanczos_ringing");
+
+        gravity_display_list_destroy(raw_idl);
+        gravity_document_destroy(idoc);
+    }
+
+    /* Track T03: Full-pipeline SIMD + multi-thread tile parity for cross-fade, conic/radial inf, clip-path shape & scale */
+    {
+        constexpr uint32_t kT03W = 213U;
+        constexpr uint32_t kT03H = 179U;
+        constexpr std::string_view kT03Html =
+            "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+            "<div style='width:140px;font-size:20px;line-height:2;aspect-ratio:2;"
+            "background:cross-fade(linear-gradient(to right, #ee2233, #2244dd) 60%, #11aa55 40%);"
+            "clip-path:polygon(round 16px, 0 0, 100% 0, 100% 100%, 0 100%);"
+            "box-shadow:0 0 0 12px rgba(20,90,180,0.6)'></div>"
+            "<div style='width:140px;height:80px;padding:8px;border:8px solid #cc2222;box-sizing:border-box;"
+            "background:conic-gradient(from 45deg at 1lh 30px, #008000 35%, #2244aa 0);"
+            "clip-path:shape(from center left, curve to center right with center top / center top, "
+            "curve to center left with center bottom / center bottom, close) content-box'></div>"
+            "</body></html>";
+        GravityDocument* tdoc = nullptr;
+        check(gravity_html_parse_utf8(kT03Html.data(), kT03Html.size(), nullptr, &tdoc) == GRAVITY_OK &&
+                  tdoc != nullptr,
+              "parse_t03_fx_parity");
+        auto tst = gravity::StyleTree::resolve_document(tdoc);
+        GravityLayoutOptions tlo = gravity_layout_default_options();
+        tlo.viewport_width_px = static_cast<float>(kT03W);
+        tlo.viewport_height_px = static_cast<float>(kT03H);
+        auto tlay = gravity::LayoutTree::compute(tdoc, tst.handle(), &tlo);
+        auto tdl = gravity::DisplayList::build(tlay.handle());
+
+        GravityRasterizeOptions ts1{};
+        ts1.disable_simd = true;
+        GravityRasterizeOptions tv1{};
+        tv1.disable_simd = false;
+        GravityRasterizeOptions tvn{};
+        tvn.disable_simd = false;
+        tvn.job_system = pool.port();
+
+        const auto vs1 = rasterize_to_vec(tdl.handle(), kT03W, kT03H, ts1);
+        const auto vv1 = rasterize_to_vec(tdl.handle(), kT03W, kT03H, tv1);
+        const auto vvn = rasterize_to_vec(tdl.handle(), kT03W, kT03H, tvn);
+        const int td_vs = max_pixel_diff(vs1, vv1);
+        const int td_nt = max_pixel_diff(vv1, vvn);
+        std::printf("[tile-simd] t03_fx_max_diff(scalar vs simd)=%d, (1t vs nt)=%d\n", td_vs, td_nt);
+        check(td_vs <= 1, "t03_fx_simd_matches_scalar");
+        check(td_nt == 0, "t03_fx_parallel_bitexact");
+        gravity_document_destroy(tdoc);
     }
 
     gravity_document_destroy(doc);

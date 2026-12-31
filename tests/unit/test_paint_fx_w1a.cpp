@@ -763,6 +763,140 @@ int test_w2_svg_clip_path_obb_circle_detached_external_and_incremental() {
     return 0;
 }
 
+int test_s3_t03_gradients_crossfade_shadow_clip_and_oversized_scale() {
+    constexpr uint32_t kDim200 = 200U;
+    constexpr uint32_t kDim120 = 120U;
+    constexpr uint32_t kDim100 = 100U;
+    constexpr uint32_t kDim160 = 160U;
+    constexpr uint8_t kGreenCh = 128U;
+    constexpr uint8_t kHalfCh = 128U;
+    constexpr uint8_t kCrossFadeAlphaG = 192U;
+    constexpr uint8_t kHslMidLow = 32U;
+    constexpr uint8_t kHslMidHigh = 96U;
+    constexpr uint8_t kHighRedMin = 190U;
+    constexpr uint8_t kLowRedMax = 50U;
+    const GravityCssColor kWhite{kChMax, kChMax, kChMax, kChMax};
+    const GravityCssColor kRed{kChMax, kChZero, kChZero, kChMax};
+    const GravityCssColor kGreen{kChZero, kGreenCh, kChZero, kChMax};
+    const GravityCssColor kLime{kChZero, kChMax, kChZero, kChMax};
+    const GravityCssColor kPurple{kHalfCh, kChZero, kHalfCh, kChMax};
+    const GravityCssColor kHalfGreenOverWhite{kHalfCh, kCrossFadeAlphaG, kHalfCh, kChMax};
+    const GravityCssColor kHslLongerMidCyan{kHslMidLow, kHslMidHigh, kHslMidHigh, kChMax};
+    const GravityCssColor kHslShorterMidRed{kHslMidHigh, kHslMidLow, kHslMidLow, kChMax};
+
+    /* 1. CSS Images 4 + CSS Sizing 4: conic-gradient() at 1lh 50px with aspect-ratio: 1 */
+    constexpr std::string_view kConicLhHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='width:200px;font-size:50px;line-height:2;aspect-ratio:1;"
+        "background-image:conic-gradient(from 45deg at 1lh 50px, #ff0000 25%, #008000 0)'></div>"
+        "</body></html>";
+    const RenderedImage conic_lh = render_html(kConicLhHtml, kDim200, kDim200);
+    /* Center is (100, 50); 45deg..135deg wedge covers right quadrant around (150, 50), not top (100, 20) or bottom (100, 120). */
+    GRAVITY_TEST_CHECK(color_near(conic_lh.at(150U, 50U), kRed, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(conic_lh.at(100U, 20U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(conic_lh.at(100U, 120U), kGreen, kColorTolTight));
+
+    /* 2. CSS Values 4 §10.10.2: radial-gradient() preserving +Infinity in px and % calc() */
+    constexpr std::string_view kGradInfHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='width:80px;height:80px;"
+        "background:radial-gradient(circle at 0% calc(Infinity * 1px), #00ff00 calc(Infinity * 1px), #ff0000 0)'></div>"
+        "<div style='width:80px;height:80px;"
+        "background:radial-gradient(circle at 0% calc(Infinity * 1%), #00ff00 calc(Infinity * 1%), #ff0000 0)'></div>"
+        "</body></html>";
+    const RenderedImage grad_inf = render_html(kGradInfHtml, kDim100, kDim160);
+    GRAVITY_TEST_CHECK(color_near(grad_inf.at(40U, 40U), kLime, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(grad_inf.at(40U, 120U), kLime, kColorTolTight));
+
+    /* 3. CSS Color 4 §12.2 / §12.4: powerless hue carry-forward (longer vs shorter hue) & none interior stop split */
+    constexpr std::string_view kPowerlessHueHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='width:100px;height:30px;background:linear-gradient(to right in hsl longer hue, red, black)'></div>"
+        "<div style='width:100px;height:30px;background:linear-gradient(to right in hsl shorter hue, red, black)'></div>"
+        "<div style='width:100px;height:30px;"
+        "background:linear-gradient(to right in srgb, rgb(255 0 0), rgb(none 255 0) 50%, rgb(0 0 255))'></div>"
+        "</body></html>";
+    const RenderedImage ph = render_html(kPowerlessHueHtml, kDim100, kDim100);
+    /* Powerless hue on black carries forward 0deg from red: longer hue sweeps 0->360deg (midpoint 180deg cyan),
+       while shorter hue stays at 0deg (midpoint dark red). */
+    GRAVITY_TEST_CHECK(color_near(ph.at(50U, 15U), kHslLongerMidCyan, kColorTolLoose));
+    GRAVITY_TEST_CHECK(color_near(ph.at(50U, 45U), kHslShorterMidRed, kColorTolLoose));
+    const GravityCssColor split_l = ph.at(45U, 75U);
+    const GravityCssColor split_r = ph.at(55U, 75U);
+    GRAVITY_TEST_CHECK(split_l.r > kHighRedMin && split_r.r < kLowRedMax);
+
+    /* 4. CSS Images 4 §4.1: cross-fade() weighted gradient compositing & <100% target alpha */
+    constexpr std::string_view kCrossFadeHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='width:100px;height:40px;"
+        "background:cross-fade(linear-gradient(to right, #ff0000, #ff0000) 50%, "
+        "linear-gradient(to right, #0000ff, #0000ff) 50%)'></div>"
+        "<div style='width:100px;height:40px;"
+        "background:cross-fade(linear-gradient(#008000, #008000) 25%, linear-gradient(#008000, #008000) 25%)'></div>"
+        "</body></html>";
+    const RenderedImage cf = render_html(kCrossFadeHtml, kDim100, kDim100);
+    GRAVITY_TEST_CHECK(color_near(cf.at(50U, 20U), kPurple, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(cf.at(50U, 60U), kHalfGreenOverWhite, kColorTolTight));
+
+    /* 5. CSS Backgrounds 3 §7.1: strict box-shadow rejection, currentcolor inheritance, CSSWG #7103 spread radius */
+    constexpr std::string_view kShadowHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='position:absolute;left:10px;top:10px;width:20px;height:20px;"
+        "box-shadow:30px 0 0 0 #008000;box-shadow:none, 30px 0 0 0 #ff0000'></div>"
+        "<div style='color:#ff0000;box-shadow:30px 0 0 0'>"
+        "<div style='position:absolute;left:10px;top:50px;width:20px;height:20px;"
+        "color:#008000;box-shadow:inherit'></div></div>"
+        "<div style='position:absolute;left:100px;top:30px;width:40px;height:40px;"
+        "border-radius:50%;box-shadow:0 0 0 20px #008000'></div>"
+        "</body></html>";
+    const RenderedImage sh = render_html(kShadowHtml, kDim200, kDim120);
+    GRAVITY_TEST_CHECK(color_near(sh.at(50U, 20U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(sh.at(50U, 60U), kGreen, kColorTolTight));
+    /* Circle shadow centered at (120, 50) with radius 20+20=40: edge (120, 15) green, corner (82, 12) outside -> white. */
+    GRAVITY_TEST_CHECK(color_near(sh.at(120U, 15U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(sh.at(82U, 12U), kWhite, kColorTolTight));
+
+    /* 6. CSS Masking 1 / Shapes 2: half-border-box, polygon(round), shape() control-points + content-box & single-radius arc */
+    constexpr std::string_view kClipHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='position:absolute;left:0;top:0;width:60px;height:60px;"
+        "border:20px solid #ff0000;background:#008000;clip-path:half-border-box'></div>"
+        "<div style='position:absolute;left:100px;top:0;width:100px;height:100px;background:#008000;"
+        "clip-path:polygon(round 30px, 0 0, 100% 0, 100% 100%, 0 100%)'></div>"
+        "</body></html>";
+    const RenderedImage cp = render_html(kClipHtml, kDim200, kDim100);
+    /* half-border-box clips outer 10px of 20px red border -> (5, 50) white, (15, 50) red, (50, 50) green. */
+    GRAVITY_TEST_CHECK(color_near(cp.at(5U, 50U), kWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(cp.at(15U, 50U), kRed, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(cp.at(50U, 50U), kGreen, kColorTolTight));
+    /* polygon(round 30px, ...) clips outer corner (104, 4) to white, preserves center (150, 50) green. */
+    GRAVITY_TEST_CHECK(color_near(cp.at(104U, 4U), kWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(cp.at(150U, 50U), kGreen, kColorTolTight));
+
+    constexpr std::string_view kShapeHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='width:120px;height:120px;padding:10px;border:10px solid #ff0000;"
+        "box-sizing:border-box;background:#008000;"
+        "clip-path:shape(from center left, curve to center right with center top / center top, "
+        "curve to center left with center bottom / center bottom, close) content-box'></div>"
+        "</body></html>";
+    const RenderedImage shp = render_html(kShapeHtml, kDim120, kDim120);
+    GRAVITY_TEST_CHECK(color_near(shp.at(5U, 60U), kWhite, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(shp.at(60U, 60U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(shp.at(25U, 25U), kWhite, kColorTolTight));
+
+    /* 7. Oversized 2D positive-scale direct transform path (e.g. 10000px * scale(0.005) == 50px) */
+    constexpr std::string_view kHugeScaleHtml =
+        "<!DOCTYPE html><html><body style='margin:0;background:#ffffff'>"
+        "<div style='width:10000px;height:10000px;background:#008000;"
+        "transform-origin:0 0;transform:scale(0.005)'></div>"
+        "</body></html>";
+    const RenderedImage hs = render_html(kHugeScaleHtml, kDim100, kDim100);
+    GRAVITY_TEST_CHECK(color_near(hs.at(25U, 25U), kGreen, kColorTolTight));
+    GRAVITY_TEST_CHECK(color_near(hs.at(70U, 70U), kWhite, kColorTolTight));
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -777,5 +911,6 @@ int main() {
     GRAVITY_RUN_TEST(test_w2_inline_svg_clip_path_url_and_object_bbox);
     GRAVITY_RUN_TEST(test_w2_light_dark_shorthand_inline_lh_and_lazy_mask_image);
     GRAVITY_RUN_TEST(test_w2_svg_clip_path_obb_circle_detached_external_and_incremental);
+    GRAVITY_RUN_TEST(test_s3_t03_gradients_crossfade_shadow_clip_and_oversized_scale);
     GRAVITY_TEST_SUMMARY();
 }

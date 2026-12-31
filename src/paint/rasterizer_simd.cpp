@@ -30,13 +30,20 @@ __m256i pack_rgba_8lanes(const __m256& rf,
                          const __m256& gf,
                          const __m256& bf,
                          const __m256& af) noexcept {
+    const __m256 v_zero_f = _mm256_setzero_ps();
+    const __m256 v_max_f = _mm256_set1_ps(static_cast<float>(GRAVITY_CSS_CHANNEL_MAX));
     const __m256i v_zero = _mm256_setzero_si256();
     const __m256i v_max = _mm256_set1_epi32(static_cast<int>(GRAVITY_CSS_CHANNEL_MAX));
 
-    const __m256i ri = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(rf), v_zero), v_max);
-    const __m256i gi = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(gf), v_zero), v_max);
-    const __m256i bi = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(bf), v_zero), v_max);
-    const __m256i ai = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(af), v_zero), v_max);
+    /* Clamp in float prior to cvtps_epi32 to avoid 0x80000000 overflow sentinel on extreme floats. */
+    const __m256i ri = _mm256_min_epi32(
+        _mm256_max_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(rf, v_zero_f), v_max_f)), v_zero), v_max);
+    const __m256i gi = _mm256_min_epi32(
+        _mm256_max_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(gf, v_zero_f), v_max_f)), v_zero), v_max);
+    const __m256i bi = _mm256_min_epi32(
+        _mm256_max_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(bf, v_zero_f), v_max_f)), v_zero), v_max);
+    const __m256i ai = _mm256_min_epi32(
+        _mm256_max_epi32(_mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(af, v_zero_f), v_max_f)), v_zero), v_max);
 
     const __m256i rg = _mm256_or_si256(ri, _mm256_slli_epi32(gi, static_cast<int>(kGreenShift)));
     const __m256i ba = _mm256_or_si256(
@@ -74,7 +81,7 @@ void avx2_blend_solid_span(uint8_t* dst_rgba,
                            size_t pixel_count,
                            GravityCssColor src,
                            float coverage) noexcept {
-    if (dst_rgba == nullptr || pixel_count == 0U) {
+    if (dst_rgba == nullptr || pixel_count == 0U || !std::isfinite(coverage)) {
         return;
     }
     const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
@@ -150,7 +157,7 @@ void avx2_blend_rgba_span(uint8_t* dst_rgba,
                           const uint8_t* src_rgba,
                           size_t pixel_count,
                           float coverage_scale) noexcept {
-    if (dst_rgba == nullptr || src_rgba == nullptr || pixel_count == 0U) {
+    if (dst_rgba == nullptr || src_rgba == nullptr || pixel_count == 0U || !std::isfinite(coverage_scale)) {
         return;
     }
     const float cov = std::clamp(coverage_scale, 0.0F, 1.0F);
@@ -320,7 +327,7 @@ void neon_blend_solid_span(uint8_t* dst_rgba,
                            size_t pixel_count,
                            GravityCssColor src,
                            float coverage) noexcept {
-    if (dst_rgba == nullptr || pixel_count == 0U) {
+    if (dst_rgba == nullptr || pixel_count == 0U || !std::isfinite(coverage)) {
         return;
     }
     const float max_c = static_cast<float>(GRAVITY_CSS_CHANNEL_MAX);
@@ -396,7 +403,7 @@ void neon_blend_rgba_span(uint8_t* dst_rgba,
                           const uint8_t* src_rgba,
                           size_t pixel_count,
                           float coverage_scale) noexcept {
-    if (dst_rgba == nullptr || src_rgba == nullptr || pixel_count == 0U) {
+    if (dst_rgba == nullptr || src_rgba == nullptr || pixel_count == 0U || !std::isfinite(coverage_scale)) {
         return;
     }
     const float cov = std::clamp(coverage_scale, 0.0F, 1.0F);
@@ -580,7 +587,8 @@ inline void sample_bilinear_rgba_premul(const uint8_t* src_rgba,
                                         uint8_t out[4]) noexcept {
     const float max_x = static_cast<float>(src_w - 1U);
     const float max_y = static_cast<float>(src_h - 1U);
-    if (lsx < 0.0F || lsy < 0.0F || lsx > max_x || lsy > max_y) {
+    if (!std::isfinite(lsx) || !std::isfinite(lsy) ||
+        lsx < 0.0F || lsy < 0.0F || lsx > max_x || lsy > max_y) {
         out[0] = out[1] = out[2] = out[3] = 0U;
         return;
     }
@@ -644,7 +652,7 @@ void projective_sample_blend_span_scalar(uint8_t* dst_rgba,
     for (size_t k = 0U; k < count; ++k) {
         const float fk = static_cast<float>(k);
         const float w = w0 + fk * dw;
-        if (w <= kProjWMin) continue;
+        if (!std::isfinite(w) || w <= kProjWMin) continue;
         const float lsx = (u0 + fk * du) / w - kProjHalf - src_off_x;
         const float lsy = (v0 + fk * dv) / w - kProjHalf - src_off_y;
         uint8_t px[4]{};
@@ -705,7 +713,7 @@ void projective_sample_blend_span_simd(uint8_t* dst_rgba,
         bool any_visible = false;
         for (size_t lane = 0U; lane < kLanes; ++lane) {
             uint8_t* out = tmp_rgba + lane * kProjBytesPerPx;
-            if (w_arr[lane] <= kProjWMin) {
+            if (!std::isfinite(w_arr[lane]) || w_arr[lane] <= kProjWMin) {
                 out[0] = out[1] = out[2] = out[3] = 0U;
                 continue;
             }
