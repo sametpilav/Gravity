@@ -1306,7 +1306,7 @@ bool gravity_csp_allows_url(const GravityCspPolicy* policy,
         if (exprs.size() == 1U && gravity::net_internal::ascii_lower(exprs[0]) == "'none'") {
             return false;
         }
-        /* W3C CSP3 §6.6.2: 'strict-dynamic' ignores host/scheme/'self'/*' allowlists in script-src. */
+        /* W3C CSP3 §6.6.2: 'strict-dynamic' ignores host, scheme, 'self', and wildcard allowlists in script-src. */
         if (directive == GRAVITY_CSP_SCRIPT_SRC &&
             gravity::net_internal::directive_has_strict_dynamic(exprs)) {
             return false;

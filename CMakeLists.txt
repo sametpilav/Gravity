@@ -328,7 +328,9 @@ if(GRAVITY_ENABLE_QUICKJS)
     else()
         target_compile_options(gravity_quickjs_vendor PRIVATE -w)
         if(GRAVITY_ENABLE_SANITIZERS)
-            target_compile_options(gravity_quickjs_vendor PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            # Clang -O0 + ASan disables switch stack-slot sharing in quickjs.c::JS_CallInternal (~64 KiB/frame).
+            # -O1 keeps full ASan/UBSan instrumentation and frame pointers while restoring bounded VM stack frames.
+            target_compile_options(gravity_quickjs_vendor PRIVATE -O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
             target_link_options(gravity_quickjs_vendor PRIVATE -fsanitize=address,undefined)
         endif()
     endif()

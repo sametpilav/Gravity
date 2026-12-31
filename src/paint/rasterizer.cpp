@@ -1767,10 +1767,6 @@ GravityCssColor sample_gradient_stop_d(const GravityCssGradient& grad,
     return grad.stops[last].color;
 }
 
-GravityCssColor sample_gradient_stop(const GravityCssGradient& grad, float t) noexcept {
-    return sample_gradient_stop_d(grad, nullptr, static_cast<double>(t));
-}
-
 double wrap_repeating_t_d(const ResolvedGradientD& rg, double t, bool repeating) noexcept {
     if (!repeating || rg.grad.stop_count < 2U || !std::isfinite(t)) return t;
     const double p0 = rg.stop_pos[0];
