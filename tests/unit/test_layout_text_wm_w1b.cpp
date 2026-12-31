@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -1027,6 +1028,291 @@ int test_w2_align_pseudo_wm_valign_line_clamp_and_hanging() {
     return 0;
 }
 
+int test_sprint3_flow_text_wm_overflow_multicol_and_deep_nesting() {
+    LayoutFixture fx;
+
+    /* 1. CSS Text 3 §4.1.2 / §8.2 & UAX #9: NCA letter-spacing across inline spans,
+     *    zero-width Cf controls contributing 0 spacing, U+3000 segment-break discard,
+     *    and RTL trailing neutral punctuation reordering. */
+    {
+        constexpr std::string_view kText3Html =
+            "<!DOCTYPE html><html><head><style>"
+            "body{margin:0;font-size:10px;line-height:10px;}"
+            ".nca{display:inline-block;letter-spacing:10px;}"
+            ".nca span{letter-spacing:0px;}"
+            ".cf{display:inline-block;letter-spacing:10px;}"
+            ".ideo{display:inline-block;}"
+            ".rtl{width:200px;direction:rtl;}"
+            "</style></head><body>"
+            "<div id='nca_ref' class='nca'>a<span>b</span></div>"
+            "<div id='nca_zero' style='display:inline-block;letter-spacing:0px'>ab</div>"
+            "<div id='cf_box' class='cf'>a&#x200B;&#x2060;&#xFEFF;b</div>"
+            "<div id='cf_plain' class='cf'>ab</div>"
+            "<div id='ideo_brk' class='ideo'>&#x3000;\n&#x3000;</div>"
+            "<div id='ideo_adj' class='ideo'>&#x3000;&#x3000;</div>"
+            "<div id='rtl_box' class='rtl'>nine ten.</div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kText3Html));
+        GravityLayoutBoxView v_nca_ref{}, v_nca_zero{}, v_cf{}, v_cf_plain{};
+        GravityLayoutBoxView v_ideo_brk{}, v_ideo_adj{};
+        GRAVITY_TEST_CHECK(fx.query_box("#nca_ref", v_nca_ref));
+        GRAVITY_TEST_CHECK(fx.query_box("#nca_zero", v_nca_zero));
+        GRAVITY_TEST_CHECK(fx.query_box("#cf_box", v_cf));
+        GRAVITY_TEST_CHECK(fx.query_box("#cf_plain", v_cf_plain));
+        GRAVITY_TEST_CHECK(fx.query_box("#ideo_brk", v_ideo_brk));
+        GRAVITY_TEST_CHECK(fx.query_box("#ideo_adj", v_ideo_adj));
+
+        /* Inter-glyph spacing between 'a' and '<span>b</span>' uses NCA (.nca) 10px spacing. */
+        constexpr float kExpectedNcaDeltaPx = 10.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_nca_ref.border_box.width - v_nca_zero.border_box.width,
+                                     kExpectedNcaDeltaPx));
+        /* Zero-width Cf format controls (ZWSP, WJ, BOM) add 0 advance and 0 letter-spacing. */
+        GRAVITY_TEST_CHECK(approx_px(v_cf.border_box.width, v_cf_plain.border_box.width));
+        /* Segment break adjacent to U+3000 ideographic space is discarded (CSS Text 3 §4.1.2). */
+        GRAVITY_TEST_CHECK(approx_px(v_ideo_brk.border_box.width, v_ideo_adj.border_box.width));
+
+        /* In dir=rtl, trailing neutral '.' reorders visually before 'nine' -> ".nine ten". */
+        const GravityBoxId rtl_bid = fx.query_box_id("#rtl_box");
+        GRAVITY_TEST_CHECK(rtl_bid != GRAVITY_BOX_INVALID);
+        std::string rtl_txt;
+        GRAVITY_TEST_CHECK(fx.count_text_frags_under(rtl_bid, &rtl_txt) > 0U);
+        GRAVITY_TEST_CHECK(rtl_txt == ".nine ten");
+    }
+
+    /* 2. CSS Writing Modes 3 §7.3.1: orthogonal vertical-in-horizontal available size
+     *    (parent max-height, nearest ancestor scroll container stopping at nearest scroller,
+     *    abspos percentage-height column count, and vertical inline baseline alignment). */
+    {
+        constexpr std::string_view kOrthWmHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "body{margin:0;font-size:20px;line-height:20px;}"
+            ".vrl{writing-mode:vertical-rl;}"
+            ".vblk{display:inline-block;width:20px;height:60px;}"
+            "</style></head><body>"
+            "<div style='max-height:100px'>"
+            "  <div id='orth_maxh' class='vrl'><span class='vblk'></span><span class='vblk'></span></div>"
+            "</div>"
+            "<div style='overflow:hidden;height:300px'>"
+            "  <div style='overflow:hidden;height:120px'>"
+            "    <div>"
+            "      <div id='orth_scroll' class='vrl'><span class='vblk'></span><span class='vblk'></span><span class='vblk'></span></div>"
+            "    </div>"
+            "  </div>"
+            "</div>"
+            "<div style='position:relative;width:200px;height:200px'>"
+            "  <div id='orth_abs' class='vrl' style='position:absolute;height:50%'>"
+            "    AAAAAA BBBBBB"
+            "  </div>"
+            "</div>"
+            "<div class='vrl' style='height:120px'>"
+            "  <span id='vbl_ib' style='display:inline-block;width:40px;height:20px'></span>"
+            "  <span id='vbl_txt'>A</span>"
+            "</div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kOrthWmHtml));
+        GravityLayoutBoxView v_maxh{}, v_scroll{}, v_abs{}, v_ib{}, v_txt{};
+        GRAVITY_TEST_CHECK(fx.query_box("#orth_maxh", v_maxh));
+        GRAVITY_TEST_CHECK(fx.query_box("#orth_scroll", v_scroll));
+        GRAVITY_TEST_CHECK(fx.query_box("#orth_abs", v_abs));
+        GRAVITY_TEST_CHECK(fx.query_box("#vbl_ib", v_ib));
+        GRAVITY_TEST_CHECK(fx.query_box("#vbl_txt", v_txt));
+
+        /* Parent max-height: 100px wraps two 60px inline-blocks into 2 vertical columns (40px wide). */
+        constexpr float kMaxHLimitPx = 100.0F;
+        constexpr float kTwoColWidthPx = 40.0F;
+        GRAVITY_TEST_CHECK(v_maxh.border_box.height <= kMaxHLimitPx + kGeomEpsPx);
+        GRAVITY_TEST_CHECK(approx_px(v_maxh.border_box.width, kTwoColWidthPx));
+
+        /* Nearest scroll container (120px, not outer 300px) wraps three 60px items into 2 columns. */
+        constexpr float kScrollLimitPx = 120.0F;
+        GRAVITY_TEST_CHECK(v_scroll.border_box.height <= kScrollLimitPx + kGeomEpsPx);
+        GRAVITY_TEST_CHECK(approx_px(v_scroll.border_box.width, kTwoColWidthPx));
+
+        /* Abspos vertical-rl height: 50% of 200px = 100px -> wraps two 60px items into 40px width. */
+        GRAVITY_TEST_CHECK(approx_px(v_abs.border_box.height, kMaxHLimitPx));
+        GRAVITY_TEST_CHECK(approx_px(v_abs.border_box.width, kTwoColWidthPx));
+
+        /* Vertical baseline centers 20px text inside 40px inline-block column (not top-pinned). */
+        GRAVITY_TEST_CHECK(v_txt.border_box.x > v_ib.border_box.x + kTightEpsPx);
+    }
+
+    /* 3. CSS Overflow 3 & 4: line-clamp BFC containment, multicol no-op, combined
+     *    `line-clamp: <N> auto`, overflowing height: 0 child, outside ::marker preservation,
+     *    pre-clamp float preservation, and UAX #29 grapheme stepping in text-overflow: ellipsis. */
+    {
+        constexpr std::string_view kOverflowHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "body{margin:0;font-size:16px;line-height:20px;}"
+            "</style></head><body>"
+            "<div id='lc_bfc' style='line-clamp:auto;max-height:100px'>"
+            "  <div style='margin-top:24px'>BFC</div>"
+            "</div>"
+            "<div id='lc_mc' style='columns:2;width:200px;line-clamp:1'>"
+            "  <div>L1</div><div>L2</div><div>L3</div><div>L4</div>"
+            "</div>"
+            "<div id='lc_n_auto_h' style='line-clamp:4 auto;max-height:40px;width:200px'>"
+            "  L1<br>L2<br>L3<br>L4<br>L5"
+            "</div>"
+            "<div id='lc_n_auto_n' style='line-clamp:2 auto;max-height:120px;width:200px'>"
+            "  L1<br>L2<br>L3<br>L4"
+            "</div>"
+            "<div id='lc_zero' style='line-clamp:auto;max-height:40px;width:200px'>"
+            "  L1<br>L2<div style='height:0'>Z3<br>Z4</div><div id='lc_zero_after'>AFTER</div>"
+            "</div>"
+            "<ul style='margin:0;padding-left:40px'>"
+            "  <li id='lc_li' style='list-style-position:outside;line-clamp:1;width:200px'>"
+            "    <div id='lc_li_l1'>KEEP</div><div id='lc_li_l2'>DROP</div>"
+            "  </li>"
+            "</ul>"
+            "<div id='lc_flt_wrap' style='line-clamp:2;white-space:pre;width:200px'>"
+            "F1\nF2<div id='lc_flt' style='float:left;width:30px;height:30px'></div>\nF3</div>"
+            "<div id='to_thai' style='width:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>"
+            "&#x0E01;&#x0E33;&#x0E01;&#x0E33;&#x0E01;&#x0E33;"
+            "</div>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kOverflowHtml));
+        GravityLayoutBoxView v_bfc{}, v_mc{}, v_na_h{}, v_na_n{}, v_z_after{};
+        GravityLayoutBoxView v_li_l1{}, v_li_l2{}, v_flt{};
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_bfc", v_bfc));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_mc", v_mc));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_n_auto_h", v_na_h));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_n_auto_n", v_na_n));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_zero_after", v_z_after));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_li_l1", v_li_l1));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_li_l2", v_li_l2));
+        GRAVITY_TEST_CHECK(fx.query_box("#lc_flt", v_flt));
+
+        /* line-clamp: auto establishes BFC so 24px child margin-top stays inside container (24 + 20 = 44px). */
+        constexpr float kBfcExpectedH = 44.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_bfc.border_box.height, kBfcExpectedH));
+
+        /* line-clamp on multicol is a no-op: 4 lines in 2 columns stay 40px tall (not clamped to 20px). */
+        constexpr float kTwoLinesPx = 40.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_mc.border_box.height, kTwoLinesPx));
+
+        /* line-clamp: 4 auto + max-height: 40px clamps at 2 lines (40px); 2 auto + 120px clamps at 2 lines. */
+        GRAVITY_TEST_CHECK(approx_px(v_na_h.border_box.height, kTwoLinesPx));
+        GRAVITY_TEST_CHECK(approx_px(v_na_n.border_box.height, kTwoLinesPx));
+
+        /* Overflowing height: 0 child keeps Z3/Z4 and hides sibling #lc_zero_after. */
+        GRAVITY_TEST_CHECK(approx_px(v_z_after.border_box.height, kZeroPx));
+
+        /* Outside ::marker does not consume line 1 of line-clamp: 1 (KEEP survives, DROP collapses). */
+        constexpr float kOneLinePx = 20.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_li_l1.border_box.height, kOneLinePx));
+        GRAVITY_TEST_CHECK(approx_px(v_li_l2.border_box.height, kZeroPx));
+
+        /* Pre-clamp float on line 2 survives line-clamp: 2. */
+        constexpr float kFloatSizePx = 30.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_flt.border_box.height, kFloatSizePx));
+
+        /* Thai U+0E01 U+0E33 grapheme cluster is never split mid-cluster by text-overflow: ellipsis. */
+        std::string thai_txt;
+        (void)fx.count_text_frags_under(fx.query_box_id("#to_thai"), &thai_txt);
+        constexpr size_t kUtf8ThreeByteLen = 3U;
+        const std::string kThaiLeadOnly("\xE0\xB8\x81", kUtf8ThreeByteLen);
+        const std::string kThaiSaraAm("\xE0\xB8\xB3", kUtf8ThreeByteLen);
+        const size_t lead_pos = thai_txt.find(kThaiLeadOnly);
+        if (lead_pos != std::string::npos) {
+            GRAVITY_TEST_CHECK(thai_txt.compare(lead_pos + kThaiLeadOnly.size(),
+                                                kThaiSaraAm.size(), kThaiSaraAm) == 0);
+        }
+    }
+
+    /* 4. CSS Multicol 1 §6.1: nested non-BFC spanner splitting, fixed-pos CB (transform)
+     *    spanner inhibition, and column-count: 1 list-item outside ::marker preservation. */
+    {
+        constexpr std::string_view kMulticolHtml =
+            "<!DOCTYPE html><html><head><style>"
+            "body{margin:0;font-size:16px;line-height:20px;}"
+            "</style></head><body>"
+            "<div id='mc_nest' style='column-count:2;column-gap:20px;width:220px'>"
+            "  <div>"
+            "    <div style='height:40px'></div>"
+            "    <div id='mc_sp_ok' style='column-span:all;height:20px'></div>"
+            "    <div style='height:40px'></div>"
+            "  </div>"
+            "</div>"
+            "<div id='mc_xf' style='column-count:2;column-gap:20px;width:220px'>"
+            "  <div style='transform:scale(1)'>"
+            "    <div id='mc_sp_blk' style='column-span:all;height:20px'></div>"
+            "  </div>"
+            "</div>"
+            "<ul style='margin:0;padding-left:40px'>"
+            "  <li id='mc_li' style='column-count:1;width:200px;list-style-position:outside'>"
+            "    Item<h3 style='column-span:all;margin:0'>Spanner</h3>"
+            "  </li>"
+            "</ul>"
+            "</body></html>";
+        GRAVITY_TEST_CHECK(fx.load(kMulticolHtml));
+        GravityLayoutBoxView v_sp_ok{}, v_sp_blk{}, v_mc_li{};
+        GRAVITY_TEST_CHECK(fx.query_box("#mc_sp_ok", v_sp_ok));
+        GRAVITY_TEST_CHECK(fx.query_box("#mc_sp_blk", v_sp_blk));
+        GRAVITY_TEST_CHECK(fx.query_box("#mc_li", v_mc_li));
+
+        /* Nested spanner inside plain non-BFC wrapper spans full 220px container width. */
+        constexpr float kFullMcWidthPx = 220.0F;
+        constexpr float kSingleColWidthPx = 100.0F;
+        GRAVITY_TEST_CHECK(approx_px(v_sp_ok.border_box.width, kFullMcWidthPx));
+        /* Spanner inside transform: scale(1) (fixed-pos CB) stays constrained to 100px column width. */
+        GRAVITY_TEST_CHECK(approx_px(v_sp_blk.border_box.width, kSingleColWidthPx));
+
+        /* column-count: 1 list-item with spanner retains outside ::marker outside li border box. */
+        const GravityBoxId mc_li_bid = fx.query_box_id("#mc_li");
+        GRAVITY_TEST_CHECK(mc_li_bid != GRAVITY_BOX_INVALID);
+        bool found_outside_marker = false;
+        const size_t total_mc_boxes = gravity_layout_box_count(fx.layout.handle());
+        for (size_t bi = 1U; bi <= total_mc_boxes; ++bi) {
+            const GravityBoxId bid = static_cast<GravityBoxId>(bi);
+            GravityLayoutBoxView bv{};
+            if (!gravity_layout_get_box(fx.layout.handle(), bid, &bv)) continue;
+            if (bv.parent == mc_li_bid &&
+                bv.border_box.x + bv.border_box.width <= v_mc_li.border_box.x + kGeomEpsPx) {
+                found_outside_marker = true;
+                break;
+            }
+        }
+        GRAVITY_TEST_CHECK(found_outside_marker);
+    }
+
+    /* 5. Bounded recursion & iterative traversal stress test: 260-deep nested blocks & inlines
+     *    complete cleanly without stack overflow and yield finite layout geometry. */
+    {
+        constexpr size_t kDeepNestLevels = 260U;
+        constexpr size_t kSafeNestLevels = 64U;
+        constexpr size_t kAltTagMod = 2U;
+        auto build_nested = [&](size_t levels, std::string_view suffix) -> std::string {
+            std::string html =
+                "<!DOCTYPE html><html><body style='margin:0;font-size:16px;line-height:20px'>";
+            for (size_t i = 0U; i < levels; ++i) {
+                html += ((i % kAltTagMod) == 0U) ? "<div>" : "<span>";
+            }
+            html += "DEEP_LEAF";
+            for (size_t i = levels; i > 0U; --i) {
+                html += (((i - 1U) % kAltTagMod) == 0U) ? "</div>" : "</span>";
+            }
+            html += suffix;
+            html += "</body></html>";
+            return html;
+        };
+        GRAVITY_TEST_CHECK(fx.load(build_nested(kDeepNestLevels, "<p>SHALLOW_OK</p>")));
+        GravityLayoutBoxView v_body{};
+        GRAVITY_TEST_CHECK(fx.query_box("body", v_body));
+        GRAVITY_TEST_CHECK(std::isfinite(v_body.border_box.width) &&
+                           std::isfinite(v_body.border_box.height));
+        GRAVITY_TEST_CHECK(v_body.border_box.height > kZeroPx);
+
+        GRAVITY_TEST_CHECK(fx.load(build_nested(kSafeNestLevels, "")));
+        GravityLayoutBoxView v_body_safe{};
+        GRAVITY_TEST_CHECK(fx.query_box("body", v_body_safe));
+        GRAVITY_TEST_CHECK(std::isfinite(v_body_safe.border_box.width) &&
+                           std::isfinite(v_body_safe.border_box.height));
+        GRAVITY_TEST_CHECK(v_body_safe.border_box.height > kZeroPx);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -1038,5 +1324,6 @@ int main() {
     GRAVITY_RUN_TEST(test_w1b_overflow_clip_ellipsis_and_line_clamp);
     GRAVITY_RUN_TEST(test_w1b_multicol_balance_spanners_and_margin_trim);
     GRAVITY_RUN_TEST(test_w2_align_pseudo_wm_valign_line_clamp_and_hanging);
+    GRAVITY_RUN_TEST(test_sprint3_flow_text_wm_overflow_multicol_and_deep_nesting);
     GRAVITY_TEST_SUMMARY();
 }

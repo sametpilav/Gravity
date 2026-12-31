@@ -2868,6 +2868,7 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
                 const std::string kw = ascii_lower(parts[0][0].text);
                 if (kw == "none") {
                     ext.line_clamp = 0U;
+                    extra_vals.extra_ser_props.erase("line-clamp-auto-size");
                     if (!explicit_be_beats(*w)) {
                         extra_vals.extra_inh_props.erase("block-ellipsis");
                     }
@@ -2875,9 +2876,38 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
                 }
                 if (!require_webkit_box && kw == "auto") {
                     ext.line_clamp = kLineClampAutoSentinel;
+                    extra_vals.extra_ser_props["line-clamp-auto-size"] = "1";
                     if (!explicit_be_beats(*w)) {
                         extra_vals.extra_inh_props["block-ellipsis"] = "auto";
                     }
+                    return true;
+                }
+            }
+            if (!require_webkit_box && parts[0].size() == 1U && parts[0][0].kind == TokenKind::Ident &&
+                ascii_lower(parts[0][0].text) == "auto" && parts.size() >= 2U && parts[1].size() == 1U) {
+                bool valid_tail = false;
+                if (parts[1][0].kind == TokenKind::String) {
+                    valid_tail = true;
+                    if (!explicit_be_beats(*w)) {
+                        extra_vals.extra_inh_props["block-ellipsis"] = "\"" + parts[1][0].text + "\"";
+                    }
+                } else if (parts[1][0].kind == TokenKind::Ident) {
+                    const std::string ekw = ascii_lower(parts[1][0].text);
+                    if (ekw == "none" || ekw == "no-ellipsis") {
+                        valid_tail = true;
+                        if (!explicit_be_beats(*w)) {
+                            extra_vals.extra_inh_props["block-ellipsis"] = "none";
+                        }
+                    } else if (ekw == "auto") {
+                        valid_tail = true;
+                        if (!explicit_be_beats(*w)) {
+                            extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                        }
+                    }
+                }
+                if (valid_tail) {
+                    ext.line_clamp = kLineClampAutoSentinel;
+                    extra_vals.extra_ser_props["line-clamp-auto-size"] = "1";
                     return true;
                 }
             }
@@ -2885,21 +2915,41 @@ void apply_text_writing_multicol_and_overflow(CascadeApplyContext& ctx) {
                 parts[0][0].number_is_int && parts[0][0].number_value >= 1.0) {
                 const double clamped_d = std::min(parts[0][0].number_value, kMaxLineClampLines);
                 ext.line_clamp = static_cast<uint32_t>(clamped_d);
-                if (!require_webkit_box && parts.size() >= 2U && parts[1].size() == 1U) {
-                    if (!explicit_be_beats(*w)) {
-                        if (parts[1][0].kind == TokenKind::String) {
-                            extra_vals.extra_inh_props["block-ellipsis"] = "\"" + parts[1][0].text + "\"";
-                        } else if (parts[1][0].kind == TokenKind::Ident) {
-                            const std::string ekw = ascii_lower(parts[1][0].text);
+                bool has_auto_size_kw = false;
+                bool set_explicit_be = false;
+                if (!require_webkit_box && parts.size() >= 2U) {
+                    for (size_t pi = 1U; pi < parts.size(); ++pi) {
+                        if (parts[pi].size() != 1U) continue;
+                        if (parts[pi][0].kind == TokenKind::String) {
+                            if (!explicit_be_beats(*w)) {
+                                extra_vals.extra_inh_props["block-ellipsis"] = "\"" + parts[pi][0].text + "\"";
+                            }
+                            set_explicit_be = true;
+                        } else if (parts[pi][0].kind == TokenKind::Ident) {
+                            const std::string ekw = ascii_lower(parts[pi][0].text);
                             if (ekw == "none" || ekw == "no-ellipsis") {
-                                extra_vals.extra_inh_props["block-ellipsis"] = "none";
+                                if (!explicit_be_beats(*w)) {
+                                    extra_vals.extra_inh_props["block-ellipsis"] = "none";
+                                }
+                                set_explicit_be = true;
                             } else if (ekw == "auto") {
-                                extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                                /* CSS Overflow 4 §5.1: `line-clamp: <integer> auto` clamps by both
+                                 * the line count and the container's block size (whichever comes first). */
+                                has_auto_size_kw = true;
+                                if (!explicit_be_beats(*w) && !set_explicit_be) {
+                                    extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                                }
                             }
                         }
                     }
-                } else if (!explicit_be_beats(*w)) {
+                }
+                if (!set_explicit_be && !explicit_be_beats(*w)) {
                     extra_vals.extra_inh_props["block-ellipsis"] = "auto";
+                }
+                if (has_auto_size_kw) {
+                    extra_vals.extra_ser_props["line-clamp-auto-size"] = "1";
+                } else {
+                    extra_vals.extra_ser_props.erase("line-clamp-auto-size");
                 }
                 return true;
             }
@@ -3517,6 +3567,14 @@ uint8_t gravity_css_marker_line_break_mode_for_node(const GravityStyleTree* tree
 const GravityComputedStyleExt* gravity_css_fallback_style_ext(const GravityStyleTree* tree) {
     if (tree == nullptr) return nullptr;
     return &tree->fallback_ext;
+}
+
+bool gravity_css_line_clamp_has_auto_size(const GravityStyleTree* tree, GravityNodeId node) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return false;
+    const auto it = tree->extra_css_values.find(node);
+    if (it == tree->extra_css_values.end()) return false;
+    const auto sit = it->second.extra_ser_props.find("line-clamp-auto-size");
+    return sit != it->second.extra_ser_props.end() && sit->second == "1";
 }
 
 } /* extern "C" */
