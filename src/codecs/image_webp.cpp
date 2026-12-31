@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -34,6 +35,120 @@ uint32_t read_le24_w(const uint8_t* p) noexcept {
 uint32_t read_le32_w(const uint8_t* p) noexcept {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
            (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+uint16_t read_be16_w(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8U) | p[1]);
+}
+
+uint32_t read_be32_w(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24U) | (static_cast<uint32_t>(p[1]) << 16U) |
+           (static_cast<uint32_t>(p[2]) << 8U) | static_cast<uint32_t>(p[3]);
+}
+
+constexpr uint8_t kWebpExifOrientNormal = 1U;
+constexpr uint8_t kWebpExifOrientFlipH = 2U;
+constexpr uint8_t kWebpExifOrientRot180 = 3U;
+constexpr uint8_t kWebpExifOrientFlipV = 4U;
+constexpr uint8_t kWebpExifOrientTranspose = 5U;
+constexpr uint8_t kWebpExifOrientRot90 = 6U;
+constexpr uint8_t kWebpExifOrientTransverse = 7U;
+constexpr uint8_t kWebpExifOrientRot270 = 8U;
+constexpr uint8_t kWebpExifOrientMax = kWebpExifOrientRot270;
+
+uint8_t parse_webp_exif_orientation(const uint8_t* data, size_t len) noexcept {
+    constexpr size_t kExifPrefixLen = 6U;
+    constexpr size_t kTiffHeaderBytes = 8U;
+    constexpr size_t kTiffMagicOffset = 2U;
+    constexpr size_t kTiffIfd0Offset = 4U;
+    constexpr size_t kTiffIfdCountBytes = 2U;
+    constexpr size_t kTiffIfdEntryBytes = 12U;
+    constexpr size_t kTiffEntryTypeOff = 2U;
+    constexpr size_t kTiffEntryCountOff = 4U;
+    constexpr size_t kTiffEntryValueOff = 8U;
+    constexpr uint16_t kTiffMagic = 42U;
+    constexpr uint16_t kTagOrientation = 0x0112U;
+    constexpr uint16_t kTypeShort = 3U;
+    constexpr uint16_t kMaxEntries = 256U;
+    if (data == nullptr || len < kTiffHeaderBytes) return kWebpExifOrientNormal;
+    if (len > kExifPrefixLen && std::memcmp(data, "Exif\0\0", kExifPrefixLen) == 0) {
+        data += kExifPrefixLen;
+        len -= kExifPrefixLen;
+        if (len < kTiffHeaderBytes) return kWebpExifOrientNormal;
+    }
+    const bool little = (data[0] == 'I' && data[1] == 'I');
+    const bool big = (data[0] == 'M' && data[1] == 'M');
+    if (!little && !big) return kWebpExifOrientNormal;
+    auto rd16 = [little](const uint8_t* p) noexcept -> uint16_t {
+        return little ? read_le16_w(p) : read_be16_w(p);
+    };
+    auto rd32 = [little](const uint8_t* p) noexcept -> uint32_t {
+        return little ? read_le32_w(p) : read_be32_w(p);
+    };
+    if (rd16(data + kTiffMagicOffset) != kTiffMagic) return kWebpExifOrientNormal;
+    const uint32_t ifd0 = rd32(data + kTiffIfd0Offset);
+    if (ifd0 < kTiffHeaderBytes || static_cast<size_t>(ifd0) + kTiffIfdCountBytes > len) {
+        return kWebpExifOrientNormal;
+    }
+    const uint16_t cnt = std::min<uint16_t>(rd16(data + ifd0), kMaxEntries);
+    const size_t base = static_cast<size_t>(ifd0) + kTiffIfdCountBytes;
+    for (uint16_t i = 0U; i < cnt; ++i) {
+        const size_t eoff = base + static_cast<size_t>(i) * kTiffIfdEntryBytes;
+        if (eoff + kTiffIfdEntryBytes > len) break;
+        if (rd16(data + eoff) == kTagOrientation &&
+            rd16(data + eoff + kTiffEntryTypeOff) == kTypeShort &&
+            rd32(data + eoff + kTiffEntryCountOff) == 1U) {
+            const uint16_t val = rd16(data + eoff + kTiffEntryValueOff);
+            return (val >= kWebpExifOrientNormal && val <= kWebpExifOrientMax)
+                       ? static_cast<uint8_t>(val)
+                       : kWebpExifOrientNormal;
+        }
+    }
+    return kWebpExifOrientNormal;
+}
+
+void apply_webp_exif_orientation(uint8_t orientation,
+                                 uint32_t& io_w,
+                                 uint32_t& io_h,
+                                 std::vector<uint8_t>& io_rgba) {
+    if (orientation <= kWebpExifOrientNormal || orientation > kWebpExifOrientMax ||
+        io_w == 0U || io_h == 0U) {
+        return;
+    }
+    size_t px_cnt = 0U, expected_bytes = 0U;
+    if (!gravity_checked_mul_size(io_w, io_h, &px_cnt) ||
+        !gravity_checked_mul_size(px_cnt, kRgbaStride, &expected_bytes) ||
+        io_rgba.size() != expected_bytes) {
+        return;
+    }
+    const uint32_t src_w = io_w;
+    const uint32_t src_h = io_h;
+    const bool swaps = (orientation >= kWebpExifOrientTranspose);
+    const uint32_t dst_w = swaps ? src_h : src_w;
+    const uint32_t dst_h = swaps ? src_w : src_h;
+    std::vector<uint8_t> out(expected_bytes, 0U);
+    for (uint32_t sy = 0U; sy < src_h; ++sy) {
+        for (uint32_t sx = 0U; sx < src_w; ++sx) {
+            uint32_t dx = sx;
+            uint32_t dy = sy;
+            switch (orientation) {
+                case kWebpExifOrientFlipH: dx = src_w - 1U - sx; dy = sy; break;
+                case kWebpExifOrientRot180: dx = src_w - 1U - sx; dy = src_h - 1U - sy; break;
+                case kWebpExifOrientFlipV: dx = sx; dy = src_h - 1U - sy; break;
+                case kWebpExifOrientTranspose: dx = sy; dy = sx; break;
+                case kWebpExifOrientRot90: dx = src_h - 1U - sy; dy = sx; break;
+                case kWebpExifOrientTransverse: dx = src_h - 1U - sy; dy = src_w - 1U - sx; break;
+                case kWebpExifOrientRot270: dx = sy; dy = src_w - 1U - sx; break;
+                default: break;
+            }
+            const size_t si = (static_cast<size_t>(sy) * src_w + sx) * kRgbaStride;
+            const size_t di = (static_cast<size_t>(dy) * dst_w + dx) * kRgbaStride;
+            std::memcpy(&out[di], &io_rgba[si], kRgbaStride);
+        }
+    }
+    io_w = dst_w;
+    io_h = dst_h;
+    io_rgba = std::move(out);
 }
 
 /* =============================== VP8L BITSTREAM & PREFIX TREES =============================== */
@@ -818,6 +933,12 @@ GravityStatus decode_webp_frame(const uint8_t* bytes,
     size_t pos = kRiffHeaderLen;
     const uint8_t* alph_ptr = nullptr;
     size_t alph_len = 0U;
+    const uint8_t* vp8l_ptr = nullptr;
+    size_t vp8l_len = 0U;
+    const uint8_t* vp8_ptr = nullptr;
+    size_t vp8_len = 0U;
+    uint8_t exif_orientation = kWebpExifOrientNormal;
+    bool have_exif_orientation = false;
     uint32_t canvas_w = 0U, canvas_h = 0U;
     bool is_anim = false;
     struct AnmfRef {
@@ -842,6 +963,9 @@ GravityStatus decode_webp_frame(const uint8_t* bytes,
         } else if (std::memcmp(tag, "ALPH", 4U) == 0) {
             alph_ptr = cdata;
             alph_len = csize;
+        } else if (std::memcmp(tag, "EXIF", 4U) == 0 && !have_exif_orientation) {
+            exif_orientation = parse_webp_exif_orientation(cdata, csize);
+            have_exif_orientation = true;
         } else if (std::memcmp(tag, "ANMF", 4U) == 0 && csize >= 16U) {
             AnmfRef r{};
             r.x = read_le24_w(cdata + 0U) * 2U;
@@ -854,21 +978,43 @@ GravityStatus decode_webp_frame(const uint8_t* bytes,
             r.sub = cdata + 16U;
             r.sub_len = csize - 16U;
             frames.push_back(r);
-        } else if (!is_anim && std::memcmp(tag, "VP8L", 4U) == 0) {
+        } else if (std::memcmp(tag, "VP8L", 4U) == 0 && vp8l_ptr == nullptr) {
+            vp8l_ptr = cdata;
+            vp8l_len = csize;
+        } else if (std::memcmp(tag, "VP8 ", 4U) == 0 && vp8_ptr == nullptr) {
+            vp8_ptr = cdata;
+            vp8_len = csize;
+        }
+        pos = dpos + ((csize + 1U) & ~1ULL);
+    }
+
+    if (!is_anim) {
+        if (vp8l_ptr != nullptr) {
             if (frame_index != 0U) return GRAVITY_ERR_INVALID_ARG;
             out_frame.delay_ms = 0U;
-            return decode_vp8l_chunk(cdata, csize, out_frame.width, out_frame.height, out_frame.rgba);
-        } else if (!is_anim && std::memcmp(tag, "VP8 ", 4U) == 0) {
-            if (frame_index != 0U) return GRAVITY_ERR_INVALID_ARG;
-            out_frame.delay_ms = 0U;
-            const GravityStatus st = decode_vp8_lossy_chunk(
-                cdata, csize, out_frame.width, out_frame.height, out_frame.rgba);
-            if (st == GRAVITY_OK && alph_ptr != nullptr) {
-                apply_alph_plane(alph_ptr, alph_len, out_frame.width, out_frame.height, out_frame.rgba);
+            const GravityStatus st = decode_vp8l_chunk(
+                vp8l_ptr, vp8l_len, out_frame.width, out_frame.height, out_frame.rgba);
+            if (st == GRAVITY_OK) {
+                apply_webp_exif_orientation(
+                    exif_orientation, out_frame.width, out_frame.height, out_frame.rgba);
             }
             return st;
         }
-        pos = dpos + ((csize + 1U) & ~1ULL);
+        if (vp8_ptr != nullptr) {
+            if (frame_index != 0U) return GRAVITY_ERR_INVALID_ARG;
+            out_frame.delay_ms = 0U;
+            const GravityStatus st = decode_vp8_lossy_chunk(
+                vp8_ptr, vp8_len, out_frame.width, out_frame.height, out_frame.rgba);
+            if (st == GRAVITY_OK) {
+                if (alph_ptr != nullptr) {
+                    apply_alph_plane(
+                        alph_ptr, alph_len, out_frame.width, out_frame.height, out_frame.rgba);
+                }
+                apply_webp_exif_orientation(
+                    exif_orientation, out_frame.width, out_frame.height, out_frame.rgba);
+            }
+            return st;
+        }
     }
 
     if (!is_anim || frames.empty()) return GRAVITY_ERR_SYNTAX;
@@ -915,6 +1061,8 @@ GravityStatus decode_webp_frame(const uint8_t* bytes,
             out_frame.height = canvas_h;
             out_frame.delay_ms = fr.delay_ms;
             out_frame.rgba = std::move(canvas);
+            apply_webp_exif_orientation(
+                exif_orientation, out_frame.width, out_frame.height, out_frame.rgba);
             return GRAVITY_OK;
         }
         if (fr.dispose != 0U) {

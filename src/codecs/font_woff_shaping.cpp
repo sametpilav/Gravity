@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -1597,12 +1598,19 @@ size_t compute_var_norm_coords(const FontShapingContext::HvarTable& hv,
     const size_t n_axes = std::min(hv.axes.size(), max_axes);
     for (size_t a = 0U; a < n_axes; ++a) {
         const auto& ax = hv.axes[a];
+        if (!std::isfinite(ax.min_value) || !std::isfinite(ax.default_value) ||
+            !std::isfinite(ax.max_value) || ax.min_value > ax.max_value) {
+            norm_coords[a] = 0.0F;
+            continue;
+        }
         float user_val = ax.default_value;
         /* CSS Fonts 4 §4.6 / Blink+Gecko+WebKit parity: font-optical-sizing: auto maps used
            font-size directly in CSS px onto the OpenType 'opsz' variation axis. */
-        if (std::memcmp(ax.tag, "opsz", 4U) == 0 && font_size_px > 0.0F) {
+        constexpr size_t kOtTagBytes = 4U;
+        if (std::memcmp(ax.tag, "opsz", kOtTagBytes) == 0 && std::isfinite(font_size_px) &&
+            font_size_px > 0.0F) {
             user_val = font_size_px;
-        } else if (std::memcmp(ax.tag, "wght", 4U) == 0 && font_weight > 0U) {
+        } else if (std::memcmp(ax.tag, "wght", kOtTagBytes) == 0 && font_weight > 0U) {
             user_val = static_cast<float>(font_weight);
         }
         user_val = std::clamp(user_val, ax.min_value, ax.max_value);
@@ -2256,7 +2264,10 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                   return a.key < b.key;
               });
 
-    /* GSUB Ligature Substitution (LookupType 4, feature 'liga') */
+    /* GSUB Default Substitutions (CSS Fonts 3 §7.1 / OpenType 1.9):
+       SingleSubst (LookupType 1) for Arabic joining ('init','medi','fina','isol') and default
+       always-on features ('ccmp','rlig','liga','clig','calt','mark','mkmk'), plus LigatureSubst
+       (LookupType 4) for 'liga','rlig','clig'. */
     const uint8_t* sp = nullptr;
     size_t sl = 0U;
     if (find_sfnt_tbl(sfnt_bytes, sfnt_len, "GSUB", sp, sl) && sl >= 10U) {
@@ -2266,11 +2277,23 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
             const uint16_t fcnt = r_be16(sp + fl_off);
             const uint16_t lcnt = r_be16(sp + ll_off);
             for (uint16_t fi = 0U; fi < fcnt && fl_off + 2U + static_cast<size_t>(fi + 1U) * 6U <= sl; ++fi) {
+                constexpr size_t kGsubTagBytes = 4U;
                 const uint8_t* fr = sp + fl_off + 2U + static_cast<size_t>(fi) * 6U;
-                const bool is_liga = (std::memcmp(fr, "liga", 4U) == 0 || std::memcmp(fr, "rlig", 4U) == 0);
-                const bool is_ctx = (std::memcmp(fr, "init", 4U) == 0 || std::memcmp(fr, "medi", 4U) == 0 ||
-                                     std::memcmp(fr, "fina", 4U) == 0 || std::memcmp(fr, "isol", 4U) == 0);
-                if (!is_liga && !is_ctx) continue;
+                const bool is_liga = (std::memcmp(fr, "liga", kGsubTagBytes) == 0 ||
+                                      std::memcmp(fr, "rlig", kGsubTagBytes) == 0 ||
+                                      std::memcmp(fr, "clig", kGsubTagBytes) == 0);
+                const bool is_default_single = (std::memcmp(fr, "ccmp", kGsubTagBytes) == 0 ||
+                                                std::memcmp(fr, "rlig", kGsubTagBytes) == 0 ||
+                                                std::memcmp(fr, "liga", kGsubTagBytes) == 0 ||
+                                                std::memcmp(fr, "clig", kGsubTagBytes) == 0 ||
+                                                std::memcmp(fr, "calt", kGsubTagBytes) == 0 ||
+                                                std::memcmp(fr, "mark", kGsubTagBytes) == 0 ||
+                                                std::memcmp(fr, "mkmk", kGsubTagBytes) == 0);
+                const bool is_ctx = (std::memcmp(fr, "init", kGsubTagBytes) == 0 ||
+                                     std::memcmp(fr, "medi", kGsubTagBytes) == 0 ||
+                                     std::memcmp(fr, "fina", kGsubTagBytes) == 0 ||
+                                     std::memcmp(fr, "isol", kGsubTagBytes) == 0);
+                if (!is_liga && !is_default_single && !is_ctx) continue;
                 const size_t f_tbl = fl_off + r_be16(fr + 4U);
                 if (f_tbl + 4U > sl) continue;
                 const uint16_t lc = r_be16(sp + f_tbl + 2U);
@@ -2302,7 +2325,8 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                         out_sub = sub;
                         return true;
                     };
-                    if (is_ctx && (lk_type == kGsubSingleSubst || lk_type == kGsubExtensionSubst)) {
+                    if ((is_ctx || is_default_single) &&
+                        (lk_type == kGsubSingleSubst || lk_type == kGsubExtensionSubst)) {
                         for (uint16_t si = 0U; si < sc && lk_off + 6U + static_cast<size_t>(si + 1U) * 2U <= sl; ++si) {
                             size_t sub = 0U;
                             if (!resolve_gsub_sub(si, kGsubSingleSubst, sub)) continue;
@@ -2332,7 +2356,7 @@ void build_shaping_context(const uint8_t* sfnt_bytes,
                                 }
                             }
                         }
-                        continue;
+                        if (lk_type == kGsubSingleSubst) continue;
                     }
                     if (!is_liga || (lk_type != kGsubLigatureSubst && lk_type != kGsubExtensionSubst)) continue;
                     for (uint16_t si = 0U; si < sc && lk_off + 6U + static_cast<size_t>(si + 1U) * 2U <= sl; ++si) {

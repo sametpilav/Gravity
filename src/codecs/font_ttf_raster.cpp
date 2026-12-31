@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -64,6 +65,24 @@ constexpr uint16_t kCompFlagMoreComponents = 0x0020U;
 constexpr uint16_t kCompFlagHasXyScale = 0x0040U;
 constexpr uint16_t kCompFlagHas2x2 = 0x0080U;
 constexpr float kF2Dot14Scale = 16384.0F;
+/* CSS Fonts 4 §2.4: default oblique angle 14deg (tan(14 deg) = 0.24932800) for synthetic italic. */
+constexpr float kSyntheticItalicShearTan = 0.24932800F;
+/* CSS Values 4 §5.1.1: fallback advance ratio for 'ch' when U+0030 ('0') is absent from the font. */
+constexpr float kCssFallbackChAdvanceRatio = 0.5F;
+/* Unicode General Category Zl/Zp line & paragraph separators (CSS Text 3 §4.1.2 / HarfBuzz). */
+constexpr uint32_t kUnicodeLineSeparator = 0x2028U;
+constexpr uint32_t kUnicodeParagraphSeparator = 0x2029U;
+/* Unicode §23.4 Default_Ignorable Variation Selectors (VS1..VS16 & VS17..VS256). */
+constexpr uint32_t kUnicodeVarSelStart = 0xFE00U;
+constexpr uint32_t kUnicodeVarSelEnd = 0xFE0FU;
+constexpr uint32_t kUnicodeVarSelSuppStart = 0xE0100U;
+constexpr uint32_t kUnicodeVarSelSuppEnd = 0xE01EFU;
+constexpr uint32_t kMaxGlyfPoints = 65535U;
+constexpr size_t kLocaShortEntryBytes = 2U;
+constexpr size_t kLocaLongEntryBytes = 4U;
+constexpr size_t kDefaultGsubSingleTagCount = 7U;
+constexpr float kMaxGlyphCoordPx = 1048576.0F;
+constexpr int kMaxRasterGlyphDimPx = 512;
 
 uint16_t be16(const uint8_t* p) noexcept {
     return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8U) | p[1]);
@@ -277,6 +296,7 @@ bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont&
     constexpr uint16_t kMacStyleBoldBit = 0x0001U;
     constexpr uint16_t kMacStyleItalicBit = 0x0002U;
     constexpr uint16_t kOs2FsSelectionItalicBit = 0x0001U;
+    constexpr uint16_t kOs2FsSelectionObliqueBit = 0x0200U;
     constexpr uint16_t kOs2FsSelectionUseTypoMetricsBit = 0x0080U;
     constexpr size_t kOs2FsSelectionOffset = 62U;
     constexpr size_t kOs2TypoMetricsEndOffset = 74U;
@@ -305,7 +325,9 @@ bool load_truetype(const uint8_t* raw_bytes, size_t raw_len, ParsedTrueTypeFont&
         }
         if (os2_slice.len >= kOs2FsSelectionOffset + 2U) {
             const uint16_t fs_sel = be16(os2_slice.ptr + kOs2FsSelectionOffset);
-            if ((fs_sel & kOs2FsSelectionItalicBit) != 0U) font.is_italic = true;
+            if ((fs_sel & (kOs2FsSelectionItalicBit | kOs2FsSelectionObliqueBit)) != 0U) {
+                font.is_italic = true;
+            }
             if ((fs_sel & kOs2FsSelectionUseTypoMetricsBit) != 0U &&
                 os2_slice.len >= kOs2TypoMetricsEndOffset) {
                 typo_ascent = be_s16(os2_slice.ptr + kOs2TypoAscenderOffset);
@@ -437,13 +459,17 @@ bool glyph_offset_range(const ParsedTrueTypeFont& f,
                         size_t& out_end) noexcept {
     if (f.glyf.ptr == nullptr || f.loca.ptr == nullptr || gid >= f.num_glyphs) return false;
     if (f.index_to_loc_format == 0) {
-        if (static_cast<size_t>(gid + 1U) * 2U + 2U > f.loca.len) return false;
-        out_start = static_cast<size_t>(be16(f.loca.ptr + static_cast<size_t>(gid) * 2U)) * 2U;
-        out_end = static_cast<size_t>(be16(f.loca.ptr + static_cast<size_t>(gid + 1U) * 2U)) * 2U;
+        const size_t next_idx = static_cast<size_t>(gid) + 1U;
+        if (next_idx * kLocaShortEntryBytes + kLocaShortEntryBytes > f.loca.len) return false;
+        out_start = static_cast<size_t>(be16(f.loca.ptr + static_cast<size_t>(gid) * kLocaShortEntryBytes)) *
+                    kLocaShortEntryBytes;
+        out_end = static_cast<size_t>(be16(f.loca.ptr + next_idx * kLocaShortEntryBytes)) *
+                  kLocaShortEntryBytes;
     } else {
-        if (static_cast<size_t>(gid + 1U) * 4U + 4U > f.loca.len) return false;
-        out_start = static_cast<size_t>(be32(f.loca.ptr + static_cast<size_t>(gid) * 4U));
-        out_end = static_cast<size_t>(be32(f.loca.ptr + static_cast<size_t>(gid + 1U) * 4U));
+        const size_t next_idx = static_cast<size_t>(gid) + 1U;
+        if (next_idx * kLocaLongEntryBytes + kLocaLongEntryBytes > f.loca.len) return false;
+        out_start = static_cast<size_t>(be32(f.loca.ptr + static_cast<size_t>(gid) * kLocaLongEntryBytes));
+        out_end = static_cast<size_t>(be32(f.loca.ptr + next_idx * kLocaLongEntryBytes));
     }
     return out_start <= out_end && out_end <= f.glyf.len;
 }
@@ -542,12 +568,15 @@ bool extract_glyph_contours_poly(const ParsedTrueTypeFont& f,
     if (hdr_end + 2U > glen) return false;
     std::vector<uint16_t> end_pts(static_cast<size_t>(num_contours));
     for (int16_t i = 0; i < num_contours; ++i) {
-        end_pts[static_cast<size_t>(i)] = be16(g + 10U + static_cast<size_t>(i) * 2U);
+        const uint16_t ep = be16(g + 10U + static_cast<size_t>(i) * 2U);
+        if (i > 0 && ep < end_pts[static_cast<size_t>(i - 1)]) return false;
+        end_pts[static_cast<size_t>(i)] = ep;
     }
-    const uint16_t npts = static_cast<uint16_t>(end_pts.back() + 1U);
+    const uint32_t npts_u32 = static_cast<uint32_t>(end_pts.back()) + 1U;
     const uint16_t instr_len = be16(g + hdr_end);
     size_t pos = hdr_end + 2U + instr_len;
-    if (pos > glen || npts == 0U) return false;
+    if (pos > glen || npts_u32 == 0U || npts_u32 > kMaxGlyfPoints) return false;
+    const uint16_t npts = static_cast<uint16_t>(npts_u32);
 
     std::vector<uint8_t> flags(npts, 0U);
     size_t fi = 0U;
@@ -715,10 +744,13 @@ CachedGlyph rasterize_ttf_glyph_by_id(const ParsedTrueTypeFont& f,
                                       float font_size_px,
                                       bool synth_bold,
                                       uint16_t font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL,
-                                      uint8_t subpixel_phase = 0U) {
+                                      uint8_t subpixel_phase = 0U,
+                                      bool synth_italic = false) {
     CachedGlyph out{};
-    const float fs = font_size_px > 0.0F ? font_size_px
-                                         : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    const float fs = (std::isfinite(font_size_px) && font_size_px > 0.0F)
+                         ? std::min(font_size_px, kMaxGlyphCoordPx)
+                         : static_cast<float>(GRAVITY_CSS_DEFAULT_ROOT_FONT_PX);
+    if (f.units_per_em == 0U) return out;
     const float scale = fs / static_cast<float>(f.units_per_em);
     const uint8_t eff_phase =
         static_cast<uint8_t>(subpixel_phase & static_cast<uint8_t>(GRAVITY_FONT_SUBPIXEL_PHASE_MASK));
@@ -728,6 +760,7 @@ CachedGlyph rasterize_ttf_glyph_by_id(const ParsedTrueTypeFont& f,
         f.shaping, gid, fs, font_weight);
     out.advance_px = std::max(0.0F, (glyph_advance_units(f, gid) + var_adv) * scale);
 
+    const float italic_shear = synth_italic ? kSyntheticItalicShearTan : 0.0F;
     std::vector<GlyphEdge> edges;
     if (f.has_cff) {
         std::vector<gravity::codecs_internal::CffContourSegment> cff_segs;
@@ -736,14 +769,15 @@ CachedGlyph rasterize_ttf_glyph_by_id(const ParsedTrueTypeFont& f,
             if (cff_adv > 0.0F && out.advance_px <= 0.0F) out.advance_px = cff_adv;
             for (const auto& s : cff_segs) {
                 if (std::fabs(s.y0 - s.y1) <= 1e-6F) continue;
-                const float x0 = s.x0 + sub_shift_px;
-                const float x1 = s.x1 + sub_shift_px;
+                /* CFF segments use Y-down raster space; shear top (-y) to the right (+x). */
+                const float x0 = s.x0 - s.y0 * italic_shear + sub_shift_px;
+                const float x1 = s.x1 - s.y1 * italic_shear + sub_shift_px;
                 if (s.y0 < s.y1) edges.push_back(GlyphEdge{x0, s.y0, x1, s.y1, 1});
                 else edges.push_back(GlyphEdge{x1, s.y1, x0, s.y0, -1});
             }
         }
         if (edges.empty()) return out;
-    } else if (!extract_glyph_contours(f, gid, scale, 1.0F, 0.0F, 0.0F, 1.0F, sub_shift_px, 0.0F, 0,
+    } else if (!extract_glyph_contours(f, gid, scale, 1.0F, 0.0F, italic_shear, 1.0F, sub_shift_px, 0.0F, 0,
                                        edges, fs, font_weight) ||
                edges.empty()) {
         return out;
@@ -752,20 +786,24 @@ CachedGlyph rasterize_ttf_glyph_by_id(const ParsedTrueTypeFont& f,
     float min_x = edges[0].x0, min_y = edges[0].y0;
     float max_x = edges[0].x0, max_y = edges[0].y0;
     for (const GlyphEdge& e : edges) {
+        if (!std::isfinite(e.x0) || !std::isfinite(e.y0) ||
+            !std::isfinite(e.x1) || !std::isfinite(e.y1)) {
+            return out;
+        }
         min_x = std::min({min_x, e.x0, e.x1});
         min_y = std::min(min_y, e.y0);
         max_x = std::max({max_x, e.x0, e.x1});
         max_y = std::max(max_y, e.y1);
     }
 
-    const int ix0 = static_cast<int>(std::floor(min_x));
-    const int iy0 = static_cast<int>(std::floor(min_y));
-    const int ix1 = static_cast<int>(std::ceil(max_x));
-    const int iy1 = static_cast<int>(std::ceil(max_y));
+    const int ix0 = static_cast<int>(std::floor(std::clamp(min_x, -kMaxGlyphCoordPx, kMaxGlyphCoordPx)));
+    const int iy0 = static_cast<int>(std::floor(std::clamp(min_y, -kMaxGlyphCoordPx, kMaxGlyphCoordPx)));
+    const int ix1 = static_cast<int>(std::ceil(std::clamp(max_x, -kMaxGlyphCoordPx, kMaxGlyphCoordPx)));
+    const int iy1 = static_cast<int>(std::ceil(std::clamp(max_y, -kMaxGlyphCoordPx, kMaxGlyphCoordPx)));
     if (ix1 <= ix0 || iy1 <= iy0) return out;
 
-    const uint32_t bw = static_cast<uint32_t>(std::min(ix1 - ix0, 512));
-    const uint32_t bh = static_cast<uint32_t>(std::min(iy1 - iy0, 512));
+    const uint32_t bw = static_cast<uint32_t>(std::min(ix1 - ix0, kMaxRasterGlyphDimPx));
+    const uint32_t bh = static_cast<uint32_t>(std::min(iy1 - iy0, kMaxRasterGlyphDimPx));
     out.bearing_x = ix0;
     out.bearing_y = -iy0; /* raster space had Y downward from baseline -> upward offset is -iy0 */
     out.width = bw;
@@ -1070,12 +1108,19 @@ const ThreadPrimaryMetricSlot& lookup_or_compute_primary_metrics(
     const size_t z_idx = select_face_for_cp_family(
         f, static_cast<uint32_t>('0'), font_weight, fam_ptr, italic, zero_gid, zero_sb);
     const ParsedTrueTypeFont& zf = f->faces[z_idx]->font;
-    dst.ch_synth_bold = zero_sb;
-    dst.ch_has_hvar = zf.shaping.hvar.valid;
-    if (zf.units_per_em > 0U && !dst.ch_has_hvar) {
-        dst.ch_advance_ratio = glyph_advance_units(zf, zero_gid) / static_cast<float>(zf.units_per_em);
+    if (zero_gid == 0U) {
+        /* CSS Values 4 §5.1.1: when the '0' (U+0030) glyph is absent, 'ch' defaults to 0.5em. */
+        dst.ch_advance_ratio = kCssFallbackChAdvanceRatio;
+        dst.ch_synth_bold = false;
+        dst.ch_has_hvar = false;
     } else {
-        dst.ch_advance_ratio = 0.0F;
+        dst.ch_synth_bold = zero_sb;
+        dst.ch_has_hvar = zf.shaping.hvar.valid;
+        if (zf.units_per_em > 0U && !dst.ch_has_hvar) {
+            dst.ch_advance_ratio = glyph_advance_units(zf, zero_gid) / static_cast<float>(zf.units_per_em);
+        } else {
+            dst.ch_advance_ratio = 0.0F;
+        }
     }
 
     dst.stamp = (fam_sv.size() <= kMaxCachedFamilyKeyLen) ? (++c.clock) : 0ULL;
@@ -1188,7 +1233,9 @@ bool is_bidi_format_skip_cp(uint32_t cp) noexcept {
            cp == static_cast<uint32_t>(GRAVITY_UNICODE_WORD_JOINER) ||
            (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_LRI) &&
             cp <= static_cast<uint32_t>(GRAVITY_UNICODE_BIDI_PDI)) ||
-           cp == static_cast<uint32_t>(GRAVITY_UNICODE_BOM);
+           cp == static_cast<uint32_t>(GRAVITY_UNICODE_BOM) ||
+           (cp >= kUnicodeVarSelStart && cp <= kUnicodeVarSelEnd) ||
+           (cp >= kUnicodeVarSelSuppStart && cp <= kUnicodeVarSelSuppEnd);
 }
 
 bool is_rtl_script_cp(uint32_t cp) noexcept {
@@ -1218,15 +1265,21 @@ uint64_t glyph_cache_key(uint16_t gid,
                          float fs,
                          bool synth_bold,
                          uint16_t var_weight_q = 0U,
-                         uint8_t subpixel_phase = 0U) noexcept {
+                         uint8_t subpixel_phase = 0U,
+                         bool synth_italic = false) noexcept {
     constexpr uint32_t kSubpixelPhaseShiftBits = 16U;
-    const uint32_t qpx = static_cast<uint32_t>(std::lround(fs * 4.0F)) & 0xFFFFFU;
+    constexpr uint32_t kSynthItalicKeyBit = 31U;
+    constexpr float kMaxCacheFontPx = 262143.0F;
+    const float clamped_fs =
+        (std::isfinite(fs) && fs > 0.0F) ? std::min(fs, kMaxCacheFontPx) : 0.0F;
+    const uint32_t qpx = static_cast<uint32_t>(std::lround(clamped_fs * 4.0F)) & 0xFFFFFU;
     const uint64_t wq = static_cast<uint64_t>(var_weight_q & 0x7FU);
     const uint64_t sp = static_cast<uint64_t>(
         subpixel_phase & static_cast<uint8_t>(GRAVITY_FONT_SUBPIXEL_PHASE_MASK));
     return (static_cast<uint64_t>(qpx) << 33U) |
            (wq << 53U) |
            (synth_bold ? (static_cast<uint64_t>(1U) << 32U) : 0ULL) |
+           (synth_italic ? (static_cast<uint64_t>(1U) << kSynthItalicKeyBit) : 0ULL) |
            (sp << kSubpixelPhaseShiftBits) |
            static_cast<uint64_t>(gid);
 }
@@ -1327,19 +1380,21 @@ const CachedGlyph& get_or_rasterize_gid(FontFaceEntry& entry,
                                         float fs,
                                         bool synth_bold,
                                         uint16_t font_weight = GRAVITY_CSS_FONT_WEIGHT_NORMAL,
-                                        uint8_t subpixel_phase = 0U) {
+                                        uint8_t subpixel_phase = 0U,
+                                        bool synth_italic = false) {
     constexpr uint16_t kWeightQuantStep = 10U;
     const uint8_t eff_phase =
         static_cast<uint8_t>(subpixel_phase & static_cast<uint8_t>(GRAVITY_FONT_SUBPIXEL_PHASE_MASK));
     const uint16_t wq = entry.font.shaping.gvar.valid
         ? static_cast<uint16_t>(std::clamp<uint16_t>(font_weight, 100U, 1000U) / kWeightQuantStep)
         : 0U;
-    const uint64_t key = glyph_cache_key(gid, fs, synth_bold, wq, eff_phase);
+    const uint64_t key = glyph_cache_key(gid, fs, synth_bold, wq, eff_phase, synth_italic);
     auto it = entry.glyph_cache.find(key);
     if (it == entry.glyph_cache.end()) {
         it = entry.glyph_cache
                  .emplace(key, rasterize_ttf_glyph_by_id(
-                                   entry.font, gid, fs, synth_bold, font_weight, eff_phase))
+                                   entry.font, gid, fs, synth_bold, font_weight, eff_phase,
+                                   synth_italic))
                  .first;
     }
     return it->second;
@@ -1547,7 +1602,7 @@ bool font_engine_glyph_outline_em(const GravityLoadedFont* f,
                                   float em_px,
                                   std::vector<GlyphOutlineContour>& out_contours) {
     out_contours.clear();
-    if (!font_engine_has_font(f) || em_px <= 0.0F) return false;
+    if (!font_engine_has_font(f) || !std::isfinite(em_px) || em_px <= 0.0F) return false;
     uint16_t gid = 0U;
     bool synth_bold = false;
     const size_t fi = select_face_for_cp(f, cp, GRAVITY_CSS_FONT_WEIGHT_NORMAL, gid, synth_bold);
@@ -1587,11 +1642,17 @@ bool font_engine_rasterize_family(GravityLoadedFont* f,
             ? lookup_or_expand_css_family_candidates(
                   std::string_view(font_family_utf8, font_family_len), fam_tmp)
             : nullptr;
+    const uint32_t eff_cp =
+        (cp == kUnicodeLineSeparator || cp == kUnicodeParagraphSeparator)
+            ? static_cast<uint32_t>(GRAVITY_UNICODE_SPACE)
+            : cp;
     uint16_t gid = 0U;
     bool synth_bold = false;
     const size_t fi = select_face_for_cp_family(
-        f, cp, weight, fam_ptr, italic, gid, synth_bold);
-    const CachedGlyph& cg = get_or_rasterize_gid(*f->faces[fi], gid, fs, synth_bold, weight);
+        f, eff_cp, weight, fam_ptr, italic, gid, synth_bold);
+    const bool synth_italic = (italic && !f->faces[fi]->font.is_italic);
+    const CachedGlyph& cg = get_or_rasterize_gid(
+        *f->faces[fi], gid, fs, synth_bold, weight, 0U, synth_italic);
     out_bmp->bearing_x = cg.bearing_x;
     out_bmp->bearing_y = cg.bearing_y;
     out_bmp->width = cg.width;
@@ -1868,8 +1929,12 @@ void shape_utf8_run_internal(const GravityLoadedFont* f,
     size_t i = 0U;
     bool has_rtl_script = false;
     while (i < len) {
-        const uint32_t cp = decode_utf8_step(utf8, len, i);
+        uint32_t cp = decode_utf8_step(utf8, len, i);
         if (is_bidi_format_skip_cp(cp)) continue;
+        /* CSS Text 3 §4.1.2 / Unicode FAQ: render U+2028/U+2029 separators as U+0020 SPACE. */
+        if (cp == kUnicodeLineSeparator || cp == kUnicodeParagraphSeparator) {
+            cp = static_cast<uint32_t>(GRAVITY_UNICODE_SPACE);
+        }
         if (is_rtl_script_cp(cp)) has_rtl_script = true;
         cps.push_back(cp);
     }
@@ -1961,6 +2026,17 @@ void shape_utf8_run_internal(const GravityLoadedFont* f,
                 if (pres_cp != 0U) {
                     const uint16_t pg = lookup_glyph_index(pf, pres_cp);
                     if (pg != 0U) gid = pg;
+                }
+            }
+        }
+        if (!pf.shaping.single_substs.empty()) {
+            /* CSS Fonts 3 §7.1 / OpenType 1.9: default always-on GSUB SingleSubst features. */
+            static constexpr std::array<const char*, kDefaultGsubSingleTagCount> kDefaultGsubSingleTags = {
+                "ccmp", "rlig", "liga", "clig", "calt", "mark", "mkmk"};
+            for (const char* tag : kDefaultGsubSingleTags) {
+                const uint16_t sub_g = lookup_gsub_feature_single(pf.shaping, gid, tag);
+                if (sub_g != gid && sub_g != 0U) {
+                    gid = sub_g;
                 }
             }
         }
@@ -2186,8 +2262,9 @@ bool font_engine_rasterize_shaped_run_subpixel(GravityLoadedFont* f,
                 ? static_cast<int32_t>(std::lround(std::clamp(gpos_dy, -kMaxGlyphOffsetPx, kMaxGlyphOffsetPx)))
                 : 0;
 
+        const bool synth_italic = (italic && !f->faces[sl.face_idx]->font.is_italic);
         const CachedGlyph& cg = get_or_rasterize_gid(
-            *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight, phase);
+            *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight, phase, synth_italic);
         const int32_t baseline_adj =
             compute_rasterizer_baseline_adj_px(f->faces[sl.face_idx]->font, fs);
         tok->alpha_offsets.push_back(tok->alpha_buf.size());
@@ -2258,8 +2335,9 @@ bool font_engine_rasterize_shaped_run_family(GravityLoadedFont* f,
     float last_base_adv = 0.0F;
     for (size_t slot_i = 0U; slot_i < slots.size(); ++slot_i) {
         const ShapedGlyphSlot& sl = slots[slot_i];
+        const bool synth_italic = (italic && !f->faces[sl.face_idx]->font.is_italic);
         const CachedGlyph& cg = get_or_rasterize_gid(
-            *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight, 0U);
+            *f->faces[sl.face_idx], sl.gid, fs, sl.synth_bold, weight, 0U, synth_italic);
         const int32_t baseline_adj =
             compute_rasterizer_baseline_adj_px(f->faces[sl.face_idx]->font, fs);
         const float gpos_dx = sl.has_gpos_offset
@@ -2268,13 +2346,21 @@ bool font_engine_rasterize_shaped_run_family(GravityLoadedFont* f,
                                          : sl.x_offset_px)
                                   : 0.0F;
         const float gpos_dy = sl.has_gpos_offset ? sl.y_offset_px : 0.0F;
+        const int32_t int_gpos_dx =
+            std::isfinite(gpos_dx)
+                ? static_cast<int32_t>(std::lround(std::clamp(gpos_dx, -kMaxGlyphCoordPx, kMaxGlyphCoordPx)))
+                : 0;
+        const int32_t int_gpos_dy =
+            std::isfinite(gpos_dy)
+                ? static_cast<int32_t>(std::lround(std::clamp(gpos_dy, -kMaxGlyphCoordPx, kMaxGlyphCoordPx)))
+                : 0;
         tok->alpha_offsets.push_back(tok->alpha_buf.size());
         if (!cg.alpha.empty()) {
             tok->alpha_buf.insert(tok->alpha_buf.end(), cg.alpha.begin(), cg.alpha.end());
         }
         GravityShapedGlyph sg{};
-        sg.bearing_x = cg.bearing_x + static_cast<int32_t>(std::lround(gpos_dx));
-        sg.bearing_y = cg.bearing_y - baseline_adj + static_cast<int32_t>(std::lround(gpos_dy));
+        sg.bearing_x = cg.bearing_x + int_gpos_dx;
+        sg.bearing_y = cg.bearing_y - baseline_adj + int_gpos_dy;
         sg.width = cg.width;
         sg.height = cg.height;
         sg.advance_px = sl.advance_px;

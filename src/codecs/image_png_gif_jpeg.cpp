@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -25,6 +27,403 @@ uint32_t read_be32(const uint8_t* p) noexcept {
     return (static_cast<uint32_t>(p[0]) << 24U) | (static_cast<uint32_t>(p[1]) << 16U) |
            (static_cast<uint32_t>(p[2]) << 8U) | static_cast<uint32_t>(p[3]);
 }
+
+int32_t read_be_s32(const uint8_t* p) noexcept {
+    return static_cast<int32_t>(read_be32(p));
+}
+
+uint32_t read_le32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
+           (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+#if defined(GRAVITY_HAVE_CODEC_PNG) || defined(GRAVITY_HAVE_CODEC_JPEG)
+/* ================== ICC.1 v2/v4 RGB MATRIX-SHAPER & EXIF ORIENTATION ================== */
+
+constexpr size_t kIccHeaderBytes = 128U;
+constexpr size_t kIccTagCountOffset = kIccHeaderBytes;
+constexpr size_t kIccTagTableOffset = 132U;
+constexpr size_t kIccTagRecordBytes = 12U;
+constexpr size_t kIccColorSpaceOffset = 16U;
+constexpr size_t kIccPcsOffset = 20U;
+constexpr uint32_t kIccMaxTagCount = 256U;
+constexpr uint32_t kIccMaxCurvEntries = 65536U;
+constexpr size_t kIccMaxProfileBytes = 4U * 1024U * 1024U;
+constexpr size_t kIccXyzTagMinBytes = 20U;
+constexpr size_t kIccCurvHeaderBytes = 12U;
+constexpr size_t kIccParaHeaderBytes = 12U;
+constexpr size_t kIccTagSigBytes = 4U;
+constexpr size_t kIccCurvCountOff = 8U;
+constexpr size_t kIccParaFuncTypeOff = 8U;
+constexpr size_t kIccXyzDataOff = 8U;
+constexpr size_t kIccParaMaxParams = 7U;
+constexpr size_t kIccS15Fixed16Bytes = 4U;
+constexpr size_t kIccU16Bytes = 2U;
+constexpr size_t kIccTagOffsetFieldOff = 4U;
+constexpr size_t kIccTagSizeFieldOff = 8U;
+constexpr uint16_t kIccParaFuncTypeLinear = 0U;
+constexpr uint16_t kIccParaFuncTypeCie = 1U;
+constexpr uint16_t kIccParaFuncTypeCieOffset = 2U;
+constexpr uint16_t kIccParaFuncTypeSrgb = 3U;
+constexpr double kIccS15Fixed16Scale = 65536.0;
+constexpr double kIccU8Fixed8Scale = 256.0;
+constexpr double kIccU16Max = 65535.0;
+constexpr double kSrgbEotfThreshold = 0.04045;
+constexpr double kSrgbEotfGamma = 2.4;
+constexpr double kSrgbOetfLinearThreshold = 0.0031308;
+constexpr double kSrgbOetfLinearSlope = 12.92;
+constexpr double kSrgbOetfScale = 1.055;
+constexpr double kSrgbOetfOffset = 0.055;
+constexpr double kSrgbOetfInvGamma = 1.0 / 2.4;
+constexpr double kIccIdentityMatEps = 2.0e-3;
+constexpr double kIccIdentityTrcEps = 5.0e-3;
+constexpr size_t kRgbChannelCount = 3U;
+constexpr size_t kChannelLutSize = 256U;
+
+/* ICC.1:2010 PCS (D50 XYZ) -> Linear sRGB (D65) via Bradford chromatic adaptation. */
+constexpr std::array<std::array<double, kRgbChannelCount>, kRgbChannelCount> kPcsD50ToLinearSrgb = {{
+    { 3.1338561, -1.6168667, -0.4906146},
+    {-0.9787684,  1.9161415,  0.0334540},
+    { 0.0719453, -0.2289914,  1.4052427},
+}};
+
+struct IccRgbProfile {
+    bool valid = false;
+    bool is_srgb_identity = false;
+    std::array<std::array<float, kChannelLutSize>, kRgbChannelCount> trc_lut{};
+    std::array<std::array<float, kRgbChannelCount>, kRgbChannelCount> mat{};
+};
+
+double srgb_u8_to_linear(uint8_t v) noexcept {
+    const double s = static_cast<double>(v) / static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+    if (s <= kSrgbEotfThreshold) return s / kSrgbOetfLinearSlope;
+    return std::pow((s + kSrgbOetfOffset) / kSrgbOetfScale, kSrgbEotfGamma);
+}
+
+uint8_t linear_to_srgb_u8(double lin) noexcept {
+    if (!std::isfinite(lin) || lin <= 0.0) return 0U;
+    if (lin >= 1.0) return static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+    const double encoded = (lin <= kSrgbOetfLinearThreshold)
+                               ? (lin * kSrgbOetfLinearSlope)
+                               : (kSrgbOetfScale * std::pow(lin, kSrgbOetfInvGamma) - kSrgbOetfOffset);
+    const double scaled = encoded * static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+    if (!std::isfinite(scaled)) return 0U;
+    const long rounded = std::lround(std::clamp(scaled, 0.0, static_cast<double>(GRAVITY_CSS_CHANNEL_MAX)));
+    return static_cast<uint8_t>(std::clamp(rounded, 0L, static_cast<long>(GRAVITY_CSS_CHANNEL_MAX)));
+}
+
+bool parse_icc_trc_tag(const uint8_t* tag,
+                       size_t tag_len,
+                       std::array<float, kChannelLutSize>& out_lut) noexcept {
+    if (tag == nullptr || tag_len < kIccCurvHeaderBytes) return false;
+    const double max_u8 = static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+
+    if (std::memcmp(tag, "curv", kIccTagSigBytes) == 0) {
+        const uint32_t cnt = read_be32(tag + kIccCurvCountOff);
+        if (cnt > kIccMaxCurvEntries) return false;
+        if (cnt == 0U) {
+            for (size_t i = 0U; i < kChannelLutSize; ++i) {
+                out_lut[i] = static_cast<float>(static_cast<double>(i) / max_u8);
+            }
+            return true;
+        }
+        if (cnt == 1U) {
+            if (tag_len < kIccCurvHeaderBytes + kIccU16Bytes) return false;
+            const double gamma = static_cast<double>(read_be16(tag + kIccCurvHeaderBytes)) / kIccU8Fixed8Scale;
+            if (!std::isfinite(gamma) || gamma <= 0.0) return false;
+            for (size_t i = 0U; i < kChannelLutSize; ++i) {
+                const double v = static_cast<double>(i) / max_u8;
+                const double y = (v > 0.0) ? std::pow(v, gamma) : 0.0;
+                out_lut[i] = static_cast<float>(std::clamp(std::isfinite(y) ? y : 0.0, 0.0, 1.0));
+            }
+            return true;
+        }
+        if (static_cast<size_t>(cnt) * kIccU16Bytes > tag_len - kIccCurvHeaderBytes) return false;
+        const double last_idx = static_cast<double>(cnt - 1U);
+        for (size_t i = 0U; i < kChannelLutSize; ++i) {
+            const double fpos = (static_cast<double>(i) / max_u8) * last_idx;
+            const size_t idx0 = std::min<size_t>(static_cast<size_t>(fpos), static_cast<size_t>(cnt - 1U));
+            const size_t idx1 = std::min<size_t>(idx0 + 1U, static_cast<size_t>(cnt - 1U));
+            const double frac = fpos - static_cast<double>(idx0);
+            const double y0 =
+                static_cast<double>(read_be16(tag + kIccCurvHeaderBytes + idx0 * kIccU16Bytes)) / kIccU16Max;
+            const double y1 =
+                static_cast<double>(read_be16(tag + kIccCurvHeaderBytes + idx1 * kIccU16Bytes)) / kIccU16Max;
+            const double y = y0 + (y1 - y0) * frac;
+            out_lut[i] = static_cast<float>(std::clamp(y, 0.0, 1.0));
+        }
+        return true;
+    }
+
+    if (std::memcmp(tag, "para", kIccTagSigBytes) == 0 && tag_len >= kIccParaHeaderBytes) {
+        const uint16_t func_type = read_be16(tag + kIccParaFuncTypeOff);
+        constexpr std::array<size_t, 5> kParaParamCounts = {1U, 3U, 4U, 5U, 7U};
+        if (func_type >= kParaParamCounts.size()) return false;
+        const size_t nparams = kParaParamCounts[func_type];
+        if (nparams * kIccS15Fixed16Bytes > tag_len - kIccParaHeaderBytes) return false;
+        std::array<double, kIccParaMaxParams> p{};
+        for (size_t k = 0U; k < nparams; ++k) {
+            p[k] = static_cast<double>(
+                       read_be_s32(tag + kIccParaHeaderBytes + k * kIccS15Fixed16Bytes)) /
+                   kIccS15Fixed16Scale;
+            if (!std::isfinite(p[k])) return false;
+        }
+        const double g = p[0];
+        const double a = p[1];
+        const double b = p[2];
+        const double c = p[3];
+        const double d = p[4];
+        const double e = p[5];
+        const double f = p[6];
+        for (size_t i = 0U; i < kChannelLutSize; ++i) {
+            const double x = static_cast<double>(i) / max_u8;
+            double y = 0.0;
+            if (func_type == kIccParaFuncTypeLinear) {
+                y = (x > 0.0) ? std::pow(x, g) : 0.0;
+            } else if (func_type == kIccParaFuncTypeCie) {
+                const double base = a * x + b;
+                y = (base > 0.0) ? std::pow(base, g) : 0.0;
+            } else if (func_type == kIccParaFuncTypeCieOffset) {
+                const double base = a * x + b;
+                y = (base > 0.0) ? (std::pow(base, g) + c) : c;
+            } else if (func_type == kIccParaFuncTypeSrgb) {
+                if (x >= d) {
+                    const double base = a * x + b;
+                    y = (base > 0.0) ? std::pow(base, g) : 0.0;
+                } else {
+                    y = c * x;
+                }
+            } else {
+                if (x >= d) {
+                    const double base = a * x + b;
+                    y = (base > 0.0) ? (std::pow(base, g) + e) : e;
+                } else {
+                    y = c * x + f;
+                }
+            }
+            out_lut[i] = static_cast<float>(std::clamp(std::isfinite(y) ? y : 0.0, 0.0, 1.0));
+        }
+        return true;
+    }
+    return false;
+}
+
+bool parse_icc_xyz_tag(const uint8_t* tag,
+                       size_t tag_len,
+                       std::array<double, kRgbChannelCount>& out_xyz) noexcept {
+    if (tag == nullptr || tag_len < kIccXyzTagMinBytes ||
+        std::memcmp(tag, "XYZ ", kIccTagSigBytes) != 0) {
+        return false;
+    }
+    for (size_t k = 0U; k < kRgbChannelCount; ++k) {
+        out_xyz[k] = static_cast<double>(read_be_s32(tag + kIccXyzDataOff + k * kIccS15Fixed16Bytes)) /
+                     kIccS15Fixed16Scale;
+        if (!std::isfinite(out_xyz[k])) return false;
+    }
+    return true;
+}
+
+bool parse_icc_rgb_profile(const uint8_t* icc, size_t icc_len, IccRgbProfile& out_prof) noexcept {
+    out_prof = IccRgbProfile{};
+    if (icc == nullptr || icc_len < kIccTagTableOffset || icc_len > kIccMaxProfileBytes) {
+        return false;
+    }
+    if (std::memcmp(icc + kIccColorSpaceOffset, "RGB ", kIccTagSigBytes) != 0 ||
+        std::memcmp(icc + kIccPcsOffset, "XYZ ", kIccTagSigBytes) != 0) {
+        return false;
+    }
+    const uint32_t tag_cnt = read_be32(icc + kIccTagCountOffset);
+    if (tag_cnt == 0U || tag_cnt > kIccMaxTagCount ||
+        static_cast<size_t>(tag_cnt) * kIccTagRecordBytes > icc_len - kIccTagTableOffset) {
+        return false;
+    }
+
+    auto find_tag = [&](const char sig[4], const uint8_t*& ptr, size_t& sz) noexcept -> bool {
+        for (uint32_t i = 0U; i < tag_cnt; ++i) {
+            const size_t rec = kIccTagTableOffset + static_cast<size_t>(i) * kIccTagRecordBytes;
+            if (std::memcmp(icc + rec, sig, kIccTagSigBytes) == 0) {
+                const uint32_t toff = read_be32(icc + rec + kIccTagOffsetFieldOff);
+                const uint32_t tsz = read_be32(icc + rec + kIccTagSizeFieldOff);
+                if (static_cast<size_t>(toff) <= icc_len &&
+                    static_cast<size_t>(tsz) <= icc_len - static_cast<size_t>(toff)) {
+                    ptr = icc + toff;
+                    sz = tsz;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    };
+
+    static constexpr std::array<const char*, kRgbChannelCount> kXyzTags = {"rXYZ", "gXYZ", "bXYZ"};
+    static constexpr std::array<const char*, kRgbChannelCount> kTrcTags = {"rTRC", "gTRC", "bTRC"};
+    std::array<std::array<double, kRgbChannelCount>, kRgbChannelCount> src_xyz{};
+    for (size_t c = 0U; c < kRgbChannelCount; ++c) {
+        const uint8_t* xp = nullptr;
+        size_t xl = 0U;
+        const uint8_t* tp = nullptr;
+        size_t tl = 0U;
+        if (!find_tag(kXyzTags[c], xp, xl) || !parse_icc_xyz_tag(xp, xl, src_xyz[c]) ||
+            !find_tag(kTrcTags[c], tp, tl) || !parse_icc_trc_tag(tp, tl, out_prof.trc_lut[c])) {
+            return false;
+        }
+    }
+
+    /* Compose M_total = kPcsD50ToLinearSrgb * M_src_to_PCS_D50 (columns are rXYZ, gXYZ, bXYZ). */
+    bool near_id = true;
+    for (size_t r = 0U; r < kRgbChannelCount; ++r) {
+        for (size_t c = 0U; c < kRgbChannelCount; ++c) {
+            double acc = 0.0;
+            for (size_t k = 0U; k < kRgbChannelCount; ++k) {
+                acc += kPcsD50ToLinearSrgb[r][k] * src_xyz[c][k];
+            }
+            if (!std::isfinite(acc)) return false;
+            out_prof.mat[r][c] = static_cast<float>(acc);
+            const double expected = (r == c) ? 1.0 : 0.0;
+            if (std::fabs(acc - expected) > kIccIdentityMatEps) near_id = false;
+        }
+    }
+    if (near_id) {
+        for (size_t i = 0U; i < kChannelLutSize && near_id; ++i) {
+            const double srgb_lin = srgb_u8_to_linear(static_cast<uint8_t>(i));
+            for (size_t c = 0U; c < kRgbChannelCount; ++c) {
+                if (std::fabs(static_cast<double>(out_prof.trc_lut[c][i]) - srgb_lin) > kIccIdentityTrcEps) {
+                    near_id = false;
+                    break;
+                }
+            }
+        }
+    }
+    out_prof.is_srgb_identity = near_id;
+    out_prof.valid = true;
+    return true;
+}
+
+void apply_icc_rgb_profile(const IccRgbProfile& prof, std::vector<uint8_t>& rgba) noexcept {
+    if (!prof.valid || prof.is_srgb_identity || rgba.size() < kRgbaStride) return;
+    const size_t n = rgba.size() - (rgba.size() % kRgbaStride);
+    for (size_t i = 0U; i < n; i += kRgbaStride) {
+        const double rl = static_cast<double>(prof.trc_lut[0][rgba[i + 0U]]);
+        const double gl = static_cast<double>(prof.trc_lut[1][rgba[i + 1U]]);
+        const double bl = static_cast<double>(prof.trc_lut[2][rgba[i + 2U]]);
+        const double sr = prof.mat[0][0] * rl + prof.mat[0][1] * gl + prof.mat[0][2] * bl;
+        const double sg = prof.mat[1][0] * rl + prof.mat[1][1] * gl + prof.mat[1][2] * bl;
+        const double sb = prof.mat[2][0] * rl + prof.mat[2][1] * gl + prof.mat[2][2] * bl;
+        rgba[i + 0U] = linear_to_srgb_u8(sr);
+        rgba[i + 1U] = linear_to_srgb_u8(sg);
+        rgba[i + 2U] = linear_to_srgb_u8(sb);
+    }
+}
+
+/* JEITA CP-3451C (Exif 2.32) TIFF IFD0 Orientation tag (0x0112, values 1..8). */
+constexpr uint8_t kExifOrientNormal = 1U;
+constexpr uint8_t kExifOrientFlipH = 2U;
+constexpr uint8_t kExifOrientRot180 = 3U;
+constexpr uint8_t kExifOrientFlipV = 4U;
+constexpr uint8_t kExifOrientTranspose = 5U;
+constexpr uint8_t kExifOrientRot90 = 6U;
+constexpr uint8_t kExifOrientTransverse = 7U;
+constexpr uint8_t kExifOrientRot270 = 8U;
+constexpr uint8_t kExifOrientMax = kExifOrientRot270;
+constexpr size_t kExifApp1PrefixLen = 6U;
+constexpr uint16_t kTiffMagic = 42U;
+constexpr uint16_t kExifTagOrientation = 0x0112U;
+constexpr uint16_t kTiffTypeShort = 3U;
+constexpr size_t kTiffHeaderBytes = 8U;
+constexpr size_t kTiffMagicOffset = 2U;
+constexpr size_t kTiffIfd0Offset = 4U;
+constexpr size_t kTiffIfdCountBytes = 2U;
+constexpr size_t kTiffIfdEntryBytes = 12U;
+constexpr size_t kTiffEntryTypeOff = 2U;
+constexpr size_t kTiffEntryCountOff = 4U;
+constexpr size_t kTiffEntryValueOff = 8U;
+constexpr uint16_t kMaxExifIfdEntries = 256U;
+
+uint8_t parse_exif_orientation_from_tiff(const uint8_t* data, size_t len) noexcept {
+    if (data == nullptr || len < kTiffHeaderBytes) return kExifOrientNormal;
+    if (len > kExifApp1PrefixLen && std::memcmp(data, "Exif\0\0", kExifApp1PrefixLen) == 0) {
+        data += kExifApp1PrefixLen;
+        len -= kExifApp1PrefixLen;
+        if (len < kTiffHeaderBytes) return kExifOrientNormal;
+    }
+    const bool little = (data[0] == 'I' && data[1] == 'I');
+    const bool big = (data[0] == 'M' && data[1] == 'M');
+    if (!little && !big) return kExifOrientNormal;
+    auto rd16 = [little](const uint8_t* p) noexcept -> uint16_t {
+        return little ? read_le16(p) : read_be16(p);
+    };
+    auto rd32 = [little](const uint8_t* p) noexcept -> uint32_t {
+        return little ? read_le32(p) : read_be32(p);
+    };
+    if (rd16(data + kTiffMagicOffset) != kTiffMagic) return kExifOrientNormal;
+    const uint32_t ifd0_off = rd32(data + kTiffIfd0Offset);
+    if (ifd0_off < kTiffHeaderBytes || static_cast<size_t>(ifd0_off) + kTiffIfdCountBytes > len) {
+        return kExifOrientNormal;
+    }
+    const uint16_t count = std::min<uint16_t>(rd16(data + ifd0_off), kMaxExifIfdEntries);
+    const size_t base = static_cast<size_t>(ifd0_off) + kTiffIfdCountBytes;
+    for (uint16_t i = 0U; i < count; ++i) {
+        const size_t eoff = base + static_cast<size_t>(i) * kTiffIfdEntryBytes;
+        if (eoff + kTiffIfdEntryBytes > len) break;
+        const uint16_t tag = rd16(data + eoff);
+        const uint16_t type = rd16(data + eoff + kTiffEntryTypeOff);
+        const uint32_t cnt = rd32(data + eoff + kTiffEntryCountOff);
+        if (tag == kExifTagOrientation && type == kTiffTypeShort && cnt == 1U) {
+            const uint16_t val = rd16(data + eoff + kTiffEntryValueOff);
+            if (val >= kExifOrientNormal && val <= kExifOrientMax) {
+                return static_cast<uint8_t>(val);
+            }
+            return kExifOrientNormal;
+        }
+    }
+    return kExifOrientNormal;
+}
+
+void apply_exif_orientation(uint8_t orientation,
+                            uint32_t& io_w,
+                            uint32_t& io_h,
+                            std::vector<uint8_t>& io_rgba) {
+    if (orientation <= kExifOrientNormal || orientation > kExifOrientMax ||
+        io_w == 0U || io_h == 0U) {
+        return;
+    }
+    size_t px_cnt = 0U, expected_bytes = 0U;
+    if (!gravity_checked_mul_size(io_w, io_h, &px_cnt) ||
+        !gravity_checked_mul_size(px_cnt, kRgbaStride, &expected_bytes) ||
+        io_rgba.size() != expected_bytes) {
+        return;
+    }
+    const uint32_t src_w = io_w;
+    const uint32_t src_h = io_h;
+    const bool swaps_dims = (orientation >= kExifOrientTranspose);
+    const uint32_t dst_w = swaps_dims ? src_h : src_w;
+    const uint32_t dst_h = swaps_dims ? src_w : src_h;
+    std::vector<uint8_t> out(expected_bytes, 0U);
+    for (uint32_t sy = 0U; sy < src_h; ++sy) {
+        for (uint32_t sx = 0U; sx < src_w; ++sx) {
+            uint32_t dx = sx;
+            uint32_t dy = sy;
+            switch (orientation) {
+                case kExifOrientFlipH: dx = src_w - 1U - sx; dy = sy; break;
+                case kExifOrientRot180: dx = src_w - 1U - sx; dy = src_h - 1U - sy; break;
+                case kExifOrientFlipV: dx = sx; dy = src_h - 1U - sy; break;
+                case kExifOrientTranspose: dx = sy; dy = sx; break;
+                case kExifOrientRot90: dx = src_h - 1U - sy; dy = sx; break;
+                case kExifOrientTransverse: dx = src_h - 1U - sy; dy = src_w - 1U - sx; break;
+                case kExifOrientRot270: dx = sy; dy = src_w - 1U - sx; break;
+                default: break;
+            }
+            const size_t si = (static_cast<size_t>(sy) * src_w + sx) * kRgbaStride;
+            const size_t di = (static_cast<size_t>(dy) * dst_w + dx) * kRgbaStride;
+            std::memcpy(&out[di], &io_rgba[si], kRgbaStride);
+        }
+    }
+    io_w = dst_w;
+    io_h = dst_h;
+    io_rgba = std::move(out);
+}
+#endif /* GRAVITY_HAVE_CODEC_PNG || GRAVITY_HAVE_CODEC_JPEG */
 
 #ifdef GRAVITY_HAVE_CODEC_PNG
 /* =========================== PNG & APNG DECODER =========================== */
@@ -115,26 +514,39 @@ void write_png_pixel_rgba(const uint8_t* row_bytes,
             dst_rgba[0] = gray;
             dst_rgba[1] = gray;
             dst_rgba[2] = gray;
-            dst_rgba[3] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+            const bool is_trns = (trns.size() >= 2U && read_be16(trns.data()) == sample);
+            dst_rgba[3] = is_trns ? 0U : static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
         }
         return;
     }
     const size_t step = (bit_depth == 16U) ? 2U : 1U;
     switch (color_type) {
         case 0U: {
-            const uint8_t g = row_bytes[static_cast<size_t>(px) * step];
+            const size_t p = static_cast<size_t>(px) * step;
+            const uint8_t g = row_bytes[p];
+            const uint16_t raw_g = (step == 2U) ? read_be16(row_bytes + p) : static_cast<uint16_t>(g);
+            const bool is_trns = (trns.size() >= 2U && read_be16(trns.data()) == raw_g);
             dst_rgba[0] = g;
             dst_rgba[1] = g;
             dst_rgba[2] = g;
-            dst_rgba[3] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+            dst_rgba[3] = is_trns ? 0U : static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
             break;
         }
         case 2U: {
             const size_t p = static_cast<size_t>(px) * 3U * step;
-            dst_rgba[0] = row_bytes[p + 0U * step];
-            dst_rgba[1] = row_bytes[p + 1U * step];
-            dst_rgba[2] = row_bytes[p + 2U * step];
-            dst_rgba[3] = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+            const uint8_t r8 = row_bytes[p + 0U * step];
+            const uint8_t g8 = row_bytes[p + 1U * step];
+            const uint8_t b8 = row_bytes[p + 2U * step];
+            const uint16_t r16 = (step == 2U) ? read_be16(row_bytes + p + 0U) : static_cast<uint16_t>(r8);
+            const uint16_t g16 = (step == 2U) ? read_be16(row_bytes + p + 2U) : static_cast<uint16_t>(g8);
+            const uint16_t b16 = (step == 2U) ? read_be16(row_bytes + p + 4U) : static_cast<uint16_t>(b8);
+            const bool is_trns =
+                (trns.size() >= 6U && read_be16(trns.data()) == r16 &&
+                 read_be16(trns.data() + 2U) == g16 && read_be16(trns.data() + 4U) == b16);
+            dst_rgba[0] = r8;
+            dst_rgba[1] = g8;
+            dst_rgba[2] = b8;
+            dst_rgba[3] = is_trns ? 0U : static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
             break;
         }
         case 3U: {
@@ -671,13 +1083,70 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
     if (!looks_like_png(bytes, len)) return GRAVITY_ERR_SYNTAX;
     size_t pos = static_cast<size_t>(GRAVITY_PNG_SIGNATURE_LEN);
     bool seen_ihdr = false;
+    bool seen_idat = false;
     bool seen_iend = false;
+    bool seen_srgb_chunk = false;
     bool is_apng = false;
     bool is_oversized = false;
     uint32_t canvas_w = 0U, canvas_h = 0U;
     uint8_t bit_depth = 0U, color_type = 0U, interlace = 0U;
+    uint8_t exif_orientation = kExifOrientNormal;
+    bool have_exif_orientation = false;
+    std::vector<uint8_t> icc_bytes;
     std::vector<uint8_t> plte;
     std::vector<uint8_t> trns;
+
+    auto decode_hex_nibble = [](uint8_t ch, uint8_t& out) noexcept -> bool {
+        constexpr uint8_t kHexLetterBase = 10U;
+        if (ch >= '0' && ch <= '9') { out = static_cast<uint8_t>(ch - '0'); return true; }
+        if (ch >= 'a' && ch <= 'f') { out = static_cast<uint8_t>(kHexLetterBase + (ch - 'a')); return true; }
+        if (ch >= 'A' && ch <= 'F') { out = static_cast<uint8_t>(kHexLetterBase + (ch - 'A')); return true; }
+        return false;
+    };
+
+    auto parse_raw_profile_exif_text = [&](const uint8_t* txt, size_t tlen) -> uint8_t {
+        /* ImageMagick PNG zTXt 'Raw profile type exif': \nexif\n <decimal_len>\n<hex>... */
+        constexpr size_t kMaxRawExifDecodedBytes = 65536U;
+        constexpr size_t kExifHeaderWordLen = 4U;
+        constexpr unsigned int kHexHighNibbleShift = 4U;
+        size_t p = 0U;
+        auto skip_ws = [&]() noexcept {
+            while (p < tlen && (txt[p] == ' ' || txt[p] == '\t' || txt[p] == '\r' || txt[p] == '\n')) {
+                ++p;
+            }
+        };
+        skip_ws();
+        if (p + kExifHeaderWordLen > tlen) return kExifOrientNormal;
+        auto to_lower_ascii = [](uint8_t ch) noexcept -> uint8_t {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<uint8_t>(ch + ('a' - 'A')) : ch;
+        };
+        if (to_lower_ascii(txt[p]) != 'e' || to_lower_ascii(txt[p + 1U]) != 'x' ||
+            to_lower_ascii(txt[p + 2U]) != 'i' || to_lower_ascii(txt[p + 3U]) != 'f') {
+            return kExifOrientNormal;
+        }
+        p += kExifHeaderWordLen;
+        skip_ws();
+        while (p < tlen && txt[p] >= '0' && txt[p] <= '9') ++p;
+        skip_ws();
+        std::vector<uint8_t> bin;
+        bin.reserve(std::min<size_t>((tlen - p) / 2U, kMaxRawExifDecodedBytes));
+        bool have_hi = false;
+        uint8_t hi = 0U;
+        while (p < tlen && bin.size() < kMaxRawExifDecodedBytes) {
+            const uint8_t ch = txt[p++];
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+            uint8_t nib = 0U;
+            if (!decode_hex_nibble(ch, nib)) break;
+            if (!have_hi) {
+                hi = nib;
+                have_hi = true;
+            } else {
+                bin.push_back(static_cast<uint8_t>((hi << kHexHighNibbleShift) | nib));
+                have_hi = false;
+            }
+        }
+        return parse_exif_orientation_from_tiff(bin.data(), bin.size());
+    };
 
     struct ApngFrame {
         uint32_t fw = 0U, fh = 0U, x_off = 0U, y_off = 0U;
@@ -721,6 +1190,40 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
             plte.assign(cdata, cdata + clen);
         } else if (std::memcmp(ctype, "tRNS", 4U) == 0) {
             trns.assign(cdata, cdata + clen);
+        } else if (std::memcmp(ctype, "sRGB", 4U) == 0 && !seen_idat) {
+            seen_srgb_chunk = true;
+        } else if (std::memcmp(ctype, "iCCP", 4U) == 0 && !seen_idat && icc_bytes.empty()) {
+            /* PNG §11.3.3.3: profile_name(1..79) + NUL + compression_method(0=zlib) + compressed ICC. */
+            constexpr size_t kPngMaxKeywordBytes = 79U;
+            size_t nul_pos = 0U;
+            const size_t scan_lim = std::min<size_t>(clen, kPngMaxKeywordBytes + 1U);
+            while (nul_pos < scan_lim && cdata[nul_pos] != 0U) ++nul_pos;
+            if (nul_pos > 0U && nul_pos + 2U < clen && cdata[nul_pos] == 0U &&
+                cdata[nul_pos + 1U] == 0U) {
+                std::vector<uint8_t> inflated;
+                if (inflate_zlib_stream(cdata + nul_pos + 2U, clen - (nul_pos + 2U), inflated) ==
+                        GRAVITY_OK &&
+                    inflated.size() <= kIccMaxProfileBytes) {
+                    icc_bytes = std::move(inflated);
+                }
+            }
+        } else if (std::memcmp(ctype, "eXIf", 4U) == 0 && !seen_idat && !have_exif_orientation) {
+            /* W3C PNG 3rd Ed. §11.3.7 & CSS Images 3 #url-metadata: honor eXIf only before IDAT. */
+            exif_orientation = parse_exif_orientation_from_tiff(cdata, clen);
+            have_exif_orientation = true;
+        } else if (std::memcmp(ctype, "zTXt", 4U) == 0 && !seen_idat && !have_exif_orientation) {
+            static constexpr char kRawExifKeyword[] = "Raw profile type exif";
+            constexpr size_t kRawExifKwLen = sizeof(kRawExifKeyword) - 1U;
+            if (clen > kRawExifKwLen + 2U &&
+                std::memcmp(cdata, kRawExifKeyword, kRawExifKwLen) == 0 &&
+                cdata[kRawExifKwLen] == 0U && cdata[kRawExifKwLen + 1U] == 0U) {
+                std::vector<uint8_t> inflated;
+                if (inflate_zlib_stream(cdata + kRawExifKwLen + 2U, clen - (kRawExifKwLen + 2U),
+                                        inflated) == GRAVITY_OK) {
+                    exif_orientation = parse_raw_profile_exif_text(inflated.data(), inflated.size());
+                    have_exif_orientation = true;
+                }
+            }
         } else if (std::memcmp(ctype, "acTL", 4U) == 0 && clen == 8U) {
             is_apng = true;
         } else if (std::memcmp(ctype, "fcTL", 4U) == 0 && clen == 26U) {
@@ -741,6 +1244,7 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
             active_fctl_idx = static_cast<int>(frames.size());
             frames.push_back(std::move(fr));
         } else if (std::memcmp(ctype, "IDAT", 4U) == 0) {
+            seen_idat = true;
             if (idat_bytes.size() + clen > static_cast<size_t>(GRAVITY_MAX_INFLATE_OUTPUT_BYTES)) {
                 return GRAVITY_ERR_BUDGET_EXCEEDED;
             }
@@ -761,14 +1265,25 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
     }
 
     if (!seen_ihdr || !seen_iend) return GRAVITY_ERR_SYNTAX;
+    IccRgbProfile icc_prof{};
+    if (!seen_srgb_chunk && !icc_bytes.empty()) {
+        (void)parse_icc_rgb_profile(icc_bytes.data(), icc_bytes.size(), icc_prof);
+    }
+    auto finalize_png_frame = [&](DecodedImageFrame& fr) {
+        apply_icc_rgb_profile(icc_prof, fr.rgba);
+        apply_exif_orientation(exif_orientation, fr.width, fr.height, fr.rgba);
+    };
+
     if (is_oversized) {
         if (is_apng || frame_index != 0U || idat_bytes.empty()) {
             return GRAVITY_ERR_BUDGET_EXCEEDED;
         }
         out_frame.delay_ms = 0U;
-        return decode_png_oversized_downsampled(
+        const GravityStatus st = decode_png_oversized_downsampled(
             canvas_w, canvas_h, color_type, bit_depth, plte, trns, idat_bytes,
             out_frame.width, out_frame.height, out_frame.rgba);
+        if (st == GRAVITY_OK) finalize_png_frame(out_frame);
+        return st;
     }
     if (!is_apng || frames.empty()) {
         if (frame_index != 0U || idat_bytes.empty()) {
@@ -777,9 +1292,11 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
         out_frame.width = canvas_w;
         out_frame.height = canvas_h;
         out_frame.delay_ms = 0U;
-        return decode_png_region(
+        const GravityStatus st = decode_png_region(
             canvas_w, canvas_h, color_type, bit_depth, interlace, plte, trns, idat_bytes,
             out_frame.rgba);
+        if (st == GRAVITY_OK) finalize_png_frame(out_frame);
+        return st;
     }
 
     if (frame_index >= frames.size()) return GRAVITY_ERR_INVALID_ARG;
@@ -801,6 +1318,7 @@ GravityStatus decode_png_frame(const uint8_t* bytes,
             out_frame.height = canvas_h;
             out_frame.delay_ms = fr.delay_ms;
             out_frame.rgba = std::move(canvas);
+            finalize_png_frame(out_frame);
             return GRAVITY_OK;
         }
         if (fr.dispose_op == 1U) {
@@ -1119,6 +1637,15 @@ GravityStatus decode_jpeg(const uint8_t* bytes,
 
     size_t pos = 2U;
     bool handled_baseline = false;
+    uint8_t exif_orientation = kExifOrientNormal;
+    bool have_exif_orientation = false;
+    constexpr size_t kMaxJpegIccChunks = 64U;
+    constexpr size_t kJpegIccHeaderLen = 14U;
+    constexpr uint8_t kJpegMarkerApp1 = 0xE1U;
+    constexpr uint8_t kJpegMarkerApp2 = 0xE2U;
+    constexpr size_t kJpegIccSigLen = 12U;
+    uint8_t icc_chunk_total = 0U;
+    std::vector<std::vector<uint8_t>> icc_chunks;
 
     while (pos + 1U < len) {
         while (pos < len && bytes[pos] != 0xFFU) ++pos;
@@ -1133,7 +1660,32 @@ GravityStatus decode_jpeg(const uint8_t* bytes,
         const uint8_t* mdata = bytes + pos + 2U;
         const size_t mdlen = mlen - 2U;
 
-        if (marker == 0xDBU) { /* DQT */
+        if (marker == kJpegMarkerApp1) { /* APP1: Exif orientation */
+            if (!have_exif_orientation && mdlen > kExifApp1PrefixLen &&
+                std::memcmp(mdata, "Exif\0\0", kExifApp1PrefixLen) == 0) {
+                exif_orientation = parse_exif_orientation_from_tiff(
+                    mdata + kExifApp1PrefixLen, mdlen - kExifApp1PrefixLen);
+                have_exif_orientation = true;
+            }
+            pos += mlen;
+            continue;
+        } else if (marker == kJpegMarkerApp2) { /* APP2: ICC_PROFILE multi-chunk */
+            if (mdlen > kJpegIccHeaderLen && std::memcmp(mdata, "ICC_PROFILE\0", kJpegIccSigLen) == 0) {
+                const uint8_t seq = mdata[kJpegIccSigLen];
+                const uint8_t total = mdata[kJpegIccSigLen + 1U];
+                if (seq >= 1U && total >= 1U && seq <= total && total <= kMaxJpegIccChunks) {
+                    if (icc_chunk_total == 0U) {
+                        icc_chunk_total = total;
+                        icc_chunks.resize(total);
+                    }
+                    if (icc_chunk_total == total && icc_chunks[seq - 1U].empty()) {
+                        icc_chunks[seq - 1U].assign(mdata + kJpegIccHeaderLen, mdata + mdlen);
+                    }
+                }
+            }
+            pos += mlen;
+            continue;
+        } else if (marker == 0xDBU) { /* DQT */
             size_t qoff = 0U;
             while (qoff < mdlen) {
                 const uint8_t pq_tq = mdata[qoff++];
@@ -1158,7 +1710,10 @@ GravityStatus decode_jpeg(const uint8_t* bytes,
                 int total_vals = 0;
                 for (int b = 0; b < 16; ++b) total_vals += mdata[hoff + static_cast<size_t>(b)];
                 hoff += 16U;
-                if (hoff + static_cast<size_t>(total_vals) > mdlen) return GRAVITY_ERR_SYNTAX;
+                constexpr int kMaxJpegHuffSymbols = 256;
+                if (total_vals > kMaxJpegHuffSymbols || hoff + static_cast<size_t>(total_vals) > mdlen) {
+                    return GRAVITY_ERR_SYNTAX;
+                }
                 JpegHuffTable& ht = (cls == 0U) ? dc_huff[tid] : ac_huff[tid];
                 build_jpeg_huff(ht, mdata, hoff, total_vals);
                 hoff += static_cast<size_t>(total_vals);
@@ -1521,7 +2076,31 @@ GravityStatus decode_jpeg(const uint8_t* bytes,
         pos += mlen;
     }
 
-    if (handled_baseline) return GRAVITY_OK;
+    auto finalize_jpeg_output = [&]() {
+        if (icc_chunk_total > 0U && icc_chunks.size() == icc_chunk_total) {
+            std::vector<uint8_t> icc_buf;
+            bool complete = true;
+            for (const auto& ch : icc_chunks) {
+                if (ch.empty() || icc_buf.size() + ch.size() > kIccMaxProfileBytes) {
+                    complete = false;
+                    break;
+                }
+                icc_buf.insert(icc_buf.end(), ch.begin(), ch.end());
+            }
+            if (complete) {
+                IccRgbProfile prof{};
+                if (parse_icc_rgb_profile(icc_buf.data(), icc_buf.size(), prof)) {
+                    apply_icc_rgb_profile(prof, out_rgba);
+                }
+            }
+        }
+        apply_exif_orientation(exif_orientation, out_w, out_h, out_rgba);
+    };
+
+    if (handled_baseline) {
+        finalize_jpeg_output();
+        return GRAVITY_OK;
+    }
     if (!seen_sof || !is_progressive || w == 0U || h == 0U) return GRAVITY_ERR_SYNTAX;
 
     size_t total_px = 0U, rgba_bytes = 0U;
@@ -1589,6 +2168,7 @@ GravityStatus decode_jpeg(const uint8_t* bytes,
             }
         }
     }
+    finalize_jpeg_output();
     return GRAVITY_OK;
 }
 #endif
@@ -1675,7 +2255,10 @@ GravityStatus decode_ico_frame(const uint8_t* bytes,
     const uint16_t bpp = read_le16(pay + 14U);
     const uint32_t comp = read_le32_u(pay + 16U);
     const uint32_t clr_used = read_le32_u(pay + 32U);
-    if (dib_w_signed <= 0 || (comp != kBmpRgb && comp != kBmpBitfields)) return GRAVITY_ERR_SYNTAX;
+    if (dib_w_signed <= 0 || dib_h_signed == INT32_MIN ||
+        (comp != kBmpRgb && comp != kBmpBitfields)) {
+        return GRAVITY_ERR_SYNTAX;
+    }
 
     const uint32_t w = static_cast<uint32_t>(dib_w_signed);
     /* In ICO DIBs biHeight encodes XOR+AND heights (2x icon height). */

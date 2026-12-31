@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -3869,6 +3871,600 @@ int test_svg2_analytic_rect_clip_vertical_orientation_and_bidi() {
     return 0;
 }
 
+std::vector<uint8_t> build_stored_zlib_block(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> zlib;
+    zlib.push_back(0x78U);
+    zlib.push_back(0x01U);
+    zlib.push_back(0x01U); /* BFINAL=1, BTYPE=00 stored */
+    const uint16_t raw_len = static_cast<uint16_t>(raw.size());
+    push_le16(zlib, raw_len);
+    push_le16(zlib, static_cast<uint16_t>(raw_len ^ 0xFFFFU));
+    zlib.insert(zlib.end(), raw.begin(), raw.end());
+    push_be32(zlib, adler32_bytes(raw.data(), raw.size()));
+    return zlib;
+}
+
+std::vector<uint8_t> build_test_tiff_exif(uint16_t orientation, bool big_endian) {
+    constexpr uint16_t kTiffMagicNum = 42U;
+    constexpr uint32_t kIfd0Off = 8U;
+    constexpr uint16_t kTagOrient = 0x0112U;
+    constexpr uint16_t kTypeShort = 3U;
+    std::vector<uint8_t> tiff;
+    if (big_endian) {
+        tiff.push_back('M'); tiff.push_back('M');
+        push_be16(tiff, kTiffMagicNum);
+        push_be32(tiff, kIfd0Off);
+        push_be16(tiff, 1U);
+        push_be16(tiff, kTagOrient);
+        push_be16(tiff, kTypeShort);
+        push_be32(tiff, 1U);
+        push_be16(tiff, orientation);
+        push_be16(tiff, 0U);
+        push_be32(tiff, 0U);
+    } else {
+        tiff.push_back('I'); tiff.push_back('I');
+        push_le16(tiff, kTiffMagicNum);
+        push_le32(tiff, kIfd0Off);
+        push_le16(tiff, 1U);
+        push_le16(tiff, kTagOrient);
+        push_le16(tiff, kTypeShort);
+        push_le32(tiff, 1U);
+        push_le16(tiff, orientation);
+        push_le16(tiff, 0U);
+        push_le32(tiff, 0U);
+    }
+    return tiff;
+}
+
+std::vector<uint8_t> build_test_icc_rgb_profile(bool swap_rg, bool use_para_srgb) {
+    constexpr size_t kIccHdrLen = 128U;
+    constexpr uint32_t kTagCount = 6U;
+    constexpr double kS15Fixed16 = 65536.0;
+    constexpr double kSrgbEotfThresh = 0.04045;
+    constexpr double kSrgbSlope = 12.92;
+    constexpr double kSrgbScale = 1.055;
+    constexpr double kSrgbOff = 0.055;
+    constexpr double kSrgbGamma = 2.4;
+    constexpr uint32_t kCurvSamples = 256U;
+    constexpr double kU16Full = 65535.0;
+
+    auto make_xyz = [&](double x, double y, double z) -> std::vector<uint8_t> {
+        std::vector<uint8_t> t = {'X', 'Y', 'Z', ' ', 0U, 0U, 0U, 0U};
+        push_be32(t, static_cast<uint32_t>(static_cast<int32_t>(std::lround(x * kS15Fixed16))));
+        push_be32(t, static_cast<uint32_t>(static_cast<int32_t>(std::lround(y * kS15Fixed16))));
+        push_be32(t, static_cast<uint32_t>(static_cast<int32_t>(std::lround(z * kS15Fixed16))));
+        return t;
+    };
+    auto make_trc = [&]() -> std::vector<uint8_t> {
+        std::vector<uint8_t> t;
+        if (use_para_srgb) {
+            t = {'p', 'a', 'r', 'a', 0U, 0U, 0U, 0U};
+            constexpr uint16_t kParaFuncSrgb = 3U;
+            push_be16(t, kParaFuncSrgb);
+            push_be16(t, 0U);
+            const std::array<double, 5> params = {
+                kSrgbGamma, 1.0 / kSrgbScale, kSrgbOff / kSrgbScale, 1.0 / kSrgbSlope, kSrgbEotfThresh};
+            for (const double pv : params) {
+                push_be32(t, static_cast<uint32_t>(static_cast<int32_t>(std::lround(pv * kS15Fixed16))));
+            }
+        } else {
+            t = {'c', 'u', 'r', 'v', 0U, 0U, 0U, 0U};
+            push_be32(t, kCurvSamples);
+            for (uint32_t i = 0U; i < kCurvSamples; ++i) {
+                const double s = static_cast<double>(i) / static_cast<double>(kCurvSamples - 1U);
+                const double lin = (s <= kSrgbEotfThresh)
+                                       ? (s / kSrgbSlope)
+                                       : std::pow((s + kSrgbOff) / kSrgbScale, kSrgbGamma);
+                push_be16(t, static_cast<uint16_t>(std::lround(lin * kU16Full)));
+            }
+        }
+        return t;
+    };
+
+    /* Standard ICC D50-adapted sRGB primaries; swap R and G when swap_rg is true. */
+    const std::vector<uint8_t> r_xyz =
+        swap_rg ? make_xyz(0.3850649, 0.7168786, 0.0971045) : make_xyz(0.4360747, 0.2225045, 0.0139322);
+    const std::vector<uint8_t> g_xyz =
+        swap_rg ? make_xyz(0.4360747, 0.2225045, 0.0139322) : make_xyz(0.3850649, 0.7168786, 0.0971045);
+    const std::vector<uint8_t> b_xyz = make_xyz(0.1430804, 0.0606169, 0.7141733);
+    const std::vector<uint8_t> trc = make_trc();
+
+    struct TagSpec {
+        const char* sig;
+        std::vector<uint8_t> data;
+    };
+    const std::array<TagSpec, kTagCount> tags = {{
+        {"rXYZ", r_xyz}, {"gXYZ", g_xyz}, {"bXYZ", b_xyz},
+        {"rTRC", trc}, {"gTRC", trc}, {"bTRC", trc},
+    }};
+
+    std::vector<uint8_t> icc(kIccHdrLen, 0U);
+    std::memcpy(icc.data() + 16U, "RGB ", 4U);
+    std::memcpy(icc.data() + 20U, "XYZ ", 4U);
+    std::memcpy(icc.data() + 36U, "acsp", 4U);
+    push_be32(icc, kTagCount);
+    const size_t table_start = icc.size();
+    icc.resize(table_start + static_cast<size_t>(kTagCount) * 12U, 0U);
+    for (size_t i = 0U; i < tags.size(); ++i) {
+        const uint32_t off = static_cast<uint32_t>(icc.size());
+        const uint32_t sz = static_cast<uint32_t>(tags[i].data.size());
+        const size_t rec = table_start + i * 12U;
+        std::memcpy(icc.data() + rec, tags[i].sig, 4U);
+        icc[rec + 4U] = static_cast<uint8_t>((off >> 24U) & 0xFFU);
+        icc[rec + 5U] = static_cast<uint8_t>((off >> 16U) & 0xFFU);
+        icc[rec + 6U] = static_cast<uint8_t>((off >> 8U) & 0xFFU);
+        icc[rec + 7U] = static_cast<uint8_t>(off & 0xFFU);
+        icc[rec + 8U] = static_cast<uint8_t>((sz >> 24U) & 0xFFU);
+        icc[rec + 9U] = static_cast<uint8_t>((sz >> 16U) & 0xFFU);
+        icc[rec + 10U] = static_cast<uint8_t>((sz >> 8U) & 0xFFU);
+        icc[rec + 11U] = static_cast<uint8_t>(sz & 0xFFU);
+        icc.insert(icc.end(), tags[i].data.begin(), tags[i].data.end());
+        while ((icc.size() & 3U) != 0U) icc.push_back(0U);
+    }
+    const uint32_t total_sz = static_cast<uint32_t>(icc.size());
+    icc[0] = static_cast<uint8_t>((total_sz >> 24U) & 0xFFU);
+    icc[1] = static_cast<uint8_t>((total_sz >> 16U) & 0xFFU);
+    icc[2] = static_cast<uint8_t>((total_sz >> 8U) & 0xFFU);
+    icc[3] = static_cast<uint8_t>(total_sz & 0xFFU);
+    return icc;
+}
+
+std::vector<uint8_t> build_png_with_chunks(uint32_t w,
+                                           uint32_t h,
+                                           uint8_t color_type,
+                                           const std::vector<uint8_t>& pixel_bytes,
+                                           size_t bpp,
+                                           const std::vector<std::pair<std::string, std::vector<uint8_t>>>& pre_idat,
+                                           const std::vector<std::pair<std::string, std::vector<uint8_t>>>& post_idat) {
+    std::vector<uint8_t> raw;
+    const size_t row_bytes = static_cast<size_t>(w) * bpp;
+    for (uint32_t y = 0U; y < h; ++y) {
+        raw.push_back(0U);
+        const size_t off = static_cast<size_t>(y) * row_bytes;
+        raw.insert(raw.end(), pixel_bytes.begin() + static_cast<ptrdiff_t>(off),
+                   pixel_bytes.begin() + static_cast<ptrdiff_t>(off + row_bytes));
+    }
+    const std::vector<uint8_t> zdat = build_stored_zlib_block(raw);
+    std::vector<uint8_t> png = {0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU};
+    std::vector<uint8_t> ihdr;
+    push_be32(ihdr, w);
+    push_be32(ihdr, h);
+    ihdr.push_back(8U);
+    ihdr.push_back(color_type);
+    ihdr.push_back(0U);
+    ihdr.push_back(0U);
+    ihdr.push_back(0U);
+    push_png_chunk(png, "IHDR", ihdr);
+    for (const auto& kv : pre_idat) push_png_chunk(png, kv.first.c_str(), kv.second);
+    push_png_chunk(png, "IDAT", zdat);
+    for (const auto& kv : post_idat) push_png_chunk(png, kv.first.c_str(), kv.second);
+    push_png_chunk(png, "IEND", {});
+    return png;
+}
+
+std::vector<uint8_t> build_sprint3_shaping_ttf() {
+    /* Synthetic TrueType font (UPEM=1000, no '0' glyph so ch falls back to 0.5em):
+       gid 0 (.notdef): adv 1000
+       gid 1 (' ', U+0020): adv 300, empty outline
+       gid 2 ('A', U+0041): adv 500, rectangle [100..500, 0..800]
+       gid 3 ('C', U+0043): adv 900, mapped to gid 2 via GSUB 'liga' SingleSubst
+       gid 4 ('D', U+0044): adv 900, mapped to gid 2 via GSUB 'ccmp' SingleSubst
+       gid 5 (U+2028 Line Separator): adv 1000 (must normalize to U+0020 space = 300)
+       gid 6 (U+2029 Para Separator): adv 1000 (must normalize to U+0020 space = 300) */
+    constexpr uint16_t kUpem = 1000U;
+    constexpr uint16_t kNumGlyphs = 7U;
+    constexpr uint16_t kAdvNotdef = 1000U;
+    constexpr uint16_t kAdvSpace = 300U;
+    constexpr uint16_t kAdvA = 500U;
+    constexpr uint16_t kAdvWide = 900U;
+
+    std::vector<uint8_t> head(54U, 0U);
+    head[18] = static_cast<uint8_t>(kUpem >> 8U);
+    head[19] = static_cast<uint8_t>(kUpem & 0xFFU);
+
+    std::vector<uint8_t> maxp(6U, 0U);
+    maxp[1] = 1U;
+    maxp[5] = static_cast<uint8_t>(kNumGlyphs);
+
+    std::vector<uint8_t> hhea(36U, 0U);
+    hhea[1] = 1U;
+    hhea[4] = 0x03U; hhea[5] = 0x20U; /* ascent = 800 */
+    hhea[6] = 0xFFU; hhea[7] = 0x38U; /* descent = -200 */
+    hhea[35] = static_cast<uint8_t>(kNumGlyphs);
+
+    std::vector<uint8_t> hmtx;
+    const std::array<uint16_t, kNumGlyphs> advs = {
+        kAdvNotdef, kAdvSpace, kAdvA, kAdvWide, kAdvWide, kAdvNotdef, kAdvNotdef};
+    for (const uint16_t a : advs) {
+        push_be16(hmtx, a);
+        push_be16(hmtx, 0U);
+    }
+
+    /* cmap format 4 with 6 segments: U+0020->1, U+0041->2, U+0043->3, U+0044->4, U+2028..2029->5..6, 0xFFFF. */
+    struct Seg { uint16_t s; uint16_t e; uint16_t g; };
+    const std::array<Seg, 6> segs = {{
+        {0x0020U, 0x0020U, 1U},
+        {0x0041U, 0x0041U, 2U},
+        {0x0043U, 0x0043U, 3U},
+        {0x0044U, 0x0044U, 4U},
+        {0x2028U, 0x2029U, 5U},
+        {0xFFFFU, 0xFFFFU, 0U},
+    }};
+    const uint16_t seg_cnt = static_cast<uint16_t>(segs.size());
+    const uint16_t seg_x2 = static_cast<uint16_t>(seg_cnt * 2U);
+    const uint16_t fmt4_len = static_cast<uint16_t>(16U + static_cast<size_t>(seg_x2) * 4U);
+    std::vector<uint8_t> cmap;
+    push_be16(cmap, 0U); push_be16(cmap, 1U);
+    push_be16(cmap, 0U); push_be16(cmap, 3U);
+    push_be32(cmap, 12U);
+    push_be16(cmap, 4U); push_be16(cmap, fmt4_len); push_be16(cmap, 0U);
+    push_be16(cmap, seg_x2); push_be16(cmap, 8U); push_be16(cmap, 2U); push_be16(cmap, 4U);
+    for (const auto& sg : segs) push_be16(cmap, sg.e);
+    push_be16(cmap, 0U);
+    for (const auto& sg : segs) push_be16(cmap, sg.s);
+    for (const auto& sg : segs) {
+        const uint16_t delta = (sg.s == 0xFFFFU)
+                                   ? 1U
+                                   : static_cast<uint16_t>(static_cast<int32_t>(sg.g) - static_cast<int32_t>(sg.s));
+        push_be16(cmap, delta);
+    }
+    for (size_t i = 0U; i < segs.size(); ++i) push_be16(cmap, 0U);
+
+    /* glyf: simple rectangle on gid 2 [100..500, 0..800]; other glyphs empty */
+    std::vector<uint8_t> glyf;
+    push_be16(glyf, 1U);
+    push_be16(glyf, 100U); push_be16(glyf, 0U); push_be16(glyf, 500U); push_be16(glyf, 800U);
+    push_be16(glyf, 3U);
+    push_be16(glyf, 0U);
+    for (int p = 0; p < 4; ++p) glyf.push_back(0x01U);
+    push_be16(glyf, 100U); push_be16(glyf, 0U); push_be16(glyf, 400U); push_be16(glyf, 0U);
+    push_be16(glyf, 0U); push_be16(glyf, 800U); push_be16(glyf, 0U);
+    push_be16(glyf, static_cast<uint16_t>(static_cast<int16_t>(-800)));
+    if ((glyf.size() & 1U) != 0U) glyf.push_back(0U);
+    const uint16_t rect_words = static_cast<uint16_t>(glyf.size() / 2U);
+
+    std::vector<uint8_t> loca;
+    /* gid 0 empty [0,0], gid 1 empty [0,0], gid 2 rect [0,rect_words], gid 3..6 empty [rect_words,rect_words] */
+    push_be16(loca, 0U);
+    push_be16(loca, 0U);
+    push_be16(loca, 0U);
+    push_be16(loca, rect_words);
+    push_be16(loca, rect_words);
+    push_be16(loca, rect_words);
+    push_be16(loca, rect_words);
+    push_be16(loca, rect_words);
+
+    /* GSUB v1.0:
+       FeatureList: 'ccmp' -> lookup 0 (SingleSubst fmt2: gid 4 -> gid 2)
+                    'liga' -> lookup 1 (SingleSubst fmt1: gid 3 -> gid 2 via delta=-1) */
+    std::vector<uint8_t> gsub;
+    push_be16(gsub, 1U); push_be16(gsub, 0U);
+    push_be16(gsub, 10U); /* scriptListOffset (empty) */
+    push_be16(gsub, 12U); /* featureListOffset */
+    push_be16(gsub, 38U); /* lookupListOffset */
+    /* ScriptList at 10 (2 bytes) */
+    push_be16(gsub, 0U);
+    /* FeatureList at 12 (26 bytes -> ends at 38): count=2, 2 recs (12B), 2 feature tables (6B each) */
+    push_be16(gsub, 2U);
+    gsub.insert(gsub.end(), {'c', 'c', 'm', 'p'}); push_be16(gsub, 14U); /* rel to 12 -> 26 */
+    gsub.insert(gsub.end(), {'l', 'i', 'g', 'a'}); push_be16(gsub, 20U); /* rel to 12 -> 32 */
+    push_be16(gsub, 0U); push_be16(gsub, 1U); push_be16(gsub, 0U); /* ccmp -> lookup 0 */
+    push_be16(gsub, 0U); push_be16(gsub, 1U); push_be16(gsub, 1U); /* liga -> lookup 1 */
+    /* LookupList at 38: count=2, off0=6 (44), off1=28 (66) */
+    push_be16(gsub, 2U);
+    push_be16(gsub, 6U);
+    push_be16(gsub, 28U);
+    /* Lookup 0 at 44 (22 bytes -> ends at 66): SingleSubst fmt2 (gid 4 -> gid 2) */
+    push_be16(gsub, 1U); push_be16(gsub, 0U); push_be16(gsub, 1U); push_be16(gsub, 8U);
+    /* Subtable at 52 (8B + 6B cov = 14B): fmt=2, covOff=8, glyphCount=1, subst[0]=2 */
+    push_be16(gsub, 2U); push_be16(gsub, 8U); push_be16(gsub, 1U); push_be16(gsub, 2U);
+    /* Coverage fmt1 at 60 (6B): fmt=1, cnt=1, gid=4 */
+    push_be16(gsub, 1U); push_be16(gsub, 1U); push_be16(gsub, 4U);
+    /* Lookup 1 at 66 (20 bytes): SingleSubst fmt1 (gid 3 -> delta=-1 -> gid 2) */
+    push_be16(gsub, 1U); push_be16(gsub, 0U); push_be16(gsub, 1U); push_be16(gsub, 8U);
+    /* Subtable at 74 (6B + 6B cov = 12B): fmt=1, covOff=6, delta=-1 */
+    push_be16(gsub, 1U); push_be16(gsub, 6U); push_be16(gsub, static_cast<uint16_t>(static_cast<int16_t>(-1)));
+    /* Coverage fmt1 at 80 (6B): fmt=1, cnt=1, gid=3 */
+    push_be16(gsub, 1U); push_be16(gsub, 1U); push_be16(gsub, 3U);
+
+    struct Tbl {
+        const char* tag;
+        std::vector<uint8_t> data;
+    };
+    const std::vector<Tbl> tbls = {
+        {"GSUB", gsub}, {"cmap", cmap}, {"glyf", glyf}, {"head", head},
+        {"hhea", hhea}, {"hmtx", hmtx}, {"loca", loca}, {"maxp", maxp},
+    };
+    const size_t dir_end = 12U + tbls.size() * 16U;
+    std::vector<uint8_t> out(dir_end, 0U);
+    out[1] = 1U;
+    out[5] = static_cast<uint8_t>(tbls.size());
+    size_t cur_off = dir_end;
+    for (size_t i = 0U; i < tbls.size(); ++i) {
+        const size_t rec = 12U + i * 16U;
+        std::memcpy(out.data() + rec, tbls[i].tag, 4U);
+        const uint32_t off = static_cast<uint32_t>(cur_off);
+        const uint32_t len = static_cast<uint32_t>(tbls[i].data.size());
+        out[rec + 8U] = static_cast<uint8_t>((off >> 24U) & 0xFFU);
+        out[rec + 9U] = static_cast<uint8_t>((off >> 16U) & 0xFFU);
+        out[rec + 10U] = static_cast<uint8_t>((off >> 8U) & 0xFFU);
+        out[rec + 11U] = static_cast<uint8_t>(off & 0xFFU);
+        out[rec + 12U] = static_cast<uint8_t>((len >> 24U) & 0xFFU);
+        out[rec + 13U] = static_cast<uint8_t>((len >> 16U) & 0xFFU);
+        out[rec + 14U] = static_cast<uint8_t>((len >> 8U) & 0xFFU);
+        out[rec + 15U] = static_cast<uint8_t>(len & 0xFFU);
+        out.insert(out.end(), tbls[i].data.begin(), tbls[i].data.end());
+        while ((out.size() & 3U) != 0U) out.push_back(0U);
+        cur_off = out.size();
+    }
+    return out;
+}
+
+int test_sprint3_icc_exif_opentype_default_gsub_and_bounds() {
+    gravity::BuiltinCodecs codecs;
+    GRAVITY_TEST_CHECK(codecs.valid());
+
+    /* 1. PNG iCCP (ICC.1 v2 curv R/G swap, v4 para sRGB identity, sRGB override, malformed ICC safety). */
+    {
+        constexpr uint8_t kRed99 = 0x99U;
+        const std::vector<uint8_t> two_px_rgba = {
+            kRed99, 0U, 0U, 255U, 0U, kRed99, 0U, 255U};
+        const std::vector<uint8_t> icc_swap = build_test_icc_rgb_profile(true, false);
+        const std::vector<uint8_t> icc_srgb_v4 = build_test_icc_rgb_profile(false, true);
+
+        auto make_iccp_payload = [](const std::vector<uint8_t>& icc) -> std::vector<uint8_t> {
+            std::vector<uint8_t> body = {'t', 'e', 's', 't', 0U, 0U};
+            const std::vector<uint8_t> z = build_stored_zlib_block(icc);
+            body.insert(body.end(), z.begin(), z.end());
+            return body;
+        };
+
+        const std::vector<uint8_t> png_swap = build_png_with_chunks(
+            2U, 1U, 6U, two_px_rgba, 4U, {{"iCCP", make_iccp_payload(icc_swap)}}, {});
+        GravityImageFrame fr{};
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), png_swap.data(), png_swap.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.width == 2U && fr.height == 1U && fr.rgba != nullptr);
+        /* Pixel 0 (#990000) swaps to #009900; Pixel 1 (#009900) swaps to #990000. */
+        GRAVITY_TEST_CHECK(fr.rgba[0] <= 1U && fr.rgba[1] >= kRed99 - 1U && fr.rgba[1] <= kRed99 + 1U &&
+                           fr.rgba[2] <= 1U && fr.rgba[3] == 255U);
+        GRAVITY_TEST_CHECK(fr.rgba[4] >= kRed99 - 1U && fr.rgba[4] <= kRed99 + 1U &&
+                           fr.rgba[5] <= 1U && fr.rgba[6] <= 1U && fr.rgba[7] == 255U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+
+        /* v4 para Type 3 sRGB identity preserves pixels bit-exact. */
+        const std::vector<uint8_t> png_v4 = build_png_with_chunks(
+            2U, 1U, 6U, two_px_rgba, 4U, {{"iCCP", make_iccp_payload(icc_srgb_v4)}}, {});
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), png_v4.data(), png_v4.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.rgba[0] == kRed99 && fr.rgba[1] == 0U && fr.rgba[2] == 0U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+
+        /* PNG spec precedence: sRGB chunk overrides iCCP. */
+        const std::vector<uint8_t> png_srgb_override = build_png_with_chunks(
+            2U, 1U, 6U, two_px_rgba, 4U,
+            {{"sRGB", {0U}}, {"iCCP", make_iccp_payload(icc_swap)}}, {});
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), png_srgb_override.data(), png_srgb_override.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.rgba[0] == kRed99 && fr.rgba[1] == 0U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+
+        /* Malformed/truncated ICC payload fails closed gracefully (raw pixels preserved, no UB). */
+        std::vector<uint8_t> bad_icc(140U, 0xFFU);
+        std::memcpy(bad_icc.data() + 16U, "RGB ", 4U);
+        std::memcpy(bad_icc.data() + 20U, "XYZ ", 4U);
+        const std::vector<uint8_t> png_bad_icc = build_png_with_chunks(
+            2U, 1U, 6U, two_px_rgba, 4U, {{"iCCP", make_iccp_payload(bad_icc)}}, {});
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), png_bad_icc.data(), png_bad_icc.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.rgba[0] == kRed99 && fr.rgba[1] == 0U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+    }
+
+    /* 2. PNG EXIF Orientations 1..8 (both II/MM), early vs late eXIf, zTXt raw exif, and RGB tRNS. */
+    {
+        /* 3x2 asymmetric RGB image: row 0 = [10, 20, 30], row 1 = [40, 50, 60] (encoded in R channel). */
+        const std::vector<uint8_t> rgb3x2 = {
+            10U, 0U, 0U,  20U, 0U, 0U,  30U, 0U, 0U,
+            40U, 0U, 0U,  50U, 0U, 0U,  60U, 0U, 0U,
+        };
+        struct OrientExpect {
+            uint16_t orient;
+            uint32_t exp_w;
+            uint32_t exp_h;
+            uint8_t top_left_r;
+            uint8_t top_right_r;
+            uint8_t bot_left_r;
+        };
+        const std::array<OrientExpect, 8> cases = {{
+            {1U, 3U, 2U, 10U, 30U, 40U},
+            {2U, 3U, 2U, 30U, 10U, 60U},
+            {3U, 3U, 2U, 60U, 40U, 30U},
+            {4U, 3U, 2U, 40U, 60U, 10U},
+            {5U, 2U, 3U, 10U, 40U, 30U},
+            {6U, 2U, 3U, 40U, 10U, 60U},
+            {7U, 2U, 3U, 60U, 30U, 40U},
+            {8U, 2U, 3U, 30U, 60U, 10U},
+        }};
+        for (const auto& c : cases) {
+            const bool big_e = ((c.orient & 1U) == 0U);
+            const std::vector<uint8_t> tiff = build_test_tiff_exif(c.orient, big_e);
+            const std::vector<uint8_t> png =
+                build_png_with_chunks(3U, 2U, 2U, rgb3x2, 3U, {{"eXIf", tiff}}, {});
+            GravityImageFrame fr{};
+            GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+                codecs.handle(), png.data(), png.size(), 0U, &fr) == GRAVITY_OK);
+            GRAVITY_TEST_CHECK(fr.width == c.exp_w && fr.height == c.exp_h);
+            const size_t tr_idx = static_cast<size_t>(fr.width - 1U) * 4U;
+            const size_t bl_idx = static_cast<size_t>(fr.height - 1U) * fr.width * 4U;
+            GRAVITY_TEST_CHECK(fr.rgba[0] == c.top_left_r);
+            GRAVITY_TEST_CHECK(fr.rgba[tr_idx] == c.top_right_r);
+            GRAVITY_TEST_CHECK(fr.rgba[bl_idx] == c.bot_left_r);
+            gravity_codecs_free_image_frame(codecs.handle(), &fr);
+        }
+
+        /* W3C PNG 3rd Ed. / CSS Images 3: eXIf appearing AFTER IDAT must be ignored. */
+        const std::vector<uint8_t> tiff6 = build_test_tiff_exif(6U, true);
+        const std::vector<uint8_t> png_late =
+            build_png_with_chunks(3U, 2U, 2U, rgb3x2, 3U, {}, {{"eXIf", tiff6}});
+        GravityImageFrame fr{};
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), png_late.data(), png_late.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.width == 3U && fr.height == 2U && fr.rgba[0] == 10U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+
+        /* Legacy PNG zTXt "Raw profile type exif" before IDAT is honored. */
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string raw_txt = "\nexif\n  " + std::to_string(tiff6.size() + 6U) + "\n457869660000";
+        for (const uint8_t b : tiff6) {
+            raw_txt.push_back(kHex[b >> 4U]);
+            raw_txt.push_back(kHex[b & 0x0FU]);
+        }
+        std::vector<uint8_t> ztxt_body;
+        static constexpr std::string_view kKw = "Raw profile type exif";
+        ztxt_body.insert(ztxt_body.end(), kKw.begin(), kKw.end());
+        ztxt_body.push_back(0U);
+        ztxt_body.push_back(0U);
+        const std::vector<uint8_t> ztxt_z = build_stored_zlib_block(
+            std::vector<uint8_t>(raw_txt.begin(), raw_txt.end()));
+        ztxt_body.insert(ztxt_body.end(), ztxt_z.begin(), ztxt_z.end());
+        const std::vector<uint8_t> png_ztxt =
+            build_png_with_chunks(3U, 2U, 2U, rgb3x2, 3U, {{"zTXt", ztxt_body}}, {});
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), png_ztxt.data(), png_ztxt.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.width == 2U && fr.height == 3U && fr.rgba[0] == 40U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+
+        /* PNG tRNS key transparency for color type 2 (RGB). */
+        const std::vector<uint8_t> trns_rgb = {0U, 10U, 0U, 0U, 0U, 0U};
+        const std::vector<uint8_t> png_trns =
+            build_png_with_chunks(3U, 2U, 2U, rgb3x2, 3U, {{"tRNS", trns_rgb}}, {});
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), png_trns.data(), png_trns.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.rgba[3] == 0U && fr.rgba[7] == 255U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+    }
+
+    /* 3. JPEG APP1 Exif + multi-chunk APP2 ICC_PROFILE & WebP trailing EXIF chunk. */
+    {
+        /* Inject APP1 Exif (orient=6) + 2-chunk APP2 ICC into baseline 8x8 JPEG (turns 8x8->8x8 & tests multi-chunk). */
+        std::vector<uint8_t> base_jpg = build_minimal_8x8_jpeg();
+        const std::vector<uint8_t> tiff6 = build_test_tiff_exif(6U, false);
+        const std::vector<uint8_t> icc_v4 = build_test_icc_rgb_profile(false, true);
+        std::vector<uint8_t> jpg;
+        jpg.insert(jpg.end(), base_jpg.begin(), base_jpg.begin() + 2);
+        /* APP1 Exif */
+        jpg.push_back(0xFFU); jpg.push_back(0xE1U);
+        push_be16(jpg, static_cast<uint16_t>(2U + 6U + tiff6.size()));
+        const std::array<uint8_t, 6> exif_hdr = {'E', 'x', 'i', 'f', 0U, 0U};
+        jpg.insert(jpg.end(), exif_hdr.begin(), exif_hdr.end());
+        jpg.insert(jpg.end(), tiff6.begin(), tiff6.end());
+        /* APP2 ICC split into 2 segments */
+        const size_t split = icc_v4.size() / 2U;
+        for (uint8_t seg = 1U; seg <= 2U; ++seg) {
+            const size_t s0 = (seg == 1U) ? 0U : split;
+            const size_t s1 = (seg == 1U) ? split : icc_v4.size();
+            jpg.push_back(0xFFU); jpg.push_back(0xE2U);
+            push_be16(jpg, static_cast<uint16_t>(2U + 14U + (s1 - s0)));
+            const std::array<uint8_t, 12> icc_sig = {
+                'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', 0U};
+            jpg.insert(jpg.end(), icc_sig.begin(), icc_sig.end());
+            jpg.push_back(seg);
+            jpg.push_back(2U);
+            jpg.insert(jpg.end(), icc_v4.begin() + static_cast<ptrdiff_t>(s0),
+                       icc_v4.begin() + static_cast<ptrdiff_t>(s1));
+        }
+        jpg.insert(jpg.end(), base_jpg.begin() + 2, base_jpg.end());
+        GravityImageFrame fr{};
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), jpg.data(), jpg.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.width == 8U && fr.height == 8U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+
+        /* WebP with trailing EXIF chunk (orientation 6 on 2x2 VP8L). */
+        const std::vector<uint8_t> vp8l = build_vp8l_chunk_payload(200U, 100U, 50U, 255U);
+        std::vector<uint8_t> webp = {'R', 'I', 'F', 'F', 0U, 0U, 0U, 0U, 'W', 'E', 'B', 'P'};
+        webp.insert(webp.end(), {'V', 'P', '8', 'L'});
+        push_le32(webp, static_cast<uint32_t>(vp8l.size()));
+        webp.insert(webp.end(), vp8l.begin(), vp8l.end());
+        if ((vp8l.size() & 1U) != 0U) webp.push_back(0U);
+        webp.insert(webp.end(), {'E', 'X', 'I', 'F'});
+        push_le32(webp, static_cast<uint32_t>(tiff6.size()));
+        webp.insert(webp.end(), tiff6.begin(), tiff6.end());
+        if ((tiff6.size() & 1U) != 0U) webp.push_back(0U);
+        const uint32_t riff_sz = static_cast<uint32_t>(webp.size() - 8U);
+        webp[4] = static_cast<uint8_t>(riff_sz & 0xFFU);
+        webp[5] = static_cast<uint8_t>((riff_sz >> 8U) & 0xFFU);
+        webp[6] = static_cast<uint8_t>((riff_sz >> 16U) & 0xFFU);
+        webp[7] = static_cast<uint8_t>((riff_sz >> 24U) & 0xFFU);
+        GRAVITY_TEST_CHECK(gravity_codecs_decode_image_frame(
+            codecs.handle(), webp.data(), webp.size(), 0U, &fr) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(fr.width == 2U && fr.height == 2U && fr.rgba[0] == 200U);
+        gravity_codecs_free_image_frame(codecs.handle(), &fr);
+    }
+
+    /* 4. Font codec: missing-'0' ch fallback (0.5em), U+2028/U+2029 -> space, VS skip,
+          default GSUB SingleSubst ('liga'+'ccmp'), synthetic italic shear, and NaN/Inf safety. */
+    {
+        const std::vector<uint8_t> ttf = build_sprint3_shaping_ttf();
+        GRAVITY_TEST_CHECK(gravity_codecs_load_font(codecs.handle(), ttf.data(), ttf.size()) == GRAVITY_OK);
+        GravityTextPort tp = codecs.text_port();
+        GravityTextShapingPort sp = codecs.shaping_port();
+        GravityGlyphPort gp = codecs.glyph_port();
+
+        constexpr float kSampleFs = 100.0F;
+        /* CSS Values 4 §5.1.1: '0' absent from cmap -> 0.5em (50px), not .notdef (100px). */
+        const GravityTextMetrics ch_m = tp.measure_text("0", 1U, kSampleFs, 400U, tp.user_ctx);
+        GRAVITY_TEST_CHECK(std::fabs(ch_m.width_px - 50.0F) < 0.5F);
+
+        /* U+2028 / U+2029 map to U+0020 SPACE (advance 30px), not font's wide separator glyph (100px). */
+        float w_space = 0.0F, w_lsep = 0.0F, w_psep = 0.0F;
+        sp.shape_run("A A", 3U, kSampleFs, 400U, GRAVITY_DIRECTION_LTR, &w_space, sp.user_ctx);
+        sp.shape_run("A\xE2\x80\xA8" "A", 5U, kSampleFs, 400U, GRAVITY_DIRECTION_LTR, &w_lsep, sp.user_ctx);
+        sp.shape_run("A\xE2\x80\xA9" "A", 5U, kSampleFs, 400U, GRAVITY_DIRECTION_LTR, &w_psep, sp.user_ctx);
+        GRAVITY_TEST_CHECK(std::fabs(w_space - 130.0F) < 0.5F);
+        GRAVITY_TEST_CHECK(std::fabs(w_lsep - w_space) < 0.5F);
+        GRAVITY_TEST_CHECK(std::fabs(w_psep - w_space) < 0.5F);
+
+        /* Unicode Variation Selector U+FE0E is default-ignorable (zero advance, no .notdef tofu). */
+        float w_a = 0.0F, w_a_vs15 = 0.0F;
+        sp.shape_run("A", 1U, kSampleFs, 400U, GRAVITY_DIRECTION_LTR, &w_a, sp.user_ctx);
+        sp.shape_run("A\xEF\xB8\x8E", 4U, kSampleFs, 400U, GRAVITY_DIRECTION_LTR, &w_a_vs15, sp.user_ctx);
+        GRAVITY_TEST_CHECK(std::fabs(w_a_vs15 - w_a) < 0.5F);
+
+        /* Default OpenType GSUB SingleSubst ('liga': 'C'->'A', 'ccmp': 'D'->'A') changes 90+90 -> 50+50. */
+        float w_cd = 0.0F;
+        sp.shape_run("CD", 2U, kSampleFs, 400U, GRAVITY_DIRECTION_LTR, &w_cd, sp.user_ctx);
+        GRAVITY_TEST_CHECK(std::fabs(w_cd - 100.0F) < 0.5F);
+
+        /* Synthetic italic on upright face shears glyph wider horizontally than upright glyph. */
+        GravityGlyphBitmap bmp_up{};
+        GravityGlyphBitmap bmp_it{};
+        void* tok_up = nullptr;
+        void* tok_it = nullptr;
+        GRAVITY_TEST_CHECK(gp.rasterize_codepoint_family(
+            static_cast<uint32_t>('A'), kSampleFs, 400U, nullptr, 0U, false, &bmp_up, &tok_up, gp.user_ctx));
+        GRAVITY_TEST_CHECK(gp.rasterize_codepoint_family(
+            static_cast<uint32_t>('A'), kSampleFs, 400U, nullptr, 0U, true, &bmp_it, &tok_it, gp.user_ctx));
+        GRAVITY_TEST_CHECK(bmp_up.width > 0U && bmp_it.width > bmp_up.width);
+        if (gp.free_glyph != nullptr) {
+            gp.free_glyph(tok_up, gp.user_ctx);
+            gp.free_glyph(tok_it, gp.user_ctx);
+        }
+
+        /* Non-finite font size guard (no UB/crash). */
+        GravityGlyphBitmap bmp_nan{};
+        void* tok_nan = nullptr;
+        const float nan_fs = std::numeric_limits<float>::quiet_NaN();
+        GRAVITY_TEST_CHECK(gp.rasterize_codepoint_family(
+            static_cast<uint32_t>('A'), nan_fs, 400U, nullptr, 0U, false, &bmp_nan, &tok_nan, gp.user_ctx));
+        GRAVITY_TEST_CHECK(bmp_nan.width > 0U);
+        if (gp.free_glyph != nullptr) gp.free_glyph(tok_nan, gp.user_ctx);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3895,5 +4491,6 @@ int main() {
     GRAVITY_RUN_TEST(test_visual_parity_hvar_gpos_ext_missing_glyph_svg_mask_and_poster);
     GRAVITY_RUN_TEST(test_visual_parity_90_gvar_iup_os2_xheight_capheight);
     GRAVITY_RUN_TEST(test_svg2_analytic_rect_clip_vertical_orientation_and_bidi);
+    GRAVITY_RUN_TEST(test_sprint3_icc_exif_opentype_default_gsub_and_bounds);
     GRAVITY_TEST_SUMMARY();
 }
