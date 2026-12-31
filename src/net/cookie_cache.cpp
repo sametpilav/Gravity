@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1117,21 +1118,23 @@ GravityStatus gravity_net_cookie_jar_set_from_header(GravityCookieJar* jar,
             c.domain = dom;
             c.host_only = false;
         } else if (ak == "max-age" && !av.empty()) {
-            has_max_age = true;
-            if (av[0] == '-' || av[0] == '0') {
-                delete_cookie = true;
-            } else {
-                int64_t ma = 0;
-                if (parse_delta_seconds_clamped(av, ma)) {
-                    if (ma <= 0) {
-                        delete_cookie = true;
-                    } else {
-                        c.has_expiry = true;
-                        c.expires_epoch_sec =
-                            (now > std::numeric_limits<int64_t>::max() - ma)
-                                ? std::numeric_limits<int64_t>::max()
-                                : (now + ma);
-                    }
+            /* RFC 6265 §5.2.2: optional leading '-' followed by 1+ ASCII digits; otherwise ignore. */
+            const bool is_neg = (av[0] == '-');
+            const std::string_view digits =
+                is_neg ? std::string_view(av).substr(1U) : std::string_view(av);
+            int64_t ma = 0;
+            if (!digits.empty() && parse_delta_seconds_clamped(digits, ma)) {
+                has_max_age = true;
+                if (is_neg || ma <= 0) {
+                    delete_cookie = true;
+                    c.has_expiry = false;
+                } else {
+                    delete_cookie = false;
+                    c.has_expiry = true;
+                    c.expires_epoch_sec =
+                        (now > std::numeric_limits<int64_t>::max() - ma)
+                            ? std::numeric_limits<int64_t>::max()
+                            : (now + ma);
                 }
             }
         } else if (ak == "expires" && !av.empty() && !has_max_age) {

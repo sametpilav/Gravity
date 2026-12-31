@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
@@ -117,7 +118,8 @@ void run_incremental_dirty_tile_benchmark(gravity::ThreadPool& pool) {
 
     const std::string dash_html = build_incremental_dashboard_html();
     constexpr std::string_view kBenchUrl = "https://bench.gravity.local/dashboard";
-    constexpr std::array<std::string_view, 4U> kPulseStyles = {{
+    constexpr size_t kPulseStyleCount = 4U;
+    constexpr std::array<std::string_view, kPulseStyleCount> kPulseStyles = {{
         "background:#e0483e;border-color:#fff0d0;",
         "background:#2a9d8f;border-color:#e6fff8;",
         "background:#e9a23b;border-color:#fff6e0;",
@@ -151,7 +153,9 @@ void run_incremental_dirty_tile_benchmark(gravity::ThreadPool& pool) {
                                 std::string_view style_val) -> double {
         GravityDocument* doc = gravity_page_document_mut(page);
         GravityAtomTable* atoms = gravity_document_atoms(doc);
-        const GravityAtom style_atom = gravity_atom_intern(atoms, "style", 5U);
+        constexpr std::string_view kStyleAttrName = "style";
+        const GravityAtom style_atom =
+            gravity_atom_intern(atoms, kStyleAttrName.data(), kStyleAttrName.size());
         const auto t0 = Clock::now();
         (void)gravity_dom_element_set_attr(
             doc, target, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID, style_atom,

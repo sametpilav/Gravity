@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1047,6 +1048,54 @@ int test_s3_csp3_nonce_hash_multipolicy_and_cors_hardening() {
         GRAVITY_TEST_CHECK(gravity_net_fetch(auth_req, &pf_port, nullptr, &auth_resp) ==
                            GRAVITY_ERR_SECURITY_BLOCKED);
         gravity_net_request_destroy(auth_req);
+    }
+
+    /* 7. RFC 6265 §5.2.2 Cookie Max-Age leading-zero & invalid-token regression checks */
+    {
+        GravityCookieJar* jar = gravity_net_cookie_jar_create(nullptr);
+        GRAVITY_TEST_CHECK(jar != nullptr);
+        auto ck_url = gravity::Url::parse("https://cookie-s3.example/app");
+        GRAVITY_TEST_CHECK(ck_url.valid());
+        auto read_cookie_hdr = [&]() -> std::string {
+            GravityOwnedBuffer out{};
+            if (gravity_net_cookie_jar_format_header(jar, ck_url.handle(), nullptr, &out) !=
+                GRAVITY_OK) {
+                return {};
+            }
+            std::string s(out.data != nullptr ? reinterpret_cast<const char*>(out.data) : "",
+                          out.length);
+            gravity_owned_buffer_free(&out);
+            return s;
+        };
+        auto set_ck = [&](std::string_view sv) {
+            return gravity_net_cookie_jar_set_from_header(jar, ck_url.handle(), sv.data(), sv.size(), true);
+        };
+
+        /* Positive leading-zero Max-Age=05 must store cookie (NOT delete it). */
+        GRAVITY_TEST_CHECK(set_ck("lz=keep; Max-Age=05") == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(read_cookie_hdr().find("lz=keep") != std::string::npos);
+
+        /* Invalid Max-Age=abc and Max-Age=-abc must be ignored so Expires still takes effect. */
+        GRAVITY_TEST_CHECK(set_ck("bad1=v1; Max-Age=abc; Expires=Wed, 31 Dec 2036 23:59:59 GMT") ==
+                           GRAVITY_OK);
+        GRAVITY_TEST_CHECK(set_ck("bad2=v2; Max-Age=-abc; Expires=Wed, 31 Dec 2036 23:59:59 GMT") ==
+                           GRAVITY_OK);
+        const std::string after_bad = read_cookie_hdr();
+        GRAVITY_TEST_CHECK(after_bad.find("bad1=v1") != std::string::npos);
+        GRAVITY_TEST_CHECK(after_bad.find("bad2=v2") != std::string::npos);
+
+        /* Valid positive Max-Age overrides an earlier past Expires. */
+        GRAVITY_TEST_CHECK(set_ck("prec=ok; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=05") ==
+                           GRAVITY_OK);
+        GRAVITY_TEST_CHECK(read_cookie_hdr().find("prec=ok") != std::string::npos);
+
+        /* Max-Age=0 and Max-Age=-1 delete existing cookies. */
+        GRAVITY_TEST_CHECK(set_ck("lz=gone; Max-Age=0") == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(set_ck("prec=gone; Max-Age=-1") == GRAVITY_OK);
+        const std::string after_del = read_cookie_hdr();
+        GRAVITY_TEST_CHECK(after_del.find("lz=") == std::string::npos);
+        GRAVITY_TEST_CHECK(after_del.find("prec=") == std::string::npos);
+        gravity_net_cookie_jar_destroy(jar);
     }
     return 0;
 }

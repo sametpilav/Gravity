@@ -168,14 +168,17 @@ inline bool write_a11y_json(const std::string& path,
         return std::isfinite(v) ? static_cast<double>(v) : 0.0;
     };
 
+    constexpr size_t kBoundsBufLen = 160U;
     ofs << "{\n"
         << "  \"node_count\": " << count << ",\n"
         << "  \"nodes\": [";
+    bool first_node = true;
     for (size_t i = 0U; i < count; ++i) {
         GravityAccessibilityNode n{};
         if (!gravity_accessibility_tree_node_at(tree, i, &n)) continue;
-        if (i > 0U) ofs << ",";
-        char bounds_buf[160]{};
+        if (!first_node) ofs << ",";
+        first_node = false;
+        char bounds_buf[kBoundsBufLen]{};
         std::snprintf(bounds_buf, sizeof(bounds_buf),
                       "{\"x\": %.2f, \"y\": %.2f, \"width\": %.2f, \"height\": %.2f}",
                       safe_num(n.bounds.x), safe_num(n.bounds.y),

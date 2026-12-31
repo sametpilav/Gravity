@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -343,11 +344,23 @@ bool is_valid_csp_base64_value(std::string_view val) noexcept {
     return data_chars > 0U;
 }
 
+bool ascii_eq_ci_sv(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0U; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + kAsciiLowerDelta);
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + kAsciiLowerDelta);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
 bool extract_valid_csp_nonce(std::string_view expr, std::string_view& out_nonce) noexcept {
     if (expr.size() <= kCspNonceOverheadLen || expr.front() != '\'' || expr.back() != '\'') {
         return false;
     }
-    if (ascii_lower(expr.substr(0U, kCspNoncePrefixLen)) != "'nonce-") return false;
+    if (!ascii_eq_ci_sv(expr.substr(0U, kCspNoncePrefixLen), "'nonce-")) return false;
     const std::string_view nonce_val =
         expr.substr(kCspNoncePrefixLen, expr.size() - kCspNonceOverheadLen);
     if (!is_valid_csp_base64_value(nonce_val)) return false;
