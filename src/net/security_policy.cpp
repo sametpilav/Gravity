@@ -27,6 +27,81 @@ constexpr int64_t kDaysOffsetEpoch = 719468LL;
 constexpr int64_t kSecondsPerMinute = 60LL;
 constexpr int64_t kSecondsPerHour = 3600LL;
 constexpr int64_t kSecondsPerDay = 86400LL;
+constexpr size_t kBase64QuantumChars = 4U;
+constexpr size_t kBase64MaxPadChars = 2U;
+constexpr uint32_t kBase64BitsPerChar = 6U;
+constexpr uint32_t kBitsPerByte = 8U;
+constexpr uint32_t kBase64PadBitsStep = 2U;
+constexpr size_t kCspNoncePrefixLen = 7U; /* "'nonce-" */
+constexpr size_t kCspNonceOverheadLen = 8U; /* "'nonce-" + "'" */
+constexpr size_t kCspHashMinLen = 10U; /* "'sha256-" (8) + >=1 char + "'" */
+constexpr size_t kMaxCspPoliciesPerHeader = 32U;
+
+bool timing_safe_equal(const uint8_t* a, const uint8_t* b, size_t len) noexcept {
+    if (a == nullptr || b == nullptr) return len == 0U;
+    uint8_t diff = 0U;
+    for (size_t i = 0U; i < len; ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
+
+bool parse_saturating_u64_digits(std::string_view sv, int64_t cap, int64_t& out) noexcept {
+    if (sv.empty()) return false;
+    const uint64_t ucap = (cap > 0) ? static_cast<uint64_t>(cap) : 0ULL;
+    uint64_t acc = 0ULL;
+    for (char c : sv) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (acc < ucap) {
+            if (acc > (ucap - d) / static_cast<uint64_t>(GRAVITY_RADIX_DECIMAL)) {
+                acc = ucap;
+            } else {
+                acc = acc * static_cast<uint64_t>(GRAVITY_RADIX_DECIMAL) + d;
+            }
+        }
+    }
+    out = static_cast<int64_t>(acc);
+    return true;
+}
+
+bool collect_combined_header_ci(const std::vector<StoredHeader>& headers,
+                                std::string_view name_lower,
+                                std::string* out_val) {
+    bool found = false;
+    std::string combined;
+    for (const StoredHeader& h : headers) {
+        if (ascii_lower(h.name) == name_lower) {
+            if (found) combined.append(", ");
+            combined.append(trim_ws(h.value));
+            found = true;
+        }
+    }
+    if (found && out_val != nullptr) *out_val = std::move(combined);
+    return found;
+}
+
+uint16_t default_port_for_scheme_lower(std::string_view scheme_lower) noexcept {
+    if (scheme_lower == "http" || scheme_lower == "ws") return GRAVITY_URL_HTTP_PORT;
+    if (scheme_lower == "https" || scheme_lower == "wss") return GRAVITY_URL_HTTPS_PORT;
+    if (scheme_lower == "ftp") return GRAVITY_URL_FTP_PORT;
+    return GRAVITY_URL_DEFAULT_PORT_NONE;
+}
+
+std::string serialize_origin_exact(const GravityOrigin& orig) {
+    if (orig.is_opaque) return "null";
+    const std::string sch = ascii_lower(
+        std::string_view(orig.scheme.data != nullptr ? orig.scheme.data : "", orig.scheme.length));
+    const std::string host = ascii_lower(
+        std::string_view(orig.host.data != nullptr ? orig.host.data : "", orig.host.length));
+    std::string out = sch + "://" + host;
+    const uint16_t def_p = default_port_for_scheme_lower(sch);
+    if (orig.port != GRAVITY_URL_DEFAULT_PORT_NONE && orig.port != def_p) {
+        out.push_back(':');
+        out.append(std::to_string(orig.port));
+    }
+    return out;
+}
 
 constexpr std::array<uint32_t, kSha256Rounds> kSha256K = {
     0x428A2F98U, 0x71374491U, 0xB5C0FBCFU, 0xE9B5DBA5U, 0x3956C25BU, 0x59F111F1U, 0x923F82A4U, 0xAB1C5ED5U,
@@ -224,26 +299,81 @@ uint8_t base64_val(unsigned char c) noexcept {
 
 bool decode_base64_exact(std::string_view b64, std::vector<uint8_t>& out) {
     out.clear();
-    if (b64.empty() || (b64.size() % 4U) == 1U) return false;
+    if (b64.empty() || (b64.size() % kBase64QuantumChars) == 1U) return false;
     uint32_t acc = 0U;
     uint32_t bits = 0U;
-    bool seen_pad = false;
+    size_t pad_count = 0U;
     for (unsigned char ch : b64) {
         if (ch == '=') {
-            seen_pad = true;
+            ++pad_count;
+            if (pad_count > kBase64MaxPadChars) return false;
             continue;
         }
-        if (seen_pad) return false;
+        if (pad_count > 0U) return false;
         const uint8_t v = base64_val(ch);
         if (v == kBase64Invalid) return false;
-        acc = (acc << 6U) | v;
-        bits += 6U;
-        if (bits >= 8U) {
-            bits -= 8U;
+        acc = (acc << kBase64BitsPerChar) | v;
+        bits += kBase64BitsPerChar;
+        if (bits >= kBitsPerByte) {
+            bits -= kBitsPerByte;
             out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFU));
         }
     }
+    if (pad_count > 0U) {
+        if ((b64.size() % kBase64QuantumChars) != 0U) return false;
+        if (bits != static_cast<uint32_t>(pad_count) * kBase64PadBitsStep) return false;
+    }
     return !out.empty();
+}
+
+bool is_valid_csp_base64_value(std::string_view val) noexcept {
+    if (val.empty()) return false;
+    size_t pad_count = 0U;
+    size_t data_chars = 0U;
+    for (unsigned char ch : val) {
+        if (ch == '=') {
+            ++pad_count;
+            if (pad_count > kBase64MaxPadChars) return false;
+            continue;
+        }
+        if (pad_count > 0U) return false;
+        if (base64_val(ch) == kBase64Invalid) return false;
+        ++data_chars;
+    }
+    return data_chars > 0U;
+}
+
+bool extract_valid_csp_nonce(std::string_view expr, std::string_view& out_nonce) noexcept {
+    if (expr.size() <= kCspNonceOverheadLen || expr.front() != '\'' || expr.back() != '\'') {
+        return false;
+    }
+    if (ascii_lower(expr.substr(0U, kCspNoncePrefixLen)) != "'nonce-") return false;
+    const std::string_view nonce_val =
+        expr.substr(kCspNoncePrefixLen, expr.size() - kCspNonceOverheadLen);
+    if (!is_valid_csp_base64_value(nonce_val)) return false;
+    out_nonce = nonce_val;
+    return true;
+}
+
+bool extract_valid_csp_hash(std::string_view expr, std::string_view& out_hash_tok) {
+    if (expr.size() < kCspHashMinLen || expr.front() != '\'' || expr.back() != '\'') {
+        return false;
+    }
+    const std::string_view tok = expr.substr(1U, expr.size() - 2U);
+    if (tok.find('?') != std::string_view::npos) return false;
+    const size_t dash = tok.find('-');
+    if (dash == std::string_view::npos) return false;
+    const std::string alg = ascii_lower(tok.substr(0U, dash));
+    const std::string_view b64 = tok.substr(dash + 1U);
+    size_t expected_bytes = 0U;
+    if (alg == "sha256") expected_bytes = static_cast<size_t>(GRAVITY_SHA256_DIGEST_SIZE);
+    else if (alg == "sha384") expected_bytes = static_cast<size_t>(GRAVITY_SHA384_DIGEST_SIZE);
+    else if (alg == "sha512") expected_bytes = static_cast<size_t>(GRAVITY_SHA512_DIGEST_SIZE);
+    else return false;
+    std::vector<uint8_t> decoded;
+    if (!decode_base64_exact(b64, decoded) || decoded.size() != expected_bytes) return false;
+    out_hash_tok = tok;
+    return true;
 }
 
 bool match_hash_token(std::string_view token, const uint8_t* data, size_t len, int* out_alg) {
@@ -261,34 +391,43 @@ bool match_hash_token(std::string_view token, const uint8_t* data, size_t len, i
         if (expected.size() != GRAVITY_SHA256_DIGEST_SIZE) return false;
         uint8_t got[GRAVITY_SHA256_DIGEST_SIZE]{};
         compute_sha256(data, len, got);
-        return std::memcmp(got, expected.data(), sizeof(got)) == 0;
+        return timing_safe_equal(got, expected.data(), sizeof(got));
     }
     if (alg == "sha384") {
         *out_alg = 384;
         if (expected.size() != GRAVITY_SHA384_DIGEST_SIZE) return false;
         uint8_t got[GRAVITY_SHA384_DIGEST_SIZE]{};
         compute_sha512_family(data, len, kSha384Init, got, sizeof(got));
-        return std::memcmp(got, expected.data(), sizeof(got)) == 0;
+        return timing_safe_equal(got, expected.data(), sizeof(got));
     }
     if (alg == "sha512") {
         *out_alg = 512;
         if (expected.size() != GRAVITY_SHA512_DIGEST_SIZE) return false;
         uint8_t got[GRAVITY_SHA512_DIGEST_SIZE]{};
         compute_sha512_family(data, len, kSha512Init, got, sizeof(got));
-        return std::memcmp(got, expected.data(), sizeof(got)) == 0;
+        return timing_safe_equal(got, expected.data(), sizeof(got));
     }
     *out_alg = 0;
     return false;
 }
 
+/* W3C CSP3 §6.7.2.5: Scheme-part match allows upgrading http->https and ws->wss. */
+bool csp_scheme_matches(std::string_view policy_scheme, std::string_view target_scheme) noexcept {
+    if (policy_scheme == target_scheme) return true;
+    if (policy_scheme == "http" && target_scheme == "https") return true;
+    if (policy_scheme == "ws" && target_scheme == "wss") return true;
+    return false;
+}
+
+/* W3C CSP3 §6.7.2.5: Host-part match (`*.example.com` requires a subdomain label, not bare apex). */
 bool host_matches_pattern(std::string_view pattern, std::string_view target_host) {
     if (pattern == "*") return true;
     if (pattern.starts_with("*.")) {
         const std::string_view suffix = pattern.substr(2U);
-        return target_host == suffix ||
-               (target_host.size() > suffix.size() &&
-                target_host.ends_with(suffix) &&
-                target_host[target_host.size() - suffix.size() - 1U] == '.');
+        return !suffix.empty() &&
+               target_host.size() > suffix.size() &&
+               target_host.ends_with(suffix) &&
+               target_host[target_host.size() - suffix.size() - 1U] == '.';
     }
     return pattern == target_host;
 }
@@ -308,7 +447,8 @@ bool match_source_expr(std::string_view expr_in,
     const std::string t_sch = ascii_lower(
         std::string_view(sch_sp.data != nullptr ? sch_sp.data : "", sch_sp.length));
     if (expr == "*") {
-        return t_sch != "data" && t_sch != "blob" && t_sch != "filesystem";
+        return t_sch != "data" && t_sch != "blob" && t_sch != "filesystem" &&
+               t_sch != "javascript" && t_sch != "about";
     }
     if (expr == "'self'") {
         if (self_origin == nullptr || self_origin->is_opaque) return false;
@@ -317,7 +457,7 @@ bool match_source_expr(std::string_view expr_in,
     }
     if (expr.back() == ':') {
         const std::string_view p_sch(expr.data(), expr.size() - 1U);
-        return p_sch == t_sch;
+        return csp_scheme_matches(p_sch, t_sch);
     }
 
     std::string_view rest = expr;
@@ -326,12 +466,11 @@ bool match_source_expr(std::string_view expr_in,
     if (sc_pos != std::string_view::npos) {
         req_scheme = rest.substr(0U, sc_pos);
         rest = rest.substr(sc_pos + 3U);
-        if (req_scheme != t_sch) return false;
+        if (!csp_scheme_matches(req_scheme, t_sch)) return false;
     } else if (self_origin != nullptr && !self_origin->is_opaque) {
         const std::string self_s = ascii_lower(
             std::string_view(self_origin->scheme.data, self_origin->scheme.length));
-        if (self_s == "http" && t_sch != "http" && t_sch != "https") return false;
-        if (self_s != "http" && self_s != t_sch) return false;
+        if (!csp_scheme_matches(self_s, t_sch)) return false;
     }
 
     std::string_view host_port = rest;
@@ -356,14 +495,27 @@ bool match_source_expr(std::string_view expr_in,
     if (!host_matches_pattern(req_host, t_host)) return false;
 
     const GravityOrigin targ = gravity_url_origin(target_url);
-    if (!req_port.empty() && req_port != "*") {
-        uint32_t rp = 0U;
-        for (char c : req_port) {
-            if (c < '0' || c > '9') return false;
-            rp = rp * 10U + static_cast<uint32_t>(c - '0');
-            if (rp > GRAVITY_URL_MAX_PORT) return false;
+    if (req_port.empty()) {
+        /* W3C CSP3 §6.7.2.5: omitted port matches only the default port for the target scheme. */
+        const uint16_t def_port = default_port_for_scheme_lower(t_sch);
+        if (def_port != GRAVITY_URL_DEFAULT_PORT_NONE &&
+            !targ.is_opaque && targ.port != def_port) {
+            return false;
         }
-        if (targ.is_opaque || targ.port != static_cast<uint16_t>(rp)) return false;
+    } else if (req_port != "*") {
+        int64_t rp = 0LL;
+        if (!parse_saturating_u64_digits(req_port, static_cast<int64_t>(GRAVITY_URL_MAX_PORT) + 1LL, rp) ||
+            rp > static_cast<int64_t>(GRAVITY_URL_MAX_PORT)) {
+            return false;
+        }
+        const uint16_t target_port = targ.port;
+        const bool upgraded_default =
+            !req_scheme.empty() && req_scheme != t_sch &&
+            static_cast<uint16_t>(rp) == default_port_for_scheme_lower(req_scheme) &&
+            target_port == default_port_for_scheme_lower(t_sch);
+        if (targ.is_opaque || (!upgraded_default && target_port != static_cast<uint16_t>(rp))) {
+            return false;
+        }
     }
 
     if (!req_path.empty() && req_path != "/") {
@@ -394,12 +546,21 @@ GravityCspDirectiveKind directive_from_name(std::string_view name_lower, bool& v
     return GRAVITY_CSP_DEFAULT_SRC;
 }
 
-bool directive_disables_unsafe_inline(const std::vector<std::string>& exprs) {
+bool directive_has_strict_dynamic(const std::vector<std::string>& exprs) {
     for (const std::string& e : exprs) {
-        const std::string lo = ascii_lower(e);
-        if (lo == "'strict-dynamic'" || lo.starts_with("'nonce-") ||
-            lo.starts_with("'sha256-") || lo.starts_with("'sha384-") ||
-            lo.starts_with("'sha512-")) {
+        if (ascii_lower(e) == "'strict-dynamic'") return true;
+    }
+    return false;
+}
+
+bool directive_disables_unsafe_inline(const std::vector<std::string>& exprs,
+                                      GravityCspDirectiveKind directive) {
+    for (const std::string& e : exprs) {
+        if (directive == GRAVITY_CSP_SCRIPT_SRC && ascii_lower(e) == "'strict-dynamic'") {
+            return true;
+        }
+        std::string_view dummy;
+        if (extract_valid_csp_nonce(e, dummy) || extract_valid_csp_hash(e, dummy)) {
             return true;
         }
     }
@@ -584,17 +745,18 @@ bool cors_allows_preflight_response(const GravityOrigin* request_origin,
                                     uint16_t status_code,
                                     const std::vector<StoredHeader>& resp_headers,
                                     int64_t* out_max_age_sec) {
+    constexpr uint16_t kHttpOkMax = 299U;
     if (out_max_age_sec != nullptr) *out_max_age_sec = 0;
-    if (status_code < GRAVITY_HTTP_STATUS_OK || status_code > 299U) return false;
+    if (status_code < GRAVITY_HTTP_STATUS_OK || status_code > kHttpOkMax) return false;
     std::string acao, acac;
-    (void)find_header_ci(resp_headers, "access-control-allow-origin", &acao);
-    (void)find_header_ci(resp_headers, "access-control-allow-credentials", &acac);
+    (void)collect_combined_header_ci(resp_headers, "access-control-allow-origin", &acao);
+    (void)collect_combined_header_ci(resp_headers, "access-control-allow-credentials", &acac);
     if (gravity_net_validate_cors(request_origin, target_url, credentials,
                                   acao.data(), acao.size(), acac.data(), acac.size()) != GRAVITY_OK) {
         return false;
     }
 
-    const char* mname = "GET";
+    const char* mname = "get";
     switch (method) {
         case GRAVITY_HTTP_GET: mname = "get"; break;
         case GRAVITY_HTTP_HEAD: mname = "head"; break;
@@ -607,7 +769,7 @@ bool cors_allows_preflight_response(const GravityOrigin* request_origin,
     const bool is_safelist_method = (method == GRAVITY_HTTP_GET || method == GRAVITY_HTTP_HEAD ||
                                      method == GRAVITY_HTTP_POST);
     std::string acam;
-    (void)find_header_ci(resp_headers, "access-control-allow-methods", &acam);
+    (void)collect_combined_header_ci(resp_headers, "access-control-allow-methods", &acam);
     if (!is_safelist_method) {
         const bool wildcard_ok = (credentials != GRAVITY_CREDENTIALS_INCLUDE &&
                                   contains_token_ci(acam, "*"));
@@ -618,15 +780,15 @@ bool cors_allows_preflight_response(const GravityOrigin* request_origin,
 
     if (!req_unsafe_headers.empty()) {
         std::string acah;
-        (void)find_header_ci(resp_headers, "access-control-allow-headers", &acah);
+        (void)collect_combined_header_ci(resp_headers, "access-control-allow-headers", &acah);
         const bool wildcard_hdr_ok = (credentials != GRAVITY_CREDENTIALS_INCLUDE &&
                                       contains_token_ci(acah, "*"));
-        if (!wildcard_hdr_ok) {
-            for (const std::string& h : req_unsafe_headers) {
-                const std::string h_lo = ascii_lower(h);
-                if (!contains_token_ci(acah, h_lo)) {
-                    return false;
-                }
+        for (const std::string& h : req_unsafe_headers) {
+            const std::string h_lo = ascii_lower(h);
+            /* WHATWG Fetch §4.9: wildcard '*' NEVER covers Authorization in preflight. */
+            const bool allowed_by_wildcard = wildcard_hdr_ok && (h_lo != "authorization");
+            if (!allowed_by_wildcard && !contains_token_ci(acah, h_lo)) {
+                return false;
             }
         }
     }
@@ -635,13 +797,8 @@ bool cors_allows_preflight_response(const GravityOrigin* request_origin,
         std::string ma;
         if (find_header_ci(resp_headers, "access-control-max-age", &ma)) {
             const std::string trimmed = trim_ws(ma);
-            bool digits = !trimmed.empty();
-            for (char c : trimmed) {
-                if (c < '0' || c > '9') { digits = false; break; }
-            }
-            if (digits) {
-                int64_t val = std::atoll(trimmed.c_str());
-                if (val > GRAVITY_NET_MAX_CORS_MAX_AGE_SEC) val = GRAVITY_NET_MAX_CORS_MAX_AGE_SEC;
+            int64_t val = 0;
+            if (parse_saturating_u64_digits(trimmed, GRAVITY_NET_MAX_CORS_MAX_AGE_SEC, val)) {
                 *out_max_age_sec = val;
             }
         }
@@ -651,13 +808,17 @@ bool cors_allows_preflight_response(const GravityOrigin* request_origin,
 
 } /* namespace gravity::net_internal */
 
+struct SingleCspPolicy {
+    std::unordered_map<int, std::vector<std::string>> directives;
+};
+
 struct GravityCspPolicy {
     const GravityAllocator* allocator = nullptr;
     GravityOrigin self_origin{};
     bool has_self = false;
     std::string self_scheme;
     std::string self_host;
-    std::unordered_map<int, std::vector<std::string>> directives;
+    std::vector<SingleCspPolicy> policies;
 };
 
 struct GravityHstsStore {
@@ -689,15 +850,18 @@ GravityStatus gravity_net_validate_cors(const GravityOrigin* request_origin,
         return GRAVITY_ERR_SECURITY_BLOCKED;
     }
     const std::string acao = gravity::net_internal::trim_ws(std::string_view(acao_value, acao_len));
+    if (acao.empty() || acao.find(',') != std::string::npos) {
+        return GRAVITY_ERR_SECURITY_BLOCKED;
+    }
 
     if (credentials == GRAVITY_CREDENTIALS_INCLUDE) {
         if (acao == "*") {
             return GRAVITY_ERR_SECURITY_BLOCKED;
         }
+        /* WHATWG Fetch §4.9 step 4: Access-Control-Allow-Credentials is byte-identical to "true". */
         const std::string acac =
             (acac_value != nullptr && acac_len > 0U)
-                ? gravity::net_internal::ascii_lower(
-                      gravity::net_internal::trim_ws(std::string_view(acac_value, acac_len)))
+                ? gravity::net_internal::trim_ws(std::string_view(acac_value, acac_len))
                 : std::string{};
         if (acac != "true") {
             return GRAVITY_ERR_SECURITY_BLOCKED;
@@ -714,14 +878,9 @@ GravityStatus gravity_net_validate_cors(const GravityOrigin* request_origin,
         return (acao == "null") ? GRAVITY_OK : GRAVITY_ERR_SECURITY_BLOCKED;
     }
 
-    GravityUrl* parsed_acao = nullptr;
-    if (gravity_url_parse(acao.data(), acao.size(), nullptr, nullptr, &parsed_acao) != GRAVITY_OK) {
-        return GRAVITY_ERR_SECURITY_BLOCKED;
-    }
-    const GravityOrigin acao_origin = gravity_url_origin(parsed_acao);
-    const bool ok = gravity_origin_same(request_origin, &acao_origin);
-    gravity_url_destroy(parsed_acao);
-    return ok ? GRAVITY_OK : GRAVITY_ERR_SECURITY_BLOCKED;
+    /* WHATWG Fetch §4.9 step 3: ACAO must exactly match serialized request origin (no path/slash). */
+    const std::string expected_origin = gravity::net_internal::serialize_origin_exact(*request_origin);
+    return (acao == expected_origin) ? GRAVITY_OK : GRAVITY_ERR_SECURITY_BLOCKED;
 }
 
 bool gravity_net_is_public_suffix(const char* domain, size_t len) {
@@ -972,17 +1131,13 @@ GravityStatus gravity_net_hsts_process_header(GravityHstsStore* store,
         if (k == "includesubdomains") {
             inc_sub = true;
         } else if (k == "max-age" && eq != std::string::npos) {
+            constexpr int64_t kMaxHstsAgeSec = static_cast<int64_t>(INT32_MAX);
             std::string v = gravity::net_internal::trim_ws(dir.substr(eq + 1U));
             if (v.size() >= 2U && v.front() == '"' && v.back() == '"') {
                 v = v.substr(1U, v.size() - 2U);
             }
-            bool ok = !v.empty();
-            for (char c : v) {
-                if (c < '0' || c > '9') { ok = false; break; }
-            }
-            if (ok) {
+            if (gravity::net_internal::parse_saturating_u64_digits(v, kMaxHstsAgeSec, max_age)) {
                 has_max_age = true;
-                max_age = std::atoll(v.c_str());
             }
         }
     }
@@ -1050,35 +1205,62 @@ GravityStatus gravity_csp_parse(const char* header_value,
         }
     }
 
-    const std::string_view sv(header_value != nullptr ? header_value : "", len);
-    size_t pos = 0U;
-    while (pos < sv.size()) {
-        const size_t semi = sv.find(';', pos);
-        const std::string dir_str = gravity::net_internal::trim_ws(
-            sv.substr(pos, semi == std::string_view::npos ? (sv.size() - pos) : (semi - pos)));
-        pos = (semi == std::string_view::npos) ? sv.size() : (semi + 1U);
-        if (dir_str.empty()) continue;
+    /* W3C CSP3 §3.1: Parse serialized CSP list separated by commas; all policies are intersected. */
+    const std::string_view full_sv(header_value != nullptr ? header_value : "", len);
+    size_t list_pos = 0U;
+    while (list_pos <= full_sv.size() &&
+           policy->policies.size() < gravity::net_internal::kMaxCspPoliciesPerHeader) {
+        const size_t comma = full_sv.find(',', list_pos);
+        const std::string_view sv =
+            (comma == std::string_view::npos)
+                ? full_sv.substr(list_pos)
+                : full_sv.substr(list_pos, comma - list_pos);
+        SingleCspPolicy single{};
+        size_t pos = 0U;
+        while (pos < sv.size()) {
+            const size_t semi = sv.find(';', pos);
+            const std::string dir_str = gravity::net_internal::trim_ws(
+                sv.substr(pos, semi == std::string_view::npos ? (sv.size() - pos) : (semi - pos)));
+            pos = (semi == std::string_view::npos) ? sv.size() : (semi + 1U);
+            if (dir_str.empty()) continue;
 
-        size_t sp = 0U;
-        while (sp < dir_str.size() && dir_str[sp] != ' ' && dir_str[sp] != '\t') ++sp;
-        const std::string dir_name = gravity::net_internal::ascii_lower(
-            std::string_view(dir_str).substr(0U, sp));
-        bool valid_dir = false;
-        const GravityCspDirectiveKind kind =
-            gravity::net_internal::directive_from_name(dir_name, valid_dir);
-        if (!valid_dir) continue;
+            size_t sp = 0U;
+            while (sp < dir_str.size() && dir_str[sp] != ' ' && dir_str[sp] != '\t' &&
+                   dir_str[sp] != '\r' && dir_str[sp] != '\n' && dir_str[sp] != '\f') {
+                ++sp;
+            }
+            const std::string dir_name = gravity::net_internal::ascii_lower(
+                std::string_view(dir_str).substr(0U, sp));
+            bool valid_dir = false;
+            const GravityCspDirectiveKind kind =
+                gravity::net_internal::directive_from_name(dir_name, valid_dir);
+            if (!valid_dir) continue;
 
-        if (policy->directives.contains(static_cast<int>(kind))) continue;
+            /* W3C CSP3 §3.2.1: duplicate directives within a single policy are ignored. */
+            if (single.directives.contains(static_cast<int>(kind))) continue;
 
-        std::vector<std::string> exprs;
-        size_t p = sp;
-        while (p < dir_str.size()) {
-            while (p < dir_str.size() && (dir_str[p] == ' ' || dir_str[p] == '\t')) ++p;
-            const size_t s = p;
-            while (p < dir_str.size() && dir_str[p] != ' ' && dir_str[p] != '\t') ++p;
-            if (p > s) exprs.emplace_back(dir_str.substr(s, p - s));
+            std::vector<std::string> exprs;
+            size_t p = sp;
+            while (p < dir_str.size()) {
+                while (p < dir_str.size() &&
+                       (dir_str[p] == ' ' || dir_str[p] == '\t' || dir_str[p] == '\r' ||
+                        dir_str[p] == '\n' || dir_str[p] == '\f')) {
+                    ++p;
+                }
+                const size_t s = p;
+                while (p < dir_str.size() && dir_str[p] != ' ' && dir_str[p] != '\t' &&
+                       dir_str[p] != '\r' && dir_str[p] != '\n' && dir_str[p] != '\f') {
+                    ++p;
+                }
+                if (p > s) exprs.emplace_back(dir_str.substr(s, p - s));
+            }
+            single.directives[static_cast<int>(kind)] = std::move(exprs);
         }
-        policy->directives[static_cast<int>(kind)] = std::move(exprs);
+        if (!single.directives.empty()) {
+            policy->policies.push_back(std::move(single));
+        }
+        if (comma == std::string_view::npos) break;
+        list_pos = comma + 1U;
     }
 
     *out_policy = policy;
@@ -1096,20 +1278,37 @@ bool gravity_csp_allows_url(const GravityCspPolicy* policy,
                             GravityCspDirectiveKind directive,
                             const GravityUrl* target_url) {
     if (policy == nullptr || target_url == nullptr) return false;
-    auto it = policy->directives.find(static_cast<int>(directive));
-    if (it == policy->directives.end()) {
-        if (directive != GRAVITY_CSP_BASE_URI && directive != GRAVITY_CSP_FRAME_ANCESTORS &&
-            directive != GRAVITY_CSP_UPGRADE_INSECURE_REQUESTS) {
-            it = policy->directives.find(static_cast<int>(GRAVITY_CSP_DEFAULT_SRC));
-        }
-        if (it == policy->directives.end()) return true;
-    }
     const GravityOrigin* self_orig = policy->has_self ? &policy->self_origin : nullptr;
-    for (const std::string& expr : it->second) {
-        if (gravity::net_internal::ascii_lower(expr) == "'none'") return false;
-        if (gravity::net_internal::match_source_expr(expr, self_orig, target_url)) return true;
+    for (const SingleCspPolicy& single : policy->policies) {
+        auto it = single.directives.find(static_cast<int>(directive));
+        if (it == single.directives.end()) {
+            if (directive != GRAVITY_CSP_BASE_URI && directive != GRAVITY_CSP_FRAME_ANCESTORS &&
+                directive != GRAVITY_CSP_UPGRADE_INSECURE_REQUESTS) {
+                it = single.directives.find(static_cast<int>(GRAVITY_CSP_DEFAULT_SRC));
+            }
+            if (it == single.directives.end()) continue;
+        }
+        const std::vector<std::string>& exprs = it->second;
+        if (exprs.empty()) return false;
+        if (exprs.size() == 1U && gravity::net_internal::ascii_lower(exprs[0]) == "'none'") {
+            return false;
+        }
+        /* W3C CSP3 §6.6.2: 'strict-dynamic' ignores host/scheme/'self'/*' allowlists in script-src. */
+        if (directive == GRAVITY_CSP_SCRIPT_SRC &&
+            gravity::net_internal::directive_has_strict_dynamic(exprs)) {
+            return false;
+        }
+        bool matched = false;
+        for (const std::string& expr : exprs) {
+            if (gravity::net_internal::ascii_lower(expr) == "'none'") continue;
+            if (gravity::net_internal::match_source_expr(expr, self_orig, target_url)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
     }
-    return false;
+    return true;
 }
 
 bool gravity_csp_allows_inline_ex(const GravityCspPolicy* policy,
@@ -1119,33 +1318,54 @@ bool gravity_csp_allows_inline_ex(const GravityCspPolicy* policy,
                                   const char* inline_content,
                                   size_t content_len) {
     if (policy == nullptr) return false;
-    auto it = policy->directives.find(static_cast<int>(directive));
-    if (it == policy->directives.end()) {
-        it = policy->directives.find(static_cast<int>(GRAVITY_CSP_DEFAULT_SRC));
-        if (it == policy->directives.end()) return true;
-    }
-    const bool unsafe_disabled = gravity::net_internal::directive_disables_unsafe_inline(it->second);
     const std::string_view nonce_sv(nonce != nullptr ? nonce : "", nonce_len);
     const uint8_t* cptr = reinterpret_cast<const uint8_t*>(inline_content != nullptr ? inline_content : "");
 
-    for (const std::string& expr : it->second) {
-        const std::string lo = gravity::net_internal::ascii_lower(expr);
-        if (lo == "'none'") return false;
-        if (lo == "'unsafe-inline'" && !unsafe_disabled) return true;
-        if (!nonce_sv.empty() && lo.starts_with("'nonce-") && expr.ends_with("'") && expr.size() > 8U) {
-            const std::string_view expected(expr.data() + 7U, expr.size() - 8U);
-            if (expected == nonce_sv) return true;
+    for (const SingleCspPolicy& single : policy->policies) {
+        auto it = single.directives.find(static_cast<int>(directive));
+        if (it == single.directives.end()) {
+            it = single.directives.find(static_cast<int>(GRAVITY_CSP_DEFAULT_SRC));
+            if (it == single.directives.end()) continue;
         }
-        if (inline_content != nullptr && expr.size() > 9U && expr.front() == '\'' && expr.back() == '\'' &&
-            (lo.starts_with("'sha256-") || lo.starts_with("'sha384-") || lo.starts_with("'sha512-"))) {
-            const std::string_view hash_tok(expr.data() + 1U, expr.size() - 2U);
-            int alg = 0;
-            if (gravity::net_internal::match_hash_token(hash_tok, cptr, content_len, &alg)) {
-                return true;
+        const std::vector<std::string>& exprs = it->second;
+        if (exprs.empty()) return false;
+        if (exprs.size() == 1U && gravity::net_internal::ascii_lower(exprs[0]) == "'none'") {
+            return false;
+        }
+        const bool unsafe_disabled =
+            gravity::net_internal::directive_disables_unsafe_inline(exprs, directive);
+        bool allowed = false;
+        for (const std::string& expr : exprs) {
+            const std::string lo = gravity::net_internal::ascii_lower(expr);
+            if (lo == "'none'") continue;
+            if (lo == "'unsafe-inline'" && !unsafe_disabled) {
+                allowed = true;
+                break;
+            }
+            std::string_view expected_nonce;
+            if (!nonce_sv.empty() &&
+                gravity::net_internal::extract_valid_csp_nonce(expr, expected_nonce) &&
+                expected_nonce.size() == nonce_sv.size() &&
+                gravity::net_internal::timing_safe_equal(
+                    reinterpret_cast<const uint8_t*>(expected_nonce.data()),
+                    reinterpret_cast<const uint8_t*>(nonce_sv.data()),
+                    nonce_sv.size())) {
+                allowed = true;
+                break;
+            }
+            std::string_view hash_tok;
+            if (inline_content != nullptr &&
+                gravity::net_internal::extract_valid_csp_hash(expr, hash_tok)) {
+                int alg = 0;
+                if (gravity::net_internal::match_hash_token(hash_tok, cptr, content_len, &alg)) {
+                    allowed = true;
+                    break;
+                }
             }
         }
+        if (!allowed) return false;
     }
-    return false;
+    return true;
 }
 
 bool gravity_csp_allows_inline(const GravityCspPolicy* policy,
@@ -1157,22 +1377,39 @@ bool gravity_csp_allows_inline(const GravityCspPolicy* policy,
 
 bool gravity_csp_allows_eval(const GravityCspPolicy* policy) {
     if (policy == nullptr) return true;
-    auto it = policy->directives.find(static_cast<int>(GRAVITY_CSP_SCRIPT_SRC));
-    if (it == policy->directives.end()) {
-        it = policy->directives.find(static_cast<int>(GRAVITY_CSP_DEFAULT_SRC));
-        if (it == policy->directives.end()) return true;
+    for (const SingleCspPolicy& single : policy->policies) {
+        auto it = single.directives.find(static_cast<int>(GRAVITY_CSP_SCRIPT_SRC));
+        if (it == single.directives.end()) {
+            it = single.directives.find(static_cast<int>(GRAVITY_CSP_DEFAULT_SRC));
+            if (it == single.directives.end()) continue;
+        }
+        const std::vector<std::string>& exprs = it->second;
+        if (exprs.empty()) return false;
+        if (exprs.size() == 1U && gravity::net_internal::ascii_lower(exprs[0]) == "'none'") {
+            return false;
+        }
+        bool allowed = false;
+        for (const std::string& expr : exprs) {
+            const std::string lo = gravity::net_internal::ascii_lower(expr);
+            if (lo == "'none'") continue;
+            if (lo == "'unsafe-eval'" || lo == "'wasm-unsafe-eval'") {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) return false;
     }
-    for (const std::string& expr : it->second) {
-        const std::string lo = gravity::net_internal::ascii_lower(expr);
-        if (lo == "'none'") return false;
-        if (lo == "'unsafe-eval'" || lo == "'wasm-unsafe-eval'") return true;
-    }
-    return false;
+    return true;
 }
 
 bool gravity_csp_has_upgrade_insecure_requests(const GravityCspPolicy* policy) {
     if (policy == nullptr) return false;
-    return policy->directives.contains(static_cast<int>(GRAVITY_CSP_UPGRADE_INSECURE_REQUESTS));
+    for (const SingleCspPolicy& single : policy->policies) {
+        if (single.directives.contains(static_cast<int>(GRAVITY_CSP_UPGRADE_INSECURE_REQUESTS))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } /* extern "C" */

@@ -1,6 +1,9 @@
 #ifndef GRAVITY_CLI_REPORT_HPP
 #define GRAVITY_CLI_REPORT_HPP
 
+#include "gravity/engine/page.h"
+
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -10,6 +13,33 @@
 #include <vector>
 
 namespace gravity::cli {
+
+inline constexpr const char* aria_role_name(GravityAriaRole role) noexcept {
+    switch (role) {
+        case GRAVITY_ARIA_DOCUMENT: return "document";
+        case GRAVITY_ARIA_HEADING: return "heading";
+        case GRAVITY_ARIA_REGION: return "region";
+        case GRAVITY_ARIA_BANNER: return "banner";
+        case GRAVITY_ARIA_NAVIGATION: return "navigation";
+        case GRAVITY_ARIA_MAIN: return "main";
+        case GRAVITY_ARIA_CONTENTINFO: return "contentinfo";
+        case GRAVITY_ARIA_ARTICLE: return "article";
+        case GRAVITY_ARIA_LIST: return "list";
+        case GRAVITY_ARIA_LIST_ITEM: return "listitem";
+        case GRAVITY_ARIA_LINK: return "link";
+        case GRAVITY_ARIA_BUTTON: return "button";
+        case GRAVITY_ARIA_CHECKBOX: return "checkbox";
+        case GRAVITY_ARIA_RADIO: return "radio";
+        case GRAVITY_ARIA_TEXTBOX: return "textbox";
+        case GRAVITY_ARIA_COMBOBOX: return "combobox";
+        case GRAVITY_ARIA_IMG: return "img";
+        case GRAVITY_ARIA_TABLE: return "table";
+        case GRAVITY_ARIA_ROW: return "row";
+        case GRAVITY_ARIA_CELL: return "cell";
+        case GRAVITY_ARIA_STATIC_TEXT: return "text";
+        default: return "none";
+    }
+}
 
 struct CliRenderReport {
     std::string input;
@@ -24,6 +54,7 @@ struct CliRenderReport {
     size_t pending_tasks = 0U;
     size_t png_bytes = 0U;
     size_t ppm_bytes = 0U;
+    size_t actions_executed = 0U;
     bool js_enabled = false;
     bool js_had_error = false;
     bool fetch_enabled = false;
@@ -121,6 +152,54 @@ inline bool write_json_report(const std::string& path, const CliRenderReport& r)
         ofs << "\"" << json_escape(r.fonts_loaded[i]) << "\"";
     }
     ofs << "],\n" << num_buf << "  \"ok\": true\n}\n";
+    return static_cast<bool>(ofs);
+}
+
+inline bool write_a11y_json(const std::string& path,
+                            const GravityAccessibilityTree* tree,
+                            size_t* out_node_count = nullptr) {
+    if (tree == nullptr) return false;
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    const size_t count = gravity_accessibility_tree_count(tree);
+    if (out_node_count != nullptr) *out_node_count = count;
+
+    auto safe_num = [](float v) noexcept -> double {
+        return std::isfinite(v) ? static_cast<double>(v) : 0.0;
+    };
+
+    ofs << "{\n"
+        << "  \"node_count\": " << count << ",\n"
+        << "  \"nodes\": [";
+    for (size_t i = 0U; i < count; ++i) {
+        GravityAccessibilityNode n{};
+        if (!gravity_accessibility_tree_node_at(tree, i, &n)) continue;
+        if (i > 0U) ofs << ",";
+        char bounds_buf[160]{};
+        std::snprintf(bounds_buf, sizeof(bounds_buf),
+                      "{\"x\": %.2f, \"y\": %.2f, \"width\": %.2f, \"height\": %.2f}",
+                      safe_num(n.bounds.x), safe_num(n.bounds.y),
+                      safe_num(n.bounds.width), safe_num(n.bounds.height));
+        ofs << "\n    {\n"
+            << "      \"index\": " << i << ",\n"
+            << "      \"dom_node\": " << n.dom_node << ",\n"
+            << "      \"role\": \"" << json_escape(aria_role_name(n.role)) << "\",\n"
+            << "      \"heading_level\": " << static_cast<unsigned>(n.heading_level) << ",\n"
+            << "      \"name\": \"" << json_escape(n.name) << "\",\n"
+            << "      \"value\": \"" << json_escape(n.value) << "\",\n"
+            << "      \"focusable\": " << (n.focusable ? "true" : "false") << ",\n"
+            << "      \"focused\": " << (n.focused ? "true" : "false") << ",\n"
+            << "      \"checked\": " << (n.checked ? "true" : "false") << ",\n"
+            << "      \"disabled\": " << (n.disabled ? "true" : "false") << ",\n"
+            << "      \"hidden\": " << (n.hidden ? "true" : "false") << ",\n"
+            << "      \"bounds\": " << bounds_buf << ",\n"
+            << "      \"parent_idx\": " << n.parent_idx << ",\n"
+            << "      \"first_child_idx\": " << n.first_child_idx << ",\n"
+            << "      \"next_sibling_idx\": " << n.next_sibling_idx << "\n"
+            << "    }";
+    }
+    if (count > 0U) ofs << "\n  ";
+    ofs << "]\n}\n";
     return static_cast<bool>(ofs);
 }
 

@@ -3,7 +3,9 @@
 #include "cli_report.hpp"
 #include "gravity/gravity.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -14,6 +16,27 @@
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
+
+constexpr float kBoxCenterRatio = 0.5F;
+/* Coordinates outside layout boxes guarantee document/viewport scroll rather than an inner box. */
+constexpr float kViewportScrollTargetCoordPx = -1.0F;
+constexpr uint32_t kPrimaryPointerButton = 0U;
+constexpr uint32_t kNoModifiers = 0U;
+constexpr uint8_t kUtf8ContMask = 0xC0U;
+constexpr uint8_t kUtf8ContTag = 0x80U;
+constexpr uint8_t kUtf8ContPayloadMask = 0x3FU;
+constexpr uint8_t kUtf8Lead2Mask = 0xE0U;
+constexpr uint8_t kUtf8Lead2Tag = 0xC0U;
+constexpr uint8_t kUtf8Lead2PayloadMask = 0x1FU;
+constexpr uint8_t kUtf8Lead3Mask = 0xF0U;
+constexpr uint8_t kUtf8Lead3Tag = 0xE0U;
+constexpr uint8_t kUtf8Lead3PayloadMask = 0x0FU;
+constexpr uint8_t kUtf8Lead4Mask = 0xF8U;
+constexpr uint8_t kUtf8Lead4Tag = 0xF0U;
+constexpr uint8_t kUtf8Lead4PayloadMask = 0x07U;
+constexpr uint32_t kUtf8ContShift = 6U;
+constexpr uint32_t kUtf8Lead3Shift = 12U;
+constexpr uint32_t kUtf8Lead4Shift = 18U;
 
 double elapsed_ms(SteadyClock::time_point start, SteadyClock::time_point end) noexcept {
     return std::chrono::duration<double, std::milli>(end - start).count();
@@ -36,31 +59,210 @@ bool write_buffer_file(const std::string& path, const GravityOwnedBuffer& buf) {
     return static_cast<bool>(ofs);
 }
 
-const char* aria_role_name(GravityAriaRole role) noexcept {
-    switch (role) {
-        case GRAVITY_ARIA_DOCUMENT: return "document";
-        case GRAVITY_ARIA_HEADING: return "heading";
-        case GRAVITY_ARIA_REGION: return "region";
-        case GRAVITY_ARIA_BANNER: return "banner";
-        case GRAVITY_ARIA_NAVIGATION: return "navigation";
-        case GRAVITY_ARIA_MAIN: return "main";
-        case GRAVITY_ARIA_CONTENTINFO: return "contentinfo";
-        case GRAVITY_ARIA_ARTICLE: return "article";
-        case GRAVITY_ARIA_LIST: return "list";
-        case GRAVITY_ARIA_LIST_ITEM: return "listitem";
-        case GRAVITY_ARIA_LINK: return "link";
-        case GRAVITY_ARIA_BUTTON: return "button";
-        case GRAVITY_ARIA_CHECKBOX: return "checkbox";
-        case GRAVITY_ARIA_RADIO: return "radio";
-        case GRAVITY_ARIA_TEXTBOX: return "textbox";
-        case GRAVITY_ARIA_COMBOBOX: return "combobox";
-        case GRAVITY_ARIA_IMG: return "img";
-        case GRAVITY_ARIA_TABLE: return "table";
-        case GRAVITY_ARIA_ROW: return "row";
-        case GRAVITY_ARIA_CELL: return "cell";
-        case GRAVITY_ARIA_STATIC_TEXT: return "text";
-        default: return "none";
+bool decode_next_utf8(std::string_view src,
+                      size_t& pos,
+                      uint32_t& out_cp,
+                      std::string_view& out_slice) noexcept {
+    if (pos >= src.size()) return false;
+    const size_t start = pos;
+    const uint8_t b0 = static_cast<uint8_t>(src[pos++]);
+    if (b0 <= static_cast<uint8_t>(GRAVITY_UNICODE_MAX_ASCII)) {
+        out_cp = static_cast<uint32_t>(b0);
+        out_slice = src.substr(start, 1U);
+        return true;
     }
+    auto is_cont = [](uint8_t b) noexcept -> bool { return (b & kUtf8ContMask) == kUtf8ContTag; };
+    if ((b0 & kUtf8Lead2Mask) == kUtf8Lead2Tag && pos < src.size() &&
+        is_cont(static_cast<uint8_t>(src[pos]))) {
+        const uint8_t b1 = static_cast<uint8_t>(src[pos++]);
+        const uint32_t cp =
+            (static_cast<uint32_t>(b0 & kUtf8Lead2PayloadMask) << kUtf8ContShift) |
+            static_cast<uint32_t>(b1 & kUtf8ContPayloadMask);
+        out_cp = (cp >= static_cast<uint32_t>(GRAVITY_UTF8_TWO_BYTE_MIN))
+                     ? cp
+                     : static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+        out_slice = src.substr(start, pos - start);
+        return true;
+    }
+    if ((b0 & kUtf8Lead3Mask) == kUtf8Lead3Tag && pos + 1U < src.size() &&
+        is_cont(static_cast<uint8_t>(src[pos])) &&
+        is_cont(static_cast<uint8_t>(src[pos + 1U]))) {
+        const uint8_t b1 = static_cast<uint8_t>(src[pos++]);
+        const uint8_t b2 = static_cast<uint8_t>(src[pos++]);
+        const uint32_t cp =
+            (static_cast<uint32_t>(b0 & kUtf8Lead3PayloadMask) << kUtf8Lead3Shift) |
+            (static_cast<uint32_t>(b1 & kUtf8ContPayloadMask) << kUtf8ContShift) |
+            static_cast<uint32_t>(b2 & kUtf8ContPayloadMask);
+        const bool bad_surrogate =
+            (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MIN) &&
+             cp <= static_cast<uint32_t>(GRAVITY_UNICODE_SURROGATE_MAX));
+        out_cp = (cp >= static_cast<uint32_t>(GRAVITY_UTF8_THREE_BYTE_MIN) && !bad_surrogate)
+                     ? cp
+                     : static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+        out_slice = src.substr(start, pos - start);
+        return true;
+    }
+    if ((b0 & kUtf8Lead4Mask) == kUtf8Lead4Tag && pos + 2U < src.size() &&
+        is_cont(static_cast<uint8_t>(src[pos])) &&
+        is_cont(static_cast<uint8_t>(src[pos + 1U])) &&
+        is_cont(static_cast<uint8_t>(src[pos + 2U]))) {
+        const uint8_t b1 = static_cast<uint8_t>(src[pos++]);
+        const uint8_t b2 = static_cast<uint8_t>(src[pos++]);
+        const uint8_t b3 = static_cast<uint8_t>(src[pos++]);
+        const uint32_t cp =
+            (static_cast<uint32_t>(b0 & kUtf8Lead4PayloadMask) << kUtf8Lead4Shift) |
+            (static_cast<uint32_t>(b1 & kUtf8ContPayloadMask) << kUtf8Lead3Shift) |
+            (static_cast<uint32_t>(b2 & kUtf8ContPayloadMask) << kUtf8ContShift) |
+            static_cast<uint32_t>(b3 & kUtf8ContPayloadMask);
+        out_cp = (cp >= static_cast<uint32_t>(GRAVITY_UTF8_FOUR_BYTE_MIN) &&
+                  cp <= static_cast<uint32_t>(GRAVITY_UNICODE_MAX_CODE_POINT))
+                     ? cp
+                     : static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+        out_slice = src.substr(start, pos - start);
+        return true;
+    }
+    out_cp = static_cast<uint32_t>(GRAVITY_UNICODE_REPLACEMENT);
+    out_slice = src.substr(start, 1U);
+    return true;
+}
+
+bool resolve_selector_center(GravityPage* page,
+                             std::string_view selector,
+                             std::string_view flag_name,
+                             float& out_cx,
+                             float& out_cy,
+                             std::string& out_error) {
+    const GravityNodeId node =
+        gravity_page_query_selector(page, selector.data(), selector.size());
+    if (node == GRAVITY_NODE_INVALID) {
+        out_error = "Interactive " + std::string(flag_name) + " selector not found: " +
+                    std::string(selector);
+        return false;
+    }
+    const GravityLayoutTree* layout = gravity_page_layout(page);
+    const GravityBoxId bid =
+        (layout != nullptr) ? gravity_layout_box_for_node(layout, node) : GRAVITY_BOX_INVALID;
+    GravityLayoutBoxView box{};
+    if (bid == GRAVITY_BOX_INVALID || !gravity_layout_get_box(layout, bid, &box)) {
+        out_error = "Interactive " + std::string(flag_name) +
+                    " element has no layout box: " + std::string(selector);
+        return false;
+    }
+    out_cx = box.border_box.x + box.border_box.width * kBoxCenterRatio;
+    out_cy = box.border_box.y + box.border_box.height * kBoxCenterRatio;
+    return true;
+}
+
+bool dispatch_click_at(GravityPage* page, float cx, float cy) noexcept {
+    constexpr GravityPointerEventKind kClickSequence[] = {
+        GRAVITY_POINTER_MOVE,
+        GRAVITY_POINTER_DOWN,
+        GRAVITY_POINTER_UP,
+        GRAVITY_POINTER_CLICK,
+    };
+    for (const GravityPointerEventKind kind : kClickSequence) {
+        GravityPointerEvent ev{};
+        ev.kind = kind;
+        ev.x_px = cx;
+        ev.y_px = cy;
+        ev.button = kPrimaryPointerButton;
+        ev.modifiers = kNoModifiers;
+        if (gravity_page_dispatch_pointer_event(page, &ev) != GRAVITY_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool dispatch_utf8_text(GravityPage* page, std::string_view text) noexcept {
+    size_t pos = 0U;
+    uint32_t cp = 0U;
+    std::string_view slice;
+    while (decode_next_utf8(text, pos, cp, slice)) {
+        GravityKeyEvent kev{};
+        kev.kind = GRAVITY_KEY_DOWN;
+        kev.modifiers = kNoModifiers;
+        if (cp == static_cast<uint32_t>(GRAVITY_UNICODE_LF)) {
+            constexpr std::string_view kEnterName = "Enter";
+            std::memcpy(kev.key, kEnterName.data(), kEnterName.size());
+        } else if (cp == static_cast<uint32_t>(GRAVITY_UNICODE_TAB)) {
+            constexpr std::string_view kTabName = "Tab";
+            std::memcpy(kev.key, kTabName.data(), kTabName.size());
+        } else if (cp == '\b') {
+            constexpr std::string_view kBsName = "Backspace";
+            std::memcpy(kev.key, kBsName.data(), kBsName.size());
+        } else {
+            kev.codepoint = cp;
+            const size_t copy_len =
+                std::min(slice.size(), static_cast<size_t>(GRAVITY_KEY_NAME_MAX) - 1U);
+            if (copy_len > 0U) {
+                std::memcpy(kev.key, slice.data(), copy_len);
+            }
+        }
+        if (gravity_page_dispatch_key_event(page, &kev) != GRAVITY_OK) return false;
+        kev.kind = GRAVITY_KEY_UP;
+        if (gravity_page_dispatch_key_event(page, &kev) != GRAVITY_OK) return false;
+    }
+    return true;
+}
+
+void drain_pending_after_action(GravityPage* page,
+                                const gravity::cli::CliOptions& opts,
+                                gravity::cli::CliRenderReport& report) noexcept {
+    while (report.ticks_executed < opts.max_ticks &&
+           gravity_page_pending_task_count(page) > 0U) {
+        const size_t prev_pending = gravity_page_pending_task_count(page);
+        if (gravity_page_tick(page, 0U) != GRAVITY_OK) break;
+        ++report.ticks_executed;
+        const size_t next_pending = gravity_page_pending_task_count(page);
+        if (next_pending == 0U || next_pending >= prev_pending) break;
+    }
+}
+
+bool execute_cli_actions(GravityPage* page,
+                         const gravity::cli::CliOptions& opts,
+                         gravity::cli::CliRenderReport& report,
+                         std::string& out_error) {
+    using gravity::cli::CliAction;
+    using gravity::cli::CliActionKind;
+
+    for (const CliAction& act : opts.actions) {
+        if (act.kind == CliActionKind::Click) {
+            float cx = 0.0F;
+            float cy = 0.0F;
+            if (!resolve_selector_center(page, act.selector, "--click", cx, cy, out_error)) {
+                return false;
+            }
+            if (!dispatch_click_at(page, cx, cy)) {
+                out_error = "Failed to dispatch --click event on: " + act.selector;
+                return false;
+            }
+        } else if (act.kind == CliActionKind::Type) {
+            float cx = 0.0F;
+            float cy = 0.0F;
+            if (!resolve_selector_center(page, act.selector, "--type", cx, cy, out_error)) {
+                return false;
+            }
+            if (!dispatch_click_at(page, cx, cy)) {
+                out_error = "Failed to focus --type target: " + act.selector;
+                return false;
+            }
+            if (!dispatch_utf8_text(page, act.text)) {
+                out_error = "Failed to dispatch --type key events on: " + act.selector;
+                return false;
+            }
+        } else if (act.kind == CliActionKind::ScrollY) {
+            if (gravity_page_dispatch_scroll_event(
+                    page, 0.0F, act.scroll_y_px, kViewportScrollTargetCoordPx,
+                    kViewportScrollTargetCoordPx) != GRAVITY_OK) {
+                out_error = "Failed to dispatch --scroll-y event";
+                return false;
+            }
+        }
+        ++report.actions_executed;
+        drain_pending_after_action(page, opts, report);
+    }
+    return true;
 }
 
 } /* namespace */
@@ -234,6 +436,17 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to render page\n";
         return 1;
     }
+    if (!opts.actions.empty()) {
+        if (!execute_cli_actions(page.handle(), opts, report, err)) {
+            std::cerr << err << "\n";
+            return 1;
+        }
+        if (gravity_page_render(page.handle()) != GRAVITY_OK) {
+            std::cerr << "Failed to render page after interactive actions\n";
+            return 1;
+        }
+        report.pending_tasks = gravity_page_pending_task_count(page.handle());
+    }
     const SteadyClock::time_point t_render1 = SteadyClock::now();
     report.render_ms = elapsed_ms(t_render0, t_render1);
 
@@ -275,8 +488,19 @@ int main(int argc, char** argv) {
 
     if (opts.dump_a11y) {
         GravityAccessibilityTree* a11y = nullptr;
-        if (gravity_page_build_accessibility_tree(page.handle(), nullptr, &a11y) == GRAVITY_OK &&
-            a11y != nullptr) {
+        if (gravity_page_build_accessibility_tree(page.handle(), nullptr, &a11y) != GRAVITY_OK ||
+            a11y == nullptr) {
+            std::cerr << "Failed to build accessibility tree\n";
+            return 1;
+        }
+        if (!opts.dump_a11y_json_path.empty()) {
+            if (!write_a11y_json(opts.dump_a11y_json_path, a11y, &report.a11y_nodes)) {
+                gravity_accessibility_tree_destroy(a11y);
+                std::cerr << "Failed to write accessibility JSON: " << opts.dump_a11y_json_path
+                          << "\n";
+                return 1;
+            }
+        } else {
             report.a11y_nodes = gravity_accessibility_tree_count(a11y);
             for (size_t i = 0U; i < report.a11y_nodes; ++i) {
                 GravityAccessibilityNode n{};
@@ -287,8 +511,8 @@ int main(int argc, char** argv) {
                               << ")\n";
                 }
             }
-            gravity_accessibility_tree_destroy(a11y);
         }
+        gravity_accessibility_tree_destroy(a11y);
     }
 
     if (!opts.query_selector.empty()) {

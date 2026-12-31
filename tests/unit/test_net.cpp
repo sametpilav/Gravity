@@ -656,6 +656,401 @@ int test_phase25_http2_binary_frame_and_hpack() {
     return 0;
 }
 
+int test_s3_rfc9111_vary_swr_nostore_and_cors_cache() {
+    int64_t mock_now = 1700000000LL;
+    GravityClockPort clk{};
+    clk.user_ctx = &mock_now;
+    clk.monotonic_ms = [](void* c) -> uint64_t {
+        return static_cast<uint64_t>(*static_cast<int64_t*>(c)) * 1000ULL;
+    };
+    clk.wall_epoch_sec = [](void* c) -> int64_t { return *static_cast<int64_t*>(c); };
+
+    struct Rfc9111Mock {
+        int vary_hits = 0;
+        int swr_hits = 0;
+        int mr_swr_hits = 0;
+        int nostore_hits = 0;
+        int smaxage_hits = 0;
+        int vary_star_hits = 0;
+        int priv_cors_hits = 0;
+        int vary_origin_hits = 0;
+        std::string last_inm;
+        bool return_304_nostore = false;
+    } st{};
+
+    GravityTransportPort port{};
+    port.user_ctx = &st;
+    port.execute = [](const GravityTransportRequest* req, GravityTransportResponse* out, void* ctx) -> GravityStatus {
+        auto* m = static_cast<Rfc9111Mock*>(ctx);
+        const GravityStrSpan hsp = gravity_url_href(req->url);
+        const std::string href(hsp.data != nullptr ? hsp.data : "", hsp.length);
+
+        auto get_req_hdr = [&](std::string_view name) -> std::string {
+            for (size_t i = 0U; i < req->header_count; ++i) {
+                const std::string_view n(req->headers[i].name.data, req->headers[i].name.length);
+                if (n.size() == name.size()) {
+                    bool eq = true;
+                    for (size_t k = 0U; k < n.size(); ++k) {
+                        char a = n[k];
+                        char b = name[k];
+                        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+                        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+                        if (a != b) { eq = false; break; }
+                    }
+                    if (eq) return std::string(req->headers[i].value.data, req->headers[i].value.length);
+                }
+            }
+            return {};
+        };
+
+        struct Owned {
+            std::vector<std::pair<std::string, std::string>> h;
+            std::vector<GravityHttpHeaderView> views;
+            std::string b;
+        };
+        auto* ow = new Owned();
+
+        const std::string inm = get_req_hdr("If-None-Match");
+        if (!inm.empty()) m->last_inm = inm;
+
+        if (href == "https://cache.test/vary-lang") {
+            ++m->vary_hits;
+            const std::string lang = get_req_hdr("Accept-Language");
+            ow->h.emplace_back("Cache-Control", "max-age=60");
+            ow->h.emplace_back("Vary", "Accept-Language");
+            ow->b = "lang=" + lang + "#" + std::to_string(m->vary_hits);
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        } else if (href == "https://cache.test/swr") {
+            ++m->swr_hits;
+            if (inm == "\"swr-v1\"") {
+                if (m->return_304_nostore) {
+                    ow->h.emplace_back("Cache-Control", "no-store");
+                } else {
+                    ow->h.emplace_back("Cache-Control", "max-age=10, stale-while-revalidate=20");
+                }
+                ow->h.emplace_back("ETag", "\"swr-v1\"");
+                out->status_code = GRAVITY_HTTP_STATUS_NOT_MODIFIED;
+            } else {
+                ow->h.emplace_back("Cache-Control", "max-age=10, stale-while-revalidate=20");
+                ow->h.emplace_back("ETag", "\"swr-v1\"");
+                ow->b = "swr-body-" + std::to_string(m->swr_hits);
+                out->status_code = GRAVITY_HTTP_STATUS_OK;
+            }
+        } else if (href == "https://cache.test/mr-swr") {
+            ++m->mr_swr_hits;
+            ow->h.emplace_back("Cache-Control", "max-age=10, must-revalidate, stale-while-revalidate=20");
+            ow->h.emplace_back("ETag", "\"mr-1\"");
+            ow->b = "mr-body-" + std::to_string(m->mr_swr_hits);
+            out->status_code = static_cast<uint16_t>(
+                (inm == "\"mr-1\"") ? GRAVITY_HTTP_STATUS_NOT_MODIFIED : GRAVITY_HTTP_STATUS_OK);
+        } else if (href == "https://cache.test/multi-nostore") {
+            ++m->nostore_hits;
+            ow->h.emplace_back("Cache-Control", "max-age=120");
+            ow->h.emplace_back("Cache-Control", "no-store");
+            ow->b = "secret-" + std::to_string(m->nostore_hits);
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        } else if (href == "https://cache.test/smaxage") {
+            ++m->smaxage_hits;
+            ow->h.emplace_back("Cache-Control", "max-age=10, s-maxage=3600");
+            ow->b = "priv-" + std::to_string(m->smaxage_hits);
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        } else if (href == "https://cache.test/vary-star") {
+            ++m->vary_star_hits;
+            ow->h.emplace_back("Cache-Control", "max-age=60");
+            ow->h.emplace_back("Vary", "*");
+            ow->b = "star-" + std::to_string(m->vary_star_hits);
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        } else if (href == "https://api.test/priv-no-vary") {
+            ++m->priv_cors_hits;
+            ow->h.emplace_back("Cache-Control", "max-age=60");
+            ow->h.emplace_back("Access-Control-Allow-Origin", "https://good.example");
+            ow->b = "good-only";
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        } else if (href == "https://api.test/vary-origin") {
+            ++m->vary_origin_hits;
+            const std::string orig = get_req_hdr("Origin");
+            ow->h.emplace_back("Cache-Control", "max-age=60");
+            ow->h.emplace_back("Vary", "Origin");
+            ow->h.emplace_back("Access-Control-Allow-Origin", orig);
+            ow->b = "for=" + orig;
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        } else {
+            out->status_code = GRAVITY_HTTP_STATUS_OK;
+        }
+
+        for (const auto& kv : ow->h) {
+            ow->views.push_back({{kv.first.data(), kv.first.size()}, {kv.second.data(), kv.second.size()}});
+        }
+        out->headers = ow->views.data();
+        out->header_count = ow->views.size();
+        out->body = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ow->b.data()));
+        out->body_len = ow->b.size();
+        out->release_ctx = ow;
+        out->release = [](GravityTransportResponse*, void* c) { delete static_cast<Owned*>(c); };
+        return GRAVITY_OK;
+    };
+
+    GravityHttpCache* cache = gravity_net_http_cache_create(nullptr);
+    gravity_net_http_cache_set_clock(cache, &clk);
+
+    auto fetch_get = [&](std::string_view url,
+                         std::string_view hdr_name,
+                         std::string_view hdr_val,
+                         std::string& out_body) -> GravityStatus {
+        GravityHttpRequest* req = nullptr;
+        if (gravity_net_request_create(GRAVITY_HTTP_GET, url.data(), url.size(), nullptr, &req) != GRAVITY_OK) {
+            return GRAVITY_ERR_INVALID_ARG;
+        }
+        gravity_net_request_set_session(req, nullptr, cache, GRAVITY_REFERRER_NO_REFERRER, 3U);
+        gravity_net_request_set_clock(req, &clk);
+        if (!hdr_name.empty()) {
+            (void)gravity_net_request_set_header(req, hdr_name.data(), hdr_name.size(),
+                                                 hdr_val.data(), hdr_val.size());
+        }
+        GravityHttpResponse* resp = nullptr;
+        const GravityStatus rc = gravity_net_fetch(req, &port, nullptr, &resp);
+        if (rc == GRAVITY_OK && resp != nullptr) {
+            size_t bl = 0U;
+            const uint8_t* bp = gravity_net_response_body(resp, &bl);
+            out_body.assign(bp != nullptr ? reinterpret_cast<const char*>(bp) : "", bl);
+            gravity_net_response_destroy(resp);
+        }
+        gravity_net_request_destroy(req);
+        return rc;
+    };
+
+    /* 1. Multi-variant Vary: Accept-Language keeps BOTH "en" and "tr" cached without clobbering */
+    std::string b;
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/vary-lang", "Accept-Language", "en", b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "lang=en#1");
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/vary-lang", "Accept-Language", "tr", b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "lang=tr#2");
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/vary-lang", "Accept-Language", "  en  ", b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "lang=en#1" && st.vary_hits == 2);
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/vary-lang", "Accept-Language", "tr", b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "lang=tr#2" && st.vary_hits == 2);
+
+    /* 1b. RFC 9111 §4.4 POST invalidates ALL stored variants of /vary-lang */
+    {
+        GravityHttpRequest* preq = nullptr;
+        constexpr std::string_view kVaryUrl = "https://cache.test/vary-lang";
+        GRAVITY_TEST_CHECK(gravity_net_request_create(
+            GRAVITY_HTTP_POST, kVaryUrl.data(), kVaryUrl.size(), nullptr, &preq) == GRAVITY_OK);
+        gravity_net_request_set_session(preq, nullptr, cache, GRAVITY_REFERRER_NO_REFERRER, 3U);
+        gravity_net_request_set_clock(preq, &clk);
+        GravityHttpResponse* presp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_fetch(preq, &port, nullptr, &presp) == GRAVITY_OK);
+        gravity_net_response_destroy(presp);
+        gravity_net_request_destroy(preq);
+    }
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/vary-lang", "Accept-Language", "en", b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(st.vary_hits == 4); /* POST was hit #3, re-GET is hit #4 */
+
+    /* 2. RFC 5861 stale-while-revalidate + 304 no-store eviction */
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/swr", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "swr-body-1" && st.swr_hits == 1);
+    mock_now += 15; /* Stale (15 >= 10), within SWR window (15 < 10 + 20) -> served without wire hit */
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/swr", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "swr-body-1" && st.swr_hits == 1);
+    /* Request Cache-Control: no-cache bypasses SWR and forces conditional revalidation */
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/swr", "Cache-Control", "no-cache", b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "swr-body-1" && st.swr_hits == 2 && st.last_inm == "\"swr-v1\"");
+    /* Advance past SWR window (35 >= 30) and return 304 + Cache-Control: no-store -> evicts cache! */
+    mock_now += 35;
+    st.return_304_nostore = true;
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/swr", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "swr-body-1" && st.swr_hits == 3);
+    /* Next fetch MUST be a fresh 200 wire miss because 304 no-store evicted the entry */
+    st.return_304_nostore = false;
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/swr", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(b == "swr-body-4" && st.swr_hits == 4);
+
+    /* 3. must-revalidate strictly overrides stale-while-revalidate */
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/mr-swr", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(st.mr_swr_hits == 1);
+    mock_now += 15;
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/mr-swr", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(st.mr_swr_hits == 2);
+
+    /* 4. Multi-header Cache-Control: max-age=120 + Cache-Control: no-store is NEVER cached */
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/multi-nostore", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/multi-nostore", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(st.nostore_hits == 2 && b == "secret-2");
+
+    /* 5. RFC 9111 §5.2.2.10: private cache ignores s-maxage=3600 and respects max-age=10 */
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/smaxage", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(st.smaxage_hits == 1);
+    mock_now += 15;
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/smaxage", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(st.smaxage_hits == 2);
+
+    /* 6. Vary: * is NEVER cached */
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/vary-star", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(fetch_get("https://cache.test/vary-star", {}, {}, b) == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(st.vary_star_hits == 2);
+
+    /* 7. Cross-origin CORS cache-hit isolation + Vary: Origin multi-variant isolation */
+    auto good_orig = gravity::Url::parse("https://good.example/");
+    auto evil_orig = gravity::Url::parse("https://evil.example/");
+    auto cors_fetch = [&](std::string_view url, const gravity::Url& orig_u, std::string& out_b) -> GravityStatus {
+        GravityHttpRequest* req = nullptr;
+        if (gravity_net_request_create(GRAVITY_HTTP_GET, url.data(), url.size(), nullptr, &req) != GRAVITY_OK) {
+            return GRAVITY_ERR_INVALID_ARG;
+        }
+        gravity_net_request_set_origin(req, orig_u.handle());
+        gravity_net_request_set_mode(req, GRAVITY_FETCH_MODE_CORS, GRAVITY_CREDENTIALS_OMIT);
+        gravity_net_request_set_session(req, nullptr, cache, GRAVITY_REFERRER_NO_REFERRER, 3U);
+        gravity_net_request_set_clock(req, &clk);
+        GravityHttpResponse* resp = nullptr;
+        const GravityStatus rc = gravity_net_fetch(req, &port, nullptr, &resp);
+        if (rc == GRAVITY_OK && resp != nullptr) {
+            size_t bl = 0U;
+            const uint8_t* bp = gravity_net_response_body(resp, &bl);
+            out_b.assign(bp != nullptr ? reinterpret_cast<const char*>(bp) : "", bl);
+            gravity_net_response_destroy(resp);
+        }
+        gravity_net_request_destroy(req);
+        return rc;
+    };
+    /* Cached response for good.example MUST NOT leak to evil.example on cache hit! */
+    GRAVITY_TEST_CHECK(cors_fetch("https://api.test/priv-no-vary", good_orig, b) == GRAVITY_OK && b == "good-only");
+    GRAVITY_TEST_CHECK(cors_fetch("https://api.test/priv-no-vary", evil_orig, b) == GRAVITY_ERR_SECURITY_BLOCKED);
+    /* Vary: Origin caches each origin's CORS response cleanly and independently */
+    GRAVITY_TEST_CHECK(cors_fetch("https://api.test/vary-origin", good_orig, b) == GRAVITY_OK &&
+                       b == "for=https://good.example");
+    GRAVITY_TEST_CHECK(cors_fetch("https://api.test/vary-origin", evil_orig, b) == GRAVITY_OK &&
+                       b == "for=https://evil.example");
+    GRAVITY_TEST_CHECK(cors_fetch("https://api.test/vary-origin", good_orig, b) == GRAVITY_OK &&
+                       b == "for=https://good.example" && st.vary_origin_hits == 2);
+
+    gravity_net_http_cache_destroy(cache);
+    return 0;
+}
+
+int test_s3_csp3_nonce_hash_multipolicy_and_cors_hardening() {
+    auto self_u = gravity::Url::parse("https://app.example/index.html");
+
+    /* 1. CSP3 comma-separated multi-policy intersection (logical AND) */
+    {
+        const std::string hdr = "default-src 'self' https://cdn.example, default-src 'self'";
+        GravityCspPolicy* csp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_csp_parse(hdr.data(), hdr.size(), self_u.handle(), nullptr, &csp) == GRAVITY_OK);
+        auto ok_u = gravity::Url::parse("https://app.example/a.js");
+        auto blocked_u = gravity::Url::parse("https://cdn.example/a.js");
+        GRAVITY_TEST_CHECK(gravity_csp_allows_url(csp, GRAVITY_CSP_SCRIPT_SRC, ok_u.handle()));
+        GRAVITY_TEST_CHECK(!gravity_csp_allows_url(csp, GRAVITY_CSP_SCRIPT_SRC, blocked_u.handle()));
+        gravity_csp_destroy(csp);
+    }
+
+    /* 2. CSP3 nonce validation, 'none' ordering, SHA-384/512, malformed base64 padding, strict-dynamic */
+    {
+        const std::string hdr =
+            "script-src 'none' 'NONCE-AbCd1234==' 'sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0='; "
+            "style-src 'unsafe-inline' 'nonce-bad!chars' 'sha256-AAAA==='";
+        GravityCspPolicy* csp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_csp_parse(hdr.data(), hdr.size(), self_u.handle(), nullptr, &csp) == GRAVITY_OK);
+        /* 'none' alongside valid nonce does not short-circuit valid nonce; nonce value is case-sensitive */
+        GRAVITY_TEST_CHECK(gravity_csp_allows_inline(csp, GRAVITY_CSP_SCRIPT_SRC, "AbCd1234==", 10U));
+        GRAVITY_TEST_CHECK(!gravity_csp_allows_inline(csp, GRAVITY_CSP_SCRIPT_SRC, "abcd1234==", 10U));
+        GRAVITY_TEST_CHECK(gravity_csp_allows_inline_ex(csp, GRAVITY_CSP_SCRIPT_SRC, nullptr, 0U, "abc", 3U));
+        /* Invalid nonce/hash expressions in style-src do NOT disable 'unsafe-inline' */
+        GRAVITY_TEST_CHECK(gravity_csp_allows_inline(csp, GRAVITY_CSP_STYLE_SRC, nullptr, 0U));
+        gravity_csp_destroy(csp);
+
+        const std::string sd_hdr = "script-src 'strict-dynamic' 'nonce-ValidN1' https://cdn.example";
+        GRAVITY_TEST_CHECK(gravity_csp_parse(sd_hdr.data(), sd_hdr.size(), self_u.handle(), nullptr, &csp) == GRAVITY_OK);
+        auto cdn_js = gravity::Url::parse("https://cdn.example/app.js");
+        GRAVITY_TEST_CHECK(!gravity_csp_allows_url(csp, GRAVITY_CSP_SCRIPT_SRC, cdn_js.handle()));
+        GRAVITY_TEST_CHECK(gravity_csp_allows_inline(csp, GRAVITY_CSP_SCRIPT_SRC, "ValidN1", 7U));
+        gravity_csp_destroy(csp);
+    }
+
+    /* 3. CSP3 host wildcard, default-port enforcement, scheme upgrade, and '*' javascript: rejection */
+    {
+        const std::string hdr =
+            "img-src *.media.example; connect-src https://api.example http://up.example; font-src *";
+        GravityCspPolicy* csp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_csp_parse(hdr.data(), hdr.size(), self_u.handle(), nullptr, &csp) == GRAVITY_OK);
+        auto apex_img = gravity::Url::parse("https://media.example/a.png");
+        auto sub_img = gravity::Url::parse("https://cdn.media.example/a.png");
+        auto api_def = gravity::Url::parse("https://api.example/v1");
+        auto api_port = gravity::Url::parse("https://api.example:8443/v1");
+        auto up_https = gravity::Url::parse("https://up.example/v1");
+        auto down_http = gravity::Url::parse("http://api.example/v1");
+        auto js_uri = gravity::Url::parse("javascript:alert(1)");
+        GRAVITY_TEST_CHECK(!gravity_csp_allows_url(csp, GRAVITY_CSP_IMG_SRC, apex_img.handle()));
+        GRAVITY_TEST_CHECK(gravity_csp_allows_url(csp, GRAVITY_CSP_IMG_SRC, sub_img.handle()));
+        GRAVITY_TEST_CHECK(gravity_csp_allows_url(csp, GRAVITY_CSP_CONNECT_SRC, api_def.handle()));
+        GRAVITY_TEST_CHECK(!gravity_csp_allows_url(csp, GRAVITY_CSP_CONNECT_SRC, api_port.handle()));
+        GRAVITY_TEST_CHECK(gravity_csp_allows_url(csp, GRAVITY_CSP_CONNECT_SRC, up_https.handle()));
+        GRAVITY_TEST_CHECK(!gravity_csp_allows_url(csp, GRAVITY_CSP_CONNECT_SRC, down_http.handle()));
+        GRAVITY_TEST_CHECK(!gravity_csp_allows_url(csp, GRAVITY_CSP_FONT_SRC, js_uri.handle()));
+        gravity_csp_destroy(csp);
+    }
+
+    /* 4. Fetch §4.9 strict CORS ACAO exact origin, case-sensitive ACAC, and Authorization preflight rule */
+    {
+        auto orig_u = gravity::Url::parse("https://app.example/");
+        auto targ_u = gravity::Url::parse("https://api.example/data");
+        const GravityOrigin orig = orig_u.origin();
+
+        /* Trailing slash, path, duplicate ACAO, and uppercase ACAC "TRUE" MUST all be rejected */
+        GRAVITY_TEST_CHECK(gravity_net_validate_cors(
+            &orig, targ_u.handle(), GRAVITY_CREDENTIALS_OMIT, "https://app.example/", 20U, nullptr, 0U) ==
+            GRAVITY_ERR_SECURITY_BLOCKED);
+        GRAVITY_TEST_CHECK(gravity_net_validate_cors(
+            &orig, targ_u.handle(), GRAVITY_CREDENTIALS_OMIT, "https://app.example/evil", 24U, nullptr, 0U) ==
+            GRAVITY_ERR_SECURITY_BLOCKED);
+        GRAVITY_TEST_CHECK(gravity_net_validate_cors(
+            &orig, targ_u.handle(), GRAVITY_CREDENTIALS_OMIT,
+            "https://app.example, https://other.example", 42U, nullptr, 0U) ==
+            GRAVITY_ERR_SECURITY_BLOCKED);
+        GRAVITY_TEST_CHECK(gravity_net_validate_cors(
+            &orig, targ_u.handle(), GRAVITY_CREDENTIALS_INCLUDE,
+            "https://app.example", 19U, "TRUE", 4U) == GRAVITY_ERR_SECURITY_BLOCKED);
+
+        /* Oversized safelisted Accept header (>128 bytes) requires CORS preflight */
+        GravityHttpRequest* big_req = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_request_create(
+            GRAVITY_HTTP_GET, "https://api.example/data", 24U, nullptr, &big_req) == GRAVITY_OK);
+        const std::string long_accept(140U, 'a');
+        GRAVITY_TEST_CHECK(gravity_net_request_set_header(
+            big_req, "Accept", 6U, long_accept.data(), long_accept.size()) == GRAVITY_OK);
+        GRAVITY_TEST_CHECK(gravity_net_request_requires_cors_preflight(big_req));
+        gravity_net_request_destroy(big_req);
+
+        /* Preflight with ACAH: '*' MUST still reject Authorization header */
+        GravityTransportPort pf_port{};
+        pf_port.execute = [](const GravityTransportRequest* req, GravityTransportResponse* out, void*) -> GravityStatus {
+            static GravityHttpHeaderView kPfHdrs[] = {
+                {{"Access-Control-Allow-Origin", 27U}, {"*", 1U}},
+                {{"Access-Control-Allow-Headers", 28U}, {"*", 1U}},
+                {{"Access-Control-Max-Age", 22U}, {"60", 2U}},
+            };
+            std::memset(out, 0, sizeof(*out));
+            out->status_code = static_cast<uint16_t>(
+                (req->method == GRAVITY_HTTP_OPTIONS)
+                    ? GRAVITY_HTTP_STATUS_NO_CONTENT
+                    : GRAVITY_HTTP_STATUS_OK);
+            out->headers = kPfHdrs;
+            out->header_count = 3U;
+            return GRAVITY_OK;
+        };
+        GravityHttpRequest* auth_req = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_request_create(
+            GRAVITY_HTTP_GET, "https://api.example/data", 24U, nullptr, &auth_req) == GRAVITY_OK);
+        gravity_net_request_set_origin(auth_req, orig_u.handle());
+        gravity_net_request_set_mode(auth_req, GRAVITY_FETCH_MODE_CORS, GRAVITY_CREDENTIALS_OMIT);
+        GRAVITY_TEST_CHECK(gravity_net_request_set_header(
+            auth_req, "Authorization", 13U, "Bearer tok", 10U) == GRAVITY_OK);
+        GravityHttpResponse* auth_resp = nullptr;
+        GRAVITY_TEST_CHECK(gravity_net_fetch(auth_req, &pf_port, nullptr, &auth_resp) ==
+                           GRAVITY_ERR_SECURITY_BLOCKED);
+        gravity_net_request_destroy(auth_req);
+    }
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -667,5 +1062,7 @@ int main() {
     GRAVITY_RUN_TEST(test_phase15_rfc_cache_cookies_psl_sri_hsts_and_csp);
     GRAVITY_RUN_TEST(test_phase15_storage_persistent_sse_and_idb);
     GRAVITY_RUN_TEST(test_phase25_http2_binary_frame_and_hpack);
+    GRAVITY_RUN_TEST(test_s3_rfc9111_vary_swr_nostore_and_cors_cache);
+    GRAVITY_RUN_TEST(test_s3_csp3_nonce_hash_multipolicy_and_cors_hardening);
     GRAVITY_TEST_SUMMARY();
 }

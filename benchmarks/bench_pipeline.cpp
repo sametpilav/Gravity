@@ -1,10 +1,15 @@
 #include "gravity/gravity.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -20,6 +25,204 @@ constexpr size_t kHdPaintIterations = 24U;
 constexpr size_t kHdGridCells = 32U;
 constexpr size_t kBytesPerMiB = 1024U * 1024U;
 constexpr double kMsPerSec = 1000.0;
+constexpr double kTargetFps60 = 60.0;
+constexpr double kTarget60FpsBudgetMs = kMsPerSec / kTargetFps60;
+constexpr size_t kIncrementalWarmupFrames = 4U;
+constexpr size_t kIncrementalMeasuredFrames = 60U;
+constexpr size_t kIncrementalDashboardCards = 32U;
+constexpr double kPercentile50 = 0.50;
+constexpr double kPercentile95 = 0.95;
+constexpr double kPercentile99 = 0.99;
+constexpr double kPercentScale = 100.0;
+constexpr double kMinPositiveMs = 1.0e-9;
+
+struct FrameLatencyStats {
+    double mean_ms = 0.0;
+    double p50_ms = 0.0;
+    double p95_ms = 0.0;
+    double p99_ms = 0.0;
+};
+
+double compute_percentile(const std::vector<double>& sorted_samples, double quantile) noexcept {
+    if (sorted_samples.empty()) return 0.0;
+    if (sorted_samples.size() == 1U) return sorted_samples.front();
+    const double pos = quantile * static_cast<double>(sorted_samples.size() - 1U);
+    const size_t lo = static_cast<size_t>(std::floor(pos));
+    const size_t hi = std::min(sorted_samples.size() - 1U, lo + 1U);
+    const double frac = pos - static_cast<double>(lo);
+    return sorted_samples[lo] + (sorted_samples[hi] - sorted_samples[lo]) * frac;
+}
+
+FrameLatencyStats summarize_frame_latencies(std::vector<double> samples) {
+    FrameLatencyStats stats{};
+    if (samples.empty()) return stats;
+    std::sort(samples.begin(), samples.end());
+    const double sum = std::accumulate(samples.begin(), samples.end(), 0.0);
+    stats.mean_ms = sum / static_cast<double>(samples.size());
+    stats.p50_ms = compute_percentile(samples, kPercentile50);
+    stats.p95_ms = compute_percentile(samples, kPercentile95);
+    stats.p99_ms = compute_percentile(samples, kPercentile99);
+    return stats;
+}
+
+size_t count_dirty_tiles_in_rect(const GravityRect& bounds,
+                                 uint32_t viewport_w,
+                                 uint32_t viewport_h,
+                                 size_t& out_total_tiles) noexcept {
+    constexpr uint32_t kTileSize = static_cast<uint32_t>(GRAVITY_PAINT_TILE_SIZE);
+    const uint32_t tiles_x = (viewport_w + kTileSize - 1U) / kTileSize;
+    const uint32_t tiles_y = (viewport_h + kTileSize - 1U) / kTileSize;
+    out_total_tiles = static_cast<size_t>(tiles_x) * static_cast<size_t>(tiles_y);
+    if (!std::isfinite(bounds.x) || !std::isfinite(bounds.y) ||
+        !std::isfinite(bounds.width) || !std::isfinite(bounds.height) ||
+        bounds.width <= 0.0F || bounds.height <= 0.0F) {
+        return 0U;
+    }
+    const float vp_wf = static_cast<float>(viewport_w);
+    const float vp_hf = static_cast<float>(viewport_h);
+    const float x0 = std::clamp(bounds.x, 0.0F, vp_wf);
+    const float y0 = std::clamp(bounds.y, 0.0F, vp_hf);
+    const float x1 = std::clamp(bounds.x + bounds.width, x0, vp_wf);
+    const float y1 = std::clamp(bounds.y + bounds.height, y0, vp_hf);
+    if (x1 <= x0 || y1 <= y0) return 0U;
+    const float tile_f = static_cast<float>(kTileSize);
+    const uint32_t tx0 = static_cast<uint32_t>(std::floor(x0 / tile_f));
+    const uint32_t ty0 = static_cast<uint32_t>(std::floor(y0 / tile_f));
+    const uint32_t tx1 = std::min(tiles_x, static_cast<uint32_t>(std::ceil(x1 / tile_f)));
+    const uint32_t ty1 = std::min(tiles_y, static_cast<uint32_t>(std::ceil(y1 / tile_f)));
+    return static_cast<size_t>(tx1 - tx0) * static_cast<size_t>(ty1 - ty0);
+}
+
+std::string build_incremental_dashboard_html() {
+    std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "html,body{margin:0;padding:0;width:1920px;height:1080px;background:#e8ecf2;}"
+        ".grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;padding:16px;width:1888px;}"
+        ".card{height:110px;border-radius:12px;border:2px solid #ffffff;"
+        "background:linear-gradient(135deg,#1950af,#28aa82);"
+        "box-shadow:3px 6px 12px rgba(0,0,0,0.35);}"
+        ".pill{width:180px;height:36px;margin:14px;border-radius:8px;background:#d8e4f0;}"
+        "#pulse-badge{position:absolute;left:32px;top:32px;width:64px;height:48px;"
+        "border-radius:8px;border:2px solid #ffffff;background:#22aa55;}"
+        "</style></head><body><div class='grid'>";
+    for (size_t c = 0U; c < kIncrementalDashboardCards; ++c) {
+        html.append("<div class='card'><div class='pill'>CARD</div></div>");
+    }
+    html.append("</div><div id='pulse-badge'></div></body></html>");
+    return html;
+}
+
+void run_incremental_dirty_tile_benchmark(gravity::ThreadPool& pool) {
+    using Clock = std::chrono::steady_clock;
+
+    const std::string dash_html = build_incremental_dashboard_html();
+    constexpr std::string_view kBenchUrl = "https://bench.gravity.local/dashboard";
+    constexpr std::array<std::string_view, 4U> kPulseStyles = {{
+        "background:#e0483e;border-color:#fff0d0;",
+        "background:#2a9d8f;border-color:#e6fff8;",
+        "background:#e9a23b;border-color:#fff6e0;",
+        "background:#3a66d8;border-color:#e4ecff;",
+    }};
+
+    auto make_page = [&](bool disable_incremental) -> gravity::Page {
+        GravityPageConfig cfg = gravity_page_default_config();
+        cfg.viewport_width = kFullHdW;
+        cfg.viewport_height = kFullHdH;
+        cfg.enable_scripting = false;
+        cfg.disable_incremental_layout = disable_incremental;
+        cfg.job_system = pool.port();
+        return gravity::Page::create(&cfg);
+    };
+
+    auto page_full = make_page(true);
+    auto page_inc = make_page(false);
+    if (!page_full.valid() || !page_inc.valid()) return;
+    if (page_full.load_html(dash_html, kBenchUrl) != GRAVITY_OK ||
+        page_inc.load_html(dash_html, kBenchUrl) != GRAVITY_OK) {
+        return;
+    }
+
+    const GravityNodeId badge_full = page_full.query_selector("#pulse-badge");
+    const GravityNodeId badge_inc = page_inc.query_selector("#pulse-badge");
+    if (badge_full == GRAVITY_NODE_INVALID || badge_inc == GRAVITY_NODE_INVALID) return;
+
+    auto mutate_and_render = [](GravityPage* page,
+                                GravityNodeId target,
+                                std::string_view style_val) -> double {
+        GravityDocument* doc = gravity_page_document_mut(page);
+        GravityAtomTable* atoms = gravity_document_atoms(doc);
+        const GravityAtom style_atom = gravity_atom_intern(atoms, "style", 5U);
+        const auto t0 = Clock::now();
+        (void)gravity_dom_element_set_attr(
+            doc, target, GRAVITY_NS_NONE, GRAVITY_ATOM_INVALID, style_atom,
+            style_val.data(), style_val.size());
+        (void)gravity_page_render(page);
+        const auto t1 = Clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    for (size_t w = 0U; w < kIncrementalWarmupFrames; ++w) {
+        const std::string_view st = kPulseStyles[w % kPulseStyles.size()];
+        (void)mutate_and_render(page_full.handle(), badge_full, st);
+        (void)mutate_and_render(page_inc.handle(), badge_inc, st);
+    }
+
+    std::vector<double> full_samples;
+    std::vector<double> inc_samples;
+    full_samples.reserve(kIncrementalMeasuredFrames);
+    inc_samples.reserve(kIncrementalMeasuredFrames);
+
+    size_t total_tiles = 0U;
+    size_t dirty_tiles_sum = 0U;
+    for (size_t f = 0U; f < kIncrementalMeasuredFrames; ++f) {
+        const std::string_view st =
+            kPulseStyles[(kIncrementalWarmupFrames + f) % kPulseStyles.size()];
+        full_samples.push_back(mutate_and_render(page_full.handle(), badge_full, st));
+        inc_samples.push_back(mutate_and_render(page_inc.handle(), badge_inc, st));
+        const GravityDamageRegion dmg = gravity_page_last_damage(page_inc.handle());
+        size_t frame_total_tiles = 0U;
+        const size_t frame_dirty_tiles =
+            dmg.is_empty ? 0U : count_dirty_tiles_in_rect(dmg.bounds, kFullHdW, kFullHdH, frame_total_tiles);
+        if (frame_total_tiles > 0U) total_tiles = frame_total_tiles;
+        dirty_tiles_sum += frame_dirty_tiles;
+    }
+
+    const FrameLatencyStats full_stats = summarize_frame_latencies(full_samples);
+    const FrameLatencyStats inc_stats = summarize_frame_latencies(inc_samples);
+    const double avg_dirty_tiles =
+        static_cast<double>(dirty_tiles_sum) / static_cast<double>(kIncrementalMeasuredFrames);
+    const double dirty_tile_ratio_pct =
+        (total_tiles > 0U) ? (avg_dirty_tiles / static_cast<double>(total_tiles)) * kPercentScale : 0.0;
+    const double speedup_p50 =
+        full_stats.p50_ms / std::max(inc_stats.p50_ms, kMinPositiveMs);
+    const double speedup_mean =
+        full_stats.mean_ms / std::max(inc_stats.mean_ms, kMinPositiveMs);
+
+    const GravityFramebuffer* fb_full = page_full.framebuffer();
+    const GravityFramebuffer* fb_inc = page_inc.framebuffer();
+    size_t full_bytes = 0U;
+    size_t inc_bytes = 0U;
+    const uint8_t* full_px = gravity_framebuffer_pixels(fb_full, &full_bytes);
+    const uint8_t* inc_px = gravity_framebuffer_pixels(fb_inc, &inc_bytes);
+    const bool bit_exact = (full_px != nullptr && inc_px != nullptr &&
+                            full_bytes == inc_bytes &&
+                            std::memcmp(full_px, inc_px, full_bytes) == 0);
+    const bool meets_60fps = (inc_stats.p99_ms <= kTarget60FpsBudgetMs);
+
+    std::printf(
+        "[bench] page_full_frame (%ux%u, %zu frames, %ut): mean=%.3f ms p50=%.3f ms p95=%.3f ms p99=%.3f ms\n",
+        kFullHdW, kFullHdH, kIncrementalMeasuredFrames, pool.worker_count(),
+        full_stats.mean_ms, full_stats.p50_ms, full_stats.p95_ms, full_stats.p99_ms);
+    std::printf(
+        "[bench] page_incremental_dirty_tile (%ux%u, %zu frames, %ut): mean=%.3f ms p50=%.3f ms p95=%.3f ms p99=%.3f ms | "
+        "dirty_tiles=%.1f/%zu (%.2f%%) | speedup=%.2fx (p50) %.2fx (mean) | 60fps_p99=%s bit_exact=%s\n",
+        kFullHdW, kFullHdH, kIncrementalMeasuredFrames, pool.worker_count(),
+        inc_stats.mean_ms, inc_stats.p50_ms, inc_stats.p95_ms, inc_stats.p99_ms,
+        avg_dirty_tiles, total_tiles, dirty_tile_ratio_pct,
+        speedup_p50, speedup_mean,
+        meets_60fps ? "PASS" : "OVER_BUDGET",
+        bit_exact ? "yes" : "NO");
+}
 
 std::string build_large_html_payload() {
     std::string html =
@@ -221,6 +424,10 @@ int main() {
                         simdn_ms / static_cast<double>(kHdPaintIterations),
                         total_mpix / (simdn_ms / kMsPerSec),
                         scalar_ms / simdn_ms);
+
+            /* 6. 60 FPS GravityPage Full-Frame vs Incremental Dirty-Tile Benchmark */
+            run_incremental_dirty_tile_benchmark(pool);
+
             gravity_document_destroy(hd_doc);
         }
 

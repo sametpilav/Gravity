@@ -238,6 +238,10 @@ public:
     uint32_t reval_304_hits() const noexcept { return reval_304_hits_.load(); }
     uint32_t heur_hits() const noexcept { return heur_hits_.load(); }
     uint32_t pragma_hits() const noexcept { return pragma_hits_.load(); }
+    uint32_t vary_lang_hits() const noexcept { return vary_lang_hits_.load(); }
+    uint32_t multi_cc_nostore_hits() const noexcept { return multi_cc_nostore_hits_.load(); }
+    uint32_t swr_hits() const noexcept { return swr_hits_.load(); }
+    uint32_t vary_star_hits() const noexcept { return vary_star_hits_.load(); }
 
 private:
     static bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
@@ -370,6 +374,68 @@ private:
                        "Pragma: no-cache\r\n" +
                        conn_hdr +
                        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            } else if (req.starts_with("GET /vary-lang ")) {
+                const uint32_t hit = vary_lang_hits_.fetch_add(1U) + 1U;
+                std::string lang = "none";
+                const std::string_view hdrs_only = req.substr(0U, hdr_end);
+                constexpr std::string_view kAlKey = "accept-language:";
+                for (size_t p = 0U; p < hdrs_only.size();) {
+                    const size_t eol = hdrs_only.find("\r\n", p);
+                    const std::string_view line = hdrs_only.substr(
+                        p, eol == std::string_view::npos ? (hdrs_only.size() - p) : (eol - p));
+                    if (line.size() >= kAlKey.size() && contains_ci(line.substr(0U, kAlKey.size()), kAlKey)) {
+                        size_t v = kAlKey.size();
+                        while (v < line.size() && (line[v] == ' ' || line[v] == '\t')) ++v;
+                        lang.assign(line.data() + v, line.size() - v);
+                        break;
+                    }
+                    if (eol == std::string_view::npos) break;
+                    p = eol + 2U;
+                }
+                const std::string body = "vlang=" + lang + "#" + std::to_string(hit);
+                resp = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: text/plain\r\n"
+                       "Cache-Control: max-age=60\r\n"
+                       "Vary: Accept-Language\r\n" +
+                       conn_hdr +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            } else if (req.starts_with("GET /multi-cc-nostore ")) {
+                const uint32_t hit = multi_cc_nostore_hits_.fetch_add(1U) + 1U;
+                const std::string body = "nostore-v" + std::to_string(hit);
+                resp = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: text/plain\r\n"
+                       "Cache-Control: max-age=120\r\n"
+                       "Cache-Control: no-store\r\n" +
+                       conn_hdr +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            } else if (req.starts_with("GET /swr ")) {
+                const uint32_t hit = swr_hits_.fetch_add(1U) + 1U;
+                if (contains_ci(req.substr(0U, hdr_end), "if-none-match: \"swr-live\"")) {
+                    resp = "HTTP/1.1 304 Not Modified\r\n"
+                           "ETag: \"swr-live\"\r\n"
+                           "Cache-Control: max-age=0, stale-while-revalidate=30\r\n"
+                           "X-Rev: reval\r\n" +
+                           conn_hdr +
+                           "Content-Length: 0\r\n\r\n";
+                } else {
+                    const std::string body = "swr-live-v" + std::to_string(hit);
+                    resp = "HTTP/1.1 200 OK\r\n"
+                           "Content-Type: text/plain\r\n"
+                           "ETag: \"swr-live\"\r\n"
+                           "Cache-Control: max-age=0, stale-while-revalidate=30\r\n"
+                           "X-Rev: init\r\n" +
+                           conn_hdr +
+                           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+                }
+            } else if (req.starts_with("GET /vary-star ")) {
+                const uint32_t hit = vary_star_hits_.fetch_add(1U) + 1U;
+                const std::string body = "star-v" + std::to_string(hit);
+                resp = "HTTP/1.1 200 OK\r\n"
+                       "Content-Type: text/plain\r\n"
+                       "Cache-Control: max-age=60\r\n"
+                       "Vary: *\r\n" +
+                       conn_hdr +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
             } else {
                 resp = "HTTP/1.1 404 Not Found\r\n" + conn_hdr + "Content-Length: 0\r\n\r\n";
             }
@@ -415,6 +481,10 @@ private:
     std::atomic<uint32_t> reval_304_hits_{0U};
     std::atomic<uint32_t> heur_hits_{0U};
     std::atomic<uint32_t> pragma_hits_{0U};
+    std::atomic<uint32_t> vary_lang_hits_{0U};
+    std::atomic<uint32_t> multi_cc_nostore_hits_{0U};
+    std::atomic<uint32_t> swr_hits_{0U};
+    std::atomic<uint32_t> vary_star_hits_{0U};
     std::thread worker_;
 #ifdef _WIN32
     bool wsa_started_ = false;
@@ -1490,6 +1560,57 @@ int test_w2_subpixel_wiring_kerning_and_rfc9111_cache() {
         GRAVITY_TEST_CHECK(do_get("/pragma"));
         GRAVITY_TEST_CHECK(do_get("/pragma"));
         GRAVITY_TEST_CHECK(srv.pragma_hits() == 2U);
+
+        /* Multi-variant Vary: Accept-Language keeps both "en" and "tr" cached in TransportHttpCache. */
+        auto do_get_hdr = [&](const std::string& path,
+                              std::string_view hn,
+                              std::string_view hv,
+                              std::string& out_body) -> bool {
+            const std::string full = base + path;
+            GravityHttpRequest* req = nullptr;
+            if (gravity_net_request_create(GRAVITY_HTTP_GET, full.data(), full.size(), nullptr, &req) !=
+                GRAVITY_OK) {
+                return false;
+            }
+            if (!hn.empty()) {
+                (void)gravity_net_request_set_header(req, hn.data(), hn.size(), hv.data(), hv.size());
+            }
+            GravityHttpResponse* resp = nullptr;
+            const GravityStatus st = gravity_net_fetch(req, &tp, nullptr, &resp);
+            bool ok = (st == GRAVITY_OK && resp != nullptr &&
+                       gravity_net_response_status(resp) == static_cast<uint16_t>(GRAVITY_HTTP_STATUS_OK));
+            if (ok) {
+                size_t bl = 0U;
+                const uint8_t* bp = gravity_net_response_body(resp, &bl);
+                out_body.assign(bp != nullptr ? reinterpret_cast<const char*>(bp) : "", bl);
+            }
+            gravity_net_response_destroy(resp);
+            gravity_net_request_destroy(req);
+            return ok;
+        };
+        std::string b;
+        GRAVITY_TEST_CHECK(do_get_hdr("/vary-lang", "Accept-Language", "en", b) && b == "vlang=en#1");
+        GRAVITY_TEST_CHECK(do_get_hdr("/vary-lang", "Accept-Language", "tr", b) && b == "vlang=tr#2");
+        GRAVITY_TEST_CHECK(do_get_hdr("/vary-lang", "Accept-Language", "en", b) && b == "vlang=en#1");
+        GRAVITY_TEST_CHECK(do_get_hdr("/vary-lang", "Accept-Language", "tr", b) && b == "vlang=tr#2");
+        GRAVITY_TEST_CHECK(srv.vary_lang_hits() == 2U);
+
+        /* Multi-header Cache-Control: max-age=120 + Cache-Control: no-store must NEVER cache. */
+        GRAVITY_TEST_CHECK(do_get_hdr("/multi-cc-nostore", {}, {}, b) && b == "nostore-v1");
+        GRAVITY_TEST_CHECK(do_get_hdr("/multi-cc-nostore", {}, {}, b) && b == "nostore-v2");
+        GRAVITY_TEST_CHECK(srv.multi_cc_nostore_hits() == 2U);
+
+        /* Vary: * must NEVER cache. */
+        GRAVITY_TEST_CHECK(do_get_hdr("/vary-star", {}, {}, b) && b == "star-v1");
+        GRAVITY_TEST_CHECK(do_get_hdr("/vary-star", {}, {}, b) && b == "star-v2");
+        GRAVITY_TEST_CHECK(srv.vary_star_hits() == 2U);
+
+        /* RFC 5861 stale-while-revalidate: max-age=0, swr=30 serves stale immediately, no-cache revalidates. */
+        GRAVITY_TEST_CHECK(do_get_hdr("/swr", {}, {}, b) && b == "swr-live-v1");
+        GRAVITY_TEST_CHECK(do_get_hdr("/swr", {}, {}, b) && b == "swr-live-v1");
+        GRAVITY_TEST_CHECK(srv.swr_hits() == 1U);
+        GRAVITY_TEST_CHECK(do_get_hdr("/swr", "Cache-Control", "no-cache", b) && b == "swr-live-v1");
+        GRAVITY_TEST_CHECK(srv.swr_hits() == 2U);
 
         srv.stop();
     }

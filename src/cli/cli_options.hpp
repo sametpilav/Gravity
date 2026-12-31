@@ -3,7 +3,9 @@
 
 #include "gravity/core/spec_constants.h"
 
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -26,6 +28,20 @@ inline constexpr size_t kDefaultMaxResponseMiB = 16U;
 inline constexpr size_t kDefaultMaxFontMiB = 32U;
 inline constexpr size_t kDefaultMaxHtmlMiB = 16U;
 inline constexpr uint32_t kMaxViewportDim = 16384U;
+inline constexpr float kMaxCliScrollPx = 1000000.0F;
+
+enum class CliActionKind : uint8_t {
+    Click = 0U,
+    Type = 1U,
+    ScrollY = 2U
+};
+
+struct CliAction {
+    CliActionKind kind = CliActionKind::Click;
+    std::string selector;
+    std::string text;
+    float scroll_y_px = 0.0F;
+};
 
 struct CliOptions {
     std::string html_path;
@@ -34,9 +50,11 @@ struct CliOptions {
     std::string ppm_path;
     std::string png_path;
     std::string json_report_path;
+    std::string dump_a11y_json_path;
     std::string user_agent;
     std::string snapshot_dir;
     std::vector<std::string> font_paths;
+    std::vector<CliAction> actions;
 
     uint32_t width = GRAVITY_DEFAULT_VIEWPORT_WIDTH;
     uint32_t height = GRAVITY_DEFAULT_VIEWPORT_HEIGHT;
@@ -102,6 +120,74 @@ inline bool parse_size_arg(std::string_view text, size_t min_val, size_t max_val
                              : static_cast<uint32_t>(max_val);
     if (!parse_u32_arg(text, static_cast<uint32_t>(min_val), cap, tmp)) return false;
     out = static_cast<size_t>(tmp);
+    return true;
+}
+
+inline bool parse_f32_arg(std::string_view text, float min_val, float max_val, float& out) {
+    if (text.empty()) return false;
+    const std::string buf(text);
+    char* end_ptr = nullptr;
+    const float val = std::strtof(buf.c_str(), &end_ptr);
+    if (end_ptr == buf.c_str() || *end_ptr != '\0' || !std::isfinite(val)) return false;
+    if (val < min_val || val > max_val) return false;
+    out = val;
+    return true;
+}
+
+/* Parse `<css-selector=text>` respecting attribute selector brackets `[name=val]` and quotes. */
+inline bool parse_type_action_spec(std::string_view spec,
+                                   std::string& out_selector,
+                                   std::string& out_text) {
+    size_t bracket_depth = 0U;
+    bool in_single_quote = false;
+    bool in_double_quote = false;
+    bool escaped = false;
+    size_t split_pos = std::string_view::npos;
+
+    for (size_t i = 0U; i < spec.size(); ++i) {
+        const char ch = spec[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch == '\\' && (in_single_quote || in_double_quote)) {
+            escaped = true;
+            continue;
+        }
+        if (in_single_quote) {
+            if (ch == '\'') in_single_quote = false;
+            continue;
+        }
+        if (in_double_quote) {
+            if (ch == '"') in_double_quote = false;
+            continue;
+        }
+        if (ch == '\'') {
+            in_single_quote = true;
+        } else if (ch == '"') {
+            in_double_quote = true;
+        } else if (ch == '[') {
+            ++bracket_depth;
+        } else if (ch == ']' && bracket_depth > 0U) {
+            --bracket_depth;
+        } else if (ch == '=' && bracket_depth == 0U) {
+            split_pos = i;
+            break;
+        }
+    }
+    if (split_pos == std::string_view::npos || split_pos == 0U) return false;
+    const std::string_view sel_sv = spec.substr(0U, split_pos);
+    bool all_ws = true;
+    for (const char ch : sel_sv) {
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            all_ws = false;
+            break;
+        }
+    }
+    if (all_ws) return false;
+    out_selector.assign(sel_sv.data(), sel_sv.size());
+    const std::string_view txt_sv = spec.substr(split_pos + 1U);
+    out_text.assign(txt_sv.data(), txt_sv.size());
     return true;
 }
 
@@ -228,6 +314,63 @@ inline bool parse_cli_options(int argc, char** argv, CliOptions& opts, std::stri
             opts.dump_dom = true;
         } else if (arg == "--dump-a11y") {
             opts.dump_a11y = true;
+            if (i + 1 < argc) {
+                const std::string_view next_arg(argv[i + 1]);
+                if (next_arg == "-") {
+                    ++i;
+                    opts.dump_a11y_json_path.clear();
+                } else if (!next_arg.empty() && next_arg.front() != '-') {
+                    ++i;
+                    opts.dump_a11y_json_path.assign(next_arg.data(), next_arg.size());
+                }
+            }
+        } else if (arg.starts_with("--dump-a11y=")) {
+            constexpr std::string_view kDumpA11yEqPrefix = "--dump-a11y=";
+            const std::string_view path_sv = arg.substr(kDumpA11yEqPrefix.size());
+            if (path_sv.empty()) {
+                out_error = "Missing value for option: --dump-a11y=";
+                return false;
+            }
+            opts.dump_a11y = true;
+            if (path_sv == "-") {
+                opts.dump_a11y_json_path.clear();
+            } else {
+                opts.dump_a11y_json_path.assign(path_sv.data(), path_sv.size());
+            }
+        } else if (arg == "--click") {
+            const char* v = need_val(arg);
+            if (v == nullptr) return false;
+            const std::string_view sel(v);
+            bool all_ws = true;
+            for (const char ch : sel) {
+                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+                    all_ws = false;
+                    break;
+                }
+            }
+            if (sel.empty() || all_ws) {
+                out_error = "Invalid --click selector (empty)";
+                return false;
+            }
+            opts.actions.push_back(CliAction{CliActionKind::Click, std::string(sel), {}, 0.0F});
+        } else if (arg == "--type") {
+            const char* v = need_val(arg);
+            if (v == nullptr) return false;
+            std::string sel;
+            std::string txt;
+            if (!parse_type_action_spec(v, sel, txt)) {
+                out_error = "Invalid --type value (expected <css-selector=text>)";
+                return false;
+            }
+            opts.actions.push_back(CliAction{CliActionKind::Type, std::move(sel), std::move(txt), 0.0F});
+        } else if (arg == "--scroll-y") {
+            const char* v = need_val(arg);
+            float dy = 0.0F;
+            if (v == nullptr || !parse_f32_arg(v, -kMaxCliScrollPx, kMaxCliScrollPx, dy)) {
+                if (out_error.empty()) out_error = "Invalid --scroll-y value (finite px)";
+                return false;
+            }
+            opts.actions.push_back(CliAction{CliActionKind::ScrollY, {}, {}, dy});
         } else if (arg == "--enable-js") {
             opts.enable_js = true;
         } else if (arg == "--fetch") {
@@ -273,7 +416,10 @@ inline std::string_view usage_text() noexcept {
            "  --png <out.png>            Write lossless RGBA8 PNG output\n"
            "  --ppm <out.ppm>            Write binary P6 PPM output\n"
            "  --dump-dom                 Print serialized DOM tree\n"
-           "  --dump-a11y                Print WAI-ARIA accessibility tree summary\n"
+           "  --dump-a11y [out.json]     Write WAI-ARIA tree JSON (or print stdout summary)\n"
+           "  --click <selector>         Click center of matching element (repeatable, ordered)\n"
+           "  --type <selector=text>     Focus matching element and type UTF-8 text (ordered)\n"
+           "  --scroll-y <px>            Dispatch vertical scroll delta in CSS pixels (ordered)\n"
            "  --query <selector>         Query CSS selector and print layout box\n"
            "  --enable-js                Enable QuickJS runtime and script execution\n"
            "  --fetch                    Enable HTTP/HTTPS subresource fetching\n"

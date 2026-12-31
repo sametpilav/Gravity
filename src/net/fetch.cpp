@@ -58,6 +58,61 @@ constexpr std::array<std::string_view, 3> kSafelistedHeaders = {{
     "content-language"
 }};
 
+/* WHATWG Fetch §2.2.2: maximum CORS-safelisted request-header value length (128 bytes). */
+constexpr size_t kMaxCorsSafelistedValueBytes = 128U;
+constexpr unsigned char kAsciiDel = 0x7FU;
+constexpr uint16_t kHttpCacheInvalidateSentinel = 0U;
+constexpr uint16_t kHttpStatusClientErrorMin = 400U;
+
+bool is_unsafe_http_method(GravityHttpMethod m) noexcept {
+    return m == GRAVITY_HTTP_POST || m == GRAVITY_HTTP_PUT ||
+           m == GRAVITY_HTTP_DELETE || m == GRAVITY_HTTP_PATCH;
+}
+
+bool collect_combined_header_ci(const std::vector<StoredHeader>& headers,
+                                std::string_view name_lower,
+                                std::string* out_val) {
+    bool found = false;
+    std::string combined;
+    for (const StoredHeader& h : headers) {
+        if (ascii_lower(h.name) == name_lower) {
+            if (found) combined.append(", ");
+            combined.append(trim_ws(h.value));
+            found = true;
+        }
+    }
+    if (found && out_val != nullptr) *out_val = std::move(combined);
+    return found;
+}
+
+bool request_has_cache_control_no_store(const std::vector<StoredHeader>& headers) {
+    for (const StoredHeader& h : headers) {
+        if (ascii_lower(h.name) != "cache-control") continue;
+        const std::string_view raw = h.value;
+        size_t pos = 0U;
+        while (pos < raw.size()) {
+            const size_t comma = raw.find(',', pos);
+            const std::string tok = ascii_lower(trim_ws(
+                comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos)));
+            if (tok == "no-store") return true;
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1U;
+        }
+    }
+    return false;
+}
+
+bool has_cors_unsafe_ctrl_byte(std::string_view val) noexcept {
+    for (unsigned char c : val) {
+        if ((c < static_cast<unsigned char>(GRAVITY_UNICODE_SPACE) &&
+             c != static_cast<unsigned char>(GRAVITY_UNICODE_TAB)) ||
+            c == kAsciiDel) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool is_http_token_char(unsigned char c) noexcept {
     if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
     switch (c) {
@@ -169,18 +224,25 @@ std::vector<std::string> collect_cors_unsafe_headers(const std::vector<StoredHea
     for (const StoredHeader& h : headers) {
         const std::string lo = ascii_lower(h.name);
         if (lo == "content-type") {
+            const bool val_bad = h.value.size() > kMaxCorsSafelistedValueBytes ||
+                                 has_cors_unsafe_ctrl_byte(h.value);
             const std::string ct = ascii_lower(trim_ws(h.value));
             const size_t semi = ct.find(';');
             const std::string essence = trim_ws(semi == std::string::npos ? ct : ct.substr(0U, semi));
-            if (essence != "application/x-www-form-urlencoded" &&
-                essence != "multipart/form-data" && essence != "text/plain") {
+            if (val_bad ||
+                (essence != "application/x-www-form-urlencoded" &&
+                 essence != "multipart/form-data" && essence != "text/plain")) {
                 unsafe.push_back(lo);
             }
             continue;
         }
         bool safe = false;
         for (const std::string_view s : kSafelistedHeaders) {
-            if (lo == s) { safe = true; break; }
+            if (lo == s) {
+                safe = h.value.size() <= kMaxCorsSafelistedValueBytes &&
+                       !has_cors_unsafe_ctrl_byte(h.value);
+                break;
+            }
         }
         if (!safe) unsafe.push_back(lo);
     }
@@ -192,7 +254,7 @@ std::vector<std::string> collect_cors_unsafe_headers(const std::vector<StoredHea
 std::vector<StoredHeader> filter_cors_exposed_headers(const std::vector<StoredHeader>& raw,
                                                       GravityCredentialsMode credentials) {
     std::string aceh;
-    (void)find_header_ci(raw, "access-control-expose-headers", &aceh);
+    (void)collect_combined_header_ci(raw, "access-control-expose-headers", &aceh);
     const bool wildcard = (credentials != GRAVITY_CREDENTIALS_INCLUDE && contains_token_ci(aceh, "*"));
 
     std::vector<StoredHeader> filtered;
@@ -470,13 +532,36 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
             }
         }
 
-        /* 2. HTTP Cache lookup & conditional headers */
+        /* 2. HTTP Cache lookup & conditional headers (include Origin for RFC 9111 Vary: Origin) */
+        const bool will_send_origin =
+            req->has_request_origin &&
+            (is_cross_origin || (cur_method != GRAVITY_HTTP_GET && cur_method != GRAVITY_HTTP_HEAD));
+        std::vector<StoredHeader> cache_req_headers = cur_headers;
+        if (will_send_origin) {
+            cache_req_headers.push_back(StoredHeader{"Origin", serialize_origin_header(effective_origin)});
+        }
+        const bool req_no_store = request_has_cache_control_no_store(cur_headers);
+
         const CachedHttpEntry* cached_hit = nullptr;
         bool needs_reval = false;
-        if (req->cache != nullptr &&
+        if (req->cache != nullptr && !req_no_store &&
             (cur_method == GRAVITY_HTTP_GET || cur_method == GRAVITY_HTTP_HEAD) &&
-            cache_lookup_match(req->cache, cur_url, cur_headers, req->clock, &cached_hit, &needs_reval) &&
+            cache_lookup_match(req->cache, cur_url, cache_req_headers, req->clock, &cached_hit,
+                               &needs_reval) &&
             cached_hit != nullptr && !needs_reval) {
+            /* WHATWG Fetch §4.9: cross-origin CORS cache hits MUST still pass CORS origin check. */
+            if (req->mode == GRAVITY_FETCH_MODE_CORS && is_cross_origin) {
+                std::string acao, acac;
+                (void)collect_combined_header_ci(cached_hit->headers, "access-control-allow-origin", &acao);
+                (void)collect_combined_header_ci(cached_hit->headers, "access-control-allow-credentials", &acac);
+                if (gravity_net_validate_cors(&effective_origin, cur_url, req->credentials,
+                                              acao.data(), acao.size(), acac.data(),
+                                              acac.size()) != GRAVITY_OK) {
+                    gravity_net_response_destroy(resp);
+                    gravity_url_destroy(cur_url);
+                    return GRAVITY_ERR_SECURITY_BLOCKED;
+                }
+            }
             resp->url = cur_url;
             resp->redirected = was_redirected;
             resp->status_code = cached_hit->status_code;
@@ -632,8 +717,8 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
                 s->is_304 = (status_code == GRAVITY_HTTP_STATUS_NOT_MODIFIED);
                 if (!s->is_redir && !s->is_304 && s->mode == GRAVITY_FETCH_MODE_CORS && s->cross_origin) {
                     std::string acao, acac;
-                    (void)find_header_ci(s->hdrs, "access-control-allow-origin", &acao);
-                    (void)find_header_ci(s->hdrs, "access-control-allow-credentials", &acac);
+                    (void)collect_combined_header_ci(s->hdrs, "access-control-allow-origin", &acao);
+                    (void)collect_combined_header_ci(s->hdrs, "access-control-allow-credentials", &acac);
                     if (gravity_net_validate_cors(s->eff_origin, s->target_url, s->creds,
                                                   acao.data(), acao.size(), acac.data(),
                                                   acac.size()) != GRAVITY_OK) {
@@ -720,13 +805,39 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
         }
 
         /* 5. Handle 304 Not Modified revalidation */
+        bool merged_from_304 = false;
         if (raw_status == GRAVITY_HTTP_STATUS_NOT_MODIFIED && req->cache != nullptr && needs_reval) {
             CachedHttpEntry merged{};
             if (cache_merge_not_modified(req->cache, cur_url, raw_hdrs, req->clock, &merged)) {
                 raw_status = merged.status_code;
                 raw_hdrs = std::move(merged.headers);
                 raw_body = std::move(merged.body);
+                merged_from_304 = true;
             }
+        }
+
+        /* 5b. RFC 9111 §4.4: Unsafe methods invalidate stored responses on non-error status. */
+        if (req->cache != nullptr && is_unsafe_http_method(cur_method) &&
+            raw_status >= GRAVITY_HTTP_STATUS_OK && raw_status < kHttpStatusClientErrorMin) {
+            cache_store_response(req->cache, cur_url, kHttpCacheInvalidateSentinel, {}, {}, {},
+                                 req->clock);
+            auto invalidate_same_origin_hdr = [&](std::string_view hname) {
+                std::string hdr_val;
+                if (!find_header_ci(raw_hdrs, hname, &hdr_val) || hdr_val.empty()) return;
+                GravityUrl* rel_u = nullptr;
+                if (gravity_url_parse(hdr_val.data(), hdr_val.size(), cur_url, alloc, &rel_u) ==
+                        GRAVITY_OK &&
+                    rel_u != nullptr) {
+                    const GravityOrigin rel_orig = gravity_url_origin(rel_u);
+                    if (gravity_origin_same(&target_origin, &rel_orig)) {
+                        cache_store_response(req->cache, rel_u, kHttpCacheInvalidateSentinel,
+                                             {}, {}, {}, req->clock);
+                    }
+                    gravity_url_destroy(rel_u);
+                }
+            };
+            invalidate_same_origin_hdr("location");
+            invalidate_same_origin_hdr("content-location");
         }
 
         /* 6. Handle Redirects */
@@ -757,8 +868,8 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
 
             if (req->mode == GRAVITY_FETCH_MODE_CORS && is_cross_origin) {
                 std::string acao, acac;
-                (void)find_header_ci(raw_hdrs, "access-control-allow-origin", &acao);
-                (void)find_header_ci(raw_hdrs, "access-control-allow-credentials", &acac);
+                (void)collect_combined_header_ci(raw_hdrs, "access-control-allow-origin", &acao);
+                (void)collect_combined_header_ci(raw_hdrs, "access-control-allow-credentials", &acac);
                 if (gravity_net_validate_cors(&effective_origin, cur_url, req->credentials,
                                               acao.data(), acao.size(), acac.data(),
                                               acac.size()) != GRAVITY_OK) {
@@ -814,8 +925,8 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
         /* 7. CORS & Opaque Final Filtering */
         if (req->mode == GRAVITY_FETCH_MODE_CORS && is_cross_origin) {
             std::string acao, acac;
-            (void)find_header_ci(raw_hdrs, "access-control-allow-origin", &acao);
-            (void)find_header_ci(raw_hdrs, "access-control-allow-credentials", &acac);
+            (void)collect_combined_header_ci(raw_hdrs, "access-control-allow-origin", &acao);
+            (void)collect_combined_header_ci(raw_hdrs, "access-control-allow-credentials", &acac);
             if (gravity_net_validate_cors(&effective_origin, cur_url, req->credentials,
                                           acao.data(), acao.size(), acac.data(),
                                           acac.size()) != GRAVITY_OK) {
@@ -825,10 +936,10 @@ GravityStatus fetch_execute_core(const GravityHttpRequest* req,
             }
         }
 
-        if (req->cache != nullptr &&
+        if (req->cache != nullptr && !merged_from_304 && !req_no_store &&
             (cur_method == GRAVITY_HTTP_GET || cur_method == GRAVITY_HTTP_HEAD)) {
-            cache_store_response(req->cache, cur_url, raw_status, cur_headers, raw_hdrs, raw_body,
-                                 req->clock);
+            cache_store_response(req->cache, cur_url, raw_status, cache_req_headers, raw_hdrs,
+                                 raw_body, req->clock);
         }
 
         resp->url = cur_url;
@@ -944,11 +1055,21 @@ void process_sse_line(GravitySseParser* p, std::string_view line) {
         }
     } else if (field == "retry") {
         if (!val.empty()) {
+            constexpr uint64_t kMaxSseRetryMs = static_cast<uint64_t>(INT32_MAX);
+            uint64_t acc = 0ULL;
             bool all_dig = true;
             for (char c : val) {
                 if (c < '0' || c > '9') { all_dig = false; break; }
+                const uint64_t d = static_cast<uint64_t>(c - '0');
+                if (acc < kMaxSseRetryMs) {
+                    if (acc > (kMaxSseRetryMs - d) / static_cast<uint64_t>(GRAVITY_RADIX_DECIMAL)) {
+                        acc = kMaxSseRetryMs;
+                    } else {
+                        acc = acc * static_cast<uint64_t>(GRAVITY_RADIX_DECIMAL) + d;
+                    }
+                }
             }
-            if (all_dig) p->retry_ms = std::atoll(std::string(val).c_str());
+            if (all_dig) p->retry_ms = static_cast<int64_t>(acc);
         }
     }
 }

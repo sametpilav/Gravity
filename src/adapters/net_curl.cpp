@@ -42,10 +42,12 @@ constexpr int64_t kMsPerSecond = 1000LL;
 constexpr uint16_t kHttpStatusNotModified = 304U;
 constexpr uint16_t kHttpStatusOkMin = 200U;
 constexpr uint16_t kHttpStatusRedirectMin = 300U;
+constexpr uint16_t kHttpStatusClientErrorMin = 400U;
 constexpr uint32_t kDefaultMaxAgeFallbackSec = 0U;
 constexpr int kAsciiUpperToLowerDelta = 'a' - 'A';
 constexpr int kDecimalBase = 10;
-constexpr int64_t kMaxFreshnessSec = static_cast<int64_t>(UINT32_MAX);
+constexpr int64_t kMaxFreshnessSec = static_cast<int64_t>(INT32_MAX);
+constexpr size_t kMaxCacheVariantsPerUrl = 8U;
 
 #if !defined(GRAVITY_NET_CURL_USE_LIBCURL) && defined(_WIN32)
 constexpr size_t kReadChunkBytes = 16384U;
@@ -199,8 +201,9 @@ std::string ascii_lower(std::string_view sv) {
     return out;
 }
 
-/* RFC 9111 §5.2: Parse Cache-Control directives. */
+/* RFC 9111 §5.2 & RFC 5861 §3: Parse Cache-Control directives (quote-aware, multi-header). */
 struct ParsedCacheControl {
+    bool present = false;
     bool no_store = false;
     bool no_cache = false;
     bool must_revalidate = false;
@@ -209,16 +212,57 @@ struct ParsedCacheControl {
     bool is_public = false;
     bool has_max_age = false;
     uint32_t max_age_sec = kDefaultMaxAgeFallbackSec;
+    bool has_swr = false;
+    uint32_t swr_sec = 0U;
+    bool has_min_fresh = false;
+    uint32_t min_fresh_sec = 0U;
 };
 
-ParsedCacheControl parse_cache_control(std::string_view raw) noexcept {
-    ParsedCacheControl cc{};
+bool parse_u32_clamped(std::string_view val, uint32_t& out) noexcept {
+    if (val.empty()) return false;
+    constexpr uint64_t kMaxClamped = static_cast<uint64_t>(kMaxFreshnessSec);
+    uint64_t acc = 0ULL;
+    for (char ch : val) {
+        if (ch < '0' || ch > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (acc < kMaxClamped) {
+            if (acc > (kMaxClamped - digit) / static_cast<uint64_t>(kDecimalBase)) {
+                acc = kMaxClamped;
+            } else {
+                acc = acc * static_cast<uint64_t>(kDecimalBase) + digit;
+            }
+        }
+    }
+    out = static_cast<uint32_t>(acc);
+    return true;
+}
+
+void merge_cache_control_line(std::string_view raw, ParsedCacheControl& cc) noexcept {
+    cc.present = true;
     size_t pos = 0U;
     while (pos < raw.size()) {
-        const size_t comma = raw.find(',', pos);
-        const std::string_view tok = trim_ows(
-            comma == std::string_view::npos ? raw.substr(pos) : raw.substr(pos, comma - pos));
-        pos = (comma == std::string_view::npos) ? raw.size() : (comma + 1U);
+        while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= raw.size()) break;
+        const size_t start = pos;
+        bool in_quote = false;
+        bool escaped = false;
+        while (pos < raw.size()) {
+            const char c = raw[pos];
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\' && in_quote) {
+                escaped = true;
+            } else if (c == '"') {
+                in_quote = !in_quote;
+            } else if (c == ',' && !in_quote) {
+                break;
+            }
+            ++pos;
+        }
+        const std::string_view tok = trim_ows(raw.substr(start, pos - start));
+        if (pos < raw.size() && raw[pos] == ',') ++pos;
         if (tok.empty()) continue;
 
         const size_t eq = tok.find('=');
@@ -240,34 +284,71 @@ ParsedCacheControl parse_cache_control(std::string_view raw) noexcept {
             cc.is_private = true;
         } else if (ascii_eq_ci(name, "public")) {
             cc.is_public = true;
-        } else if (ascii_eq_ci(name, "max-age") || ascii_eq_ci(name, "s-maxage")) {
-            if (!val.empty()) {
-                constexpr uint64_t kMaxU32 = static_cast<uint64_t>(UINT32_MAX);
-                uint64_t acc = 0ULL;
-                bool ok = true;
-                for (char ch : val) {
-                    if (ch < '0' || ch > '9') {
-                        ok = false;
-                        break;
-                    }
-                    const uint64_t digit = static_cast<uint64_t>(ch - '0');
-                    if (acc < kMaxU32) {
-                        acc = acc * static_cast<uint64_t>(kDecimalBase) + digit;
-                        if (acc > kMaxU32) acc = kMaxU32;
-                    }
-                }
-                if (ok) {
-                    const uint32_t clamped = static_cast<uint32_t>(acc);
-                    /* RFC 9111 §5.2.2.10: private/browser caches prefer max-age over s-maxage. */
-                    if (ascii_eq_ci(name, "max-age") || !cc.has_max_age) {
-                        cc.has_max_age = true;
-                        cc.max_age_sec = clamped;
-                    }
-                }
+        } else if (ascii_eq_ci(name, "max-age")) {
+            /* RFC 9111 §5.2.2.10: private browser caches honor max-age and ignore s-maxage. */
+            uint32_t clamped = 0U;
+            if (parse_u32_clamped(val, clamped)) {
+                cc.has_max_age = true;
+                cc.max_age_sec = clamped;
+            }
+        } else if (ascii_eq_ci(name, "stale-while-revalidate")) {
+            uint32_t clamped = 0U;
+            if (parse_u32_clamped(val, clamped)) {
+                cc.has_swr = true;
+                cc.swr_sec = clamped;
+            }
+        } else if (ascii_eq_ci(name, "min-fresh")) {
+            uint32_t clamped = 0U;
+            if (parse_u32_clamped(val, clamped)) {
+                cc.has_min_fresh = true;
+                cc.min_fresh_sec = clamped;
             }
         }
     }
+}
+
+ParsedCacheControl parse_all_response_cache_control(const std::vector<StoredHdr>& hdrs) noexcept {
+    ParsedCacheControl cc{};
+    for (const StoredHdr& h : hdrs) {
+        if (ascii_eq_ci(h.name, "Cache-Control")) {
+            merge_cache_control_line(h.value, cc);
+        }
+    }
     return cc;
+}
+
+ParsedCacheControl parse_all_request_cache_control(const GravityTransportRequest* req) noexcept {
+    ParsedCacheControl cc{};
+    if (req == nullptr || req->headers == nullptr) return cc;
+    for (size_t i = 0U; i < req->header_count; ++i) {
+        const std::string_view hn(
+            req->headers[i].name.data != nullptr ? req->headers[i].name.data : "",
+            req->headers[i].name.length);
+        if (ascii_eq_ci(hn, "Cache-Control") && req->headers[i].value.data != nullptr) {
+            merge_cache_control_line(
+                std::string_view(req->headers[i].value.data, req->headers[i].value.length), cc);
+        }
+    }
+    return cc;
+}
+
+std::string normalize_ows_value(std::string_view raw) {
+    const std::string_view trimmed = trim_ows(raw);
+    std::string out;
+    out.reserve(trimmed.size());
+    bool in_ws = false;
+    for (char c : trimmed) {
+        if (c == ' ' || c == '\t') {
+            if (!in_ws) {
+                out.push_back(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push_back(c);
+            in_ws = false;
+        }
+    }
+    return out;
 }
 
 /* RFC 9110 §5.6.7: Parse IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT") to epoch seconds. */
@@ -373,19 +454,48 @@ bool request_has_header(const GravityTransportRequest* req, std::string_view nam
 std::string find_request_header_value(const GravityTransportRequest* req,
                                       std::string_view name) {
     if (req == nullptr || req->headers == nullptr) return {};
+    std::string combined;
+    bool any = false;
     for (size_t i = 0U; i < req->header_count; ++i) {
         const std::string_view hn(
             req->headers[i].name.data != nullptr ? req->headers[i].name.data : "",
             req->headers[i].name.length);
-        if (ascii_eq_ci(hn, name) && req->headers[i].value.data != nullptr) {
-            return std::string(req->headers[i].value.data, req->headers[i].value.length);
+        if (ascii_eq_ci(hn, name)) {
+            if (any) combined.append(", ");
+            if (req->headers[i].value.data != nullptr) {
+                combined.append(normalize_ows_value(
+                    std::string_view(req->headers[i].value.data, req->headers[i].value.length)));
+            }
+            any = true;
         }
     }
-    return {};
+    return combined;
+}
+
+bool request_has_pragma_no_cache(const GravityTransportRequest* req) noexcept {
+    if (req == nullptr || req->headers == nullptr) return false;
+    for (size_t i = 0U; i < req->header_count; ++i) {
+        const std::string_view hn(
+            req->headers[i].name.data != nullptr ? req->headers[i].name.data : "",
+            req->headers[i].name.length);
+        if (!ascii_eq_ci(hn, "Pragma") || req->headers[i].value.data == nullptr) continue;
+        const std::string_view v(req->headers[i].value.data, req->headers[i].value.length);
+        size_t pos = 0U;
+        while (pos < v.size()) {
+            const size_t comma = v.find(',', pos);
+            const std::string_view tok = trim_ows(
+                comma == std::string_view::npos ? v.substr(pos) : v.substr(pos, comma - pos));
+            if (ascii_eq_ci(tok, "no-cache")) return true;
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1U;
+        }
+    }
+    return false;
 }
 
 struct TransportCacheEntry {
     std::string url_key;
+    std::string slot_key;
     uint16_t status_code = 0U;
     std::vector<StoredHdr> headers;
     std::vector<uint8_t> body;
@@ -398,14 +508,39 @@ struct TransportCacheEntry {
     bool immutable = false;
     SteadyClock::time_point stored_at{};
     int64_t freshness_lifetime_ms = 0LL;
+    int64_t swr_window_ms = 0LL;
 };
 
 struct TransportHttpCache {
     std::mutex mutex;
     std::list<TransportCacheEntry> lru_list;
-    std::unordered_map<std::string, std::list<TransportCacheEntry>::iterator> index;
+    std::unordered_map<std::string, std::list<TransportCacheEntry>::iterator> slot_index;
+    std::unordered_map<std::string, std::vector<std::string>> url_slots;
     size_t total_body_bytes = 0U;
 };
+
+void cache_erase_slot_locked(TransportHttpCache& cache, const std::string& slot_key) {
+    const auto sit = cache.slot_index.find(slot_key);
+    if (sit == cache.slot_index.end()) return;
+    const std::string url_key = sit->second->url_key;
+    cache.total_body_bytes -= sit->second->body.size();
+    cache.lru_list.erase(sit->second);
+    cache.slot_index.erase(sit);
+    if (const auto uit = cache.url_slots.find(url_key); uit != cache.url_slots.end()) {
+        auto& slots = uit->second;
+        slots.erase(std::remove(slots.begin(), slots.end(), slot_key), slots.end());
+        if (slots.empty()) cache.url_slots.erase(uit);
+    }
+}
+
+void cache_evict_url_locked(TransportHttpCache& cache, const std::string& url_key) {
+    const auto uit = cache.url_slots.find(url_key);
+    if (uit == cache.url_slots.end()) return;
+    const std::vector<std::string> slots = uit->second;
+    for (const std::string& sk : slots) {
+        cache_erase_slot_locked(cache, sk);
+    }
+}
 
 void cache_evict_to_limits_locked(TransportHttpCache& cache,
                                   size_t max_entries,
@@ -414,10 +549,8 @@ void cache_evict_to_limits_locked(TransportHttpCache& cache,
            (cache.lru_list.size() >= max_entries ||
             (reserve_bytes <= kMaxHttpCacheTotalBytes &&
              cache.total_body_bytes + reserve_bytes > kMaxHttpCacheTotalBytes))) {
-        const auto last_it = std::prev(cache.lru_list.end());
-        cache.total_body_bytes -= last_it->body.size();
-        cache.index.erase(last_it->url_key);
-        cache.lru_list.pop_back();
+        const std::string victim_slot = cache.lru_list.back().slot_key;
+        cache_erase_slot_locked(cache, victim_slot);
     }
 }
 
@@ -433,12 +566,43 @@ bool cache_entry_matches_vary(const TransportCacheEntry& entry,
 }
 
 bool cache_entry_is_fresh(const TransportCacheEntry& entry,
+                          const ParsedCacheControl& req_cc,
+                          bool req_pragma_no_cache,
                           SteadyClock::time_point now) noexcept {
-    if (entry.no_cache) return false;
+    if (entry.no_cache || req_cc.no_cache || req_pragma_no_cache) return false;
+    if (req_cc.has_max_age && req_cc.max_age_sec == 0U) return false;
     if (entry.freshness_lifetime_ms <= 0LL) return false;
     const int64_t age_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.stored_at).count();
-    return age_ms >= 0LL && age_ms < entry.freshness_lifetime_ms;
+    if (age_ms < 0LL || age_ms >= entry.freshness_lifetime_ms) return false;
+    if (req_cc.has_max_age && age_ms > static_cast<int64_t>(req_cc.max_age_sec) * kMsPerSecond) {
+        return false;
+    }
+    if (req_cc.has_min_fresh &&
+        (entry.freshness_lifetime_ms - age_ms) < static_cast<int64_t>(req_cc.min_fresh_sec) * kMsPerSecond) {
+        return false;
+    }
+    return true;
+}
+
+/* RFC 5861 §3: stale-while-revalidate window allows serving stale within [freshness, freshness + swr). */
+bool cache_entry_is_swr_usable(const TransportCacheEntry& entry,
+                               const ParsedCacheControl& req_cc,
+                               bool req_pragma_no_cache,
+                               SteadyClock::time_point now) noexcept {
+    if (entry.no_cache || entry.must_revalidate || entry.swr_window_ms <= 0LL) return false;
+    if (req_cc.no_cache || req_cc.no_store || req_pragma_no_cache || req_cc.has_min_fresh) {
+        return false;
+    }
+    if (req_cc.has_max_age && req_cc.max_age_sec == 0U) return false;
+    const int64_t age_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.stored_at).count();
+    if (age_ms < 0LL) return false;
+    if (req_cc.has_max_age && age_ms > static_cast<int64_t>(req_cc.max_age_sec) * kMsPerSecond) {
+        return false;
+    }
+    const int64_t swr_end_ms = entry.freshness_lifetime_ms + entry.swr_window_ms;
+    return age_ms >= entry.freshness_lifetime_ms && age_ms < swr_end_ms;
 }
 
 int64_t compute_freshness_lifetime_ms(const std::vector<StoredHdr>& hdrs,
@@ -525,6 +689,8 @@ void populate_cache_entry_metadata(TransportCacheEntry& entry,
     entry.immutable = cc.immutable;
     entry.stored_at = now;
     entry.freshness_lifetime_ms = compute_freshness_lifetime_ms(hdrs, cc);
+    entry.swr_window_ms =
+        cc.has_swr ? (static_cast<int64_t>(cc.swr_sec) * kMsPerSecond) : 0LL;
 
     if (const StoredHdr* et = find_stored_header(hdrs, "ETag")) {
         entry.etag = et->value;
@@ -535,9 +701,11 @@ void populate_cache_entry_metadata(TransportCacheEntry& entry,
 
     entry.vary_star = false;
     entry.vary_req_headers.clear();
-    if (const StoredHdr* vary = find_stored_header(hdrs, "Vary")) {
+    std::vector<std::string> vary_names;
+    for (const StoredHdr& h : hdrs) {
+        if (!ascii_eq_ci(h.name, "Vary")) continue;
         size_t pos = 0U;
-        const std::string_view vsv(vary->value);
+        const std::string_view vsv(h.value);
         while (pos < vsv.size()) {
             const size_t comma = vsv.find(',', pos);
             const std::string_view tok = trim_ows(
@@ -545,36 +713,57 @@ void populate_cache_entry_metadata(TransportCacheEntry& entry,
             pos = (comma == std::string_view::npos) ? vsv.size() : (comma + 1U);
             if (tok == "*") {
                 entry.vary_star = true;
-                entry.vary_req_headers.clear();
+                vary_names.clear();
                 break;
             }
             if (!tok.empty()) {
-                entry.vary_req_headers.emplace_back(ascii_lower(tok),
-                                                    find_request_header_value(req, tok));
+                vary_names.push_back(ascii_lower(tok));
             }
         }
+        if (entry.vary_star) break;
+    }
+    if (!entry.vary_star && !vary_names.empty()) {
+        std::sort(vary_names.begin(), vary_names.end());
+        vary_names.erase(std::unique(vary_names.begin(), vary_names.end()), vary_names.end());
+        for (const std::string& vn : vary_names) {
+            entry.vary_req_headers.emplace_back(vn, find_request_header_value(req, vn));
+        }
+    }
+    entry.slot_key = entry.url_key;
+    entry.slot_key.push_back('\0');
+    for (const auto& [k, v] : entry.vary_req_headers) {
+        entry.slot_key.append(k);
+        entry.slot_key.push_back('=');
+        entry.slot_key.append(v);
+        entry.slot_key.push_back('\x1F');
     }
 }
 
 void merge_304_headers(std::vector<StoredHdr>& cached_hdrs,
                        const std::vector<StoredHdr>& resp304_hdrs) {
+    std::vector<std::string> updated_lower;
+    updated_lower.reserve(resp304_hdrs.size());
     for (const StoredHdr& nh : resp304_hdrs) {
         if (ascii_eq_ci(nh.name, "Content-Length") ||
             ascii_eq_ci(nh.name, "Transfer-Encoding") ||
-            ascii_eq_ci(nh.name, "Connection")) {
+            ascii_eq_ci(nh.name, "Connection") ||
+            ascii_eq_ci(nh.name, "X-Content-Type-Options")) {
             continue;
         }
-        bool replaced = false;
-        for (StoredHdr& oh : cached_hdrs) {
-            if (ascii_eq_ci(oh.name, nh.name)) {
-                oh.value = nh.value;
-                replaced = true;
-                break;
-            }
+        updated_lower.push_back(ascii_lower(nh.name));
+    }
+    std::erase_if(cached_hdrs, [&](const StoredHdr& oh) {
+        const std::string olo = ascii_lower(oh.name);
+        return std::find(updated_lower.begin(), updated_lower.end(), olo) != updated_lower.end();
+    });
+    for (const StoredHdr& nh : resp304_hdrs) {
+        if (ascii_eq_ci(nh.name, "Content-Length") ||
+            ascii_eq_ci(nh.name, "Transfer-Encoding") ||
+            ascii_eq_ci(nh.name, "Connection") ||
+            ascii_eq_ci(nh.name, "X-Content-Type-Options")) {
+            continue;
         }
-        if (!replaced) {
-            cached_hdrs.push_back(nh);
-        }
+        cached_hdrs.push_back(nh);
     }
 }
 
@@ -1636,12 +1825,7 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
     if (cache_active && is_unsafe_http_method(req->method) && !url_key.empty()) {
         /* RFC 9111 §4.4: Unsafe methods invalidate stored responses for the target URI. */
         std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
-        const auto it = tr->http_cache.index.find(url_key);
-        if (it != tr->http_cache.index.end()) {
-            tr->http_cache.total_body_bytes -= it->second->body.size();
-            tr->http_cache.lru_list.erase(it->second);
-            tr->http_cache.index.erase(it);
-        }
+        cache_evict_url_locked(tr->http_cache, url_key);
     }
 
     const bool can_cache_get =
@@ -1652,25 +1836,31 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         !request_has_header(req, "If-Modified-Since");
 
     ParsedCacheControl req_cc{};
+    bool req_pragma_no_cache = false;
     if (can_cache_get) {
-        const std::string rcc_str = find_request_header_value(req, "Cache-Control");
-        if (!rcc_str.empty()) req_cc = parse_cache_control(rcc_str);
+        req_cc = parse_all_request_cache_control(req);
+        req_pragma_no_cache = !req_cc.present && request_has_pragma_no_cache(req);
     }
 
     std::vector<StoredHdr> extra_cond_headers;
+    std::string reval_slot_key;
     bool had_revalidatable_entry = false;
     if (can_cache_get && !req_cc.no_store) {
         std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
-        const auto it = tr->http_cache.index.find(url_key);
-        if (it != tr->http_cache.index.end()) {
-            auto entry_it = it->second;
-            if (cache_entry_matches_vary(*entry_it, req)) {
-                const SteadyClock::time_point now = SteadyClock::now();
-                const bool fresh = cache_entry_is_fresh(*entry_it, now) &&
-                                   !req_cc.no_cache &&
-                                   !(req_cc.has_max_age && req_cc.max_age_sec == 0U);
-                if (fresh) {
-                    /* Promote to MRU head on fresh hit. */
+        const auto uit = tr->http_cache.url_slots.find(url_key);
+        if (uit != tr->http_cache.url_slots.end()) {
+            const SteadyClock::time_point now = SteadyClock::now();
+            for (const std::string& sk : uit->second) {
+                const auto sit = tr->http_cache.slot_index.find(sk);
+                if (sit == tr->http_cache.slot_index.end()) continue;
+                auto entry_it = sit->second;
+                if (!cache_entry_matches_vary(*entry_it, req)) continue;
+
+                const bool fresh = cache_entry_is_fresh(*entry_it, req_cc, req_pragma_no_cache, now);
+                const bool swr_ok =
+                    !fresh && cache_entry_is_swr_usable(*entry_it, req_cc, req_pragma_no_cache, now);
+                if (fresh || swr_ok) {
+                    /* Promote to MRU head on fresh or SWR hit. */
                     tr->http_cache.lru_list.splice(tr->http_cache.lru_list.begin(),
                                                    tr->http_cache.lru_list, entry_it);
                     std::vector<StoredHdr> hdr_copy = entry_it->headers;
@@ -1679,13 +1869,16 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
                     return finalize_response(tr->allocator, sc, std::move(hdr_copy),
                                              body_copy, out_resp);
                 }
-                if (!entry_it->etag.empty()) {
-                    extra_cond_headers.push_back(StoredHdr{"If-None-Match", entry_it->etag});
-                    had_revalidatable_entry = true;
-                }
-                if (!entry_it->last_modified.empty()) {
-                    extra_cond_headers.push_back(
-                        StoredHdr{"If-Modified-Since", entry_it->last_modified});
+                if (!had_revalidatable_entry &&
+                    (!entry_it->etag.empty() || !entry_it->last_modified.empty())) {
+                    if (!entry_it->etag.empty()) {
+                        extra_cond_headers.push_back(StoredHdr{"If-None-Match", entry_it->etag});
+                    }
+                    if (!entry_it->last_modified.empty()) {
+                        extra_cond_headers.push_back(
+                            StoredHdr{"If-Modified-Since", entry_it->last_modified});
+                    }
+                    reval_slot_key = sk;
                     had_revalidatable_entry = true;
                 }
             }
@@ -1705,63 +1898,118 @@ GravityStatus execute_backend_ex(const GravityNetCurlTransport* tr,
         const SteadyClock::time_point now = SteadyClock::now();
         if (status_code == kHttpStatusNotModified && had_revalidatable_entry) {
             std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
-            const auto it = tr->http_cache.index.find(url_key);
-            if (it != tr->http_cache.index.end()) {
-                auto entry_it = it->second;
+            const auto sit = tr->http_cache.slot_index.find(reval_slot_key);
+            if (sit != tr->http_cache.slot_index.end()) {
+                auto entry_it = sit->second;
                 merge_304_headers(entry_it->headers, resp_hdrs);
-                const StoredHdr* cc_hdr = find_stored_header(entry_it->headers, "Cache-Control");
-                const ParsedCacheControl resp_cc =
-                    cc_hdr != nullptr ? parse_cache_control(cc_hdr->value) : ParsedCacheControl{};
+                const ParsedCacheControl resp_cc = parse_all_response_cache_control(entry_it->headers);
                 std::vector<StoredHdr> merged_hdrs = entry_it->headers;
                 const std::vector<uint8_t> cached_body = entry_it->body;
                 const uint16_t cached_status = entry_it->status_code;
                 if (resp_cc.no_store) {
                     /* RFC 9111 §3.2: evict stored representation when 304 forbids caching. */
-                    tr->http_cache.total_body_bytes -= entry_it->body.size();
-                    tr->http_cache.lru_list.erase(entry_it);
-                    tr->http_cache.index.erase(it);
+                    cache_erase_slot_locked(tr->http_cache, reval_slot_key);
                 } else {
+                    const std::string old_slot = entry_it->slot_key;
                     populate_cache_entry_metadata(*entry_it, req, entry_it->headers, resp_cc, now);
-                    tr->http_cache.lru_list.splice(tr->http_cache.lru_list.begin(),
-                                                   tr->http_cache.lru_list, entry_it);
+                    if (entry_it->vary_star) {
+                        cache_erase_slot_locked(tr->http_cache, old_slot);
+                    } else {
+                        if (entry_it->slot_key != old_slot) {
+                            const std::string new_slot = entry_it->slot_key;
+                            tr->http_cache.slot_index.erase(old_slot);
+                            if (const auto dup = tr->http_cache.slot_index.find(new_slot);
+                                dup != tr->http_cache.slot_index.end()) {
+                                cache_erase_slot_locked(tr->http_cache, new_slot);
+                            }
+                            tr->http_cache.slot_index[new_slot] = entry_it;
+                            auto& slots = tr->http_cache.url_slots[url_key];
+                            std::replace(slots.begin(), slots.end(), old_slot, new_slot);
+                        }
+                        tr->http_cache.lru_list.splice(tr->http_cache.lru_list.begin(),
+                                                       tr->http_cache.lru_list, entry_it);
+                    }
                 }
                 return finalize_response(tr->allocator, cached_status, std::move(merged_hdrs),
                                          cached_body, out_resp);
             }
         } else if (status_code >= kHttpStatusOkMin && status_code < kHttpStatusRedirectMin &&
                    resp_body.size() <= kMaxHttpCacheTotalBytes) {
-            const StoredHdr* cc_hdr = find_stored_header(resp_hdrs, "Cache-Control");
-            const ParsedCacheControl resp_cc =
-                cc_hdr != nullptr ? parse_cache_control(cc_hdr->value) : ParsedCacheControl{};
-            const int64_t fresh_ms = compute_freshness_lifetime_ms(resp_hdrs, resp_cc);
-            const bool has_validator =
-                find_stored_header(resp_hdrs, "ETag") != nullptr ||
-                find_stored_header(resp_hdrs, "Last-Modified") != nullptr;
-            if (!resp_cc.no_store && (fresh_ms > 0LL || has_validator)) {
-                TransportCacheEntry entry{};
-                entry.url_key = url_key;
-                entry.status_code = status_code;
-                entry.headers = resp_hdrs;
-                entry.body = resp_body;
-                populate_cache_entry_metadata(entry, req, resp_hdrs, resp_cc, now);
-                if (!entry.vary_star) {
-                    std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
-                    const auto existing = tr->http_cache.index.find(url_key);
-                    if (existing != tr->http_cache.index.end()) {
-                        tr->http_cache.total_body_bytes -= existing->second->body.size();
-                        tr->http_cache.lru_list.erase(existing->second);
-                        tr->http_cache.index.erase(existing);
+            const ParsedCacheControl resp_cc = parse_all_response_cache_control(resp_hdrs);
+            if (resp_cc.no_store) {
+                /* RFC 9111 §3: no-store must not be cached and evicts stale prior representations. */
+                std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+                cache_evict_url_locked(tr->http_cache, url_key);
+            } else {
+                const int64_t fresh_ms = compute_freshness_lifetime_ms(resp_hdrs, resp_cc);
+                const bool has_validator =
+                    find_stored_header(resp_hdrs, "ETag") != nullptr ||
+                    find_stored_header(resp_hdrs, "Last-Modified") != nullptr;
+                const bool swr_cacheable =
+                    resp_cc.has_swr && resp_cc.swr_sec > 0U && !resp_cc.must_revalidate && !resp_cc.no_cache;
+                if (fresh_ms > 0LL || swr_cacheable || has_validator) {
+                    TransportCacheEntry entry{};
+                    entry.url_key = url_key;
+                    entry.status_code = status_code;
+                    entry.headers = resp_hdrs;
+                    entry.body = resp_body;
+                    populate_cache_entry_metadata(entry, req, resp_hdrs, resp_cc, now);
+                    if (entry.vary_star) {
+                        std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+                        cache_evict_url_locked(tr->http_cache, url_key);
+                    } else {
+                        std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+                        const std::string slot_key = entry.slot_key;
+                        if (tr->http_cache.slot_index.contains(slot_key)) {
+                            cache_erase_slot_locked(tr->http_cache, slot_key);
+                        }
+                        for (;;) {
+                            const auto uit = tr->http_cache.url_slots.find(url_key);
+                            if (uit == tr->http_cache.url_slots.end() ||
+                                uit->second.size() < kMaxCacheVariantsPerUrl ||
+                                uit->second.empty()) {
+                                break;
+                            }
+                            const std::string oldest = uit->second.front();
+                            cache_erase_slot_locked(tr->http_cache, oldest);
+                        }
+                        const size_t max_entries =
+                            std::max<size_t>(1U, static_cast<size_t>(tr->eff_max_http_cache_entries));
+                        cache_evict_to_limits_locked(tr->http_cache, max_entries, entry.body.size());
+                        const size_t bsz = entry.body.size();
+                        tr->http_cache.lru_list.push_front(std::move(entry));
+                        tr->http_cache.slot_index[slot_key] = tr->http_cache.lru_list.begin();
+                        tr->http_cache.url_slots[url_key].push_back(slot_key);
+                        tr->http_cache.total_body_bytes += bsz;
                     }
-                    const size_t max_entries =
-                        std::max<size_t>(1U, static_cast<size_t>(tr->eff_max_http_cache_entries));
-                    cache_evict_to_limits_locked(tr->http_cache, max_entries, entry.body.size());
-                    const size_t bsz = entry.body.size();
-                    tr->http_cache.lru_list.push_front(std::move(entry));
-                    tr->http_cache.index[url_key] = tr->http_cache.lru_list.begin();
-                    tr->http_cache.total_body_bytes += bsz;
                 }
             }
         }
+    }
+
+    if (cache_active && is_unsafe_http_method(req->method) &&
+        status_code >= kHttpStatusOkMin && status_code < kHttpStatusClientErrorMin) {
+        auto invalidate_same_origin_rel = [&](std::string_view hname) {
+            const StoredHdr* h = find_stored_header(resp_hdrs, hname);
+            if (h == nullptr || h->value.empty()) return;
+            GravityUrl* rel_u = nullptr;
+            if (gravity_url_parse(h->value.data(), h->value.size(), req->url, tr->allocator, &rel_u) ==
+                    GRAVITY_OK &&
+                rel_u != nullptr) {
+                const GravityOrigin req_orig = gravity_url_origin(req->url);
+                const GravityOrigin rel_orig = gravity_url_origin(rel_u);
+                if (gravity_origin_same(&req_orig, &rel_orig)) {
+                    const GravityStrSpan rhref = gravity_url_href(rel_u);
+                    if (rhref.data != nullptr && rhref.length > 0U) {
+                        std::lock_guard<std::mutex> lock(tr->http_cache.mutex);
+                        cache_evict_url_locked(tr->http_cache, std::string(rhref.data, rhref.length));
+                    }
+                }
+                gravity_url_destroy(rel_u);
+            }
+        };
+        invalidate_same_origin_rel("Location");
+        invalidate_same_origin_rel("Content-Location");
     }
 
     return finalize_response(tr->allocator, status_code, std::move(resp_hdrs), resp_body, out_resp);
