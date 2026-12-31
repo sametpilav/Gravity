@@ -2,6 +2,7 @@
 #include "test_harness.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -837,6 +838,210 @@ int test_w2_anchor_contain_display_and_float_clearance() {
     return 0;
 }
 
+int test_s3_t05_subgrid_crashtest_webkit_box_anchored_and_vert_table() {
+    /* 1. CSS Grid Level 2 §2.1: nested inline-grid subgrid with multiple items must clamp
+     *    tracks without OOB vector writes (regression for subgrid-reflow-root crashtest),
+     *    and negative-start subgrid placement must preserve exact end line before clamping. */
+    {
+        constexpr std::string_view kSubgridHtml = R"HTML(<!DOCTYPE html><html><body style="margin:0">
+          <div style="display:grid">
+            <div id="sg_crash" style="display:inline-grid; grid-template-rows:subgrid; grid-template-columns:40px">
+              <div id="sg_c1" style="height:20px">A</div>
+              <div id="sg_c2" style="height:20px">B</div>
+              <div id="sg_c3" style="height:20px">C</div>
+            </div>
+          </div>
+          <div style="display:grid; grid-template-columns:30px 30px 30px 30px; grid-template-rows:20px">
+            <div style="display:grid; grid-column:1 / 5; grid-template-columns:subgrid">
+              <div id="sg_neg" style="grid-column:-6 / span 5; height:20px"></div>
+            </div>
+          </div>
+        </body></html>)HTML";
+        auto page = create_test_page(kSubgridHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        GravityLayoutBoxView v_sg{}, v_c1{}, v_c2{}, v_c3{}, v_neg{};
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sg_crash", v_sg));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sg_c1", v_c1));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sg_c2", v_c2));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sg_c3", v_c3));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "sg_neg", v_neg));
+        constexpr float kSubgridColPx = 40.0F;
+        constexpr float kExpectedClampedSpanW = 120.0F; /* 4 tracks * 30px (-6 -> col -1, span 5 -> end 4 -> clamped [0,4]) */
+        GRAVITY_TEST_CHECK(near_f(v_c1.border_box.width, kSubgridColPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(v_sg.border_box.width >= kSubgridColPx - kLayoutTol);
+        GRAVITY_TEST_CHECK(near_f(v_c1.border_box.y, v_c2.border_box.y, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_c2.border_box.y, v_c3.border_box.y, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(v_neg.border_box.width, kExpectedClampedSpanW, kLayoutTol));
+    }
+
+    /* 2. CSS Anchor Positioning 2 §2 / CSS Containment 3 §2.1: container-type: anchored
+     *    (standalone or combined with inline-size/size) implies style containment (counter isolation). */
+    {
+        constexpr std::string_view kAnchoredHtml = R"HTML(<!DOCTYPE html><html><head><style>
+          .outer { counter-reset: k 0; }
+          .inc::before { counter-increment: k 1; content: counter(k); }
+          #ct_anch { container-type: anchored; }
+          #ct_combo { container-type: inline-size anchored; }
+        </style></head><body style="margin:0">
+          <div class="outer">
+            <div id="k1" class="inc"></div>
+            <div id="ct_anch"><div id="k_in" class="inc"></div></div>
+            <div id="ct_combo"><div id="k_combo" class="inc"></div></div>
+            <div id="k2" class="inc"></div>
+          </div>
+        </body></html>)HTML";
+        auto page = create_test_page(kAnchoredHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        const GravityDocument* doc = gravity_page_document(page.handle());
+        const GravityStyleTree* styles = gravity_page_styles(page.handle());
+        const GravityLayoutTree* lyt = gravity_page_layout(page.handle());
+        GRAVITY_TEST_CHECK(doc != nullptr && styles != nullptr && lyt != nullptr);
+
+        const GravityComputedStyleExt* ex_anch =
+            gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ct_anch"));
+        const GravityComputedStyleExt* ex_combo =
+            gravity_css_style_ext_for_node(styles, find_element_by_id(doc, "ct_combo"));
+        GRAVITY_TEST_CHECK(ex_anch != nullptr &&
+                           ex_anch->container_type == GRAVITY_CONTAINER_NORMAL &&
+                           (ex_anch->contain_flags & GRAVITY_CONTAIN_STYLE) != 0U);
+        GRAVITY_TEST_CHECK(ex_combo != nullptr &&
+                           ex_combo->container_type == GRAVITY_CONTAINER_INLINE_SIZE &&
+                           (ex_combo->contain_flags & GRAVITY_CONTAIN_STYLE) != 0U);
+
+        auto first_text_in = [&](std::string_view id) -> std::string {
+            const GravityNodeId nid = find_element_by_id(doc, id);
+            if (nid == GRAVITY_NODE_INVALID) return {};
+            const GravityBoxId bid = gravity_layout_box_for_node(lyt, nid);
+            if (bid == GRAVITY_BOX_INVALID) return {};
+            const size_t n = gravity_layout_box_count(lyt);
+            for (size_t bi = 1U; bi <= n; ++bi) {
+                GravityLayoutBoxView bv{};
+                if (!gravity_layout_get_box(lyt, static_cast<GravityBoxId>(bi), &bv)) continue;
+                if (bv.kind != GRAVITY_BOX_TEXT || bv.text.data == nullptr || bv.text.length == 0U) {
+                    continue;
+                }
+                for (GravityBoxId a = bv.parent; a != GRAVITY_BOX_INVALID;) {
+                    if (a == bid) return std::string(bv.text.data, bv.text.length);
+                    GravityLayoutBoxView av{};
+                    if (!gravity_layout_get_box(lyt, a, &av)) break;
+                    a = av.parent;
+                }
+            }
+            return {};
+        };
+        GRAVITY_TEST_CHECK(first_text_in("k1") == "1");
+        GRAVITY_TEST_CHECK(first_text_in("k_in") == "1");
+        GRAVITY_TEST_CHECK(first_text_in("k_combo") == "1");
+        GRAVITY_TEST_CHECK(first_text_in("k2") == "2");
+    }
+
+    /* 3. WHATWG Compatibility §3.3 / CSS Flexbox §4.5: legacy -webkit-box & -webkit-inline-box
+     *    suppress automatic minimum sizing on flex items except non-compressible <fieldset>. */
+    {
+        constexpr std::string_view kWebkitBoxHtml = R"HTML(<!DOCTYPE html><html><head><style>
+          .wb_row { display: -webkit-box; width: 50px; height: 50px; }
+          .wb_col { display: -webkit-inline-box; -webkit-box-orient: vertical; width: 50px; height: 50px; }
+          .wb_row > *, .wb_col > * { display: block; -webkit-box-flex: 1; border: 0; padding: 0; margin: 0; }
+        </style></head><body style="margin:0">
+          <div class="wb_row"><svg id="wb_r_svg" width="300" height="100"></svg></div>
+          <div class="wb_row"><canvas id="wb_r_cvs" width="300" height="100"></canvas></div>
+          <div class="wb_row"><img id="wb_r_img" src="data:image/svg+xml,<svg width='300' height='100' xmlns='http://www.w3.org/2000/svg'></svg>"></div>
+          <div class="wb_row"><fieldset id="wb_r_fs"><div style="width:140px;height:10px"></div></fieldset></div>
+          <div class="wb_col"><svg id="wb_c_svg" width="100" height="300"></svg></div>
+          <div class="wb_col"><canvas id="wb_c_cvs" width="100" height="300"></canvas></div>
+          <div class="wb_col"><img id="wb_c_img" src="data:image/svg+xml,<svg width='100' height='300' xmlns='http://www.w3.org/2000/svg'></svg>"></div>
+          <div class="wb_col"><fieldset id="wb_c_fs"><div style="width:10px;height:140px"></div></fieldset></div>
+        </body></html>)HTML";
+        auto page = create_test_page(kWebkitBoxHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        GravityLayoutBoxView v{};
+        constexpr float kWebkitBoxCapPx = 50.0F;
+        constexpr float kFieldsetMinPx = 140.0F;
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_r_svg", v) &&
+                           near_f(v.border_box.width, kWebkitBoxCapPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_r_cvs", v) &&
+                           near_f(v.border_box.width, kWebkitBoxCapPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_r_img", v) &&
+                           near_f(v.border_box.width, kWebkitBoxCapPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_r_fs", v) &&
+                           v.border_box.width >= kFieldsetMinPx - kLayoutTol);
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_c_svg", v) &&
+                           near_f(v.border_box.height, kWebkitBoxCapPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_c_cvs", v) &&
+                           near_f(v.border_box.height, kWebkitBoxCapPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_c_img", v) &&
+                           near_f(v.border_box.height, kWebkitBoxCapPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "wb_c_fs", v) &&
+                           v.border_box.height >= kFieldsetMinPx - kLayoutTol);
+    }
+
+    /* 4. CSS Writing Modes 3 §4.1 & CSS Tables 3: vertical table min-content inline shrink
+     *    under definite height + orthogonal table cell vertical-align in both directions. */
+    {
+        constexpr std::string_view kVertTblHtml = R"HTML(<!DOCTYPE html><html><body style="margin:0">
+          <table id="vt_cap" style="writing-mode:vertical-rl; height:120px; border-spacing:0; font-size:20px; line-height:1">
+            <tr>
+              <td style="padding:0">AAA BBB CCC DDD EEE</td>
+              <td style="padding:0">FFF GGG HHH</td>
+            </tr>
+          </table>
+          <table style="writing-mode:vertical-rl; height:300px; border-spacing:0">
+            <tr>
+              <td style="writing-mode:horizontal-tb; height:100px; width:80px; padding:0; vertical-align:top">
+                <div id="vh_top" style="width:20px; height:20px"></div>
+              </td>
+              <td style="writing-mode:horizontal-tb; height:100px; width:80px; padding:0; vertical-align:middle">
+                <div id="vh_mid" style="width:20px; height:20px"></div>
+              </td>
+              <td style="writing-mode:horizontal-tb; height:100px; width:80px; padding:0; vertical-align:bottom">
+                <div id="vh_bot" style="width:20px; height:20px"></div>
+              </td>
+            </tr>
+          </table>
+          <table style="writing-mode:horizontal-tb; width:300px; border-spacing:0">
+            <tr>
+              <td style="writing-mode:vertical-rl; width:100px; height:80px; padding:0; vertical-align:top">
+                <div id="hv_top" style="width:20px; height:20px"></div>
+              </td>
+              <td style="writing-mode:vertical-rl; width:100px; height:80px; padding:0; vertical-align:middle">
+                <div id="hv_mid" style="width:20px; height:20px"></div>
+              </td>
+              <td style="writing-mode:vertical-rl; width:100px; height:80px; padding:0; vertical-align:bottom">
+                <div id="hv_bot" style="width:20px; height:20px"></div>
+              </td>
+            </tr>
+          </table>
+        </body></html>)HTML";
+        auto page = create_test_page(kVertTblHtml);
+        GRAVITY_TEST_CHECK(page.valid());
+        GravityLayoutBoxView v_cap{}, vh_top{}, vh_mid{}, vh_bot{}, hv_top{}, hv_mid{}, hv_bot{};
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "vt_cap", v_cap));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "vh_top", vh_top));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "vh_mid", vh_mid));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "vh_bot", vh_bot));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "hv_top", hv_top));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "hv_mid", hv_mid));
+        GRAVITY_TEST_CHECK(get_box_view_by_id(page, "hv_bot", hv_bot));
+
+        constexpr float kVertTblDefHeightPx = 120.0F;
+        constexpr float kOrthCellStridePx = 100.0F;
+        constexpr float kValignStepPx = 40.0F; /* (100 - 20) / 2 */
+        GRAVITY_TEST_CHECK(near_f(v_cap.border_box.height, kVertTblDefHeightPx, kLayoutTol));
+        /* Horizontal cells inside vertical-rl table: vertical-align shifts along physical Y within each 100px cell. */
+        const float vh_mid_y_delta = (vh_mid.border_box.y - vh_top.border_box.y) - kOrthCellStridePx;
+        const float vh_bot_y_delta = (vh_bot.border_box.y - vh_top.border_box.y) - (kOrthCellStridePx * kArTwo);
+        GRAVITY_TEST_CHECK(near_f(vh_mid_y_delta, kValignStepPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(vh_bot_y_delta, kValignStepPx * kArTwo, kLayoutTol));
+        /* Vertical-rl cells inside horizontal-tb table: top=right (+80), middle (+40), bottom=left (+0) within each 100px cell. */
+        const float hv_mid_rel_x = (hv_mid.border_box.x - hv_top.border_box.x) - kOrthCellStridePx;
+        const float hv_bot_rel_x = (hv_bot.border_box.x - hv_top.border_box.x) - (kOrthCellStridePx * kArTwo);
+        GRAVITY_TEST_CHECK(near_f(hv_mid_rel_x, -kValignStepPx, kLayoutTol));
+        GRAVITY_TEST_CHECK(near_f(hv_bot_rel_x, -(kValignStepPx * kArTwo), kLayoutTol));
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -847,5 +1052,6 @@ int main() {
     GRAVITY_RUN_TEST(test_css_anchor_positioning1);
     GRAVITY_RUN_TEST(test_whatwg_compat_webkit_aliases);
     GRAVITY_RUN_TEST(test_w2_anchor_contain_display_and_float_clearance);
+    GRAVITY_RUN_TEST(test_s3_t05_subgrid_crashtest_webkit_box_anchored_and_vert_table);
     GRAVITY_TEST_SUMMARY();
 }

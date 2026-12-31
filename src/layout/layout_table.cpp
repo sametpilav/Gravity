@@ -2335,11 +2335,18 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
             col_min_heights[c] = std::max(col_min_heights[c], col_hints[c].min_w);
         }
     }
+    const bool table_has_inline_cap =
+        has_definite_height ||
+        (tbox.style.max_height.unit != GRAVITY_LEN_NONE && tbox.style.max_height.unit != GRAVITY_LEN_AUTO);
+    std::vector<float> cell_min_h(cells.size(), kZeroPx);
     for (size_t ci = 0U; ci < cells.size(); ++ci) {
         const TableCellEntry& ce = cells[ci];
         BoxRecord& cb = tree->boxes[ce.box];
         const GravityCssLength saved_w = cb.style.width;
         const GravityCssLength saved_h = cb.style.height;
+        const GravityCssBoxSizing saved_bs = cb.style.box_sizing;
+        const GravityComputedStyleExt* ce_ex = box_ext(tree, ce.box);
+        const bool cell_is_vert = (ce_ex != nullptr && is_vertical_writing_mode(ce_ex->writing_mode));
         const bool cell_has_pct_w1 =
             (cb.style.width.unit == GRAVITY_LEN_PERCENT ||
              (cb.style.width.unit == GRAVITY_LEN_CALC && std::fabs(cb.style.width.percent) > kTableEps));
@@ -2347,43 +2354,95 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
             (cb.style.width.unit != GRAVITY_LEN_AUTO && cb.style.width.unit != GRAVITY_LEN_NONE) &&
             (!cell_has_pct_w1 || has_definite_width);
         const float cell_avail_w1 = cell_has_pct_w1 ? content_width : kZeroPx;
-        float min_ch_need = 0.0F;
-        if (has_definite_height &&
-            cb.style.height.unit != GRAVITY_LEN_AUTO && cb.style.height.unit != GRAVITY_LEN_NONE) {
+        float min_ch_need = kZeroPx;
+        bool has_vert_min_probe = false;
+        if (table_has_inline_cap && cell_is_vert) {
+            /* CSS Tables 3 §4.1 / CSS Writing Modes 3 §7.1: measure the vertical cell's min-content
+             * inline-size (physical height) by probing with a zero inline content budget so breakable
+             * vertical runs wrap to their longest unbreakable inline segment. */
+            cb.style.height = GravityCssLength{GRAVITY_LEN_PX, kZeroPx, kZeroPx};
+            cb.style.box_sizing = GRAVITY_BOX_SIZING_CONTENT_BOX;
+            cb.content_box = GravityRect{kZeroPx, kZeroPx, kZeroPx, kZeroPx};
+            layout_box_node(tree, styles, ce.box, cell_avail_w1, kZeroPx, cell_has_def_w1, opts, depth + 1U);
+            const BoxRecord& pcb = tree->boxes[ce.box];
+            const float probe_v_chrome =
+                pcb.padding.top + pcb.padding.bottom + pcb.border.top + pcb.border.bottom;
+            float min_cy = std::numeric_limits<float>::infinity();
+            float max_cy = -std::numeric_limits<float>::infinity();
+            float max_child_h = kZeroPx;
+            for (GravityBoxId ch = pcb.first_child; ch != GRAVITY_BOX_INVALID;
+                 ch = tree->boxes[ch].next_sibling) {
+                const BoxRecord& chb = tree->boxes[ch];
+                if (is_out_of_flow(chb)) continue;
+                const float ch_top = chb.border_box.y - chb.margin.top;
+                const float ch_bot = chb.border_box.y + chb.border_box.height + chb.margin.bottom;
+                min_cy = std::min(min_cy, ch_top);
+                max_cy = std::max(max_cy, ch_bot);
+                max_child_h = std::max(max_child_h,
+                                       chb.border_box.height + chb.margin.top + chb.margin.bottom);
+            }
+            const float span_cy =
+                (std::isfinite(min_cy) && std::isfinite(max_cy) && max_cy > min_cy)
+                    ? (max_cy - min_cy)
+                    : kZeroPx;
+            min_ch_need = std::max(max_child_h, span_cy) + probe_v_chrome;
+            if ((pcb.style.min_height.unit == GRAVITY_LEN_PX ||
+                 (pcb.style.min_height.unit == GRAVITY_LEN_CALC && !len_contains_pct(pcb.style.min_height)))) {
+                float minh = resolve_box_prop_px(tree, ce.box, "min-height", pcb.style.min_height, h_basis, kZeroPx);
+                if (saved_bs == GRAVITY_BOX_SIZING_CONTENT_BOX) minh += probe_v_chrome;
+                min_ch_need = std::max(min_ch_need, minh);
+            }
+            has_vert_min_probe = true;
+            tree->boxes[ce.box].style.height = saved_h;
+            tree->boxes[ce.box].style.box_sizing = saved_bs;
+        } else if (has_definite_height &&
+                   cb.style.height.unit != GRAVITY_LEN_AUTO && cb.style.height.unit != GRAVITY_LEN_NONE) {
             cb.style.height = GravityCssLength{GRAVITY_LEN_AUTO, 0.0F, kZeroPx};
             cb.content_box = GravityRect{kZeroPx, kZeroPx, kZeroPx, kZeroPx};
             layout_box_node(tree, styles, ce.box, cell_avail_w1, 0.0F, cell_has_def_w1, opts, depth + 1U);
             min_ch_need = tree->boxes[ce.box].border_box.height;
-            cb.style.height = saved_h;
+            tree->boxes[ce.box].style.height = saved_h;
         }
-        cb.content_box = GravityRect{kZeroPx, kZeroPx, kZeroPx, kZeroPx};
+        tree->boxes[ce.box].content_box = GravityRect{kZeroPx, kZeroPx, kZeroPx, kZeroPx};
         layout_box_node(tree, styles, ce.box, content_width, has_definite_height ? content_height : 0.0F,
                         has_definite_width, opts, depth + 1U);
         float ch_need = tree->boxes[ce.box].border_box.height;
-        if (min_ch_need <= kTableEps) min_ch_need = ch_need;
         const float c_v_pad_brd = tree->boxes[ce.box].padding.top + tree->boxes[ce.box].padding.bottom +
                                   tree->boxes[ce.box].border.top + tree->boxes[ce.box].border.bottom;
-        if (cb.style.height.unit == GRAVITY_LEN_PX || cb.style.height.unit == GRAVITY_LEN_CALC) {
-            float eh = resolve_box_prop_px(tree, ce.box, "height", cb.style.height, h_basis, 0.0F);
-            if (cb.style.box_sizing == GRAVITY_BOX_SIZING_CONTENT_BOX) eh += c_v_pad_brd;
+        if (tree->boxes[ce.box].style.height.unit == GRAVITY_LEN_PX ||
+            tree->boxes[ce.box].style.height.unit == GRAVITY_LEN_CALC) {
+            float eh = resolve_box_prop_px(tree, ce.box, "height", tree->boxes[ce.box].style.height, h_basis, 0.0F);
+            if (tree->boxes[ce.box].style.box_sizing == GRAVITY_BOX_SIZING_CONTENT_BOX) eh += c_v_pad_brd;
             ch_need = std::max(ch_need, eh);
-        } else {
-            min_ch_need = std::max(min_ch_need, ch_need);
         }
-        cb.style.width = saved_w;
-        cb.style.height = saved_h;
+        if (has_vert_min_probe) {
+            min_ch_need = std::min(ch_need, std::max(min_ch_need, c_v_pad_brd));
+        } else {
+            if (min_ch_need <= kTableEps) min_ch_need = ch_need;
+            if (tree->boxes[ce.box].style.height.unit != GRAVITY_LEN_PX &&
+                tree->boxes[ce.box].style.height.unit != GRAVITY_LEN_CALC) {
+                min_ch_need = std::max(min_ch_need, ch_need);
+            }
+        }
+        tree->boxes[ce.box].style.width = saved_w;
+        tree->boxes[ce.box].style.height = saved_h;
+        tree->boxes[ce.box].style.box_sizing = saved_bs;
+        cell_min_h[ci] = std::min(ch_need, min_ch_need);
         if (ce.colspan == 1U && ce.col < num_cols && !(ce.col < col_hints.size() && col_hints[ce.col].collapsed)) {
             col_heights[ce.col] = std::max(col_heights[ce.col], ch_need);
-            col_min_heights[ce.col] = std::max(col_min_heights[ce.col], std::min(ch_need, min_ch_need));
+            col_min_heights[ce.col] = std::max(col_min_heights[ce.col], cell_min_h[ci]);
         }
     }
-    for (const TableCellEntry& ce : cells) {
+    for (size_t ci = 0U; ci < cells.size(); ++ci) {
+        const TableCellEntry& ce = cells[ci];
         if (ce.colspan <= 1U) continue;
         float sp_h = inline_gap * static_cast<float>(ce.colspan - 1U);
+        float sp_min_h = inline_gap * static_cast<float>(ce.colspan - 1U);
         size_t vis = 0U;
         for (size_t c = ce.col; c < ce.col + ce.colspan && c < num_cols; ++c) {
             if (c >= col_hints.size() || !col_hints[c].collapsed) {
                 sp_h += col_heights[c];
+                sp_min_h += col_min_heights[c];
                 ++vis;
             }
         }
@@ -2392,6 +2451,16 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
             const float add = (need - sp_h) / static_cast<float>(vis);
             for (size_t c = ce.col; c < ce.col + ce.colspan && c < num_cols; ++c) {
                 if (c >= col_hints.size() || !col_hints[c].collapsed) col_heights[c] += add;
+            }
+        }
+        const float min_need = cell_min_h[ci];
+        if (vis > 0U && min_need > sp_min_h + kTableEps) {
+            const float add_min = (min_need - sp_min_h) / static_cast<float>(vis);
+            for (size_t c = ce.col; c < ce.col + ce.colspan && c < num_cols; ++c) {
+                if (c >= col_hints.size() || !col_hints[c].collapsed) {
+                    col_min_heights[c] += add_min;
+                    col_heights[c] = std::max(col_heights[c], col_min_heights[c]);
+                }
             }
         }
     }
@@ -2425,7 +2494,7 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
             }
         }
         grid_h = clamped_grid_h;
-    } else if (has_definite_height && clamped_grid_h + kTableEps < grid_h && vis_col_cnt > 0U) {
+    } else if (table_has_inline_cap && clamped_grid_h + kTableEps < grid_h && vis_col_cnt > 0U) {
         const float target_cols_h = std::max(total_min_cols_h, clamped_grid_h - v_spacing_tot);
         const float room = total_cols_h - total_min_cols_h;
         if (target_cols_h + kTableEps < total_cols_h && room > kTableEps) {
@@ -2810,43 +2879,74 @@ void layout_vertical_table_container(GravityLayoutTree* tree,
         size_t first_c = inline_rev ? std::min(num_cols - 1U, ce.col + ce.colspan - 1U) : ce.col;
         shift_box_subtree(tree, ce.box, row_x[first_r] - cb.border_box.x, col_y[first_c] - cb.border_box.y);
 
+        static constexpr uint8_t kCellVerticalAlignTop = 1U;
         static constexpr uint8_t kCellVerticalAlignMiddle = 2U;
         static constexpr uint8_t kCellVerticalAlignBottom = 3U;
         const GravityComputedStyleExt* cell_ex = box_ext(tree, ce.box);
         const uint8_t valign = cell_ex != nullptr ? cell_ex->vertical_align : 0U;
-        if ((valign == kCellVerticalAlignMiddle || valign == kCellVerticalAlignBottom) &&
-            cb.first_child != GRAVITY_BOX_INVALID &&
-            cell_ex != nullptr && is_vertical_writing_mode(cell_ex->writing_mode)) {
-            /* CSS Tables 3 / CSS Writing Modes 4: vertical-align: middle/bottom aligns cell
-               contents along the table's block progression axis (physical X in vertical WM). */
-            bool has_in_flow = false;
-            float min_cx = std::numeric_limits<float>::infinity();
-            float max_cx = -std::numeric_limits<float>::infinity();
-            for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
-                 ch = tree->boxes[ch].next_sibling) {
-                const BoxRecord& chb = tree->boxes[ch];
-                if (is_out_of_flow(chb)) continue;
-                has_in_flow = true;
-                min_cx = std::min(min_cx, chb.border_box.x - chb.margin.left);
-                max_cx = std::max(max_cx, chb.border_box.x + chb.border_box.width + chb.margin.right);
-            }
-            if (has_in_flow && std::isfinite(min_cx) && std::isfinite(max_cx)) {
-                const float used_b = std::max(0.0F, max_cx - min_cx);
-                const float avail_b = cb.content_box.width;
-                if (avail_b > used_b + kTableEps) {
-                    float target_min_x = min_cx;
-                    if (valign == kCellVerticalAlignMiddle) {
-                        target_min_x = cb.content_box.x + (avail_b - used_b) * kHalfBorder;
-                    } else {
-                        target_min_x = row_rev ? cb.content_box.x
-                                               : (cb.content_box.x + avail_b - used_b);
+        const bool cell_is_vert = (cell_ex != nullptr && is_vertical_writing_mode(cell_ex->writing_mode));
+        if ((valign == kCellVerticalAlignTop || valign == kCellVerticalAlignMiddle ||
+             valign == kCellVerticalAlignBottom) &&
+            cb.first_child != GRAVITY_BOX_INVALID) {
+            if (cell_is_vert) {
+                /* CSS Tables 3 / CSS Writing Modes 3 §4.1: vertical-align aligns cell contents along
+                 * the cell's own block progression axis (physical X for vertical cells). */
+                const bool cell_rl = is_vertical_rl_order(cell_ex->writing_mode);
+                bool has_in_flow = false;
+                float min_cx = std::numeric_limits<float>::infinity();
+                float max_cx = -std::numeric_limits<float>::infinity();
+                for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                     ch = tree->boxes[ch].next_sibling) {
+                    const BoxRecord& chb = tree->boxes[ch];
+                    if (is_out_of_flow(chb)) continue;
+                    has_in_flow = true;
+                    min_cx = std::min(min_cx, chb.border_box.x - chb.margin.left);
+                    max_cx = std::max(max_cx, chb.border_box.x + chb.border_box.width + chb.margin.right);
+                }
+                if (has_in_flow && std::isfinite(min_cx) && std::isfinite(max_cx)) {
+                    const float used_b = std::max(kZeroPx, max_cx - min_cx);
+                    const float avail_b = cb.content_box.width;
+                    if (avail_b > used_b + kTableEps) {
+                        float target_min_x = min_cx;
+                        if (valign == kCellVerticalAlignMiddle) {
+                            target_min_x = cb.content_box.x + (avail_b - used_b) * kHalfBorder;
+                        } else if (valign == kCellVerticalAlignTop) {
+                            target_min_x = cell_rl ? (cb.content_box.x + avail_b - used_b) : cb.content_box.x;
+                        } else {
+                            target_min_x = cell_rl ? cb.content_box.x : (cb.content_box.x + avail_b - used_b);
+                        }
+                        const float shift_x = target_min_x - min_cx;
+                        if (std::fabs(shift_x) > kTableEps) {
+                            for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                                 ch = tree->boxes[ch].next_sibling) {
+                                if (!is_out_of_flow(tree->boxes[ch])) {
+                                    shift_box_subtree(tree, ch, shift_x, kZeroPx);
+                                }
+                            }
+                        }
                     }
-                    const float shift_x = target_min_x - min_cx;
-                    if (std::fabs(shift_x) > kTableEps) {
+                }
+            } else if (valign == kCellVerticalAlignMiddle || valign == kCellVerticalAlignBottom) {
+                /* CSS Writing Modes 3 §4.1: orthogonal horizontal cell in a vertical table aligns
+                 * along its own block-flow axis (physical Y: over=top, under=bottom). */
+                float children_bottom = cb.content_box.y;
+                for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                     ch = tree->boxes[ch].next_sibling) {
+                    const BoxRecord& chb = tree->boxes[ch];
+                    if (is_out_of_flow(chb)) continue;
+                    children_bottom = std::max(
+                        children_bottom, chb.border_box.y + chb.border_box.height + chb.margin.bottom);
+                }
+                const float cell_bot = cb.content_box.y + cb.content_box.height;
+                if (cell_bot > children_bottom + kTableEps) {
+                    const float extra_v = cell_bot - children_bottom;
+                    const float shift_y =
+                        (valign == kCellVerticalAlignBottom) ? extra_v : (extra_v * kHalfBorder);
+                    if (shift_y > kTableEps) {
                         for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
                              ch = tree->boxes[ch].next_sibling) {
                             if (!is_out_of_flow(tree->boxes[ch])) {
-                                shift_box_subtree(tree, ch, shift_x, 0.0F);
+                                shift_box_subtree(tree, ch, kZeroPx, shift_y);
                             }
                         }
                     }
@@ -3964,32 +4064,80 @@ void layout_table_container(GravityLayoutTree* tree,
             return false;
         }();
         if (!has_collapsed_in_span) {
+            static constexpr uint8_t kHorizTblValignTop = 1U;
+            static constexpr uint8_t kHorizTblValignMiddle = 2U;
+            static constexpr uint8_t kHorizTblValignBottom = 3U;
             const GravityComputedStyleExt* cell_ex = box_ext(tree, ce.box);
             const uint8_t valign = cell_ex != nullptr ? cell_ex->vertical_align : 0U;
-            float v_shift = 0.0F;
-            if (valign == 2U || valign == 3U) {
-                float children_bottom = cb.content_box.y;
+            const bool cell_is_vert =
+                (cell_ex != nullptr && is_vertical_writing_mode(cell_ex->writing_mode));
+            if (cell_is_vert &&
+                (valign == kHorizTblValignTop || valign == kHorizTblValignMiddle ||
+                 valign == kHorizTblValignBottom) &&
+                cb.first_child != GRAVITY_BOX_INVALID) {
+                /* CSS Writing Modes 3 §4.1: orthogonal vertical table cell aligns its contents
+                 * along its own block-flow axis (physical X: over=right in vertical-rl, left in vertical-lr). */
+                const bool cell_rl = is_vertical_rl_order(cell_ex->writing_mode);
+                bool has_in_flow = false;
+                float min_cx = std::numeric_limits<float>::infinity();
+                float max_cx = -std::numeric_limits<float>::infinity();
                 for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
                      ch = tree->boxes[ch].next_sibling) {
                     const BoxRecord& c_child = tree->boxes[ch];
                     if (is_out_of_flow(c_child)) continue;
-                    children_bottom = std::max(
-                        children_bottom, c_child.border_box.y + c_child.border_box.height + c_child.margin.bottom);
+                    has_in_flow = true;
+                    min_cx = std::min(min_cx, c_child.border_box.x - c_child.margin.left);
+                    max_cx = std::max(max_cx, c_child.border_box.x + c_child.border_box.width + c_child.margin.right);
                 }
-                const float cell_bot = cb.content_box.y + cb.content_box.height;
-                if (cell_bot > children_bottom + 0.1F) {
-                    const float extra_v = cell_bot - children_bottom;
-                    constexpr float kCellMiddleHalf = 0.5F;
-                    v_shift = (valign == 3U) ? extra_v : (extra_v * kCellMiddleHalf);
+                if (has_in_flow && std::isfinite(min_cx) && std::isfinite(max_cx)) {
+                    const float used_b = std::max(kZeroPx, max_cx - min_cx);
+                    const float avail_b = cb.content_box.width;
+                    if (avail_b > used_b + kTableEps) {
+                        float target_min_x = min_cx;
+                        if (valign == kHorizTblValignMiddle) {
+                            target_min_x = cb.content_box.x + (avail_b - used_b) * kHalfBorder;
+                        } else if (valign == kHorizTblValignTop) {
+                            target_min_x = cell_rl ? (cb.content_box.x + avail_b - used_b) : cb.content_box.x;
+                        } else {
+                            target_min_x = cell_rl ? cb.content_box.x : (cb.content_box.x + avail_b - used_b);
+                        }
+                        const float shift_x = target_min_x - min_cx;
+                        if (std::fabs(shift_x) > kTableEps) {
+                            for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                                 ch = tree->boxes[ch].next_sibling) {
+                                if (!is_out_of_flow(tree->boxes[ch])) {
+                                    shift_box_subtree(tree, ch, shift_x, kZeroPx);
+                                }
+                            }
+                        }
+                    }
                 }
-            } else if (cell_has_bl_align[ci] && row_has_bl[ce.row]) {
-                v_shift = std::max(kZeroPx, row_max_bl[ce.row] - cell_bl_offsets[ci]);
-            }
-            if (v_shift > kTableEps) {
-                for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
-                     ch = tree->boxes[ch].next_sibling) {
-                    if (!is_out_of_flow(tree->boxes[ch])) {
-                        shift_box_subtree(tree, ch, kZeroPx, v_shift);
+            } else {
+                float v_shift = kZeroPx;
+                if (valign == kHorizTblValignMiddle || valign == kHorizTblValignBottom) {
+                    float children_bottom = cb.content_box.y;
+                    for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                         ch = tree->boxes[ch].next_sibling) {
+                        const BoxRecord& c_child = tree->boxes[ch];
+                        if (is_out_of_flow(c_child)) continue;
+                        children_bottom = std::max(
+                            children_bottom, c_child.border_box.y + c_child.border_box.height + c_child.margin.bottom);
+                    }
+                    const float cell_bot = cb.content_box.y + cb.content_box.height;
+                    static constexpr float kTableValignMinExtraPx = 0.1F;
+                    if (cell_bot > children_bottom + kTableValignMinExtraPx) {
+                        const float extra_v = cell_bot - children_bottom;
+                        v_shift = (valign == kHorizTblValignBottom) ? extra_v : (extra_v * kHalfBorder);
+                    }
+                } else if (cell_has_bl_align[ci] && row_has_bl[ce.row]) {
+                    v_shift = std::max(kZeroPx, row_max_bl[ce.row] - cell_bl_offsets[ci]);
+                }
+                if (v_shift > kTableEps) {
+                    for (GravityBoxId ch = cb.first_child; ch != GRAVITY_BOX_INVALID;
+                         ch = tree->boxes[ch].next_sibling) {
+                        if (!is_out_of_flow(tree->boxes[ch])) {
+                            shift_box_subtree(tree, ch, kZeroPx, v_shift);
+                        }
                     }
                 }
             }

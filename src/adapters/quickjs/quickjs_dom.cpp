@@ -1991,9 +1991,40 @@ JSValue js_elem_set_outer_html(JSContext* ctx, JSValueConst this_val, int argc, 
              ch = gravity_dom_node_next_sibling(doc, ch)) {
             inserted.push_back(ch);
         }
+        /* WHATWG HTML §13.2.5 / DOM Parsing outerHTML setter: script elements created by the
+         * HTML fragment parsing algorithm have their already-started flag set and must not execute
+         * when inserted into the document. Record creation realm and mark scripts iteratively. */
+        if (!inserted.empty()) {
+            const uint64_t drid = (vm != nullptr) ? doc_realm_id(vm, doc) : 0ULL;
+            std::vector<GravityNodeId> pstk;
+            pstk.reserve(inserted.size());
+            for (size_t i = inserted.size(); i > 0U; --i) {
+                pstk.push_back(inserted[i - 1U]);
+            }
+            while (!pstk.empty()) {
+                const GravityNodeId cn = pstk.back();
+                pstk.pop_back();
+                if (vm != nullptr) {
+                    vm->node_creation_realm_id[doc_node_key(doc, cn)] = drid;
+                }
+                if (gravity_dom_node_kind(doc, cn) == GRAVITY_NODE_ELEMENT &&
+                    gravity_dom_node_namespace(doc, cn) == GRAVITY_NS_HTML &&
+                    gravity_dom_node_local_name(doc, cn) == GRAVITY_ATOM_SCRIPT) {
+                    gravity_dom_mark_script_started(doc, cn);
+                    if (vm != nullptr) {
+                        vm->started_scripts.insert(doc_node_key(doc, cn));
+                    }
+                }
+                for (GravityNodeId ch = gravity_dom_node_first_child(doc, cn);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_next_sibling(doc, ch)) {
+                    pstk.push_back(ch);
+                }
+            }
+        }
         (void)gravity_dom_replace_child(doc, parent, tmp, node);
         gravity_dom_mark_dirty(doc, parent, GRAVITY_DIRTY_ALL);
-        if (!rc && is_node_connected_doc(doc, parent)) {
+        if (vm != nullptr && !rc && is_node_connected_doc(doc, parent)) {
             for (const GravityNodeId ch : inserted) notify_subtree_connection(vm, doc, ch, true);
         }
     }

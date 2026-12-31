@@ -3,8 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <string_view>
 #include <vector>
+
+extern "C" bool gravity_css_display_is_legacy_webkit_box(const GravityStyleTree* tree,
+                                                         GravityNodeId node);
 
 namespace gravity::layout_internal {
 namespace {
@@ -1586,6 +1591,8 @@ void build_grid_model(GravityLayoutTree* tree,
                               ? &sg_ov->row_line_names
                               : nullptr,
                           out_model.row_line_names);
+    /* Clear raw pointer into tree->subgrid_overrides before child placement may mutate the map. */
+    sg_ov = nullptr;
 
     std::vector<GravityBoxId> children;
     for (GravityBoxId ch = cbox.first_child; ch != GRAVITY_BOX_INVALID; ch = tree->boxes[ch].next_sibling) {
@@ -1689,24 +1696,30 @@ void build_grid_model(GravityLayoutTree* tree,
                                       raw_explicit_row_count, p.req_r, p.req_rs, p.has_r);
         /* CSS Grid Level 2 §2.1: subgridded axes cannot generate implicit tracks; clamp items
          * to the subgrid's explicit track range BEFORE Step 1-4 placement & cursor tracking. */
+        static constexpr size_t kMaxSubgridSpan =
+            static_cast<size_t>(std::numeric_limits<int32_t>::max());
         if (cex != nullptr && cex->grid_is_subgrid_cols && raw_explicit_col_count > 0U) {
-            const int32_t exp_c_i = static_cast<int32_t>(raw_explicit_col_count);
+            const int64_t exp_c_i = static_cast<int64_t>(raw_explicit_col_count);
             if (p.has_c) {
-                int32_t end_c = p.req_c + static_cast<int32_t>(p.req_cs);
-                p.req_c = std::clamp<int32_t>(p.req_c, 0, exp_c_i - 1);
-                end_c = std::clamp<int32_t>(end_c, p.req_c + 1, exp_c_i);
-                p.req_cs = static_cast<size_t>(end_c - p.req_c);
+                const int64_t req_cs_i = static_cast<int64_t>(std::min(p.req_cs, kMaxSubgridSpan));
+                int64_t end_c = static_cast<int64_t>(p.req_c) + req_cs_i;
+                const int64_t clamped_c = std::clamp<int64_t>(static_cast<int64_t>(p.req_c), 0, exp_c_i - 1);
+                end_c = std::clamp<int64_t>(end_c, clamped_c + 1, exp_c_i);
+                p.req_c = static_cast<int32_t>(clamped_c);
+                p.req_cs = static_cast<size_t>(end_c - clamped_c);
             } else {
                 p.req_cs = std::min(p.req_cs, raw_explicit_col_count);
             }
         }
         if (cex != nullptr && cex->grid_is_subgrid_rows && raw_explicit_row_count > 0U) {
-            const int32_t exp_r_i = static_cast<int32_t>(raw_explicit_row_count);
+            const int64_t exp_r_i = static_cast<int64_t>(raw_explicit_row_count);
             if (p.has_r) {
-                int32_t end_r = p.req_r + static_cast<int32_t>(p.req_rs);
-                p.req_r = std::clamp<int32_t>(p.req_r, 0, exp_r_i - 1);
-                end_r = std::clamp<int32_t>(end_r, p.req_r + 1, exp_r_i);
-                p.req_rs = static_cast<size_t>(end_r - p.req_r);
+                const int64_t req_rs_i = static_cast<int64_t>(std::min(p.req_rs, kMaxSubgridSpan));
+                int64_t end_r = static_cast<int64_t>(p.req_r) + req_rs_i;
+                const int64_t clamped_r = std::clamp<int64_t>(static_cast<int64_t>(p.req_r), 0, exp_r_i - 1);
+                end_r = std::clamp<int64_t>(end_r, clamped_r + 1, exp_r_i);
+                p.req_r = static_cast<int32_t>(clamped_r);
+                p.req_rs = static_cast<size_t>(end_r - clamped_r);
             } else {
                 p.req_rs = std::min(p.req_rs, raw_explicit_row_count);
             }
@@ -1872,16 +1885,34 @@ void build_grid_model(GravityLayoutTree* tree,
         const PendingItemPlacement& p = pending[i];
         if (!col_flow && p.has_r && !p.has_c) {
             const size_t rr = static_cast<size_t>(p.req_r + row_off);
+            const size_t max_c =
+                (sg_cols_clamped && eff_explicit_cols > p.req_cs) ? (eff_explicit_cols - p.req_cs) : 0U;
             size_t c = dense ? 0U : step2_row_cursor[rr];
-            while (!can_place(rr, c, p.req_rs, p.req_cs, 0U)) ++c;
+            if (sg_cols_clamped && c > max_c) c = max_c;
+            while (!can_place(rr, c, p.req_rs, p.req_cs, 0U)) {
+                if (sg_cols_clamped && c >= max_c) break;
+                ++c;
+            }
             place_at_index(i, rr, c);
-            if (!dense) step2_row_cursor[rr] = c + p.req_cs;
+            if (!dense) {
+                step2_row_cursor[rr] =
+                    sg_cols_clamped ? std::min(c + p.req_cs, eff_explicit_cols - 1U) : (c + p.req_cs);
+            }
         } else if (col_flow && p.has_c && !p.has_r) {
             const size_t cc = static_cast<size_t>(p.req_c + col_off);
+            const size_t max_r =
+                (sg_rows_clamped && eff_explicit_rows > p.req_rs) ? (eff_explicit_rows - p.req_rs) : 0U;
             size_t r = dense ? 0U : step2_col_cursor[cc];
-            while (!can_place(r, cc, p.req_rs, p.req_cs, 0U)) ++r;
+            if (sg_rows_clamped && r > max_r) r = max_r;
+            while (!can_place(r, cc, p.req_rs, p.req_cs, 0U)) {
+                if (sg_rows_clamped && r >= max_r) break;
+                ++r;
+            }
             place_at_index(i, r, cc);
-            if (!dense) step2_col_cursor[cc] = r + p.req_rs;
+            if (!dense) {
+                step2_col_cursor[cc] =
+                    sg_rows_clamped ? std::min(r + p.req_rs, eff_explicit_rows - 1U) : (r + p.req_rs);
+            }
         }
     }
     /* CSS Grid §8.5 Step 3: Implicit grid tracks created in Steps 1-2 widen the auto-flow limit. */
@@ -1922,12 +1953,15 @@ void build_grid_model(GravityLayoutTree* tree,
         }
         if (col_flow) {
             const size_t row_lim = std::max(eff_explicit_rows, p.req_rs);
+            const size_t max_sc =
+                (sg_cols_clamped && eff_explicit_cols > p.req_cs) ? (eff_explicit_cols - p.req_cs) : 0U;
             if (p.has_r) {
                 const size_t sr = static_cast<size_t>(p.req_r + row_off);
                 size_t sc = dense ? 0U : cursor_c;
                 if (!dense && sr < cursor_r) ++sc;
+                if (sg_cols_clamped && sc > max_sc) sc = max_sc;
                 while (!can_place(sr, sc, p.req_rs, p.req_cs, 0U)) {
-                    if (sg_cols_clamped && sc + p.req_cs >= eff_explicit_cols) break;
+                    if (sg_cols_clamped && sc >= max_sc) break;
                     ++sc;
                 }
                 place_at_index(i, sr, sc);
@@ -1937,6 +1971,9 @@ void build_grid_model(GravityLayoutTree* tree,
                     if (cursor_r >= row_lim) {
                         cursor_r = 0U;
                         ++cursor_c;
+                        if (sg_cols_clamped && eff_explicit_cols > 0U) {
+                            cursor_c = std::min(cursor_c, eff_explicit_cols - 1U);
+                        }
                     }
                 }
             } else {
@@ -1946,10 +1983,11 @@ void build_grid_model(GravityLayoutTree* tree,
                     sr = 0U;
                     ++sc;
                 }
+                if (sg_cols_clamped && sc > max_sc) sc = max_sc;
                 while (!can_place(sr, sc, p.req_rs, p.req_cs, 0U)) {
                     ++sr;
                     if (sr + p.req_rs > row_lim) {
-                        if (sg_cols_clamped && sc + p.req_cs >= eff_explicit_cols) {
+                        if (sg_cols_clamped && sc >= max_sc) {
                             sr = std::min(sr, row_lim - std::min(row_lim, p.req_rs));
                             break;
                         }
@@ -1964,17 +2002,23 @@ void build_grid_model(GravityLayoutTree* tree,
                     if (cursor_r >= row_lim) {
                         cursor_r = 0U;
                         ++cursor_c;
+                        if (sg_cols_clamped && eff_explicit_cols > 0U) {
+                            cursor_c = std::min(cursor_c, eff_explicit_cols - 1U);
+                        }
                     }
                 }
             }
         } else {
             const size_t lim = std::max(col_limit_for_row_flow, p.req_cs);
+            const size_t max_sr =
+                (sg_rows_clamped && eff_explicit_rows > p.req_rs) ? (eff_explicit_rows - p.req_rs) : 0U;
             if (p.has_c) {
                 const size_t sc = static_cast<size_t>(p.req_c + col_off);
                 size_t sr = dense ? 0U : cursor_r;
                 if (!dense && sc < cursor_c) ++sr;
+                if (sg_rows_clamped && sr > max_sr) sr = max_sr;
                 while (!can_place(sr, sc, p.req_rs, p.req_cs, 0U)) {
-                    if (sg_rows_clamped && sr + p.req_rs >= eff_explicit_rows) break;
+                    if (sg_rows_clamped && sr >= max_sr) break;
                     ++sr;
                 }
                 place_at_index(i, sr, sc);
@@ -1984,6 +2028,9 @@ void build_grid_model(GravityLayoutTree* tree,
                     if (cursor_c >= lim) {
                         cursor_c = 0U;
                         ++cursor_r;
+                        if (sg_rows_clamped && eff_explicit_rows > 0U) {
+                            cursor_r = std::min(cursor_r, eff_explicit_rows - 1U);
+                        }
                     }
                 }
             } else {
@@ -1993,10 +2040,11 @@ void build_grid_model(GravityLayoutTree* tree,
                     sc = 0U;
                     ++sr;
                 }
+                if (sg_rows_clamped && sr > max_sr) sr = max_sr;
                 while (!can_place(sr, sc, p.req_rs, p.req_cs, lim)) {
                     ++sc;
                     if (sc + p.req_cs > lim) {
-                        if (sg_rows_clamped && sr + p.req_rs >= eff_explicit_rows) {
+                        if (sg_rows_clamped && sr >= max_sr) {
                             sc = std::min(sc, lim - std::min(lim, p.req_cs));
                             break;
                         }
@@ -2011,6 +2059,9 @@ void build_grid_model(GravityLayoutTree* tree,
                     if (cursor_c >= lim) {
                         cursor_c = 0U;
                         ++cursor_r;
+                        if (sg_rows_clamped && eff_explicit_rows > 0U) {
+                            cursor_r = std::min(cursor_r, eff_explicit_rows - 1U);
+                        }
                     }
                 }
             }
@@ -2024,11 +2075,11 @@ void build_grid_model(GravityLayoutTree* tree,
     size_t final_rows = out_model.placed.empty() ? out_model.rows.size()
                                                  : std::max<size_t>(1U, out_model.rows.size());
     for (GridPlacedItem& gi : out_model.placed) {
-        if (out_model.subgrid_cols_active && !out_model.cols.empty()) {
+        if ((out_model.subgrid_cols_active || sg_cols_clamped) && !out_model.cols.empty()) {
             gi.col = std::min(gi.col, out_model.cols.size() - 1U);
             gi.col_span = std::min(gi.col_span, out_model.cols.size() - gi.col);
         }
-        if (out_model.subgrid_rows_active && !out_model.rows.empty()) {
+        if ((out_model.subgrid_rows_active || sg_rows_clamped) && !out_model.rows.empty()) {
             gi.row = std::min(gi.row, out_model.rows.size() - 1U);
             gi.row_span = std::min(gi.row_span, out_model.rows.size() - gi.row);
         }
@@ -3342,6 +3393,16 @@ void layout_flex_container(GravityLayoutTree* tree,
                                                                : GRAVITY_OVERFLOW_VISIBLE;
         const bool is_nonscroll = ov_nonscroll(main_ov_base) && ov_nonscroll(main_ov_ext);
 
+        const bool is_legacy_webkit_box =
+            gravity_css_display_is_legacy_webkit_box(styles, cbox.dom_node);
+        const bool is_fieldset_item =
+            (tree->document != nullptr && b.dom_node != GRAVITY_NODE_INVALID &&
+             gravity_dom_node_local_name(tree->document, b.dom_node) == GRAVITY_ATOM_FIELDSET);
+        /* WHATWG Compatibility §3.3 / CSS Flexbox §4.5: flex items in legacy `-webkit-box` /
+         * `-webkit-inline-box` containers do not apply automatic minimum sizing (`min-size: auto`),
+         * except non-compressible `<fieldset>` elements (HTML Rendering §15.3.10). */
+        const bool suppress_auto_min = is_legacy_webkit_box && !is_fieldset_item;
+
         if (has_explicit_min && min_l.unit != GRAVITY_LEN_AUTO && min_l.unit != GRAVITY_LEN_NONE) {
             float mm = 0.0F;
             if (min_l.unit == GRAVITY_LEN_MIN_CONTENT || min_l.unit == GRAVITY_LEN_MAX_CONTENT ||
@@ -3363,7 +3424,7 @@ void layout_flex_container(GravityLayoutTree* tree,
                 }
             }
             it.min_main = mm;
-        } else if (!has_explicit_min && is_nonscroll) {
+        } else if (!has_explicit_min && is_nonscroll && !suppress_auto_min) {
             const bool non_comp_input =
                 (tree->document != nullptr && b.dom_node != GRAVITY_NODE_INVALID &&
                  gravity_dom_node_local_name(tree->document, b.dom_node) == GRAVITY_ATOM_INPUT &&

@@ -1634,11 +1634,81 @@ void apply_box_layout_sizing_and_edges(CascadeApplyContext& ctx) {
         if (mode == 1) ext.container_type = parent_ext.container_type;
         else if (mode == 2) ext.container_type = initial_ext.container_type;
         else {
-            const std::string kw = ident_lower(w->tokens);
-            if (kw == "inline-size") ext.container_type = GRAVITY_CONTAINER_INLINE_SIZE;
-            else if (kw == "size") ext.container_type = GRAVITY_CONTAINER_SIZE;
-            else if (kw == "normal") ext.container_type = GRAVITY_CONTAINER_NORMAL;
-            else if (kw == "none") ext.container_type = GRAVITY_CONTAINER_NONE;
+            /* CSS Containment 3 §2.1 & CSS Anchor Positioning 2 §2:
+             * `container-type` accepts `normal` | [ [ size | inline-size ] || scroll-state || anchored ].
+             * `anchored` establishes an anchored query container and implies style containment. */
+            GravityCssContainerType parsed_ct = GRAVITY_CONTAINER_NORMAL;
+            bool has_normal = false;
+            bool has_anchored = false;
+            bool has_scroll_state = false;
+            bool has_size = false;
+            bool has_inline_size = false;
+            bool valid_ct = false;
+            bool bad_ct = false;
+            for (const Token& tk : w->tokens) {
+                if (tk.kind == TokenKind::Whitespace) continue;
+                if (tk.kind != TokenKind::Ident) {
+                    bad_ct = true;
+                    break;
+                }
+                const std::string kw = ascii_lower(tk.text);
+                if (kw == "normal") {
+                    if (has_normal || has_size || has_inline_size || has_scroll_state || has_anchored) {
+                        bad_ct = true;
+                        break;
+                    }
+                    has_normal = true;
+                    parsed_ct = GRAVITY_CONTAINER_NORMAL;
+                    valid_ct = true;
+                } else if (kw == "none") {
+                    if (has_normal || has_size || has_inline_size || has_scroll_state || has_anchored) {
+                        bad_ct = true;
+                        break;
+                    }
+                    has_normal = true;
+                    parsed_ct = GRAVITY_CONTAINER_NONE;
+                    valid_ct = true;
+                } else if (kw == "inline-size") {
+                    if (has_normal || has_size || has_inline_size) {
+                        bad_ct = true;
+                        break;
+                    }
+                    has_inline_size = true;
+                    parsed_ct = GRAVITY_CONTAINER_INLINE_SIZE;
+                    valid_ct = true;
+                } else if (kw == "size") {
+                    if (has_normal || has_size || has_inline_size) {
+                        bad_ct = true;
+                        break;
+                    }
+                    has_size = true;
+                    parsed_ct = GRAVITY_CONTAINER_SIZE;
+                    valid_ct = true;
+                } else if (kw == "anchored") {
+                    if (has_normal || has_anchored) {
+                        bad_ct = true;
+                        break;
+                    }
+                    has_anchored = true;
+                    valid_ct = true;
+                } else if (kw == "scroll-state") {
+                    if (has_normal || has_scroll_state) {
+                        bad_ct = true;
+                        break;
+                    }
+                    has_scroll_state = true;
+                    valid_ct = true;
+                } else {
+                    bad_ct = true;
+                    break;
+                }
+            }
+            if (valid_ct && !bad_ct) {
+                ext.container_type = parsed_ct;
+                if (has_anchored) {
+                    ext.contain_flags = static_cast<uint8_t>(ext.contain_flags | GRAVITY_CONTAIN_STYLE);
+                }
+            }
         }
     }
     if (auto it = prop_map.find("container-name"); it != prop_map.end()) {
@@ -6210,6 +6280,16 @@ bool gravity_css_display_is_inline_list_item(const GravityStyleTree* tree,
     if (dit == xit->second.extra_ser_props.end()) return false;
     return dit->second.rfind("inline ", 0U) == 0U &&
            dit->second.find("list-item") != std::string::npos;
+}
+
+bool gravity_css_display_is_legacy_webkit_box(const GravityStyleTree* tree,
+                                              GravityNodeId node) {
+    if (tree == nullptr || node == GRAVITY_NODE_INVALID) return false;
+    const auto xit = tree->extra_css_values.find(node);
+    if (xit == tree->extra_css_values.end()) return false;
+    const auto dit = xit->second.extra_ser_props.find("display");
+    if (dit == xit->second.extra_ser_props.end()) return false;
+    return dit->second == "-webkit-box" || dit->second == "-webkit-inline-box";
 }
 
 bool gravity_css_inline_border_left_em(const GravityStyleTree* tree,
