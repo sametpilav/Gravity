@@ -3,7 +3,10 @@
 
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -3196,6 +3199,461 @@ int test_visual_parity_90_valign_button_nowrap_contents_and_shadow_svg() {
     return 0;
 }
 
+int test_sprint3_display_list_fidelity() {
+    constexpr float kVpW = 200.0F;
+    constexpr float kVpH = 200.0F;
+    constexpr uint32_t kFbW = 200U;
+    constexpr uint32_t kFbH = 200U;
+    constexpr size_t kRgbaStride = 4U;
+    constexpr uint8_t kChannelMax = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
+    constexpr uint8_t kGreenMid = 128U;
+    constexpr float kGeomEps = 0.5F;
+
+    auto build_dl_and_fb = [&](const std::string& html,
+                               const GravityNodeImageBinding* imgs,
+                               size_t img_count,
+                               GravityDocument** out_doc,
+                               GravityStyleTree** out_st,
+                               GravityLayoutTree** out_lt,
+                               GravityDisplayList** out_dl) -> bool {
+        if (gravity_html_parse_utf8(html.data(), html.size(), nullptr, out_doc) != GRAVITY_OK) return false;
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = kVpW;
+        copts.viewport_height_px = kVpH;
+        if (gravity_css_resolve_document_styles(*out_doc, nullptr, 0U, &copts, nullptr, out_st) != GRAVITY_OK) {
+            return false;
+        }
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = kVpW;
+        lopts.viewport_height_px = kVpH;
+        if (gravity_layout_compute(*out_doc, *out_st, &lopts, nullptr, out_lt) != GRAVITY_OK) return false;
+        return gravity_paint_build_display_list_ex(*out_lt, imgs, img_count, nullptr, out_dl) == GRAVITY_OK;
+    };
+
+    /* 1. CSS Overflow 3 §3.1 & Contain 2 §3.4: body overflow propagates to viewport unless blocked by contain: paint. */
+    {
+        const std::string html_prop =
+            "<!DOCTYPE html><html><head><style>"
+            "body { margin: 20px; width: 40px; height: 40px; overflow: hidden; }"
+            ".ch { width: 100px; height: 40px; background: rgb(0, 128, 0); }"
+            "</style></head><body><div class='ch'></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GravityStyleTree* st = nullptr;
+        GravityLayoutTree* lt = nullptr;
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(build_dl_and_fb(html_prop, nullptr, 0U, &doc, &st, &lt, &dl));
+        auto fb = gravity::Framebuffer::create(kFbW, kFbH);
+        fb.clear({kChannelMax, kChannelMax, kChannelMax, kChannelMax});
+        GRAVITY_TEST_CHECK(fb.rasterize(dl) == GRAVITY_OK);
+        const auto px = fb.pixels();
+        constexpr uint32_t kSampleOutX = 80U;
+        constexpr uint32_t kSampleY = 30U;
+        const size_t idx_out = (static_cast<size_t>(kSampleY) * kFbW + kSampleOutX) * kRgbaStride;
+        /* Unclipped by body: pixel at (80, 30) is green. */
+        GRAVITY_TEST_CHECK(px[idx_out] == 0U && px[idx_out + 1U] == kGreenMid && px[idx_out + 2U] == 0U);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+
+        const std::string html_blocked =
+            "<!DOCTYPE html><html style='contain: paint'><head><style>"
+            "body { margin: 20px; width: 40px; height: 40px; overflow: hidden; }"
+            ".ch { width: 100px; height: 40px; background: rgb(0, 128, 0); }"
+            "</style></head><body><div class='ch'></div></body></html>";
+        doc = nullptr;
+        st = nullptr;
+        lt = nullptr;
+        dl = nullptr;
+        GRAVITY_TEST_CHECK(build_dl_and_fb(html_blocked, nullptr, 0U, &doc, &st, &lt, &dl));
+        fb.clear({kChannelMax, kChannelMax, kChannelMax, kChannelMax});
+        GRAVITY_TEST_CHECK(fb.rasterize(dl) == GRAVITY_OK);
+        const auto px_b = fb.pixels();
+        constexpr uint32_t kSampleInX = 30U;
+        const size_t idx_in = (static_cast<size_t>(kSampleY) * kFbW + kSampleInX) * kRgbaStride;
+        const size_t idx_b_out = (static_cast<size_t>(kSampleY) * kFbW + kSampleOutX) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px_b[idx_in] == 0U && px_b[idx_in + 1U] == kGreenMid && px_b[idx_in + 2U] == 0U);
+        GRAVITY_TEST_CHECK(px_b[idx_b_out] == kChannelMax && px_b[idx_b_out + 1U] == kChannelMax &&
+                           px_b[idx_b_out + 2U] == kChannelMax);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    /* 2. CSS Overflow 3 §3.1/§3.3/§4.1 & Contain 2 §3.2: overflow: clip + overflow-clip-margin + single-axis clip + scroll exclusion. */
+    {
+        const std::string html =
+            "<!DOCTYPE html><html><head><style>"
+            "body { margin: 0; }"
+            "#c_margin { width: 60px; height: 60px; overflow: clip; border-radius: 10px; overflow-clip-margin: 20px; }"
+            "#c_single { width: 60px; height: 60px; overflow-x: clip; overflow-y: visible; border-radius: 20px; }"
+            "#c_scroll { width: 60px; height: 60px; overflow: scroll; contain: paint; overflow-clip-margin: 20px; }"
+            "#c_paint  { width: 60px; height: 60px; contain: paint; overflow: visible; }"
+            "</style></head><body>"
+            "<div id='c_margin'></div><div id='c_single'></div><div id='c_scroll'></div><div id='c_paint'></div>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GravityStyleTree* st = nullptr;
+        GravityLayoutTree* lt = nullptr;
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(build_dl_and_fb(html, nullptr, 0U, &doc, &st, &lt, &dl));
+
+        const GravityNodeId n_margin = gravity::CssSelector::parse("#c_margin").query_first(doc);
+        const GravityNodeId n_single = gravity::CssSelector::parse("#c_single").query_first(doc);
+        const GravityNodeId n_scroll = gravity::CssSelector::parse("#c_scroll").query_first(doc);
+        const GravityNodeId n_paint = gravity::CssSelector::parse("#c_paint").query_first(doc);
+        bool saw_margin = false;
+        bool saw_single = false;
+        bool saw_scroll = false;
+        bool saw_paint = false;
+        constexpr float kExpectedMarginSpanPx = 100.0F;
+        constexpr float kExpectedCubicRadiusPx = 27.5F;
+        constexpr float kUnboundedMinSpanPx = 1.0e5F;
+        constexpr float kBaseBoxSpanPx = 60.0F;
+
+        const size_t ncmd = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < ncmd; ++i) {
+            GravityPaintCommand cmd{};
+            GRAVITY_TEST_CHECK(gravity_display_list_get_command(dl, i, &cmd));
+            if (cmd.kind != GRAVITY_PAINT_PUSH_CLIP) continue;
+            if (cmd.dom_node == n_margin) {
+                saw_margin = true;
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.width - kExpectedMarginSpanPx) <= kGeomEps);
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.height - kExpectedMarginSpanPx) <= kGeomEps);
+                GRAVITY_TEST_CHECK(std::fabs(cmd.radii.top_left - kExpectedCubicRadiusPx) <= kGeomEps);
+            } else if (cmd.dom_node == n_single) {
+                saw_single = true;
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.width - kBaseBoxSpanPx) <= kGeomEps);
+                GRAVITY_TEST_CHECK(cmd.rect.height >= kUnboundedMinSpanPx);
+                GRAVITY_TEST_CHECK(cmd.radii.top_left == 0.0F && cmd.radii.bottom_right == 0.0F);
+            } else if (cmd.dom_node == n_scroll) {
+                saw_scroll = true;
+                /* Scroll container ignores overflow-clip-margin even with contain: paint. */
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.width - kBaseBoxSpanPx) <= kGeomEps);
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.height - kBaseBoxSpanPx) <= kGeomEps);
+            } else if (cmd.dom_node == n_paint) {
+                saw_paint = true;
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.width - kBaseBoxSpanPx) <= kGeomEps);
+            }
+        }
+        GRAVITY_TEST_CHECK(saw_margin && saw_single && saw_scroll && saw_paint);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    /* 3. Canvas URL background propagation + root margin positioning + root clip-path wrapping. */
+    {
+        const std::string html =
+            "<!DOCTYPE html><html style='margin: 20px; clip-path: inset(10px);'><head><style>"
+            "body { margin: 0; height: 40px; background-image: url(tile.png); background-repeat: no-repeat; }"
+            "</style></head><body></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        const GravityNodeId body_n = gravity::CssSelector::parse("body").query_first(doc);
+        const GravityNodeId html_n = gravity::CssSelector::parse("html").query_first(doc);
+        constexpr uint32_t kTileDim = 20U;
+        std::vector<uint8_t> green_tile(static_cast<size_t>(kTileDim) * kTileDim * kRgbaStride, 0U);
+        for (size_t i = 0U; i < static_cast<size_t>(kTileDim) * kTileDim; ++i) {
+            green_tile[i * kRgbaStride + 1U] = kGreenMid;
+            green_tile[i * kRgbaStride + 3U] = kChannelMax;
+        }
+        GravityNodeImageBinding bind{};
+        bind.dom_node = body_n;
+        bind.pseudo_kind = static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND);
+        bind.width = kTileDim;
+        bind.height = kTileDim;
+        bind.rgba = green_tile.data();
+        bind.rgba_len = green_tile.size();
+
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = kVpW;
+        copts.viewport_height_px = kVpH;
+        GravityStyleTree* st = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &copts, nullptr, &st) == GRAVITY_OK);
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = kVpW;
+        lopts.viewport_height_px = kVpH;
+        GravityLayoutTree* lt = nullptr;
+        GRAVITY_TEST_CHECK(gravity_layout_compute(doc, st, &lopts, nullptr, &lt) == GRAVITY_OK);
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(gravity_paint_build_display_list_ex(lt, &bind, 1U, nullptr, &dl) == GRAVITY_OK);
+
+        constexpr float kRootMarginPx = 20.0F;
+        int img_draw_count = 0;
+        bool img_inside_root_clip_path = false;
+        int clip_path_depth = 0;
+        const size_t ncmd = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < ncmd; ++i) {
+            GravityPaintCommand cmd{};
+            GRAVITY_TEST_CHECK(gravity_display_list_get_command(dl, i, &cmd));
+            if (cmd.kind == GRAVITY_PAINT_PUSH_CLIP_PATH && cmd.dom_node == html_n) {
+                ++clip_path_depth;
+            } else if (cmd.kind == GRAVITY_PAINT_POP_CLIP_PATH) {
+                if (clip_path_depth > 0) --clip_path_depth;
+            } else if (cmd.kind == GRAVITY_PAINT_DRAW_IMAGE) {
+                ++img_draw_count;
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.x - kRootMarginPx) <= kGeomEps);
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.y - kRootMarginPx) <= kGeomEps);
+                if (clip_path_depth > 0) img_inside_root_clip_path = true;
+            }
+        }
+        /* Emitted once for canvas (not duplicated on body) and wrapped in root's clip-path. */
+        GRAVITY_TEST_CHECK(img_draw_count == 1 && img_inside_root_clip_path);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    /* 4. Background-image sub-pixel dense repeat area-average color & fits_single rounded-corner clip fidelity. */
+    {
+        const std::string html =
+            "<!DOCTYPE html><html><head><style>"
+            "body { margin: 0; }"
+            "#dense { width: 80px; height: 80px; background-image: url(c.png); background-size: 0.2px 0.2px; background-repeat: repeat; }"
+            "#corner { width: 100px; height: 100px; border-radius: 20px; background-image: url(g.png); background-repeat: no-repeat; }"
+            "</style></head><body><div id='dense'></div><div id='corner'></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GRAVITY_TEST_CHECK(gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) == GRAVITY_OK);
+        const GravityNodeId dense_n = gravity::CssSelector::parse("#dense").query_first(doc);
+        const GravityNodeId corner_n = gravity::CssSelector::parse("#corner").query_first(doc);
+
+        constexpr uint32_t kCheckerDim = 2U;
+        const std::array<uint8_t, kCheckerDim * kCheckerDim * kRgbaStride> checker{
+            kChannelMax, 0U, 0U, kChannelMax,
+            0U, 0U, kChannelMax, kChannelMax,
+            0U, 0U, kChannelMax, kChannelMax,
+            kChannelMax, 0U, 0U, kChannelMax
+        };
+        constexpr uint32_t kSmallTileDim = 20U;
+        std::vector<uint8_t> small_green(static_cast<size_t>(kSmallTileDim) * kSmallTileDim * kRgbaStride, 0U);
+        for (size_t i = 0U; i < static_cast<size_t>(kSmallTileDim) * kSmallTileDim; ++i) {
+            small_green[i * kRgbaStride + 1U] = kGreenMid;
+            small_green[i * kRgbaStride + 3U] = kChannelMax;
+        }
+        std::array<GravityNodeImageBinding, 2U> binds{};
+        binds[0].dom_node = dense_n;
+        binds[0].pseudo_kind = static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND);
+        binds[0].width = kCheckerDim;
+        binds[0].height = kCheckerDim;
+        binds[0].rgba = checker.data();
+        binds[0].rgba_len = checker.size();
+        binds[1].dom_node = corner_n;
+        binds[1].pseudo_kind = static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND);
+        binds[1].width = kSmallTileDim;
+        binds[1].height = kSmallTileDim;
+        binds[1].rgba = small_green.data();
+        binds[1].rgba_len = small_green.size();
+
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.viewport_width_px = kVpW;
+        copts.viewport_height_px = kVpH;
+        GravityStyleTree* st = nullptr;
+        GRAVITY_TEST_CHECK(gravity_css_resolve_document_styles(doc, nullptr, 0U, &copts, nullptr, &st) == GRAVITY_OK);
+        GravityLayoutOptions lopts = gravity_layout_default_options();
+        lopts.viewport_width_px = kVpW;
+        lopts.viewport_height_px = kVpH;
+        GravityLayoutTree* lt = nullptr;
+        GRAVITY_TEST_CHECK(gravity_layout_compute(doc, st, &lopts, nullptr, &lt) == GRAVITY_OK);
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(gravity_paint_build_display_list_ex(lt, binds.data(), binds.size(), nullptr, &dl) == GRAVITY_OK);
+
+        bool saw_dense_avg = false;
+        bool saw_corner_clip = false;
+        bool saw_corner_unrounded_img = false;
+        constexpr uint8_t kAvgTol = 2U;
+        const size_t ncmd = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < ncmd; ++i) {
+            GravityPaintCommand cmd{};
+            GRAVITY_TEST_CHECK(gravity_display_list_get_command(dl, i, &cmd));
+            if (cmd.dom_node == dense_n && cmd.kind == GRAVITY_PAINT_FILL_RECT) {
+                saw_dense_avg = true;
+                GRAVITY_TEST_CHECK(std::abs(static_cast<int>(cmd.color.r) - static_cast<int>(kGreenMid)) <= kAvgTol);
+                GRAVITY_TEST_CHECK(cmd.color.g == 0U);
+                GRAVITY_TEST_CHECK(std::abs(static_cast<int>(cmd.color.b) - static_cast<int>(kGreenMid)) <= kAvgTol);
+            } else if (cmd.dom_node == corner_n && cmd.kind == GRAVITY_PAINT_PUSH_CLIP &&
+                       cmd.radii.top_left > 0.0F) {
+                saw_corner_clip = true;
+            } else if (cmd.dom_node == corner_n && cmd.kind == GRAVITY_PAINT_DRAW_IMAGE) {
+                /* Small non-matching image inside rounded box uses container clip, not distorted per-image radii. */
+                saw_corner_unrounded_img = (cmd.radii.top_left == 0.0F && cmd.radii.bottom_right == 0.0F);
+            }
+        }
+        GRAVITY_TEST_CHECK(saw_dense_avg && saw_corner_clip && saw_corner_unrounded_img);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    /* 5. CSS Masking 1 §5.1 clip-path: margin-box radii & CSS Basic UI 4 §4.1 rounded outline radii. */
+    {
+        const std::string html =
+            "<!DOCTYPE html><html><head><style>"
+            "body { margin: 0; }"
+            "#m { width: 50px; height: 50px; margin: 25px; border-radius: 50px; background: green; "
+            "     outline: 40px solid green; clip-path: margin-box; float: left; }"
+            "</style></head><body><div id='m'></div></body></html>";
+        GravityDocument* doc = nullptr;
+        GravityStyleTree* st = nullptr;
+        GravityLayoutTree* lt = nullptr;
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(build_dl_and_fb(html, nullptr, 0U, &doc, &st, &lt, &dl));
+        const GravityNodeId m_n = gravity::CssSelector::parse("#m").query_first(doc);
+
+        constexpr float kMarginBoxSpanPx = 100.0F;
+        constexpr float kMarginBoxRadiusPx = 50.0F;
+        constexpr float kOutlineOuterRadiusPx = 65.0F;
+        bool saw_cp = false;
+        bool saw_outline = false;
+        const size_t ncmd = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < ncmd; ++i) {
+            GravityPaintCommand cmd{};
+            GRAVITY_TEST_CHECK(gravity_display_list_get_command(dl, i, &cmd));
+            if (cmd.dom_node != m_n) continue;
+            if (cmd.kind == GRAVITY_PAINT_PUSH_CLIP_PATH) {
+                saw_cp = true;
+                GRAVITY_TEST_CHECK(std::fabs(cmd.rect.width - kMarginBoxSpanPx) <= kGeomEps);
+                GRAVITY_TEST_CHECK(std::fabs(cmd.radii.top_left - kMarginBoxRadiusPx) <= kGeomEps);
+            } else if (cmd.kind == GRAVITY_PAINT_STROKE_BORDER) {
+                saw_outline = true;
+                GRAVITY_TEST_CHECK(std::fabs(cmd.radii.top_left - kOutlineOuterRadiusPx) <= kGeomEps);
+            }
+        }
+        GRAVITY_TEST_CHECK(saw_cp && saw_outline);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    /* 6. CSS Backgrounds 4 §2.2: per-layer mixed background-clip: text (div + thead), decoration mask, opaque text occlusion. */
+    {
+        const std::string html =
+            "<!DOCTYPE html><html><head><style>"
+            "body { margin: 0; font-size: 20px; }"
+            "#mix { background: linear-gradient(rgba(0,128,0,0.2), rgba(0,128,0,0.2)) border-box, "
+            "                   linear-gradient(green, yellow) text; color: transparent; }"
+            "thead { background: linear-gradient(rgba(0,128,0,0.2), rgba(0,128,0,0.2)) border-box, "
+            "                    linear-gradient(green, yellow) text; color: transparent; }"
+            "#op { background: red; background-clip: text; color: green; }"
+            "#dec { background: green; background-clip: text; color: transparent; text-decoration: underline; }"
+            "</style></head><body>"
+            "<div id='mix'>Mix</div>"
+            "<table><thead><tr><th id='thc'>Cell</th></tr></thead></table>"
+            "<div id='op'>Opaque</div>"
+            "<div id='dec'>Dec</div>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GravityStyleTree* st = nullptr;
+        GravityLayoutTree* lt = nullptr;
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(build_dl_and_fb(html, nullptr, 0U, &doc, &st, &lt, &dl));
+
+        const GravityNodeId mix_n = gravity::CssSelector::parse("#mix").query_first(doc);
+        const GravityNodeId th_n = gravity::CssSelector::parse("#thc").query_first(doc);
+        const GravityNodeId op_n = gravity::CssSelector::parse("#op").query_first(doc);
+        const GravityNodeId dec_n = gravity::CssSelector::parse("#dec").query_first(doc);
+
+        int mix_grad_inside_text = 0;
+        int mix_grad_outside_text = 0;
+        int th_text_fx_pushes = 0;
+        bool op_had_text_mask_glyph = false;
+        bool dec_had_text_mask_deco = false;
+        bool in_text_fx = false;
+        bool in_text_mask_region = false;
+        GravityNodeId active_text_fx_node = GRAVITY_NODE_INVALID;
+
+        const size_t ncmd = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < ncmd; ++i) {
+            GravityPaintCommand cmd{};
+            GRAVITY_TEST_CHECK(gravity_display_list_get_command(dl, i, &cmd));
+            if (cmd.kind == GRAVITY_PAINT_PUSH_LAYER_FX && cmd.bg_clip == GRAVITY_BOX_AREA_TEXT) {
+                in_text_fx = true;
+                active_text_fx_node = cmd.dom_node;
+                if (cmd.dom_node == th_n) ++th_text_fx_pushes;
+            } else if (cmd.kind == GRAVITY_PAINT_POP_LAYER_FX && cmd.bg_clip == GRAVITY_BOX_AREA_TEXT) {
+                in_text_fx = false;
+                in_text_mask_region = false;
+                active_text_fx_node = GRAVITY_NODE_INVALID;
+            } else if (in_text_fx && cmd.kind == GRAVITY_PAINT_PUSH_CLIP && cmd.bg_clip == GRAVITY_BOX_AREA_TEXT) {
+                in_text_mask_region = true;
+            } else if (in_text_fx && cmd.kind == GRAVITY_PAINT_POP_CLIP && cmd.bg_clip == GRAVITY_BOX_AREA_TEXT) {
+                in_text_mask_region = false;
+            } else if (cmd.kind == GRAVITY_PAINT_LINEAR_GRADIENT && cmd.dom_node == mix_n) {
+                if (in_text_fx) ++mix_grad_inside_text;
+                else ++mix_grad_outside_text;
+            } else if (in_text_mask_region && cmd.kind == GRAVITY_PAINT_DRAW_TEXT && active_text_fx_node == op_n) {
+                op_had_text_mask_glyph = true;
+            } else if (in_text_mask_region && cmd.kind == GRAVITY_PAINT_TEXT_DECORATION &&
+                       active_text_fx_node == dec_n) {
+                dec_had_text_mask_deco = true;
+            }
+        }
+        GRAVITY_TEST_CHECK(mix_grad_inside_text == 1 && mix_grad_outside_text == 1);
+        GRAVITY_TEST_CHECK(th_text_fx_pushes == 1);
+        GRAVITY_TEST_CHECK(!op_had_text_mask_glyph);
+        GRAVITY_TEST_CHECK(dec_had_text_mask_deco);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    /* 7. Legacy clip: rect(...) clipping hoisted position: fixed child & preserve-3d anonymous table wrapper transparency. */
+    {
+        const std::string html =
+            "<!DOCTYPE html><html><head><style>"
+            "body { margin: 0; }"
+            "#lclip { position: absolute; left: 0; top: 0; width: 100px; height: 100px; clip: rect(0px, 30px, 30px, 0px); }"
+            "#fixch { position: fixed; left: 0; top: 0; width: 100px; height: 100px; background: rgb(0, 128, 0); }"
+            "#p3d { margin-top: 120px; transform-style: preserve-3d; transform: rotateY(20deg); }"
+            "#cell { display: table-cell; width: 40px; height: 40px; transform: translateZ(10px); background: blue; }"
+            "</style></head><body>"
+            "<div id='lclip'><div id='fixch'></div></div>"
+            "<div id='p3d'><div id='cell'></div></div>"
+            "</body></html>";
+        GravityDocument* doc = nullptr;
+        GravityStyleTree* st = nullptr;
+        GravityLayoutTree* lt = nullptr;
+        GravityDisplayList* dl = nullptr;
+        GRAVITY_TEST_CHECK(build_dl_and_fb(html, nullptr, 0U, &doc, &st, &lt, &dl));
+
+        auto fb = gravity::Framebuffer::create(kFbW, kFbH);
+        fb.clear({kChannelMax, kChannelMax, kChannelMax, kChannelMax});
+        GRAVITY_TEST_CHECK(fb.rasterize(dl) == GRAVITY_OK);
+        const auto px = fb.pixels();
+        constexpr uint32_t kClipInCoord = 15U;
+        constexpr uint32_t kClipOutX = 50U;
+        const size_t idx_in = (static_cast<size_t>(kClipInCoord) * kFbW + kClipInCoord) * kRgbaStride;
+        const size_t idx_out = (static_cast<size_t>(kClipInCoord) * kFbW + kClipOutX) * kRgbaStride;
+        GRAVITY_TEST_CHECK(px[idx_in] == 0U && px[idx_in + 1U] == kGreenMid && px[idx_in + 2U] == 0U);
+        GRAVITY_TEST_CHECK(px[idx_out] == kChannelMax && px[idx_out + 1U] == kChannelMax &&
+                           px[idx_out + 2U] == kChannelMax);
+
+        bool saw_anon_preserve_3d = false;
+        const size_t ncmd = gravity_display_list_command_count(dl);
+        for (size_t i = 0U; i < ncmd; ++i) {
+            GravityPaintCommand cmd{};
+            GRAVITY_TEST_CHECK(gravity_display_list_get_command(dl, i, &cmd));
+            if (cmd.kind == GRAVITY_PAINT_PUSH_TRANSFORM &&
+                cmd.dom_node == GRAVITY_NODE_INVALID && cmd.preserve_3d) {
+                saw_anon_preserve_3d = true;
+            }
+        }
+        GRAVITY_TEST_CHECK(saw_anon_preserve_3d);
+        gravity_display_list_destroy(dl);
+        gravity_layout_destroy(lt);
+        gravity_css_style_tree_destroy(st);
+        gravity_document_destroy(doc);
+    }
+
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3234,5 +3692,6 @@ int main() {
     GRAVITY_RUN_TEST(test_faz_a_d_position_area_try_fallbacks_stretch_and_overflow);
     GRAVITY_RUN_TEST(test_visual_parity_layout_transforms_flex_shadow_and_markers);
     GRAVITY_RUN_TEST(test_visual_parity_90_valign_button_nowrap_contents_and_shadow_svg);
+    GRAVITY_RUN_TEST(test_sprint3_display_list_fidelity);
     GRAVITY_TEST_SUMMARY();
 }

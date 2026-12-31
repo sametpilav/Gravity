@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct StoredNodeImage {
@@ -19,6 +21,7 @@ struct StoredNodeImage {
 struct GravityDisplayList {
     const GravityAllocator* allocator = nullptr;
     GravityBoxId propagated_bg_box = GRAVITY_BOX_INVALID;
+    GravityBoxId propagated_overflow_box = GRAVITY_BOX_INVALID;
     bool enable_scrollbar_chrome = false;
     std::vector<GravityPaintCommand> commands;
     std::deque<std::string> text_storage;
@@ -28,6 +31,30 @@ struct GravityDisplayList {
 namespace {
 
 constexpr float kUnionEpsilon = 0.05F;
+constexpr float kClipUnboundedHalfExtentPx = 1.0e6F;
+constexpr float kBothSidesMultiplier = 2.0F;
+constexpr float kIdentityFilterValue = 1.0F;
+constexpr float kBgNearZeroTileMinPx = 1.0F;
+constexpr float kBgPctDivisor = 100.0F;
+constexpr float kBgRatioDimEps = 1.0e-5F;
+constexpr float kBgFitEpsPx = 0.01F;
+constexpr double kMinTileStridePxD = 1.0e-6;
+constexpr double kTileGridMarginTiles = 2.0;
+constexpr uint32_t kMaxBgTiles = 4096U;
+constexpr size_t kMaxAnonPreserve3dWalk = 16U;
+constexpr size_t kRgbaChannelCount = 4U;
+constexpr size_t kRgbaRedOffset = 0U;
+constexpr size_t kRgbaGreenOffset = 1U;
+constexpr size_t kRgbaBlueOffset = 2U;
+constexpr size_t kRgbaAlphaOffset = 3U;
+constexpr uint8_t kLegacyBgClipPaddingBox = 1U;
+constexpr uint8_t kLegacyBgClipContentBox = 2U;
+constexpr uint8_t kLegacyBgClipText = 3U;
+constexpr uint8_t kLegacyBgClipBorderArea = 4U;
+constexpr uint8_t kContainPaintFlag = static_cast<uint8_t>(GRAVITY_CONTAIN_PAINT);
+constexpr uint8_t kContainBlocksViewportProp =
+    static_cast<uint8_t>(GRAVITY_CONTAIN_PAINT | GRAVITY_CONTAIN_LAYOUT);
+constexpr GravityCssBoxArea kClipPathMarginBoxArea = GRAVITY_BOX_AREA_TEXT;
 
 const StoredNodeImage* find_node_image(const GravityDisplayList* list,
                                        GravityNodeId node,
@@ -108,20 +135,40 @@ bool is_legacy_non_stacking_clip(const GravityComputedStyleExt* ext) noexcept {
            ext->clip_path.inset_radius < 0.0F;
 }
 
-/* CSS Transforms 2 §6.1: grouping properties force used transform-style to flat. */
-bool effective_preserve_3d(const GravityLayoutBoxView& v,
+/* CSS Transforms 2 §6.1: grouping properties force used transform-style to flat.
+   Anonymous boxes (dom_node == INVALID, e.g. anonymous table wrappers) do not flatten an active 3D context. */
+bool has_preserve_3d_flattening_property(const GravityLayoutBoxView& v,
+                                         const GravityComputedStyleExt* ext) noexcept {
+    if (v.style.opacity < 1.0F) return true;
+    if (v.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
+        v.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) return true;
+    if (ext == nullptr) return false;
+    if (is_filter_active(ext->filter) || is_filter_active(ext->backdrop_filter)) return true;
+    if (ext->clip_path.kind != GRAVITY_CLIP_PATH_NONE) return true;
+    if (ext->has_mask_gradient || ext->mask_image_url[0] != '\0') return true;
+    if (ext->mix_blend_mode != GRAVITY_BLEND_NORMAL || ext->isolate) return true;
+    if ((ext->contain_flags & kContainPaintFlag) != 0U) return true;
+    return false;
+}
+
+bool effective_preserve_3d(const GravityLayoutTree* layout,
+                           const GravityLayoutBoxView& v,
                            const GravityComputedStyleExt* ext) noexcept {
     if (!is_transformable_box(v)) return false;
-    if (ext == nullptr || !ext->transform_3d.preserve_3d) return false;
-    if (v.style.opacity < 1.0F) return false;
-    if (v.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
-        v.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) return false;
-    if (is_filter_active(ext->filter) || is_filter_active(ext->backdrop_filter)) return false;
-    if (ext->clip_path.kind != GRAVITY_CLIP_PATH_NONE) return false;
-    if (ext->has_mask_gradient || ext->mask_image_url[0] != '\0') return false;
-    if (ext->mix_blend_mode != GRAVITY_BLEND_NORMAL || ext->isolate) return false;
-    if ((ext->contain_flags & static_cast<uint8_t>(GRAVITY_CONTAIN_PAINT)) != 0U) return false;
-    return true;
+    if (has_preserve_3d_flattening_property(v, ext)) return false;
+    if (ext != nullptr && ext->transform_3d.preserve_3d) return true;
+    if (v.dom_node != GRAVITY_NODE_INVALID || layout == nullptr) return false;
+    GravityBoxId anc = v.parent;
+    for (size_t step = 0U; step < kMaxAnonPreserve3dWalk && anc != GRAVITY_BOX_INVALID; ++step) {
+        GravityLayoutBoxView av{};
+        if (!gravity_layout_get_box(layout, anc, &av)) return false;
+        const GravityComputedStyleExt* aext = gravity_layout_box_style_ext(layout, anc);
+        if (!is_transformable_box(av) || has_preserve_3d_flattening_property(av, aext)) return false;
+        if (aext != nullptr && aext->transform_3d.preserve_3d) return true;
+        if (av.dom_node != GRAVITY_NODE_INVALID) return false;
+        anc = av.parent;
+    }
+    return false;
 }
 
 bool parent_is_preserve_3d(const GravityLayoutTree* layout,
@@ -130,7 +177,7 @@ bool parent_is_preserve_3d(const GravityLayoutTree* layout,
     GravityLayoutBoxView pv{};
     if (!gravity_layout_get_box(layout, v.parent, &pv)) return false;
     const GravityComputedStyleExt* pext = gravity_layout_box_style_ext(layout, v.parent);
-    return effective_preserve_3d(pv, pext);
+    return effective_preserve_3d(layout, pv, pext);
 }
 
 bool is_stacking_context(const GravityLayoutTree* layout,
@@ -147,7 +194,7 @@ bool is_stacking_context(const GravityLayoutTree* layout,
                 return true;
             }
             const GravityComputedStyleExt* pext = gravity_layout_box_style_ext(layout, v.parent);
-            if (effective_preserve_3d(pv, pext) && v.kind != GRAVITY_BOX_TEXT) {
+            if (effective_preserve_3d(layout, pv, pext) && v.kind != GRAVITY_BOX_TEXT) {
                 return true;
             }
         }
@@ -209,13 +256,67 @@ GravityRect compute_padding_box(const GravityLayoutBoxView& v) noexcept {
         std::max(0.0F, v.border_box.height - v.border.top - v.border.bottom)};
 }
 
+bool has_any_corner_radius(const GravityCssCornerRadii& r) noexcept {
+    return r.top_left > 0.0F || r.top_right > 0.0F ||
+           r.bottom_right > 0.0F || r.bottom_left > 0.0F;
+}
+
+/* CSS Backgrounds 3 §4.5: proportionally scale overlapping border radii to fit box dimensions. */
+GravityCssCornerRadii clamp_corner_radii_for_box(const GravityCssCornerRadii& r,
+                                                 float box_w,
+                                                 float box_h) noexcept {
+    GravityCssCornerRadii out{
+        std::max(0.0F, r.top_left), std::max(0.0F, r.top_right),
+        std::max(0.0F, r.bottom_right), std::max(0.0F, r.bottom_left)};
+    if (!has_any_corner_radius(out)) return out;
+    if (box_w <= 0.0F || box_h <= 0.0F) return GravityCssCornerRadii{};
+    float f = 1.0F;
+    const float sum_top = out.top_left + out.top_right;
+    const float sum_bot = out.bottom_left + out.bottom_right;
+    const float sum_left = out.top_left + out.bottom_left;
+    const float sum_right = out.top_right + out.bottom_right;
+    if (sum_top > 0.0F) f = std::min(f, box_w / sum_top);
+    if (sum_bot > 0.0F) f = std::min(f, box_w / sum_bot);
+    if (sum_left > 0.0F) f = std::min(f, box_h / sum_left);
+    if (sum_right > 0.0F) f = std::min(f, box_h / sum_right);
+    if (f < 1.0F) {
+        out.top_left *= f;
+        out.top_right *= f;
+        out.bottom_right *= f;
+        out.bottom_left *= f;
+    }
+    return out;
+}
+
+/* CSS Backgrounds 3 §7.1 / CSS Shapes 1 §6.1 / CSS Overflow 3 §4.1:
+   Outward corner radius expansion with cubic coverage curve when 0 < r < margin. */
+float expand_corner_radius_outward(float used_r, float margin_px) noexcept {
+    if (used_r <= 0.0F) return 0.0F;
+    if (margin_px <= 0.0F) return std::max(0.0F, used_r + margin_px);
+    if (used_r >= margin_px) return used_r + margin_px;
+    const float ratio_m1 = (used_r / margin_px) - 1.0F;
+    return used_r + margin_px * (1.0F + ratio_m1 * ratio_m1 * ratio_m1);
+}
+
+GravityCssCornerRadii expand_corner_radii_outward(const GravityCssCornerRadii& used_base,
+                                                  const GravityEdgeSizes& exp) noexcept {
+    return GravityCssCornerRadii{
+        expand_corner_radius_outward(used_base.top_left, std::max(exp.left, exp.top)),
+        expand_corner_radius_outward(used_base.top_right, std::max(exp.right, exp.top)),
+        expand_corner_radius_outward(used_base.bottom_right, std::max(exp.right, exp.bottom)),
+        expand_corner_radius_outward(used_base.bottom_left, std::max(exp.left, exp.bottom))};
+}
+
 GravityCssCornerRadii compute_inner_radii(const GravityCssCornerRadii& outer,
+                                          float box_w,
+                                          float box_h,
                                           const GravityEdgeSizes& b) noexcept {
+    const GravityCssCornerRadii clamped = clamp_corner_radii_for_box(outer, box_w, box_h);
     GravityCssCornerRadii in{};
-    in.top_left = std::max(0.0F, outer.top_left - std::max(b.left, b.top));
-    in.top_right = std::max(0.0F, outer.top_right - std::max(b.right, b.top));
-    in.bottom_right = std::max(0.0F, outer.bottom_right - std::max(b.right, b.bottom));
-    in.bottom_left = std::max(0.0F, outer.bottom_left - std::max(b.left, b.bottom));
+    in.top_left = std::max(0.0F, clamped.top_left - std::max(b.left, b.top));
+    in.top_right = std::max(0.0F, clamped.top_right - std::max(b.right, b.top));
+    in.bottom_right = std::max(0.0F, clamped.bottom_right - std::max(b.right, b.bottom));
+    in.bottom_left = std::max(0.0F, clamped.bottom_left - std::max(b.left, b.bottom));
     return in;
 }
 
@@ -228,8 +329,35 @@ GravityPaintOpKind gradient_op_for_kind(GravityCssGradientKind k) noexcept {
     }
 }
 
+const StoredNodeImage* find_box_bg_url_image(const GravityLayoutBoxView& v,
+                                             const GravityComputedStyleExt* ext,
+                                             const GravityDisplayList* list) noexcept {
+    const GravityNodeId bg_node = (v.pseudo_kind != 0U) ? v.pseudo_host_node : v.dom_node;
+    if (bg_node == GRAVITY_NODE_INVALID) return nullptr;
+    const uint8_t bg_role =
+        (v.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE))
+            ? static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BEFORE_BACKGROUND)
+            : (v.pseudo_kind == static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER))
+                  ? static_cast<uint8_t>(GRAVITY_NODE_IMAGE_AFTER_BACKGROUND)
+                  : static_cast<uint8_t>(GRAVITY_NODE_IMAGE_BACKGROUND);
+    const StoredNodeImage* bg_img = find_node_image(list, bg_node, bg_role);
+    if (bg_img == nullptr) return nullptr;
+    if (ext != nullptr && ext->border_image.active && ext->border_image.has_source_url) {
+        bool has_bg_layer_url = false;
+        for (uint8_t li = 0U; li < ext->extra_bg_layer_count; ++li) {
+            if (ext->bg_layers[li].active && !ext->bg_layers[li].gradient.has_gradient) {
+                has_bg_layer_url = true;
+                break;
+            }
+        }
+        if (!has_bg_layer_url) return nullptr;
+    }
+    return bg_img;
+}
+
 bool box_has_canvas_background(const GravityLayoutBoxView& v,
-                               const GravityComputedStyleExt* ext) noexcept {
+                               const GravityComputedStyleExt* ext,
+                               const GravityDisplayList* list) noexcept {
     if (v.style.background_color.a > 0U) return true;
     if (v.style.background_gradient.has_gradient && v.style.background_gradient.stop_count >= 1U) {
         return true;
@@ -242,6 +370,7 @@ bool box_has_canvas_background(const GravityLayoutBoxView& v,
             }
         }
     }
+    if (find_box_bg_url_image(v, ext, list) != nullptr) return true;
     return false;
 }
 
@@ -289,10 +418,10 @@ void resolve_bg_repeat_axes(const GravityCssBackgroundLayer* bl,
 
 GravityCssBoxArea box_area_from_legacy_clip(uint8_t clip_mode) noexcept {
     switch (clip_mode) {
-        case 1U: return GRAVITY_BOX_AREA_PADDING_BOX;
-        case 2U: return GRAVITY_BOX_AREA_CONTENT_BOX;
-        case 3U: return GRAVITY_BOX_AREA_TEXT;
-        case 4U: return GRAVITY_BOX_AREA_STROKE_BOX;
+        case kLegacyBgClipPaddingBox: return GRAVITY_BOX_AREA_PADDING_BOX;
+        case kLegacyBgClipContentBox: return GRAVITY_BOX_AREA_CONTENT_BOX;
+        case kLegacyBgClipText: return GRAVITY_BOX_AREA_TEXT;
+        case kLegacyBgClipBorderArea: return GRAVITY_BOX_AREA_STROKE_BOX;
         default: return GRAVITY_BOX_AREA_BORDER_BOX;
     }
 }
@@ -311,18 +440,84 @@ GravityRect compute_box_area_rect(const GravityLayoutBoxView& v, GravityCssBoxAr
 GravityCssCornerRadii compute_box_area_radii(const GravityLayoutBoxView& v, GravityCssBoxArea area) noexcept {
     switch (area) {
         case GRAVITY_BOX_AREA_PADDING_BOX:
-            return compute_inner_radii(v.style.border_radius, v.border);
+            return compute_inner_radii(v.style.border_radius, v.border_box.width, v.border_box.height, v.border);
         case GRAVITY_BOX_AREA_CONTENT_BOX:
             return compute_inner_radii(
-                v.style.border_radius,
+                v.style.border_radius, v.border_box.width, v.border_box.height,
                 GravityEdgeSizes{v.border.top + v.padding.top, v.border.right + v.padding.right,
                                  v.border.bottom + v.padding.bottom, v.border.left + v.padding.left});
         case GRAVITY_BOX_AREA_BORDER_BOX:
         case GRAVITY_BOX_AREA_TEXT:
         case GRAVITY_BOX_AREA_STROKE_BOX:
         default:
-            return v.style.border_radius;
+            return clamp_corner_radii_for_box(v.style.border_radius, v.border_box.width, v.border_box.height);
     }
+}
+
+GravityPaintCommand make_clip_path_command(const GravityLayoutBoxView& v,
+                                           const GravityCssClipPath& cp_spec) noexcept {
+    GravityPaintCommand cp{};
+    cp.kind = GRAVITY_PAINT_PUSH_CLIP_PATH;
+    const GravityCssBoxArea rbox = cp_spec.reference_box;
+    if (rbox == GRAVITY_BOX_AREA_PADDING_BOX) {
+        cp.rect = compute_padding_box(v);
+        cp.radii = compute_inner_radii(v.style.border_radius, v.border_box.width, v.border_box.height, v.border);
+    } else if (rbox == GRAVITY_BOX_AREA_CONTENT_BOX || rbox == GRAVITY_BOX_AREA_FILL_BOX) {
+        cp.rect = v.content_box;
+        cp.radii = compute_inner_radii(
+            v.style.border_radius, v.border_box.width, v.border_box.height,
+            GravityEdgeSizes{v.border.top + v.padding.top, v.border.right + v.padding.right,
+                             v.border.bottom + v.padding.bottom, v.border.left + v.padding.left});
+    } else if (rbox == kClipPathMarginBoxArea) {
+        cp.rect = GravityRect{
+            v.border_box.x - v.margin.left,
+            v.border_box.y - v.margin.top,
+            std::max(0.0F, v.border_box.width + v.margin.left + v.margin.right),
+            std::max(0.0F, v.border_box.height + v.margin.top + v.margin.bottom)};
+        const GravityCssCornerRadii used_br =
+            clamp_corner_radii_for_box(v.style.border_radius, v.border_box.width, v.border_box.height);
+        cp.radii = expand_corner_radii_outward(used_br, v.margin);
+    } else {
+        cp.rect = v.border_box;
+        cp.radii = clamp_corner_radii_for_box(v.style.border_radius, v.border_box.width, v.border_box.height);
+    }
+    cp.clip_path = cp_spec;
+    cp.dom_node = v.dom_node;
+    return cp;
+}
+
+GravityCssColor compute_average_image_color(const StoredNodeImage& img) noexcept {
+    const size_t px_count = static_cast<size_t>(img.width) * static_cast<size_t>(img.height);
+    if (px_count == 0U || img.rgba.size() < px_count * kRgbaChannelCount) {
+        return GravityCssColor{0U, 0U, 0U, 0U};
+    }
+    constexpr double kChannelMaxD = static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+    constexpr double kAlphaEpsD = 1.0e-9;
+    double sum_r = 0.0;
+    double sum_g = 0.0;
+    double sum_b = 0.0;
+    double sum_a = 0.0;
+    const uint8_t* p = img.rgba.data();
+    for (size_t i = 0U; i < px_count; ++i) {
+        const size_t base = i * kRgbaChannelCount;
+        const double a = static_cast<double>(p[base + kRgbaAlphaOffset]) / kChannelMaxD;
+        sum_r += static_cast<double>(p[base + kRgbaRedOffset]) * a;
+        sum_g += static_cast<double>(p[base + kRgbaGreenOffset]) * a;
+        sum_b += static_cast<double>(p[base + kRgbaBlueOffset]) * a;
+        sum_a += a;
+    }
+    const double avg_a = sum_a / static_cast<double>(px_count);
+    if (avg_a <= kAlphaEpsD) return GravityCssColor{0U, 0U, 0U, 0U};
+    auto to_u8 = [](double val) noexcept -> uint8_t {
+        constexpr double kMaxCh = static_cast<double>(GRAVITY_CSS_CHANNEL_MAX);
+        const double c = std::clamp(std::round(val), 0.0, kMaxCh);
+        return static_cast<uint8_t>(c);
+    };
+    return GravityCssColor{
+        to_u8(sum_r / sum_a),
+        to_u8(sum_g / sum_a),
+        to_u8(sum_b / sum_a),
+        to_u8(avg_a * kChannelMaxD)};
 }
 
 void emit_border_area_push_clip(const GravityLayoutBoxView& v,
@@ -338,6 +533,297 @@ void emit_border_area_push_clip(const GravityLayoutBoxView& v,
     out_cmds.push_back(cl);
 }
 
+void emit_background_url_image_layer(const StoredNodeImage& bg_img,
+                                     const GravityCssBackgroundLayer* bl,
+                                     const GravityRect& img_clip_rect,
+                                     const GravityCssCornerRadii& img_clip_radii,
+                                     const GravityRect& img_origin,
+                                     bool img_border_area,
+                                     const GravityLayoutBoxView& v_border_src,
+                                     std::vector<GravityPaintCommand>& out_cmds) {
+    if (img_clip_rect.width <= 0.0F || img_clip_rect.height <= 0.0F) return;
+    float nat_w = static_cast<float>(bg_img.width);
+    float nat_h = static_cast<float>(bg_img.height);
+    /* CSS Images 4 §2.2: apply image-set() resolution density scaling when size_kind == AUTO. */
+    if (bl != nullptr && bl->size_kind == GRAVITY_BG_SIZE_AUTO && bl->size_w_px > 0.0F) {
+        nat_w /= bl->size_w_px;
+        nat_h /= bl->size_w_px;
+    }
+    const float nat_ratio = nat_w / std::max(kBgRatioDimEps, nat_h);
+    float draw_w = nat_w;
+    float draw_h = nat_h;
+    bool w_was_auto = true;
+    bool h_was_auto = true;
+    bool visible = true;
+    if (bl != nullptr && bl->size_kind != GRAVITY_BG_SIZE_AUTO) {
+        if (bl->size_kind == GRAVITY_BG_SIZE_CONTAIN || bl->size_kind == GRAVITY_BG_SIZE_COVER) {
+            const float sx = img_origin.width / nat_w;
+            const float sy = img_origin.height / nat_h;
+            const float s = (bl->size_kind == GRAVITY_BG_SIZE_CONTAIN) ? std::min(sx, sy) : std::max(sx, sy);
+            draw_w = std::max(0.0F, nat_w * s);
+            draw_h = std::max(0.0F, nat_h * s);
+            w_was_auto = false;
+            h_was_auto = false;
+        } else if (bl->size_kind == GRAVITY_BG_SIZE_EXPLICIT) {
+            auto eval_bg_dim = [](GravityCssLength len, float basis, bool& is_auto) noexcept {
+                if (len.unit == GRAVITY_LEN_PX) { is_auto = false; return std::max(0.0F, len.value); }
+                if (len.unit == GRAVITY_LEN_PERCENT) { is_auto = false; return std::max(0.0F, (len.value / kBgPctDivisor) * basis); }
+                if (len.unit == GRAVITY_LEN_CALC) { is_auto = false; return std::max(0.0F, len.value + (len.percent / kBgPctDivisor) * basis); }
+                is_auto = true;
+                return 0.0F;
+            };
+            const float rw = eval_bg_dim(bl->size_w, img_origin.width, w_was_auto);
+            const float rh = eval_bg_dim(bl->size_h, img_origin.height, h_was_auto);
+            if ((!w_was_auto && rw <= 0.0F) || (!h_was_auto && rh <= 0.0F)) {
+                visible = false;
+            } else if (!w_was_auto && !h_was_auto) {
+                draw_w = rw;
+                draw_h = rh;
+            } else if (!w_was_auto && h_was_auto) {
+                draw_w = rw;
+                draw_h = rw / nat_ratio;
+            } else if (w_was_auto && !h_was_auto) {
+                draw_h = rh;
+                draw_w = rh * nat_ratio;
+            }
+        }
+    }
+    GravityCssBgRepeatAxis rx{}, ry{};
+    resolve_bg_repeat_axes(bl, rx, ry);
+    /* CSS Backgrounds 3 §3.4 & §3.9: round tile sizing with auto-axis aspect ratio preservation. */
+    if (visible && draw_w > 0.0F && draw_h > 0.0F) {
+        const bool round_x = (rx == GRAVITY_BG_REPEAT_AXIS_ROUND && img_origin.width > 0.0F);
+        const bool round_y = (ry == GRAVITY_BG_REPEAT_AXIS_ROUND && img_origin.height > 0.0F);
+        if (round_x && round_y) {
+            draw_w = img_origin.width / std::max(1.0F, std::round(img_origin.width / draw_w));
+            draw_h = img_origin.height / std::max(1.0F, std::round(img_origin.height / draw_h));
+        } else if (round_x) {
+            const float new_w = img_origin.width / std::max(1.0F, std::round(img_origin.width / draw_w));
+            if (h_was_auto) draw_h = new_w / nat_ratio;
+            draw_w = new_w;
+        } else if (round_y) {
+            const float new_h = img_origin.height / std::max(1.0F, std::round(img_origin.height / draw_h));
+            if (w_was_auto) draw_w = new_h * nat_ratio;
+            draw_h = new_h;
+        }
+    }
+    if (!visible || draw_w <= 0.0F || draw_h <= 0.0F) return;
+
+    auto eval_bg_pos = [](const GravityCssLength& l,
+                          float pct_fallback,
+                          float px_fallback,
+                          bool is_px_fallback,
+                          float avail_delta) noexcept -> float {
+        if (l.unit == GRAVITY_LEN_PERCENT) return (l.value / kBgPctDivisor) * avail_delta;
+        if (l.unit == GRAVITY_LEN_PX) return l.value;
+        if (l.unit == GRAVITY_LEN_CALC) return l.value + (l.percent / kBgPctDivisor) * avail_delta;
+        return is_px_fallback ? px_fallback : (pct_fallback / kBgPctDivisor) * avail_delta;
+    };
+    float ox = img_origin.x +
+               ((bl != nullptr)
+                    ? eval_bg_pos(bl->pos_x, bl->pos_x_pct, bl->pos_x_px,
+                                  bl->pos_x_is_px, img_origin.width - draw_w)
+                    : 0.0F);
+    float oy = img_origin.y +
+               ((bl != nullptr)
+                    ? eval_bg_pos(bl->pos_y, bl->pos_y_pct, bl->pos_y_px,
+                                  bl->pos_y_is_px, img_origin.height - draw_h)
+                    : 0.0F);
+
+    float stride_x = draw_w;
+    float stride_y = draw_h;
+    bool rep_x = (rx == GRAVITY_BG_REPEAT_AXIS_REPEAT || rx == GRAVITY_BG_REPEAT_AXIS_ROUND);
+    bool rep_y = (ry == GRAVITY_BG_REPEAT_AXIS_REPEAT || ry == GRAVITY_BG_REPEAT_AXIS_ROUND);
+    if (rx == GRAVITY_BG_REPEAT_AXIS_SPACE) {
+        const float nx = std::floor(img_origin.width / draw_w);
+        if (nx >= 2.0F) {
+            stride_x = draw_w + (img_origin.width - nx * draw_w) / (nx - 1.0F);
+            ox = img_origin.x;
+            rep_x = true;
+        } else if (nx < 1.0F) {
+            ox = img_origin.x;
+            rep_x = false;
+        } else {
+            rep_x = false;
+        }
+    }
+    if (ry == GRAVITY_BG_REPEAT_AXIS_SPACE) {
+        const float ny = std::floor(img_origin.height / draw_h);
+        if (ny >= 2.0F) {
+            stride_y = draw_h + (img_origin.height - ny * draw_h) / (ny - 1.0F);
+            oy = img_origin.y;
+            rep_y = true;
+        } else if (ny < 1.0F) {
+            oy = img_origin.y;
+            rep_y = false;
+        } else {
+            rep_y = false;
+        }
+    }
+
+    if (img_border_area) emit_border_area_push_clip(v_border_src, out_cmds);
+
+    /* CSS Backgrounds 3 §3.4: sub-pixel / dense periodic tiling integrates over a pixel to
+       the exact premultiplied area-average color of the tile (avoids tile-budget truncation). */
+    const double est_cols = rep_x
+                                ? (static_cast<double>(img_clip_rect.width) /
+                                       std::max(static_cast<double>(stride_x), kMinTileStridePxD) +
+                                   kTileGridMarginTiles)
+                                : 1.0;
+    const double est_rows = rep_y
+                                ? (static_cast<double>(img_clip_rect.height) /
+                                       std::max(static_cast<double>(stride_y), kMinTileStridePxD) +
+                                   kTileGridMarginTiles)
+                                : 1.0;
+    const bool subpixel_dense_repeat =
+        rep_x && rep_y &&
+        (draw_w < kBgNearZeroTileMinPx || draw_h < kBgNearZeroTileMinPx ||
+         (est_cols * est_rows > static_cast<double>(kMaxBgTiles)));
+    if (subpixel_dense_repeat) {
+        const GravityCssColor avg = compute_average_image_color(bg_img);
+        if (avg.a > 0U) {
+            GravityPaintCommand fill{};
+            fill.kind = GRAVITY_PAINT_FILL_RECT;
+            fill.rect = img_clip_rect;
+            fill.radii = img_clip_radii;
+            fill.color = avg;
+            fill.dom_node = v_border_src.dom_node;
+            out_cmds.push_back(fill);
+        }
+        if (img_border_area) {
+            GravityPaintCommand popb{};
+            popb.kind = GRAVITY_PAINT_POP_CLIP;
+            popb.dom_node = v_border_src.dom_node;
+            out_cmds.push_back(popb);
+        }
+        return;
+    }
+
+    const bool has_clip_radii = has_any_corner_radius(img_clip_radii);
+    const bool matches_clip_box =
+        std::fabs(ox - img_clip_rect.x) <= kBgFitEpsPx &&
+        std::fabs(oy - img_clip_rect.y) <= kBgFitEpsPx &&
+        std::fabs(draw_w - img_clip_rect.width) <= kBgFitEpsPx &&
+        std::fabs(draw_h - img_clip_rect.height) <= kBgFitEpsPx;
+    const bool fits_single =
+        !rep_x && !rep_y && !img_border_area &&
+        (!has_clip_radii || matches_clip_box) &&
+        ox >= img_clip_rect.x - kBgFitEpsPx && oy >= img_clip_rect.y - kBgFitEpsPx &&
+        ox + draw_w <= img_clip_rect.x + img_clip_rect.width + kBgFitEpsPx &&
+        oy + draw_h <= img_clip_rect.y + img_clip_rect.height + kBgFitEpsPx;
+    if (fits_single) {
+        GravityPaintCommand im{};
+        im.kind = GRAVITY_PAINT_DRAW_IMAGE;
+        im.rect = GravityRect{ox, oy, draw_w, draw_h};
+        im.radii = has_clip_radii ? img_clip_radii : GravityCssCornerRadii{};
+        im.image_rgba = bg_img.rgba.data();
+        im.image_width = bg_img.width;
+        im.image_height = bg_img.height;
+        im.dom_node = v_border_src.dom_node;
+        out_cmds.push_back(im);
+    } else {
+        GravityPaintCommand cl{};
+        cl.kind = GRAVITY_PAINT_PUSH_CLIP;
+        cl.rect = img_clip_rect;
+        cl.radii = img_clip_radii;
+        cl.dom_node = v_border_src.dom_node;
+        out_cmds.push_back(cl);
+        uint32_t tile_count = 0U;
+        const float x_start = rep_x
+                                  ? (ox - std::ceil((ox - img_clip_rect.x) / stride_x) * stride_x)
+                                  : ox;
+        const float y_start = rep_y
+                                  ? (oy - std::ceil((oy - img_clip_rect.y) / stride_y) * stride_y)
+                                  : oy;
+        const float x_end = rep_x ? (img_clip_rect.x + img_clip_rect.width) : (ox + kBgFitEpsPx);
+        const float y_end = rep_y ? (img_clip_rect.y + img_clip_rect.height) : (oy + kBgFitEpsPx);
+        for (float ty = y_start; ty < y_end && tile_count < kMaxBgTiles; ty += stride_y) {
+            for (float tx = x_start; tx < x_end && tile_count < kMaxBgTiles; tx += stride_x) {
+                GravityPaintCommand im{};
+                im.kind = GRAVITY_PAINT_DRAW_IMAGE;
+                im.rect = GravityRect{tx, ty, draw_w, draw_h};
+                im.image_rgba = bg_img.rgba.data();
+                im.image_width = bg_img.width;
+                im.image_height = bg_img.height;
+                im.dom_node = v_border_src.dom_node;
+                out_cmds.push_back(im);
+                ++tile_count;
+            }
+        }
+        GravityPaintCommand popc{};
+        popc.kind = GRAVITY_PAINT_POP_CLIP;
+        popc.dom_node = v_border_src.dom_node;
+        out_cmds.push_back(popc);
+    }
+    if (img_border_area) {
+        GravityPaintCommand popb{};
+        popb.kind = GRAVITY_PAINT_POP_CLIP;
+        popb.dom_node = v_border_src.dom_node;
+        out_cmds.push_back(popb);
+    }
+}
+
+struct BgTextMaskCtx {
+    const GravityLayoutTree* layout = nullptr;
+    GravityBoxId mask_root_box = GRAVITY_BOX_INVALID;
+    GravityDisplayList* list = nullptr;
+    GravityRect layer_rect{};
+    GravityNodeId dom_node = GRAVITY_NODE_INVALID;
+};
+
+void emit_descendant_text_mask_commands(const GravityLayoutTree* layout,
+                                        GravityBoxId root_box,
+                                        GravityDisplayList* list,
+                                        std::vector<GravityPaintCommand>& out_cmds);
+
+void emit_text_clip_layer_begin(const BgTextMaskCtx& ctx,
+                                std::vector<GravityPaintCommand>& out_cmds) {
+    GravityPaintCommand push_tx{};
+    push_tx.kind = GRAVITY_PAINT_PUSH_LAYER_FX;
+    push_tx.rect = ctx.layer_rect;
+    push_tx.bg_clip = GRAVITY_BOX_AREA_TEXT;
+    push_tx.filter.brightness = kIdentityFilterValue;
+    push_tx.filter.contrast = kIdentityFilterValue;
+    push_tx.filter.opacity = kIdentityFilterValue;
+    push_tx.dom_node = ctx.dom_node;
+    out_cmds.push_back(push_tx);
+}
+
+void emit_text_clip_layer_end(const BgTextMaskCtx& ctx,
+                              std::vector<GravityPaintCommand>& out_cmds) {
+    GravityPaintCommand split{};
+    split.kind = GRAVITY_PAINT_PUSH_CLIP;
+    split.rect = ctx.layer_rect;
+    split.bg_clip = GRAVITY_BOX_AREA_TEXT;
+    split.dom_node = ctx.dom_node;
+    out_cmds.push_back(split);
+    emit_descendant_text_mask_commands(ctx.layout, ctx.mask_root_box, ctx.list, out_cmds);
+    GravityPaintCommand pop_split{};
+    pop_split.kind = GRAVITY_PAINT_POP_CLIP;
+    pop_split.bg_clip = GRAVITY_BOX_AREA_TEXT;
+    pop_split.dom_node = ctx.dom_node;
+    out_cmds.push_back(pop_split);
+    GravityPaintCommand pop_tx{};
+    pop_tx.kind = GRAVITY_PAINT_POP_LAYER_FX;
+    pop_tx.bg_clip = GRAVITY_BOX_AREA_TEXT;
+    pop_tx.dom_node = ctx.dom_node;
+    out_cmds.push_back(pop_tx);
+}
+
+void set_text_clip_layer_state(bool want_open,
+                               const BgTextMaskCtx* text_mask_ctx,
+                               bool& is_open,
+                               std::vector<GravityPaintCommand>& out_cmds) {
+    const bool target_open = want_open && (text_mask_ctx != nullptr);
+    if (target_open && !is_open) {
+        emit_text_clip_layer_begin(*text_mask_ctx, out_cmds);
+        is_open = true;
+    } else if (!target_open && is_open && text_mask_ctx != nullptr) {
+        emit_text_clip_layer_end(*text_mask_ctx, out_cmds);
+        is_open = false;
+    }
+}
+
 void emit_box_background_commands(const GravityRect& paint_rect,
                                   const GravityCssCornerRadii& radii,
                                   const GravityLayoutBoxView& v,
@@ -345,8 +831,12 @@ void emit_box_background_commands(const GravityRect& paint_rect,
                                   std::vector<GravityPaintCommand>& out_cmds,
                                   const GravityRect* color_rect_override = nullptr,
                                   const GravityRect* grad_origin_override = nullptr,
-                                  bool allow_per_layer_boxes = false) {
-    constexpr float kBgPctDiv = 100.0F;
+                                  bool allow_per_layer_boxes = false,
+                                  const BgTextMaskCtx* text_mask_ctx = nullptr,
+                                  bool* io_text_clip_open = nullptr) {
+    bool local_text_clip_open = false;
+    bool& text_clip_open = (io_text_clip_open != nullptr) ? *io_text_clip_open : local_text_clip_open;
+    constexpr float kBgPctDiv = kBgPctDivisor;
     auto eval_bg_dim_grad = [](GravityCssLength len, float basis, bool& is_auto) noexcept -> float {
         if (len.unit == GRAVITY_LEN_PX) { is_auto = false; return std::max(0.0F, len.value); }
         if (len.unit == GRAVITY_LEN_PERCENT) { is_auto = false; return std::max(0.0F, (len.value / kBgPctDiv) * basis); }
@@ -366,12 +856,28 @@ void emit_box_background_commands(const GravityRect& paint_rect,
     };
 
     if (v.style.background_color.a > 0U) {
-        const bool color_border_area = allow_per_layer_boxes && ext != nullptr && ext->background_clip == 4U;
+        /* CSS Backgrounds 3 §3.7: background-color clips to the bottom-most background layer's clip area. */
+        GravityCssBoxArea color_clip_area =
+            (ext != nullptr) ? box_area_from_legacy_clip(ext->background_clip) : GRAVITY_BOX_AREA_BORDER_BOX;
+        if (ext != nullptr && ext->extra_bg_layer_count > 0U) {
+            const GravityCssBackgroundLayer& bot = ext->bg_layers[ext->extra_bg_layer_count - 1U];
+            if (bot.has_clip) color_clip_area = bot.clip;
+        }
+        set_text_clip_layer_state(color_clip_area == GRAVITY_BOX_AREA_TEXT, text_mask_ctx, text_clip_open, out_cmds);
+        const bool color_border_area = allow_per_layer_boxes && (color_clip_area == GRAVITY_BOX_AREA_STROKE_BOX);
+        GravityRect col_rect = (color_rect_override != nullptr) ? *color_rect_override : paint_rect;
+        GravityCssCornerRadii col_radii = radii;
+        if (allow_per_layer_boxes && color_rect_override == nullptr &&
+            ext != nullptr && ext->extra_bg_layer_count > 1U &&
+            color_clip_area != GRAVITY_BOX_AREA_TEXT && color_clip_area != GRAVITY_BOX_AREA_STROKE_BOX) {
+            col_rect = compute_box_area_rect(v, color_clip_area);
+            col_radii = compute_box_area_radii(v, color_clip_area);
+        }
         if (color_border_area) emit_border_area_push_clip(v, out_cmds);
         GravityPaintCommand bg{};
         bg.kind = GRAVITY_PAINT_FILL_RECT;
-        bg.rect = (color_rect_override != nullptr) ? *color_rect_override : paint_rect;
-        bg.radii = radii;
+        bg.rect = col_rect;
+        bg.radii = col_radii;
         bg.color = v.style.background_color;
         bg.dom_node = v.dom_node;
         out_cmds.push_back(bg);
@@ -388,13 +894,13 @@ void emit_box_background_commands(const GravityRect& paint_rect,
         for (size_t li = ext->extra_bg_layer_count; li > 0U; --li) {
             const GravityCssBackgroundLayer& l = ext->bg_layers[li - 1U];
             if (!l.active || !l.gradient.has_gradient || l.gradient.stop_count < 1U) continue;
+            const GravityCssBoxArea c_area =
+                l.has_clip ? l.clip : box_area_from_legacy_clip(ext->background_clip);
             GravityRect layer_clip_r = paint_rect;
             GravityCssCornerRadii layer_clip_radii = radii;
             GravityRect layer_origin_r = default_origin;
             bool layer_border_area = false;
             if (allow_per_layer_boxes) {
-                const GravityCssBoxArea c_area =
-                    l.has_clip ? l.clip : box_area_from_legacy_clip(ext->background_clip);
                 layer_border_area = (c_area == GRAVITY_BOX_AREA_STROKE_BOX);
                 if (c_area != GRAVITY_BOX_AREA_TEXT && c_area != GRAVITY_BOX_AREA_STROKE_BOX) {
                     layer_clip_r = compute_box_area_rect(v, c_area);
@@ -447,6 +953,7 @@ void emit_box_background_commands(const GravityRect& paint_rect,
                 if (ny >= 2.0F) base_ty = layer_origin_r.y;
             }
 
+            set_text_clip_layer_state(c_area == GRAVITY_BOX_AREA_TEXT, text_mask_ctx, text_clip_open, out_cmds);
             if (layer_border_area) emit_border_area_push_clip(v, out_cmds);
             GravityPaintCommand gr{};
             gr.kind = gradient_op_for_kind(l.grad_kind);
@@ -479,6 +986,9 @@ void emit_box_background_commands(const GravityRect& paint_rect,
             }
         }
     } else if (v.style.background_gradient.has_gradient && v.style.background_gradient.stop_count >= 1U) {
+        const GravityCssBoxArea single_clip =
+            (ext != nullptr) ? box_area_from_legacy_clip(ext->background_clip) : GRAVITY_BOX_AREA_BORDER_BOX;
+        set_text_clip_layer_state(single_clip == GRAVITY_BOX_AREA_TEXT, text_mask_ctx, text_clip_open, out_cmds);
         GravityPaintCommand gr{};
         gr.kind = gradient_op_for_kind(ext != nullptr ? ext->gradient_kind : GRAVITY_GRADIENT_LINEAR);
         gr.rect = paint_rect;
@@ -490,10 +1000,73 @@ void emit_box_background_commands(const GravityRect& paint_rect,
         gr.bg_repeat = GRAVITY_BG_REPEAT;
         gr.bg_repeat_x = GRAVITY_BG_REPEAT_AXIS_REPEAT;
         gr.bg_repeat_y = GRAVITY_BG_REPEAT_AXIS_REPEAT;
-        gr.bg_size_kind = GRAVITY_BG_SIZE_AUTO;
+        if (grad_origin_override != nullptr &&
+            grad_origin_override->width > 0.0F && grad_origin_override->height > 0.0F &&
+            (std::fabs(grad_origin_override->x - paint_rect.x) > kBgFitEpsPx ||
+             std::fabs(grad_origin_override->y - paint_rect.y) > kBgFitEpsPx ||
+             std::fabs(grad_origin_override->width - paint_rect.width) > kBgFitEpsPx ||
+             std::fabs(grad_origin_override->height - paint_rect.height) > kBgFitEpsPx)) {
+            gr.bg_pos_x_px = grad_origin_override->x - paint_rect.x;
+            gr.bg_pos_y_px = grad_origin_override->y - paint_rect.y;
+            gr.bg_pos_x_is_px = true;
+            gr.bg_pos_y_is_px = true;
+            gr.bg_size_w_px = grad_origin_override->width;
+            gr.bg_size_h_px = grad_origin_override->height;
+            gr.bg_size_kind = GRAVITY_BG_SIZE_EXPLICIT;
+        } else {
+            gr.bg_size_kind = GRAVITY_BG_SIZE_AUTO;
+        }
         gr.dom_node = v.dom_node;
         out_cmds.push_back(gr);
     }
+
+    if (io_text_clip_open == nullptr && text_clip_open) {
+        set_text_clip_layer_state(false, text_mask_ctx, text_clip_open, out_cmds);
+    }
+}
+
+bool is_replaced_content_box(const GravityLayoutBoxView& v, const GravityDisplayList* list) noexcept {
+    if (v.dom_node == GRAVITY_NODE_INVALID || list == nullptr) return false;
+    return find_node_image(list, v.dom_node, GRAVITY_NODE_IMAGE_CONTENT) != nullptr ||
+           find_node_image(list, v.dom_node, GRAVITY_NODE_IMAGE_CONTENT_BAKED_TRANSFORM) != nullptr;
+}
+
+/* CSS Overflow 3 §3.1 & CSS Contain 2 §3.4: propagate first body child's overflow to viewport
+   when root html has overflow: visible in both axes and neither html nor body has paint/layout containment. */
+GravityBoxId detect_propagated_overflow_box(const GravityLayoutTree* layout,
+                                            GravityBoxId root_box,
+                                            const GravityDisplayList* list) noexcept {
+    if (layout == nullptr || root_box == GRAVITY_BOX_INVALID) return GRAVITY_BOX_INVALID;
+    GravityLayoutBoxView root_v{};
+    if (!gravity_layout_get_box(layout, root_box, &root_v)) return GRAVITY_BOX_INVALID;
+    if (is_replaced_content_box(root_v, list)) return GRAVITY_BOX_INVALID;
+    if (root_v.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
+        root_v.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) {
+        return GRAVITY_BOX_INVALID;
+    }
+    const GravityComputedStyleExt* root_ext = gravity_layout_box_style_ext(layout, root_box);
+    if (root_ext != nullptr && (root_ext->contain_flags & kContainBlocksViewportProp) != 0U) {
+        return GRAVITY_BOX_INVALID;
+    }
+    for (GravityBoxId ch = root_v.first_child; ch != GRAVITY_BOX_INVALID;) {
+        GravityLayoutBoxView cv{};
+        if (!gravity_layout_get_box(layout, ch, &cv)) break;
+        if (cv.dom_node != GRAVITY_NODE_INVALID && cv.kind != GRAVITY_BOX_TEXT &&
+            cv.kind != GRAVITY_BOX_ANONYMOUS_BLOCK) {
+            if (is_replaced_content_box(cv, list)) return GRAVITY_BOX_INVALID;
+            const GravityComputedStyleExt* cext = gravity_layout_box_style_ext(layout, ch);
+            if (cext != nullptr && (cext->contain_flags & kContainBlocksViewportProp) != 0U) {
+                return GRAVITY_BOX_INVALID;
+            }
+            if (cv.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
+                cv.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE) {
+                return ch;
+            }
+            return GRAVITY_BOX_INVALID;
+        }
+        ch = cv.next_sibling;
+    }
+    return GRAVITY_BOX_INVALID;
 }
 
 void emit_propagated_canvas_background(const GravityLayoutTree* layout,
@@ -511,13 +1084,68 @@ void emit_propagated_canvas_background(const GravityLayoutTree* layout,
     const GravityCssCornerRadii no_radii{};
     /* CSS Backgrounds 3 §2.11.2 & Containment 2 §3.2: paint/layout containment blocks propagation;
        background-clip: text/border-area on root or propagated body still paints the full canvas. */
-    constexpr uint8_t kContainBlocksBgProp =
-        static_cast<uint8_t>(GRAVITY_CONTAIN_PAINT | GRAVITY_CONTAIN_LAYOUT);
     const bool root_blocks_body_prop =
-        (root_ext != nullptr && (root_ext->contain_flags & kContainBlocksBgProp) != 0U);
-    if (box_has_canvas_background(root_v, root_ext)) {
-        list->propagated_bg_box = root_box;
-        emit_box_background_commands(canvas_rect, no_radii, root_v, root_ext, list->commands);
+        (root_ext != nullptr && (root_ext->contain_flags & kContainBlocksViewportProp) != 0U);
+
+    auto emit_canvas_bg_from_source = [&](GravityBoxId src_box,
+                                          const GravityLayoutBoxView& src_v,
+                                          const GravityComputedStyleExt* src_ext) {
+        list->propagated_bg_box = src_box;
+        /* CSS Masking 1 §5.1 / Compositing 1 §3.1: root element clip-path clips the canvas background. */
+        const bool clip_root_bg =
+            (root_ext != nullptr && root_ext->clip_path.kind != GRAVITY_CLIP_PATH_NONE);
+        if (clip_root_bg) {
+            list->commands.push_back(make_clip_path_command(root_v, root_ext->clip_path));
+        }
+        /* CSS Backgrounds 3 §2.11.2: canvas background positioning area is the root element's
+           background-origin box (falling back to viewport if root box is empty). When root uses
+           scrollbar-gutter: stable both-edges with zero left margin, align to gutter-adjusted canvas x=0. */
+        const GravityCssBoxArea default_orig =
+            (src_ext != nullptr && src_ext->has_background_origin)
+                ? src_ext->background_origin
+                : GRAVITY_BOX_AREA_PADDING_BOX;
+        auto resolve_root_origin = [&](GravityCssBoxArea area) noexcept -> GravityRect {
+            GravityRect r = compute_box_area_rect(root_v, area);
+            if (r.width <= 0.0F || r.height <= 0.0F) return canvas_rect;
+            if (root_ext != nullptr &&
+                root_ext->scrollbar_gutter == static_cast<uint8_t>(GRAVITY_SCROLLBAR_GUTTER_STABLE_BOTH) &&
+                root_v.style.position == GRAVITY_POSITION_STATIC &&
+                std::fabs(root_v.margin.left) <= kBgFitEpsPx &&
+                r.x > 0.0F && std::fabs(r.width - vw) <= kBgFitEpsPx) {
+                r.x = 0.0F;
+            }
+            return r;
+        };
+        const GravityRect root_orig = resolve_root_origin(default_orig);
+        emit_box_background_commands(canvas_rect, no_radii, src_v, src_ext, list->commands,
+                                     nullptr, &root_orig, false);
+        if (const StoredNodeImage* bg_img = find_box_bg_url_image(src_v, src_ext, list)) {
+            const GravityCssBackgroundLayer* bl = nullptr;
+            if (src_ext != nullptr && src_ext->extra_bg_layer_count > 0U) {
+                for (uint8_t li = 0U; li < src_ext->extra_bg_layer_count; ++li) {
+                    if (src_ext->bg_layers[li].active && !src_ext->bg_layers[li].gradient.has_gradient) {
+                        bl = &src_ext->bg_layers[li];
+                        break;
+                    }
+                }
+                if (bl == nullptr) bl = &src_ext->bg_layers[0];
+            }
+            const GravityCssBoxArea img_orig_area =
+                (bl != nullptr && bl->has_origin) ? bl->origin : default_orig;
+            const GravityRect img_orig = resolve_root_origin(img_orig_area);
+            emit_background_url_image_layer(*bg_img, bl, canvas_rect, no_radii, img_orig,
+                                            false, root_v, list->commands);
+        }
+        if (clip_root_bg) {
+            GravityPaintCommand pop_cp{};
+            pop_cp.kind = GRAVITY_PAINT_POP_CLIP_PATH;
+            pop_cp.dom_node = root_v.dom_node;
+            list->commands.push_back(pop_cp);
+        }
+    };
+
+    if (box_has_canvas_background(root_v, root_ext, list)) {
+        emit_canvas_bg_from_source(root_box, root_v, root_ext);
         return;
     }
     if (root_blocks_body_prop) return;
@@ -528,10 +1156,9 @@ void emit_propagated_canvas_background(const GravityLayoutTree* layout,
             cv.kind != GRAVITY_BOX_ANONYMOUS_BLOCK) {
             const GravityComputedStyleExt* cext = gravity_layout_box_style_ext(layout, ch);
             const bool body_blocks =
-                (cext != nullptr && (cext->contain_flags & kContainBlocksBgProp) != 0U);
-            if (!body_blocks && box_has_canvas_background(cv, cext)) {
-                list->propagated_bg_box = ch;
-                emit_box_background_commands(canvas_rect, no_radii, cv, cext, list->commands);
+                (cext != nullptr && (cext->contain_flags & kContainBlocksViewportProp) != 0U);
+            if (!body_blocks && box_has_canvas_background(cv, cext, list)) {
+                emit_canvas_bg_from_source(ch, cv, cext);
             }
             break;
         }
@@ -609,9 +1236,11 @@ bool rects_overlap_axis(float a0, float a1, float b0, float b1) noexcept {
 }
 
 void emit_cell_ancestor_table_backgrounds(const GravityLayoutTree* layout,
+                                          GravityBoxId cell_box_id,
                                           const GravityLayoutBoxView& cell_v,
                                           const GravityRect& cell_bg_rect,
                                           const GravityCssCornerRadii& cell_radii,
+                                          GravityDisplayList* list,
                                           std::vector<GravityPaintCommand>& out_cmds) {
     GravityBoxId tbl_id = GRAVITY_BOX_INVALID;
     GravityBoxId cur = cell_v.parent;
@@ -708,8 +1337,10 @@ void emit_cell_ancestor_table_backgrounds(const GravityLayoutTree* layout,
     cl.radii = cell_radii;
     cl.dom_node = cell_v.dom_node;
     out_cmds.push_back(cl);
+    const BgTextMaskCtx cell_text_mask{layout, cell_box_id, list, cell_bg_rect, cell_v.dom_node};
     for (const LayerPaint& lp : layers) {
-        emit_box_background_commands(lp.lv.border_box, cell_radii, lp.lv, lp.lext, out_cmds, &cell_bg_rect);
+        emit_box_background_commands(lp.lv.border_box, cell_radii, lp.lv, lp.lext, out_cmds, &cell_bg_rect,
+                                     nullptr, false, &cell_text_mask, nullptr);
     }
     GravityPaintCommand popc{};
     popc.kind = GRAVITY_PAINT_POP_CLIP;
@@ -797,27 +1428,123 @@ GravityRect compute_collapsed_cell_bg_rect(const GravityLayoutTree* layout,
     return compute_padding_box(cell_v);
 }
 
-GravityRect compute_effective_clip_rect(const GravityLayoutTree* layout,
-                                        GravityBoxId box_id,
-                                        const GravityLayoutBoxView& v) noexcept {
-    if (v.kind == GRAVITY_BOX_TABLE_CELL && v.style.overflow_x == GRAVITY_OVERFLOW_VISIBLE &&
-        v.style.overflow_y == GRAVITY_OVERFLOW_VISIBLE &&
-        gravity_layout_box_has_synthetic_clip(layout, box_id)) {
-        return v.content_box;
+bool build_overflow_clip_command(const GravityLayoutTree* layout,
+                                 GravityBoxId box_id,
+                                 const GravityLayoutBoxView& v,
+                                 const GravityComputedStyleExt* ext,
+                                 const GravityDisplayList* list,
+                                 bool box_is_transformed,
+                                 GravityPaintCommand& out_cl) noexcept {
+    if (list != nullptr && box_id == list->propagated_overflow_box) {
+        return false;
     }
-    return compute_padding_box(v);
+    const bool has_contain_paint =
+        (ext != nullptr && (ext->contain_flags & kContainPaintFlag) != 0U);
+    const bool ov_x_clips = (v.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE);
+    const bool ov_y_clips = (v.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE);
+    const bool synthetic_cell_clip =
+        (v.kind == GRAVITY_BOX_TABLE_CELL && !ov_x_clips && !ov_y_clips && !has_contain_paint &&
+         gravity_layout_box_has_synthetic_clip(layout, box_id));
+    if (!has_contain_paint && !ov_x_clips && !ov_y_clips && !synthetic_cell_clip) {
+        return false;
+    }
+
+    out_cl = GravityPaintCommand{};
+    out_cl.kind = GRAVITY_PAINT_PUSH_CLIP;
+    out_cl.dom_node = v.dom_node;
+
+    if (v.parent == GRAVITY_BOX_INVALID && !has_contain_paint) {
+        /* CSS Overflow 3 §3.1: root overflow clips the viewport, not root's local transformed space. */
+        if (box_is_transformed) return false;
+        float vw = 0.0F;
+        float vh = 0.0F;
+        if (gravity_layout_viewport_size(layout, &vw, &vh) && vw > 0.0F && vh > 0.0F) {
+            out_cl.rect = GravityRect{0.0F, 0.0F, vw, vh};
+        } else {
+            out_cl.rect = compute_padding_box(v);
+        }
+        out_cl.radii = GravityCssCornerRadii{};
+        return true;
+    }
+
+    if (synthetic_cell_clip) {
+        out_cl.rect = v.content_box;
+        out_cl.radii = compute_box_area_radii(v, GRAVITY_BOX_AREA_CONTENT_BOX);
+        return true;
+    }
+
+    const bool clip_x = has_contain_paint || ov_x_clips;
+    const bool clip_y = has_contain_paint || ov_y_clips;
+    /* CSS Overflow 3 §4.1: overflow-clip-margin has no effect on scroll containers, even with contain: paint. */
+    const bool is_scroll_container =
+        v.style.overflow_x == GRAVITY_OVERFLOW_HIDDEN ||
+        v.style.overflow_x == GRAVITY_OVERFLOW_SCROLL ||
+        v.style.overflow_x == GRAVITY_OVERFLOW_AUTO ||
+        v.style.overflow_y == GRAVITY_OVERFLOW_HIDDEN ||
+        v.style.overflow_y == GRAVITY_OVERFLOW_SCROLL ||
+        v.style.overflow_y == GRAVITY_OVERFLOW_AUTO;
+    const bool allows_clip_margin =
+        !is_scroll_container &&
+        (has_contain_paint ||
+         v.style.overflow_x == GRAVITY_OVERFLOW_CLIP ||
+         v.style.overflow_y == GRAVITY_OVERFLOW_CLIP);
+
+    GravityRect clip_rect = compute_padding_box(v);
+    GravityCssCornerRadii clip_radii = compute_box_area_radii(v, GRAVITY_BOX_AREA_PADDING_BOX);
+
+    /* CSS Overflow 3 §4.1: overflow-clip-margin expands the visual clip box for overflow: clip / contain: paint. */
+    if (allows_clip_margin && ext != nullptr && ext->has_overflow_clip_margin) {
+        const GravityCssBoxArea visual_box =
+            (ext->overflow_clip_margin_box == GRAVITY_BOX_AREA_CONTENT_BOX ||
+             ext->overflow_clip_margin_box == GRAVITY_BOX_AREA_BORDER_BOX)
+                ? ext->overflow_clip_margin_box
+                : GRAVITY_BOX_AREA_PADDING_BOX;
+        clip_rect = compute_box_area_rect(v, visual_box);
+        clip_radii = compute_box_area_radii(v, visual_box);
+        const float margin_px =
+            std::isfinite(ext->overflow_clip_margin_px) ? std::max(0.0F, ext->overflow_clip_margin_px) : 0.0F;
+        if (margin_px > 0.0F) {
+            clip_rect.x -= margin_px;
+            clip_rect.y -= margin_px;
+            clip_rect.width += kBothSidesMultiplier * margin_px;
+            clip_rect.height += kBothSidesMultiplier * margin_px;
+            const GravityEdgeSizes m_edges{margin_px, margin_px, margin_px, margin_px};
+            clip_radii = expand_corner_radii_outward(clip_radii, m_edges);
+        }
+    }
+
+    /* CSS Overflow 3 §3.1 & §3.3: single-axis clip leaves the visible axis unclipped and disables corner rounding. */
+    if (clip_x && !clip_y) {
+        clip_rect.y = -kClipUnboundedHalfExtentPx;
+        clip_rect.height = kBothSidesMultiplier * kClipUnboundedHalfExtentPx;
+        clip_radii = GravityCssCornerRadii{};
+    } else if (!clip_x && clip_y) {
+        clip_rect.x = -kClipUnboundedHalfExtentPx;
+        clip_rect.width = kBothSidesMultiplier * kClipUnboundedHalfExtentPx;
+        clip_radii = GravityCssCornerRadii{};
+    }
+
+    out_cl.rect = clip_rect;
+    out_cl.radii = clip_radii;
+    return true;
 }
 
 void emit_descendant_text_mask_commands(const GravityLayoutTree* layout,
                                         GravityBoxId root_box,
                                         GravityDisplayList* list,
                                         std::vector<GravityPaintCommand>& out_cmds) {
-    /* CSS Backgrounds 4: collect in-flow descendant text boxes to build glyph alpha clip mask. */
-    std::vector<GravityBoxId> stack;
+    /* CSS Backgrounds 4 §2.2: collect in-flow descendant text & text-decoration boxes to build
+       the foreground clip mask. Fully opaque foreground glyphs/decorations completely occlude the
+       background along the identical silhouette, so omitting them eliminates double-AA coverage halos. */
+    struct MaskWalkItem {
+        GravityBoxId box = GRAVITY_BOX_INVALID;
+        bool opaque_chain = true;
+    };
+    std::vector<MaskWalkItem> stack;
     GravityLayoutBoxView rv{};
     if (!gravity_layout_get_box(layout, root_box, &rv)) return;
     for (GravityBoxId ch = rv.first_child; ch != GRAVITY_BOX_INVALID;) {
-        stack.push_back(ch);
+        stack.push_back(MaskWalkItem{ch, true});
         GravityLayoutBoxView cv{};
         if (!gravity_layout_get_box(layout, ch, &cv)) break;
         ch = cv.next_sibling;
@@ -825,13 +1552,49 @@ void emit_descendant_text_mask_commands(const GravityLayoutTree* layout,
     constexpr uint8_t kOpaque = static_cast<uint8_t>(GRAVITY_CSS_CHANNEL_MAX);
     const GravityCssColor mask_white{kOpaque, kOpaque, kOpaque, kOpaque};
     for (size_t idx = 0U; idx < stack.size(); ++idx) {
-        const GravityBoxId bid = stack[idx];
+        const MaskWalkItem item = stack[idx];
         GravityLayoutBoxView bv{};
-        if (!gravity_layout_get_box(layout, bid, &bv)) continue;
+        if (!gravity_layout_get_box(layout, item.box, &bv)) continue;
         if (bv.style.visibility != GRAVITY_VISIBILITY_VISIBLE) continue;
+        const GravityComputedStyleExt* bext = gravity_layout_box_style_ext(layout, item.box);
         if (bv.kind == GRAVITY_BOX_TEXT && bv.text.data != nullptr && bv.text.length > 0U &&
             bv.style.font_size_px > 0.0F) {
-            const GravityComputedStyleExt* bext = gravity_layout_box_style_ext(layout, bid);
+            const bool need_glyph_mask = !(item.opaque_chain && bv.style.color.a == kOpaque);
+            uint8_t mask_dec_lines = 0U;
+            {
+                GravityBoxId anc = bv.parent;
+                GravityNodeId prev_dom = bv.dom_node;
+                while (anc != GRAVITY_BOX_INVALID) {
+                    GravityLayoutBoxView av{};
+                    if (!gravity_layout_get_box(layout, anc, &av)) break;
+                    const bool stops_prop =
+                        av.style.position != GRAVITY_POSITION_STATIC ||
+                        av.style.float_mode != GRAVITY_FLOAT_NONE ||
+                        av.kind == GRAVITY_BOX_INLINE_BLOCK ||
+                        av.kind == GRAVITY_BOX_TABLE;
+                    if (av.dom_node != GRAVITY_NODE_INVALID && av.dom_node != prev_dom) {
+                        const GravityComputedStyleExt* aext = gravity_layout_box_style_ext(layout, anc);
+                        if (aext != nullptr && aext->text_decoration_line != 0U) {
+                            const GravityCssColor dc =
+                                aext->text_decoration_color.a > 0U ? aext->text_decoration_color : av.style.color;
+                            if (!item.opaque_chain || dc.a < kOpaque) {
+                                mask_dec_lines = static_cast<uint8_t>(mask_dec_lines | aext->text_decoration_line);
+                            }
+                        }
+                        prev_dom = av.dom_node;
+                    }
+                    if (stops_prop) break;
+                    anc = av.parent;
+                }
+                if (bext != nullptr && bext->text_decoration_line != 0U) {
+                    const GravityCssColor dc =
+                        bext->text_decoration_color.a > 0U ? bext->text_decoration_color : bv.style.color;
+                    if (!item.opaque_chain || dc.a < kOpaque) {
+                        mask_dec_lines = static_cast<uint8_t>(mask_dec_lines | bext->text_decoration_line);
+                    }
+                }
+            }
+            if (!need_glyph_mask && mask_dec_lines == 0U) continue;
             const bool is_vert = (bext != nullptr && bext->writing_mode != GRAVITY_WM_HORIZONTAL_TB);
             const bool is_up = is_vert && (bext->text_orientation == GRAVITY_TEXT_ORIENT_UPRIGHT);
             const GravityStrSpan fam_span =
@@ -840,26 +1603,40 @@ void emit_descendant_text_mask_commands(const GravityLayoutTree* layout,
                     : GravityStrSpan{nullptr, 0U};
             const bool is_it = (bext != nullptr && bext->font_italic);
             auto emit_one = [&](const GravityRect& fr, GravityStrSpan ft) {
-                GravityPaintCommand cmd{};
-                cmd.kind = GRAVITY_PAINT_DRAW_TEXT;
-                cmd.rect = fr;
-                cmd.font_size_px = bv.style.font_size_px;
-                cmd.font_weight = bv.style.font_weight;
-                cmd.color = mask_white;
-                cmd.text = ft;
-                cmd.vertical_text = is_vert;
-                cmd.vertical_upright = is_up;
-                cmd.direction = static_cast<uint8_t>(bv.style.direction);
-                cmd.font_family = fam_span;
-                cmd.font_italic = is_it;
-                cmd.dom_node = bv.dom_node;
-                out_cmds.push_back(cmd);
+                if (need_glyph_mask) {
+                    GravityPaintCommand cmd{};
+                    cmd.kind = GRAVITY_PAINT_DRAW_TEXT;
+                    cmd.rect = fr;
+                    cmd.font_size_px = bv.style.font_size_px;
+                    cmd.font_weight = bv.style.font_weight;
+                    cmd.color = mask_white;
+                    cmd.text = ft;
+                    cmd.vertical_text = is_vert;
+                    cmd.vertical_upright = is_up;
+                    cmd.direction = static_cast<uint8_t>(bv.style.direction);
+                    cmd.font_family = fam_span;
+                    cmd.font_italic = is_it;
+                    cmd.dom_node = bv.dom_node;
+                    out_cmds.push_back(cmd);
+                }
+                if (mask_dec_lines != 0U) {
+                    GravityPaintCommand dc{};
+                    dc.kind = GRAVITY_PAINT_TEXT_DECORATION;
+                    dc.rect = fr;
+                    dc.font_size_px = bv.style.font_size_px;
+                    dc.font_weight = bv.style.font_weight;
+                    dc.text = ft;
+                    dc.text_decoration_line = mask_dec_lines;
+                    dc.color = mask_white;
+                    dc.dom_node = bv.dom_node;
+                    out_cmds.push_back(dc);
+                }
             };
-            const size_t fcnt = gravity_layout_box_text_fragment_count(layout, bid);
+            const size_t fcnt = gravity_layout_box_text_fragment_count(layout, item.box);
             if (fcnt > 1U) {
                 for (size_t fi = 0U; fi < fcnt; ++fi) {
                     GravityTextLineFragmentView fv{};
-                    if (!gravity_layout_box_text_fragment_at(layout, bid, fi, &fv) ||
+                    if (!gravity_layout_box_text_fragment_at(layout, item.box, fi, &fv) ||
                         fv.text.data == nullptr || fv.text.length == 0U) {
                         continue;
                     }
@@ -878,8 +1655,11 @@ void emit_descendant_text_mask_commands(const GravityLayoutTree* layout,
         if (bv.style.position == GRAVITY_POSITION_ABSOLUTE || bv.style.position == GRAVITY_POSITION_FIXED) {
             continue;
         }
+        const bool child_opaque =
+            item.opaque_chain && bv.style.opacity >= 1.0F &&
+            (bext == nullptr || bext->mix_blend_mode == GRAVITY_BLEND_NORMAL);
         for (GravityBoxId gc = bv.first_child; gc != GRAVITY_BOX_INVALID;) {
-            stack.push_back(gc);
+            stack.push_back(MaskWalkItem{gc, child_opaque});
             GravityLayoutBoxView gcv{};
             if (!gravity_layout_get_box(layout, gc, &gcv)) break;
             gc = gcv.next_sibling;
@@ -1127,62 +1907,35 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
         GravityRect bg_rect = v_paint.border_box;
         GravityCssCornerRadii bg_radii = v_paint.style.border_radius;
         const uint8_t clip_mode = ext != nullptr ? ext->background_clip : 0U;
-        const bool is_bg_clip_text =
-            (clip_mode == 3U) ||
-            (ext != nullptr && ext->extra_bg_layer_count > 0U && ext->bg_layers[0].has_clip &&
-             ext->bg_layers[0].clip == GRAVITY_BOX_AREA_TEXT);
         const bool collapsed_cell_clip =
             (clip_mode == 0U && v_paint.kind == GRAVITY_BOX_TABLE_CELL &&
              v_paint.style.border_collapse == GRAVITY_BORDER_COLLAPSE_COLLAPSE);
         if (v_paint.kind == GRAVITY_BOX_TABLE_CELL) {
             const GravityRect ancestor_clip = v_paint.border_box;
-            emit_cell_ancestor_table_backgrounds(layout, v_paint, ancestor_clip, bg_radii, out_cmds);
+            emit_cell_ancestor_table_backgrounds(layout, box_id, v_paint, ancestor_clip, bg_radii, list, out_cmds);
         }
-        if (clip_mode == 1U) {
+        if (clip_mode == kLegacyBgClipPaddingBox) {
             bg_rect = compute_padding_box(v_paint);
-            bg_radii = compute_inner_radii(v_paint.style.border_radius, v_paint.border);
+            bg_radii = compute_box_area_radii(v_paint, GRAVITY_BOX_AREA_PADDING_BOX);
         } else if (collapsed_cell_clip) {
             bg_rect = compute_collapsed_cell_bg_rect(layout, v_paint);
-            bg_radii = compute_inner_radii(v_paint.style.border_radius, v_paint.border);
-        } else if (clip_mode == 2U) {
+            bg_radii = compute_box_area_radii(v_paint, GRAVITY_BOX_AREA_PADDING_BOX);
+        } else if (clip_mode == kLegacyBgClipContentBox) {
             bg_rect = v_paint.content_box;
-            bg_radii = compute_inner_radii(
-                v_paint.style.border_radius,
-                GravityEdgeSizes{v_paint.border.top + v_paint.padding.top, v_paint.border.right + v_paint.padding.right,
-                                 v_paint.border.bottom + v_paint.padding.bottom, v_paint.border.left + v_paint.padding.left});
+            bg_radii = compute_box_area_radii(v_paint, GRAVITY_BOX_AREA_CONTENT_BOX);
         }
         const GravityCssBoxArea default_origin_area =
             (ext != nullptr && ext->has_background_origin) ? ext->background_origin : GRAVITY_BOX_AREA_PADDING_BOX;
         const GravityRect grad_origin =
             collapsed_cell_clip ? bg_rect : compute_box_area_rect(v_paint, default_origin_area);
 
-        if (is_bg_clip_text) {
-            GravityPaintCommand push_tx{};
-            push_tx.kind = GRAVITY_PAINT_PUSH_LAYER_FX;
-            push_tx.rect = v_paint.border_box;
-            push_tx.bg_clip = GRAVITY_BOX_AREA_TEXT;
-            push_tx.filter.brightness = 1.0F;
-            push_tx.filter.contrast = 1.0F;
-            push_tx.filter.opacity = 1.0F;
-            push_tx.dom_node = v_paint.dom_node;
-            out_cmds.push_back(push_tx);
-        }
+        const BgTextMaskCtx box_text_mask{layout, box_id, list, v_paint.border_box, v_paint.dom_node};
+        bool text_clip_open = false;
+        emit_box_background_commands(bg_rect, bg_radii, v_paint, ext, out_cmds, nullptr, &grad_origin, true,
+                                     &box_text_mask, &text_clip_open);
 
-        emit_box_background_commands(bg_rect, bg_radii, v_paint, ext, out_cmds, nullptr, &grad_origin, true);
-
-        /* Determine if bg_img_bound is actually used by a background-image URL layer (vs border-image carrier). */
-        bool has_bg_url_layer = (bg_img_bound != nullptr);
-        if (has_bg_url_layer && ext != nullptr && ext->border_image.active && ext->border_image.has_source_url) {
-            has_bg_url_layer = false;
-            for (uint8_t li = 0U; li < ext->extra_bg_layer_count; ++li) {
-                if (ext->bg_layers[li].active && !ext->bg_layers[li].gradient.has_gradient) {
-                    has_bg_url_layer = true;
-                    break;
-                }
-            }
-        }
-        if (has_bg_url_layer && bg_rect.width > 0.0F && bg_rect.height > 0.0F) {
-            const StoredNodeImage* bg_img = bg_img_bound;
+        const StoredNodeImage* bg_url_img = find_box_bg_url_image(v_paint, ext, list);
+        if (bg_url_img != nullptr && bg_rect.width > 0.0F && bg_rect.height > 0.0F) {
             const GravityCssBackgroundLayer* bl = nullptr;
             if (ext != nullptr && ext->extra_bg_layer_count > 0U) {
                 for (uint8_t li = 0U; li < ext->extra_bg_layer_count; ++li) {
@@ -1200,217 +1953,22 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
             const bool img_border_area = (img_clip_area == GRAVITY_BOX_AREA_STROKE_BOX);
             const GravityRect img_clip_rect =
                 (img_clip_area == GRAVITY_BOX_AREA_TEXT || img_clip_area == GRAVITY_BOX_AREA_STROKE_BOX)
-                    ? v.border_box
-                    : (collapsed_cell_clip ? bg_rect : compute_box_area_rect(v, img_clip_area));
+                    ? v_paint.border_box
+                    : (collapsed_cell_clip ? bg_rect : compute_box_area_rect(v_paint, img_clip_area));
             const GravityCssCornerRadii img_clip_radii =
                 (img_clip_area == GRAVITY_BOX_AREA_TEXT || img_clip_area == GRAVITY_BOX_AREA_STROKE_BOX)
-                    ? v.style.border_radius
-                    : (collapsed_cell_clip ? bg_radii : compute_box_area_radii(v, img_clip_area));
+                    ? clamp_corner_radii_for_box(v_paint.style.border_radius, v_paint.border_box.width,
+                                                 v_paint.border_box.height)
+                    : (collapsed_cell_clip ? bg_radii : compute_box_area_radii(v_paint, img_clip_area));
             const GravityRect img_origin =
-                collapsed_cell_clip ? img_clip_rect : compute_box_area_rect(v, img_origin_area);
-
-            float nat_w = static_cast<float>(bg_img->width);
-            float nat_h = static_cast<float>(bg_img->height);
-            /* CSS Images 4 §2.2: apply image-set() resolution density scaling when size_kind == AUTO. */
-            if (bl != nullptr && bl->size_kind == GRAVITY_BG_SIZE_AUTO && bl->size_w_px > 0.0F) {
-                nat_w /= bl->size_w_px;
-                nat_h /= bl->size_w_px;
-            }
-            constexpr float kBgRatioDimEps = 1.0e-5F;
-            constexpr float kBgPctDivisor = 100.0F;
-            constexpr float kBgFitEpsPx = 0.01F;
-            const float nat_ratio = nat_w / std::max(kBgRatioDimEps, nat_h);
-            float draw_w = nat_w;
-            float draw_h = nat_h;
-            bool w_was_auto = true;
-            bool h_was_auto = true;
-            bool visible = true;
-            if (bl != nullptr && bl->size_kind != GRAVITY_BG_SIZE_AUTO) {
-                if (bl->size_kind == GRAVITY_BG_SIZE_CONTAIN || bl->size_kind == GRAVITY_BG_SIZE_COVER) {
-                    const float sx = img_origin.width / nat_w;
-                    const float sy = img_origin.height / nat_h;
-                    const float s = (bl->size_kind == GRAVITY_BG_SIZE_CONTAIN) ? std::min(sx, sy) : std::max(sx, sy);
-                    draw_w = std::max(0.0F, nat_w * s);
-                    draw_h = std::max(0.0F, nat_h * s);
-                    w_was_auto = false;
-                    h_was_auto = false;
-                } else if (bl->size_kind == GRAVITY_BG_SIZE_EXPLICIT) {
-                    auto eval_bg_dim = [](GravityCssLength len, float basis, bool& is_auto) noexcept {
-                        if (len.unit == GRAVITY_LEN_PX) { is_auto = false; return std::max(0.0F, len.value); }
-                        if (len.unit == GRAVITY_LEN_PERCENT) { is_auto = false; return std::max(0.0F, (len.value / kBgPctDivisor) * basis); }
-                        if (len.unit == GRAVITY_LEN_CALC) { is_auto = false; return std::max(0.0F, len.value + (len.percent / kBgPctDivisor) * basis); }
-                        is_auto = true;
-                        return 0.0F;
-                    };
-                    const float rw = eval_bg_dim(bl->size_w, img_origin.width, w_was_auto);
-                    const float rh = eval_bg_dim(bl->size_h, img_origin.height, h_was_auto);
-                    if ((!w_was_auto && rw <= 0.0F) || (!h_was_auto && rh <= 0.0F)) {
-                        visible = false;
-                    } else if (!w_was_auto && !h_was_auto) {
-                        draw_w = rw;
-                        draw_h = rh;
-                    } else if (!w_was_auto && h_was_auto) {
-                        draw_w = rw;
-                        draw_h = rw / nat_ratio;
-                    } else if (w_was_auto && !h_was_auto) {
-                        draw_h = rh;
-                        draw_w = rh * nat_ratio;
-                    }
-                }
-            }
-            GravityCssBgRepeatAxis rx{}, ry{};
-            resolve_bg_repeat_axes(bl, rx, ry);
-            /* CSS Backgrounds 3 §3.4 & §3.9: round tile sizing with auto-axis aspect ratio preservation. */
-            if (visible && draw_w > 0.0F && draw_h > 0.0F) {
-                const bool round_x = (rx == GRAVITY_BG_REPEAT_AXIS_ROUND && img_origin.width > 0.0F);
-                const bool round_y = (ry == GRAVITY_BG_REPEAT_AXIS_ROUND && img_origin.height > 0.0F);
-                if (round_x && round_y) {
-                    draw_w = img_origin.width / std::max(1.0F, std::round(img_origin.width / draw_w));
-                    draw_h = img_origin.height / std::max(1.0F, std::round(img_origin.height / draw_h));
-                } else if (round_x) {
-                    const float new_w = img_origin.width / std::max(1.0F, std::round(img_origin.width / draw_w));
-                    if (h_was_auto) draw_h = new_w / nat_ratio;
-                    draw_w = new_w;
-                } else if (round_y) {
-                    const float new_h = img_origin.height / std::max(1.0F, std::round(img_origin.height / draw_h));
-                    if (w_was_auto) draw_w = new_h * nat_ratio;
-                    draw_h = new_h;
-                }
-            }
-
-            if (visible && draw_w > 0.0F && draw_h > 0.0F && img_clip_rect.width > 0.0F && img_clip_rect.height > 0.0F) {
-                auto eval_bg_pos = [](const GravityCssLength& l,
-                                      float pct_fallback,
-                                      float px_fallback,
-                                      bool is_px_fallback,
-                                      float avail_delta) noexcept -> float {
-                    if (l.unit == GRAVITY_LEN_PERCENT) return (l.value / kBgPctDivisor) * avail_delta;
-                    if (l.unit == GRAVITY_LEN_PX) return l.value;
-                    if (l.unit == GRAVITY_LEN_CALC) return l.value + (l.percent / kBgPctDivisor) * avail_delta;
-                    return is_px_fallback ? px_fallback : (pct_fallback / kBgPctDivisor) * avail_delta;
-                };
-                float ox = img_origin.x +
-                           ((bl != nullptr)
-                                ? eval_bg_pos(bl->pos_x, bl->pos_x_pct, bl->pos_x_px,
-                                              bl->pos_x_is_px, img_origin.width - draw_w)
-                                : 0.0F);
-                float oy = img_origin.y +
-                           ((bl != nullptr)
-                                ? eval_bg_pos(bl->pos_y, bl->pos_y_pct, bl->pos_y_px,
-                                              bl->pos_y_is_px, img_origin.height - draw_h)
-                                : 0.0F);
-
-                /* Compute per-axis stride & tiling mode (CSS Backgrounds 3 §3.4). */
-                float stride_x = draw_w;
-                float stride_y = draw_h;
-                bool rep_x = (rx == GRAVITY_BG_REPEAT_AXIS_REPEAT || rx == GRAVITY_BG_REPEAT_AXIS_ROUND);
-                bool rep_y = (ry == GRAVITY_BG_REPEAT_AXIS_REPEAT || ry == GRAVITY_BG_REPEAT_AXIS_ROUND);
-                if (rx == GRAVITY_BG_REPEAT_AXIS_SPACE) {
-                    const float nx = std::floor(img_origin.width / draw_w);
-                    if (nx >= 2.0F) {
-                        stride_x = draw_w + (img_origin.width - nx * draw_w) / (nx - 1.0F);
-                        ox = img_origin.x;
-                        rep_x = true;
-                    } else if (nx < 1.0F) {
-                        ox = img_origin.x;
-                        rep_x = false;
-                    } else {
-                        rep_x = false;
-                    }
-                }
-                if (ry == GRAVITY_BG_REPEAT_AXIS_SPACE) {
-                    const float ny = std::floor(img_origin.height / draw_h);
-                    if (ny >= 2.0F) {
-                        stride_y = draw_h + (img_origin.height - ny * draw_h) / (ny - 1.0F);
-                        oy = img_origin.y;
-                        rep_y = true;
-                    } else if (ny < 1.0F) {
-                        oy = img_origin.y;
-                        rep_y = false;
-                    } else {
-                        rep_y = false;
-                    }
-                }
-
-                if (img_border_area) emit_border_area_push_clip(v, out_cmds);
-                const bool fits_single =
-                    !rep_x && !rep_y && !img_border_area &&
-                    ox >= img_clip_rect.x - kBgFitEpsPx && oy >= img_clip_rect.y - kBgFitEpsPx &&
-                    ox + draw_w <= img_clip_rect.x + img_clip_rect.width + kBgFitEpsPx &&
-                    oy + draw_h <= img_clip_rect.y + img_clip_rect.height + kBgFitEpsPx;
-                if (fits_single) {
-                    GravityPaintCommand im{};
-                    im.kind = GRAVITY_PAINT_DRAW_IMAGE;
-                    im.rect = GravityRect{ox, oy, draw_w, draw_h};
-                    im.radii = img_clip_radii;
-                    im.image_rgba = bg_img->rgba.data();
-                    im.image_width = bg_img->width;
-                    im.image_height = bg_img->height;
-                    im.dom_node = v.dom_node;
-                    out_cmds.push_back(im);
-                } else {
-                    GravityPaintCommand cl{};
-                    cl.kind = GRAVITY_PAINT_PUSH_CLIP;
-                    cl.rect = img_clip_rect;
-                    cl.radii = img_clip_radii;
-                    cl.dom_node = v.dom_node;
-                    out_cmds.push_back(cl);
-                    constexpr uint32_t kMaxBgTiles = 4096U;
-                    uint32_t tile_count = 0U;
-                    const float x_start = rep_x
-                                              ? (ox - std::ceil((ox - img_clip_rect.x) / stride_x) * stride_x)
-                                              : ox;
-                    const float y_start = rep_y
-                                              ? (oy - std::ceil((oy - img_clip_rect.y) / stride_y) * stride_y)
-                                              : oy;
-                    const float x_end = rep_x ? (img_clip_rect.x + img_clip_rect.width) : (ox + kBgFitEpsPx);
-                    const float y_end = rep_y ? (img_clip_rect.y + img_clip_rect.height) : (oy + kBgFitEpsPx);
-                    for (float ty = y_start; ty < y_end && tile_count < kMaxBgTiles; ty += stride_y) {
-                        for (float tx = x_start; tx < x_end && tile_count < kMaxBgTiles; tx += stride_x) {
-                            GravityPaintCommand im{};
-                            im.kind = GRAVITY_PAINT_DRAW_IMAGE;
-                            im.rect = GravityRect{tx, ty, draw_w, draw_h};
-                            im.image_rgba = bg_img->rgba.data();
-                            im.image_width = bg_img->width;
-                            im.image_height = bg_img->height;
-                            im.dom_node = v.dom_node;
-                            out_cmds.push_back(im);
-                            ++tile_count;
-                        }
-                    }
-                    GravityPaintCommand popc{};
-                    popc.kind = GRAVITY_PAINT_POP_CLIP;
-                    popc.dom_node = v.dom_node;
-                    out_cmds.push_back(popc);
-                }
-                if (img_border_area) {
-                    GravityPaintCommand popb{};
-                    popb.kind = GRAVITY_PAINT_POP_CLIP;
-                    popb.dom_node = v.dom_node;
-                    out_cmds.push_back(popb);
-                }
-            }
+                collapsed_cell_clip ? img_clip_rect : compute_box_area_rect(v_paint, img_origin_area);
+            set_text_clip_layer_state(img_clip_area == GRAVITY_BOX_AREA_TEXT, &box_text_mask, text_clip_open,
+                                      out_cmds);
+            emit_background_url_image_layer(*bg_url_img, bl, img_clip_rect, img_clip_radii, img_origin,
+                                            img_border_area, v_paint, out_cmds);
         }
 
-        if (is_bg_clip_text) {
-            GravityPaintCommand split{};
-            split.kind = GRAVITY_PAINT_PUSH_CLIP;
-            split.rect = v.border_box;
-            split.bg_clip = GRAVITY_BOX_AREA_TEXT;
-            split.dom_node = v.dom_node;
-            out_cmds.push_back(split);
-            emit_descendant_text_mask_commands(layout, box_id, list, out_cmds);
-            GravityPaintCommand pop_split{};
-            pop_split.kind = GRAVITY_PAINT_POP_CLIP;
-            pop_split.bg_clip = GRAVITY_BOX_AREA_TEXT;
-            pop_split.dom_node = v.dom_node;
-            out_cmds.push_back(pop_split);
-            GravityPaintCommand pop_tx{};
-            pop_tx.kind = GRAVITY_PAINT_POP_LAYER_FX;
-            pop_tx.bg_clip = GRAVITY_BOX_AREA_TEXT;
-            pop_tx.dom_node = v.dom_node;
-            out_cmds.push_back(pop_tx);
-        }
+        set_text_clip_layer_state(false, &box_text_mask, text_clip_open, out_cmds);
     }
 
     const GravityNodeId img_node = (v.pseudo_kind != 0U) ? v.pseudo_host_node : v.dom_node;
@@ -1424,25 +1982,29 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
          v.style.overflow_y == GRAVITY_OVERFLOW_VISIBLE)
             ? find_node_image(list, img_node, GRAVITY_NODE_IMAGE_OVERFLOW_CONTENT)
             : nullptr;
+    const bool use_content_img_box = (v.content_box.width > 0.0F && v.content_box.height > 0.0F);
+    const GravityCssCornerRadii replaced_radii =
+        use_content_img_box ? compute_box_area_radii(v, GRAVITY_BOX_AREA_CONTENT_BOX)
+                            : clamp_corner_radii_for_box(v.style.border_radius, v.border_box.width,
+                                                         v.border_box.height);
     if (baked_img != nullptr) {
         GravityPaintCommand im{};
         im.kind = GRAVITY_PAINT_DRAW_IMAGE;
-        im.rect = v.content_box.width > 0.0F && v.content_box.height > 0.0F ? v.content_box
-                                                                            : v.border_box;
-        im.radii = v.style.border_radius;
+        im.rect = use_content_img_box ? v.content_box : v.border_box;
+        im.radii = replaced_radii;
         im.image_rgba = baked_img->rgba.data();
         im.image_width = baked_img->width;
         im.image_height = baked_img->height;
         im.dom_node = v.dom_node;
         out_cmds.push_back(im);
     } else if (ov_img != nullptr) {
+        /* CSS Overflow 3 §3.1: replaced element with overflow: visible does not clip via border-radius. */
         GravityPaintCommand im{};
         im.kind = GRAVITY_PAINT_DRAW_IMAGE;
-        const GravityRect base_r = v.content_box.width > 0.0F && v.content_box.height > 0.0F ? v.content_box
-                                                                                             : v.border_box;
+        const GravityRect base_r = use_content_img_box ? v.content_box : v.border_box;
         im.rect = GravityRect{base_r.x, base_r.y, static_cast<float>(ov_img->width),
                               static_cast<float>(ov_img->height)};
-        im.radii = v.style.border_radius;
+        im.radii = GravityCssCornerRadii{};
         im.image_rgba = ov_img->rgba.data();
         im.image_width = ov_img->width;
         im.image_height = ov_img->height;
@@ -1451,9 +2013,8 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
     } else if (const StoredNodeImage* img = find_node_image(list, img_node, v.pseudo_kind)) {
         GravityPaintCommand im{};
         im.kind = GRAVITY_PAINT_DRAW_IMAGE;
-        im.rect = v.content_box.width > 0.0F && v.content_box.height > 0.0F ? v.content_box
-                                                                            : v.border_box;
-        im.radii = v.style.border_radius;
+        im.rect = use_content_img_box ? v.content_box : v.border_box;
+        im.radii = replaced_radii;
         im.image_rgba = img->rgba.data();
         im.image_width = img->width;
         im.image_height = img->height;
@@ -1463,7 +2024,7 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
 
     /* Inset shadows (paint over background, inside border padding-box) */
     const GravityRect inset_rect = compute_padding_box(v_paint);
-    const GravityCssCornerRadii inset_radii = compute_inner_radii(v_paint.style.border_radius, v_paint.border);
+    const GravityCssCornerRadii inset_radii = compute_box_area_radii(v_paint, GRAVITY_BOX_AREA_PADDING_BOX);
     if (ext != nullptr) {
         for (size_t si = ext->extra_shadow_count; si > 0U; --si) {
             const size_t idx = si - 1U;
@@ -1582,15 +2143,34 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
     }
 
     if (ext != nullptr && ext->outline_style != GRAVITY_BORDER_NONE &&
-        ext->outline_style != GRAVITY_BORDER_HIDDEN && ext->outline_width.value > 0.0F) {
+        ext->outline_style != GRAVITY_BORDER_HIDDEN && ext->outline_width.value > 0.0F &&
+        std::isfinite(ext->outline_width.value)) {
         const float ow = ext->outline_width.value;
-        const float expand = ow + ext->outline_offset_px;
+        const float off = std::isfinite(ext->outline_offset_px) ? ext->outline_offset_px : 0.0F;
+        const float expand = ow + off;
         GravityPaintCommand out_cmd{};
         out_cmd.kind = GRAVITY_PAINT_STROKE_BORDER;
         out_cmd.rect = GravityRect{v.border_box.x - expand, v.border_box.y - expand,
-                                   std::max(0.0F, v.border_box.width + expand * 2.0F),
-                                   std::max(0.0F, v.border_box.height + expand * 2.0F)};
+                                   std::max(0.0F, v.border_box.width + expand * kBothSidesMultiplier),
+                                   std::max(0.0F, v.border_box.height + expand * kBothSidesMultiplier)};
         out_cmd.border_widths = GravityEdgeSizes{ow, ow, ow, ow};
+        /* CSS Basic UI 4 §4.1: outline follows the box's used border-radius curve adjusted by outline-offset. */
+        const GravityCssCornerRadii used_br =
+            clamp_corner_radii_for_box(v.style.border_radius, v.border_box.width, v.border_box.height);
+        if (has_any_corner_radius(used_br)) {
+            auto outline_outer_radius = [](float r, float offset_px, float width_px) noexcept -> float {
+                if (r <= 0.0F) return 0.0F;
+                const float inner_r = (offset_px >= 0.0F) ? expand_corner_radius_outward(r, offset_px)
+                                                          : std::max(0.0F, r + offset_px);
+                return (inner_r > 0.0F) ? (inner_r + width_px) : std::max(0.0F, r + offset_px + width_px);
+            };
+            const GravityCssCornerRadii raw_out_radii{
+                outline_outer_radius(used_br.top_left, off, ow),
+                outline_outer_radius(used_br.top_right, off, ow),
+                outline_outer_radius(used_br.bottom_right, off, ow),
+                outline_outer_radius(used_br.bottom_left, off, ow)};
+            out_cmd.radii = clamp_corner_radii_for_box(raw_out_radii, out_cmd.rect.width, out_cmd.rect.height);
+        }
         for (size_t e = 0U; e < 4U; ++e) {
             out_cmd.border_styles[e] = ext->outline_style;
             out_cmd.border_colors[e] = ext->outline_color;
@@ -1855,6 +2435,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
     struct ActiveClipRec {
         GravityPaintCommand push_cmd{};
         bool is_positioned_cb = false;
+        bool is_css_clip = false;
     };
     struct HoistedCtx {
         int32_t z = 0;
@@ -1995,7 +2576,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
         }
         const size_t inherited_clip_pops = task.cmds.size();
 
-        const bool self_p3d = effective_preserve_3d(v, ctx_ext);
+        const bool self_p3d = effective_preserve_3d(layout, v, ctx_ext);
         const bool par_p3d = parent_is_preserve_3d(layout, v);
 
         /* CSS Transforms 2 §5.1: resolve flat parent perspective + origin into absolute viewport coords. */
@@ -2138,40 +2719,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
         const bool pushed_clip_path =
             (ctx_ext != nullptr && ctx_ext->clip_path.kind != GRAVITY_CLIP_PATH_NONE);
         if (pushed_clip_path) {
-            constexpr GravityCssBoxArea kClipPathMarginBoxArea = GRAVITY_BOX_AREA_TEXT;
-            GravityPaintCommand cp{};
-            cp.kind = GRAVITY_PAINT_PUSH_CLIP_PATH;
-            const GravityCssBoxArea rbox = ctx_ext->clip_path.reference_box;
-            if (rbox == GRAVITY_BOX_AREA_PADDING_BOX) {
-                cp.rect = compute_padding_box(v);
-                cp.radii = compute_inner_radii(v.style.border_radius, v.border);
-            } else if (rbox == GRAVITY_BOX_AREA_CONTENT_BOX || rbox == GRAVITY_BOX_AREA_FILL_BOX) {
-                cp.rect = v.content_box;
-                cp.radii = compute_inner_radii(
-                    v.style.border_radius,
-                    GravityEdgeSizes{v.border.top + v.padding.top, v.border.right + v.padding.right,
-                                     v.border.bottom + v.padding.bottom, v.border.left + v.padding.left});
-            } else if (rbox == kClipPathMarginBoxArea) {
-                cp.rect = GravityRect{
-                    v.border_box.x - v.margin.left,
-                    v.border_box.y - v.margin.top,
-                    std::max(0.0F, v.border_box.width + v.margin.left + v.margin.right),
-                    std::max(0.0F, v.border_box.height + v.margin.top + v.margin.bottom)};
-                auto expand_margin_r = [](float br, float m1, float m2) noexcept -> float {
-                    return (br > 0.0F) ? std::max(0.0F, br + std::max(m1, m2)) : 0.0F;
-                };
-                cp.radii = GravityCssCornerRadii{
-                    expand_margin_r(v.style.border_radius.top_left, v.margin.left, v.margin.top),
-                    expand_margin_r(v.style.border_radius.top_right, v.margin.right, v.margin.top),
-                    expand_margin_r(v.style.border_radius.bottom_right, v.margin.right, v.margin.bottom),
-                    expand_margin_r(v.style.border_radius.bottom_left, v.margin.left, v.margin.bottom)};
-            } else {
-                cp.rect = v.border_box;
-                cp.radii = v.style.border_radius;
-            }
-            cp.clip_path = ctx_ext->clip_path;
-            cp.dom_node = v.dom_node;
-            out_cmds.push_back(cp);
+            out_cmds.push_back(make_clip_path_command(v, ctx_ext->clip_path));
         }
 
         const bool pushed_layer_fx = has_layer_fx(ctx_ext);
@@ -2305,35 +2853,17 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
             out_cmds.push_back(iso);
         }
 
+        GravityPaintCommand ctx_clip_cmd{};
         const bool want_clip =
-            (v.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
-             v.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE ||
-             (v.kind == GRAVITY_BOX_TABLE_CELL &&
-              gravity_layout_box_has_synthetic_clip(layout, task.box)));
+            build_overflow_clip_command(layout, task.box, self_v, ctx_ext, list, pushed_transform, ctx_clip_cmd);
         const bool defer_table_clip_to_lane = (want_clip && ctx_has_captions && v.parent != GRAVITY_BOX_INVALID);
         const bool pushed_clip = want_clip && !defer_table_clip_to_lane;
         GravityPaintCommand table_clip_cmd{};
         if (want_clip) {
-            GravityPaintCommand cl{};
-            cl.kind = GRAVITY_PAINT_PUSH_CLIP;
-            if (v.parent == GRAVITY_BOX_INVALID) {
-                float vw = 0.0F;
-                float vh = 0.0F;
-                if (gravity_layout_viewport_size(layout, &vw, &vh) && vw > 0.0F && vh > 0.0F) {
-                    cl.rect = GravityRect{0.0F, 0.0F, vw, vh};
-                } else {
-                    cl.rect = compute_padding_box(self_v);
-                }
-                cl.radii = GravityCssCornerRadii{};
-            } else {
-                cl.rect = compute_effective_clip_rect(layout, task.box, self_v);
-                cl.radii = compute_inner_radii(self_v.style.border_radius, self_v.border);
-            }
-            cl.dom_node = v.dom_node;
             if (pushed_clip) {
-                out_cmds.push_back(cl);
+                out_cmds.push_back(ctx_clip_cmd);
             } else {
-                table_clip_cmd = cl;
+                table_clip_cmd = ctx_clip_cmd;
             }
         }
 
@@ -2349,7 +2879,15 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
 
         auto filter_clips_for_position = [&](GravityCssPosition pos) {
             std::vector<GravityPaintCommand> res;
-            if (pos == GRAVITY_POSITION_FIXED) return res;
+            if (pos == GRAVITY_POSITION_FIXED) {
+                /* CSS Masking 1 §8: legacy clip: rect(...) still clips fixed-position descendants. */
+                for (size_t ci = 0U; ci < clip_recs.size(); ++ci) {
+                    if (clip_recs[ci].is_css_clip) {
+                        res.push_back(clip_recs[ci].push_cmd);
+                    }
+                }
+                return res;
+            }
             size_t start_idx = 0U;
             if (pos == GRAVITY_POSITION_ABSOLUTE) {
                 for (size_t ci = clip_recs.size(); ci > 0U; --ci) {
@@ -2362,8 +2900,10 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
                     start_idx = clip_recs.size();
                 }
             }
-            for (size_t ci = start_idx; ci < clip_recs.size(); ++ci) {
-                res.push_back(clip_recs[ci].push_cmd);
+            for (size_t ci = 0U; ci < clip_recs.size(); ++ci) {
+                if (ci >= start_idx || clip_recs[ci].is_css_clip) {
+                    res.push_back(clip_recs[ci].push_cmd);
+                }
             }
             return res;
         };
@@ -2385,7 +2925,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
         std::vector<ScanFrame> scan;
         if (defer_table_clip_to_lane) {
             lane_bufs[0].push_back(table_clip_cmd);
-            clip_recs.push_back(ActiveClipRec{table_clip_cmd, true});
+            clip_recs.push_back(ActiveClipRec{table_clip_cmd, true, false});
             for (size_t i = ctx_cap_children.size(); i > 0U; --i) {
                 scan.push_back(ScanFrame{ctx_cap_children[i - 1U], 0U, ~static_cast<size_t>(0U), 0U, 0U, false});
             }
@@ -2522,7 +3062,7 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
                                        std::max(0.0F, bb.height - ct - cb)};
                 lcl.dom_node = cv.dom_node;
                 lane_bufs[next_buf].push_back(lcl);
-                clip_recs.push_back(ActiveClipRec{lcl, cv.style.position != GRAVITY_POSITION_STATIC});
+                clip_recs.push_back(ActiveClipRec{lcl, cv.style.position != GRAVITY_POSITION_STATIC, true});
                 ScanFrame lpop{};
                 lpop.is_clip_pop = true;
                 lpop.buf_idx = next_buf;
@@ -2538,19 +3078,12 @@ void run_paint_work_stack(const GravityLayoutTree* layout,
                     scan.push_back(pop_f);
                 }
             }
+            GravityPaintCommand cl{};
             const bool child_clips =
-                (cv.style.overflow_x != GRAVITY_OVERFLOW_VISIBLE ||
-                 cv.style.overflow_y != GRAVITY_OVERFLOW_VISIBLE ||
-                 (cv.kind == GRAVITY_BOX_TABLE_CELL &&
-                  gravity_layout_box_has_synthetic_clip(layout, fr.box)));
+                build_overflow_clip_command(layout, fr.box, cv_paint, cext, list, false, cl);
             if (child_clips) {
-                GravityPaintCommand cl{};
-                cl.kind = GRAVITY_PAINT_PUSH_CLIP;
-                cl.rect = compute_effective_clip_rect(layout, fr.box, cv_paint);
-                cl.radii = compute_inner_radii(cv_paint.style.border_radius, cv_paint.border);
-                cl.dom_node = cv.dom_node;
                 lane_bufs[next_buf].push_back(cl);
-                clip_recs.push_back(ActiveClipRec{cl, cv.style.position != GRAVITY_POSITION_STATIC});
+                clip_recs.push_back(ActiveClipRec{cl, cv.style.position != GRAVITY_POSITION_STATIC, false});
 
                 if (!cv_has_captions) {
                     ScanFrame pop_f{};
@@ -2787,6 +3320,7 @@ GravityStatus gravity_paint_build_display_list_chrome(const GravityLayoutTree* l
 
     const GravityBoxId root = gravity_layout_root_box(layout);
     if (root != GRAVITY_BOX_INVALID) {
+        list->propagated_overflow_box = detect_propagated_overflow_box(layout, root, list);
         emit_propagated_canvas_background(layout, root, list);
         collect_paint_tree(layout, root, list);
     }
