@@ -3540,6 +3540,7 @@ bool is_non_rendered_tag(std::string_view tag) noexcept {
 
 struct RenderContext {
     static constexpr size_t kMaxNestedSvgImageDepth = 4U;
+    static constexpr size_t kMaxPatternDepth = 8U;
 
     const SvgDom& dom;
     const std::vector<CssRule>& rules;
@@ -3548,6 +3549,8 @@ struct RenderContext {
     size_t ops = 0U;
     size_t nested_img_depth = 0U;
     const GravityLoadedFont* svg_font = nullptr;
+    size_t pattern_depth = 0U;
+    const std::vector<int>* active_patterns = nullptr;
 
     bool build_shape_subpaths(int node_idx,
                               const PropLookup& props,
@@ -3833,6 +3836,17 @@ struct RenderContext {
                     if (nxt < 0 || std::find(chain.begin(), chain.end(), nxt) != chain.end()) break;
                     cur = nxt;
                 }
+                bool pat_cycle = (pattern_depth >= kMaxPatternDepth);
+                if (!pat_cycle && active_patterns != nullptr) {
+                    for (const int idx : chain) {
+                        if (std::find(active_patterns->begin(), active_patterns->end(), idx) !=
+                            active_patterns->end()) {
+                            pat_cycle = true;
+                            break;
+                        }
+                    }
+                }
+                if (!pat_cycle) {
                 bool sx = false, sy = false, sw_f = false, sh_f = false, su = false, scu = false, sxf = false, svb = false, sc_node = false;
                 for (const int idx : chain) {
                     if (!su) {
@@ -3931,8 +3945,18 @@ struct RenderContext {
                                 content_off_y = -tile_y;
                             }
                         }
-                        const uint32_t tw = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(tile_w * pscale)), 1U, kMaxPatternTileDim);
-                        const uint32_t th = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(tile_h * pscale)), 1U, kMaxPatternTileDim);
+                        const float raw_tw = tile_w * pscale;
+                        const float raw_th = tile_h * pscale;
+                        const float clamped_tw = std::isfinite(raw_tw)
+                                                     ? std::clamp(raw_tw, 1.0F, static_cast<float>(kMaxPatternTileDim))
+                                                     : 1.0F;
+                        const float clamped_th = std::isfinite(raw_th)
+                                                     ? std::clamp(raw_th, 1.0F, static_cast<float>(kMaxPatternTileDim))
+                                                     : 1.0F;
+                        const uint32_t tw = std::clamp<uint32_t>(
+                            static_cast<uint32_t>(std::lround(clamped_tw)), 1U, kMaxPatternTileDim);
+                        const uint32_t th = std::clamp<uint32_t>(
+                            static_cast<uint32_t>(std::lround(clamped_th)), 1U, kMaxPatternTileDim);
                         std::vector<uint8_t> tile(static_cast<size_t>(tw) * th * kRgbaStride, 0U);
                         Mat2D content_xf = Mat2D::scale(static_cast<float>(tw) / tile_w, static_cast<float>(th) / tile_h);
                         if (content_off_x != 0.0F || content_off_y != 0.0F) {
@@ -3947,7 +3971,18 @@ struct RenderContext {
                         } else if (pat.content_obb && obj_bbox.valid) {
                             content_xf = mul(content_xf, Mat2D::scale(obj_bbox.w, obj_bbox.h));
                         }
-                        RenderContext tctx{dom, rules, tw, th, 0U};
+                        std::vector<int> next_active_patterns;
+                        if (active_patterns != nullptr) {
+                            next_active_patterns.reserve(active_patterns->size() + chain.size());
+                            next_active_patterns.assign(active_patterns->begin(), active_patterns->end());
+                        } else {
+                            next_active_patterns.reserve(chain.size());
+                        }
+                        for (const int idx : chain) {
+                            next_active_patterns.push_back(idx);
+                        }
+                        RenderContext tctx{dom, rules, tw, th, 0U, nested_img_depth, svg_font,
+                                           pattern_depth + 1U, &next_active_patterns};
                         PaintState pst;
                         /* SVG 2 §14.3: patterns inherit properties from their own DOM ancestors + <pattern>. */
                         std::vector<int> p_ancestors;
@@ -3977,6 +4012,7 @@ struct RenderContext {
                         out_grad.opacity = alpha_mul;
                         return true;
                     }
+                }
                 }
             }
         }

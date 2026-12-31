@@ -1,10 +1,15 @@
 #include "gravity/gravity.hpp"
 #include "gravity/core/spec_constants.h"
+#if defined(GRAVITY_HAVE_BUILTIN_CODECS) && defined(GRAVITY_HAVE_CODEC_SVG)
+#include "gravity/codecs/codecs.h"
+#endif
 #ifdef GRAVITY_HAVE_QUICKJS
 #include "gravity/adapters/script_quickjs.h"
 #endif
 #include "test_harness.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -126,6 +131,51 @@ int test_w1d_native_css_parser_security_and_regressions() {
     GRAVITY_TEST_CHECK(supports_prop("overflow-clip-margin", "-10px content-box"));
     return 0;
 }
+
+#if defined(GRAVITY_HAVE_BUILTIN_CODECS) && defined(GRAVITY_HAVE_CODEC_SVG)
+int test_s3_t07_svg_pattern_cycle_crashtest() {
+    constexpr uint32_t kExpectedW = 64U;
+    constexpr uint32_t kExpectedH = 64U;
+    constexpr size_t kRgbaBytesPerPixel = 4U;
+    constexpr size_t kExpectedRgbaLen = static_cast<size_t>(kExpectedW) * static_cast<size_t>(kExpectedH) * kRgbaBytesPerPixel;
+    constexpr std::string_view kCyclicSvg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\">"
+        "<defs>"
+        "  <pattern id=\"p1\" width=\"16\" height=\"16\" patternUnits=\"userSpaceOnUse\" href=\"#p2\">"
+        "    <rect width=\"16\" height=\"16\" fill=\"url(#p2)\"/>"
+        "  </pattern>"
+        "  <pattern id=\"p2\" width=\"16\" height=\"16\" patternUnits=\"userSpaceOnUse\" href=\"#p1\">"
+        "    <rect width=\"16\" height=\"16\" fill=\"url(#p1)\"/>"
+        "  </pattern>"
+        "  <pattern id=\"self\" width=\"8\" height=\"8\" patternUnits=\"userSpaceOnUse\">"
+        "    <rect width=\"8\" height=\"8\" fill=\"url(#self)\"/>"
+        "  </pattern>"
+        "</defs>"
+        "<rect x=\"0\" y=\"0\" width=\"32\" height=\"64\" fill=\"url(#p1)\"/>"
+        "<rect x=\"32\" y=\"0\" width=\"32\" height=\"64\" fill=\"url(#self)\"/>"
+        "</svg>";
+
+    uint32_t out_w = 0U;
+    uint32_t out_h = 0U;
+    uint8_t* rgba = nullptr;
+    size_t rgba_len = 0U;
+    const GravityStatus st = gravity_codecs_decode_image(
+        reinterpret_cast<const uint8_t*>(kCyclicSvg.data()),
+        kCyclicSvg.size(),
+        nullptr,
+        &out_w,
+        &out_h,
+        &rgba,
+        &rgba_len);
+    GRAVITY_TEST_CHECK(st == GRAVITY_OK);
+    GRAVITY_TEST_CHECK(out_w == kExpectedW);
+    GRAVITY_TEST_CHECK(out_h == kExpectedH);
+    GRAVITY_TEST_CHECK(rgba != nullptr);
+    GRAVITY_TEST_CHECK(rgba_len == kExpectedRgbaLen);
+    gravity_codecs_free_image(nullptr, rgba, rgba_len);
+    return 0;
+}
+#endif /* GRAVITY_HAVE_BUILTIN_CODECS && GRAVITY_HAVE_CODEC_SVG */
 
 #ifdef GRAVITY_HAVE_QUICKJS
 
@@ -551,6 +601,291 @@ try {
     return 0;
 }
 
+int test_s3_t07_quickjs_smil_engine() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html>
+<html><body style="margin:0">
+<svg id="s" width="800" height="400" viewBox="0 0 800 400" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="mk" orient="0deg" markerWidth="4" markerHeight="4">
+      <animate attributeName="orient" from="0deg" to="200grad" begin="0s" dur="4s" fill="freeze"/>
+    </marker>
+    <marker id="mk2" orient="auto" markerWidth="4" markerHeight="4">
+      <animate attributeName="orient" from="auto" to="auto-start-reverse" begin="0s" dur="4s" fill="freeze"/>
+    </marker>
+    <filter id="flt">
+      <feConvolveMatrix id="fcm" order="6 6" kernelUnitLength="20 30" divisor="10" targetX="5" preserveAlpha="false" kernelMatrix="0 1 0 1">
+        <animate attributeName="order" by="-3 -3" begin="0s" dur="4s" fill="freeze"/>
+        <animate attributeName="kernelUnitLength" by="-10 -20" begin="0s" dur="4s" fill="freeze"/>
+        <animate attributeName="targetX" by="-4" begin="0s" dur="4s" fill="freeze"/>
+        <animate attributeName="preserveAlpha" by="true" begin="0s" dur="4s" fill="freeze"/>
+      </feConvolveMatrix>
+    </filter>
+    <ellipse id="ell" cx="100" cy="100" rx="50"/>
+  </defs>
+  <rect id="r_rd" x="0" width="100" height="10">
+    <animate attributeName="width" from="100" to="200" dur="2s" repeatDur="3s" fill="freeze"/>
+  </rect>
+  <rect id="r_paced" width="300" height="10">
+    <animate attributeName="width" calcMode="paced" values="300;255;180;30" keyTimes="0;0.25;0.5;1" dur="9s" fill="freeze"/>
+  </rect>
+  <rect id="r_disc" x="100" width="10" height="10">
+    <animate attributeName="x" calcMode="discrete" to="200" keyTimes="0;0.25" dur="4s" fill="freeze"/>
+  </rect>
+  <rect id="r_calc" width="10" height="10">
+    <animate attributeName="width" by="calc(4% + 8px)" dur="4s" fill="freeze"/>
+  </rect>
+  <rect id="r_unit" width="100" height="10">
+    <animate attributeName="width" from="100" to="200px" dur="4s" fill="freeze"/>
+  </rect>
+  <rect id="r_num" opacity="0" width="10" height="10">
+    <animate attributeName="opacity" from="0px" to="1px" dur="4s" fill="freeze"/>
+  </rect>
+  <rect id="r_cc" fill="currentColor" color="red" width="10" height="10">
+    <animate attributeName="color" from="red" to="green" dur="4s" fill="freeze"/>
+  </rect>
+  <rect id="r_bycol" fill="black" width="10" height="10">
+    <animate attributeName="fill" by="green" dur="4s" fill="freeze"/>
+  </rect>
+  <rect id="r_tf" width="10" height="10">
+    <animateTransform attributeName="transform" type="scale" from="0,0" to="2,2" accumulate="sum" repeatCount="3" additive="sum" dur="4s" fill="freeze"/>
+  </rect>
+  <path id="p_arc" d="m 0 0 a 0 10 0 0 1 50 50">
+    <animate attributeName="d" from="m 0 0 a 0 10 0 0 1 50 50" to="m 0 0 a 20 30 0 0 1 50 50" dur="2s" fill="freeze"/>
+  </path>
+  <path id="p_add" d="M 10 10 L 90 10 Z">
+    <animate attributeName="d" from="" to="" additive="sum" dur="4s" fill="freeze"/>
+  </path>
+  <path id="p_pl" d="M0,0 L100,0" pathLength="100">
+    <animate attributeName="pathLength" from="100" to="200" dur="4s" fill="freeze"/>
+  </path>
+  <rect id="m_disc" width="10" height="10">
+    <animateMotion calcMode="discrete" dur="3s" fill="freeze" path="M0,0 C50,0 50,100 100,100 L200,100"/>
+  </rect>
+  <rect id="m_kp" width="10" height="10" transform="translate(100, -50)">
+    <animateMotion dur="5s" keyPoints="1;0" keyTimes="0;1" path="M-200,50h250"/>
+  </rect>
+  <rect id="m_junk" width="10" height="10">
+    <animateMotion calcMode="discrete" dur="4s" fill="freeze" from="0,0" to="200,100 junk"/>
+  </rect>
+  <rect id="m_badsp" width="10" height="10">
+    <animateMotion calcMode="spline" path="M-10,-10 L-100,-10 Z" keyTimes="0;0.1;0.1" keyPoints="0;0.5;1" keySplines="0.5 0 0.5 1;0.5 0 0.5 1" dur="2s"/>
+  </rect>
+  <rect id="m_ell" width="10" height="10">
+    <animateMotion dur="4s" fill="freeze"><mpath href="#ell"/></animateMotion>
+  </rect>
+  <rect id="r_cyc" x="0" y="0" width="10" height="10">
+    <set id="c1" attributeName="x" to="100" begin="0; c2.end" dur="1s"/>
+    <set id="c2" attributeName="y" to="100" begin="c1.end" dur="1s"/>
+  </rect>
+  <polyline id="pl" points="0,0 10,5">
+    <animate attributeName="points" by="0,0 10,5" dur="4s" fill="freeze"/>
+  </polyline>
+</svg>
+<script>
+(function(){
+try {
+  const assert = (c, m) => { if (!c) throw new Error(m); };
+  const near = (a, b, e = 0.5) => Math.abs(a - b) <= e;
+  const s = document.getElementById('s');
+  s.pauseAnimations();
+
+  /* repeatDur non-multiple of dur */
+  s.setCurrentTime(4.0);
+  assert(near(document.getElementById('r_rd').width.animVal.value, 150), 'repeatDur freeze');
+  /* calcMode=paced ignores keyTimes */
+  s.setCurrentTime(4.5);
+  assert(near(document.getElementById('r_paced').width.animVal.value, 165), 'paced width');
+  /* calcMode=discrete respects keyTimes */
+  s.setCurrentTime(0.5);
+  assert(document.getElementById('r_disc').x.animVal.value === 100, 'discrete kt before');
+  s.setCurrentTime(1.5);
+  assert(document.getElementById('r_disc').x.animVal.value === 200, 'discrete kt after');
+  /* calc() in by-only SVGLength (4% of 800 + 8 = 40; base 10 -> 50) */
+  s.setCurrentTime(4.0);
+  assert(near(document.getElementById('r_calc').width.animVal.value, 50), 'calc by length');
+  /* SVGLength & SVGAngle unitType switch at midpoint */
+  s.setCurrentTime(1.5);
+  assert(document.getElementById('r_unit').width.animVal.unitType === SVGLength.SVG_LENGTHTYPE_NUMBER, 'len unit 1');
+  assert(document.getElementById('mk').orientAngle.animVal.unitType === SVGAngle.SVG_ANGLETYPE_DEG, 'ang unit 1');
+  s.setCurrentTime(3.0);
+  assert(document.getElementById('r_unit').width.animVal.unitType === SVGLength.SVG_LENGTHTYPE_PX, 'len unit 2');
+  assert(document.getElementById('mk').orientAngle.animVal.unitType === SVGAngle.SVG_ANGLETYPE_GRAD, 'ang unit 2');
+  assert(near(document.getElementById('mk').orientAngle.animVal.value, 135), 'ang value');
+  assert(document.getElementById('mk2').orientType.animVal === SVGMarkerElement.SVG_MARKER_ORIENT_AUTO_START_REVERSE, 'orientType auto-start-reverse');
+  /* SVGNumber invalid unit rejection & non-additive by rejection */
+  assert(getComputedStyle(document.getElementById('r_num')).opacity === '0', 'invalid px opacity rejected');
+  const fcm = document.getElementById('fcm');
+  s.setCurrentTime(4.0);
+  assert(fcm.orderX.animVal === 3 && fcm.kernelUnitLengthY.animVal === 10 && fcm.targetX.animVal === 1, 'pair/int by');
+  assert(fcm.preserveAlpha.animVal === false, 'non-additive boolean by rejected');
+  /* currentColor & by-only color & path-length */
+  s.setCurrentTime(2.0);
+  assert(getComputedStyle(document.getElementById('r_cc')).fill === 'rgb(128, 64, 0)', 'currentColor anim');
+  assert(getComputedStyle(document.getElementById('r_bycol')).fill === 'rgb(0, 64, 0)', 'by-only color');
+  assert(getComputedStyle(document.getElementById('p_pl')).getPropertyValue('path-length') === '150px', 'path-length');
+  /* animateTransform accumulate=sum */
+  s.setCurrentTime(6.0);
+  const tfAnim = document.getElementById('r_tf').transform.animVal;
+  assert(tfAnim.numberOfItems === 1 && near(tfAnim.getItem(0).matrix.a, 3, 0.1), 'animateTransform accumulate');
+  /* Path d canonical uppercase & zero-radius relative arc & empty additive guard */
+  s.setCurrentTime(0.5);
+  assert(getComputedStyle(document.getElementById('p_arc')).d === 'path("M 0 0 A 5 15 0 0 1 50 50")', 'arc zero radius d');
+  assert(getComputedStyle(document.getElementById('p_add')).d === 'path("M 10 10 L 90 10 Z")', 'empty additive over base');
+  /* animateMotion discrete, keyPoints, trailing junk, invalid spline, ellipse mpath */
+  s.setCurrentTime(1.5);
+  assert(near(document.getElementById('m_disc').getCTM().e, 100, 0.1), 'motion discrete');
+  s.setCurrentTime(2.0);
+  assert(near(document.getElementById('m_kp').getCTM().e, 50, 0.1), 'motion keyPoints');
+  s.setCurrentTime(3.0);
+  assert(document.getElementById('m_junk').getCTM().e === 0, 'motion trailing junk rejected');
+  assert(document.getElementById('m_badsp').getCTM().e === 0, 'motion invalid spline keyTimes rejected');
+  s.setCurrentTime(2.0);
+  assert(near(document.getElementById('m_ell').getCTM().e, 50, 1.0), 'motion ellipse omitted ry');
+  /* cyclic syncbase & point list */
+  s.setCurrentTime(2.01);
+  assert(document.getElementById('r_cyc').x.animVal.value === 100 && document.getElementById('r_cyc').y.animVal.value === 0, 'cyclic syncbase t=2');
+  s.setCurrentTime(3.01);
+  assert(document.getElementById('r_cyc').x.animVal.value === 0 && document.getElementById('r_cyc').y.animVal.value === 100, 'cyclic syncbase t=3');
+  s.setCurrentTime(4.0);
+  assert(near(document.getElementById('pl').animatedPoints.getItem(1).x, 20), 'animatedPoints by');
+  console.log('PASS');
+} catch (e) { console.log('FAIL: ' + (e && e.message ? e.message : String(e))); }
+})();
+</script></body></html>)HTML";
+
+    std::string log;
+    GRAVITY_TEST_CHECK(run_w1d_js_page(kHtml, log));
+    GRAVITY_TEST_CHECK(log == kPassSentinel);
+    return 0;
+}
+
+int test_s3_t07_quickjs_svg_geom_text_hittest() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html>
+<html><head><style>
+#ch_t { font-size: 20px; text-orientation: upright; }
+.dn { display: none; }
+.bb { fill: blue; pointer-events: bounding-box; }
+</style></head><body style="margin:0">
+<svg id="sv" width="300" height="300" xmlns="http://www.w3.org/2000/svg">
+  <g class="dn"><rect id="dn_r" x="10" y="10" width="20" height="20"/></g>
+  <image id="neg_img" width="-10" height="20" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"/>
+  <rect id="miter_r" x="70" y="30" width="100" height="80" stroke="#000" stroke-width="20" fill="none"/>
+  <g id="bb_g" class="bb">
+    <circle id="bb_c1" cx="50" cy="200" r="10"/>
+    <circle cx="150" cy="250" r="10"/>
+  </g>
+  <circle id="bb_hid" class="bb" cx="250" cy="250" r="20" visibility="hidden"/>
+  <text id="ch_t" x="10ch" style="writing-mode: vertical-rl;">A</text>
+  <text id="t_par" x="10" y="20" font-family="Ahem" font-size="10"><tspan id="tsp">AB</tspan></text>
+  <path id="sc_p" d="M 100 75 H 200" transform="scale(2)"/>
+  <text font-family="Ahem" font-size="20"><textPath id="tp_sc" href="#sc_p">ABC</textPath></text>
+  <text id="v_rot" font-family="Ahem" font-size="10" x="50" y="10" rotate="90" style="writing-mode: vertical-rl;">AB</text>
+  <text id="v_mix" style="writing-mode: vertical-rl; text-orientation: mixed;">M&#26376;X</text>
+</svg>
+<svg id="outer_tf" width="50" height="50" transform="rotate(45, 10, 20)" xmlns="http://www.w3.org/2000/svg"></svg>
+<script>
+(function(){
+try {
+  const assert = (c, m) => { if (!c) throw new Error(m); };
+  const near = (a, b, e = 1e-4) => Math.abs(a - b) <= e;
+  /* CSS display:none getBoundingClientRect / getClientRects */
+  const dnr = document.getElementById('dn_r');
+  assert(dnr.getBoundingClientRect().width === 0 && dnr.getClientRects().length === 0, 'css display:none no box');
+  /* Negative width image getBBox resolves intrinsic ratio cleanly without stack overflow */
+  const ibb = document.getElementById('neg_img').getBBox();
+  assert(near(ibb.width, 40, 0.5) && near(ibb.height, 20, 0.5), 'neg width image bbox: ' + ibb.width + 'x' + ibb.height);
+  /* Upright vertical ch unit from <style> text-orientation */
+  assert(near(document.getElementById('ch_t').x.baseVal[0].value, 200, 0.5), 'upright vertical ch');
+  /* Outer corner miter stroke hit-test */
+  const sv = document.getElementById('sv');
+  const sb = sv.getBoundingClientRect();
+  assert(document.elementFromPoint(sb.left + 60, sb.top + 20) === document.getElementById('miter_r'), 'rect miter outer corner');
+  /* pointer-events: bounding-box on <g> and visibility:hidden circle */
+  assert(document.elementFromPoint(sb.left + 100, sb.top + 225) === document.getElementById('bb_g'), 'g pointer-events bounding-box');
+  assert(document.elementFromPoint(sb.left + 250, sb.top + 250) === document.getElementById('bb_hid'), 'hidden pointer-events bounding-box');
+  /* tspan.parentElement upgraded to SVGTextElement */
+  assert(near(document.getElementById('tsp').parentElement.getStartPositionOfChar(0).x, 10, 0.1), 'tspan parentElement upgrade');
+  /* textPath href transformed shape preserves text advance */
+  assert(near(document.getElementById('tp_sc').getStartPositionOfChar(1).x, 220, 1.0), 'textPath scale(2) advance');
+  /* vertical text rotation & end position */
+  const vr = document.getElementById('v_rot');
+  assert(near(vr.getEndPositionOfChar(0).x - vr.getStartPositionOfChar(0).x, -10, 0.1), 'vertical rotated advance x');
+  const vm = document.getElementById('v_mix');
+  assert(vm.getRotationOfChar(0) === 90 && vm.getRotationOfChar(1) === 0 && vm.getRotationOfChar(2) === 90, 'mixed vertical rotation');
+  /* outer svg transform attribute computed style precision */
+  const om = new DOMMatrixReadOnly(getComputedStyle(document.getElementById('outer_tf')).transform);
+  assert(near(om.e, 17.071067811865476, 1e-5), 'outer svg transform precision: ' + om.e);
+  console.log('PASS');
+} catch (e) { console.log('FAIL: ' + (e && e.message ? e.message : String(e))); }
+})();
+</script></body></html>)HTML";
+
+    std::string log;
+    GRAVITY_TEST_CHECK(run_w1d_js_page(kHtml, log));
+    GRAVITY_TEST_CHECK(log == kPassSentinel);
+    return 0;
+}
+
+int test_s3_t07_quickjs_detached_iframe_svg_length_no_uaf() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html>
+<html><body>
+<iframe id="f"></iframe>
+<script>
+(function(){
+try {
+  const assert = (c, m) => { if (!c) throw new Error(m); };
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const iframe = document.getElementById('f');
+  const fdoc = iframe.contentDocument;
+  assert(fdoc !== null && fdoc.defaultView !== null, 'connected iframe has defaultView');
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('height', '16em');
+  rect.setAttribute('width', '50%');
+  rect.setAttribute('x', '10ch');
+  rect.setAttribute('y', '2ex');
+  svg.appendChild(rect);
+  fdoc.documentElement.appendChild(svg);
+  iframe.remove();
+  assert(fdoc.defaultView === null, 'removed iframe defaultView is null');
+  const hv = rect.height.baseVal.value;
+  const wv = rect.width.baseVal.value;
+  const xv = rect.x.baseVal.value;
+  const yv = rect.y.baseVal.value;
+  assert(Number.isFinite(hv) && hv > 0, 'detached em length finite: ' + hv);
+  assert(Number.isFinite(wv) && wv > 0, 'detached % length finite: ' + wv);
+  assert(Number.isFinite(xv) && xv > 0, 'detached ch length finite: ' + xv);
+  assert(Number.isFinite(yv) && yv > 0, 'detached ex length finite: ' + yv);
+  const br = rect.getBoundingClientRect();
+  assert(br.width === 0 && br.height === 0, 'detached iframe rect has empty bbox');
+  assert(rect.getClientRects().length === 0, 'detached iframe rect has empty client rects');
+  const cs = getComputedStyle(rect);
+  assert(cs !== null && typeof cs.getPropertyValue === 'function', 'getComputedStyle safe on detached iframe');
+  /* Deeply nested calc() in SMIL animation must be safely rejected without stack overflow */
+  const sv2 = document.createElementNS(SVG_NS, 'svg');
+  const r2 = document.createElementNS(SVG_NS, 'rect');
+  r2.setAttribute('x', '5');
+  const an = document.createElementNS(SVG_NS, 'animate');
+  an.setAttribute('attributeName', 'x');
+  an.setAttribute('from', 'calc(' + '('.repeat(64) + '10px' + ')'.repeat(64) + ')');
+  an.setAttribute('to', '20px');
+  an.setAttribute('dur', '2s');
+  r2.appendChild(an);
+  sv2.appendChild(r2);
+  document.body.appendChild(sv2);
+  sv2.setCurrentTime(1);
+  assert(r2.x.animVal.value === 5, 'over-nested calc safely falls back to baseVal: ' + r2.x.animVal.value);
+  console.log('PASS');
+} catch (e) { console.log('FAIL: ' + (e && e.message ? e.message : String(e))); }
+})();
+</script></body></html>)HTML";
+
+    std::string log;
+    GRAVITY_TEST_CHECK(run_w1d_js_page(kHtml, log));
+    GRAVITY_TEST_CHECK(log == kPassSentinel);
+    return 0;
+}
+
 #endif /* GRAVITY_HAVE_QUICKJS */
 
 } /* namespace */
@@ -558,12 +893,18 @@ try {
 int main() {
     GRAVITY_RUN_TEST(test_w1d_native_url_and_params_abi);
     GRAVITY_RUN_TEST(test_w1d_native_css_parser_security_and_regressions);
+#if defined(GRAVITY_HAVE_BUILTIN_CODECS) && defined(GRAVITY_HAVE_CODEC_SVG)
+    GRAVITY_RUN_TEST(test_s3_t07_svg_pattern_cycle_crashtest);
+#endif
 #ifdef GRAVITY_HAVE_QUICKJS
     GRAVITY_RUN_TEST(test_w1d_quickjs_whatwg_url_and_search_params);
     GRAVITY_RUN_TEST(test_w1d_quickjs_svg2_dom_and_geometry);
     GRAVITY_RUN_TEST(test_w1d_quickjs_cssom_selectors_compat);
     GRAVITY_RUN_TEST(test_w1d_quickjs_animations_and_composition);
     GRAVITY_RUN_TEST(test_w2_quickjs_svg_cssom_anchor_and_smil);
+    GRAVITY_RUN_TEST(test_s3_t07_quickjs_smil_engine);
+    GRAVITY_RUN_TEST(test_s3_t07_quickjs_svg_geom_text_hittest);
+    GRAVITY_RUN_TEST(test_s3_t07_quickjs_detached_iframe_svg_length_no_uaf);
 #endif
     GRAVITY_TEST_SUMMARY();
 }
