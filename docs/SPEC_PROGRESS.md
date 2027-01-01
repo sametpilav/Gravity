@@ -1,7 +1,7 @@
 # Gravity — Spesifikasyon & WPT İlerleme Panosu
 
-- **Son Güncelleme (UTC):** `2027-01-01 01:14`
-- **Gravity Commit:** `a984222`  |  **WPT Commit (pinli):** `55076cd3`
+- **Son Güncelleme (UTC):** `2027-01-01 01:50`
+- **Gravity Commit:** `6a4e261`  |  **WPT Commit (pinli):** `55076cd3`
 - **İndirilen WPT Suitesi:** `34 / 34` (`100.0%`)  |  **Runner Bağlı Suite:** `34 / 34` (`100.0%`)
 - **Toplam Test Dosyası:** `21899` (`reftest=12602`, `testharness=7491`, `diğer=1806`)
 
@@ -11,16 +11,16 @@
 | :--- | :---: | :---: | :--- |
 | Çekirdek (Tokenizer + Tree + URL/IDNA) | `31888 / 31888` | **`100.00%`** | `██████████` |
 | CSS Layout Reftest (çekirdek 7-suite kapısı) | `1330 / 1330` | **`100.00%`** | `██████████` |
-| CSS Layout Reftest (genişletilmiş 20-suite havuzu) | `4292 / 5519` | **`77.77%`** | `████████░░` |
+| CSS Layout Reftest (genişletilmiş 20-suite havuzu) | `4293 / 5519` | **`77.79%`** | `████████░░` |
 | WPT Ek Statik Reftest (webfont/HTML/SVG/XHTML/orthogonal) | `878 / 2073` | **`42.35%`** | `████░░░░░░` |
 | WPT Betikli Reftest (QuickJS `<script>` CSS/HTML/DOM) | `843 / 1650` | **`51.09%`** | `█████░░░░░` |
 | WPT Crashtest Havuzu (34 suite kararlılık kapısı) | `870 / 870` | **`100.00%`** | `██████████` |
 | SVG 2 WPT Reftest (dürüst: non-blank + spec-blank) | `705 / 712` (non_blank=686, spec_blank=19, real_blank=0) | **`99.02%`** | `██████████` |
 | SVG 2 WPT Reftest (ham toplam) | `705 / 712` | **`99.02%`** | `██████████` |
 | WPT Testharness (çekirdek 9-suite dosya) | `5979 / 6708` | **`89.13%`** | `█████████░` |
-| WPT Testharness (çekirdek 9-suite alt-test) | `197048 / 201044` | **`98.01%`** | `██████████` |
+| WPT Testharness (çekirdek 9-suite alt-test) | `197068 / 201135` | **`97.98%`** | `██████████` |
 | WPT Testharness Ek Havuz (`testdriver` + `.svg`/`.htm`/`.xhtml` dosya) | `191 / 771` | **`24.77%`** | `██░░░░░░░░` |
-| WPT Testharness Ek Havuz (alt-test) | `2574 / 4312` | **`59.69%`** | `██████░░░░` |
+| WPT Testharness Ek Havuz (alt-test) | `2574 / 4308` | **`59.75%`** | `██████░░░░` |
 | WPT Üretilen JS Testleri (`.window.js`/`.any.js`, ayrı havuz) | `47 / 172`, alt-test `6525/7170` (91.00%) | **`27.33%`** | `███░░░░░░░` |
 | İndirilen WPT Havuzu Otomatik Kapsamı | `19633 / 21899` | **`89.65%`** | `█████████░` |
 | Gerçek Dünya Benzerliği (Mean SSIM) | `0.9416` (10/10 site) | **`94.16%`** | `█████████░` |
@@ -51,7 +51,7 @@
 | CSS Reftest | `reftest:css-grid` | `440 / 440` | **`100.00%`** | `██████████` | PASS 100% |
 | CSS Reftest | `reftest:css-tables` | `75 / 75` | **`100.00%`** | `██████████` | PASS 100% |
 | CSS Reftest | `reftest:css-position` | `71 / 71` | **`100.00%`** | `██████████` | PASS 100% |
-| CSS Reftest (Ext) | `wpt-css-reftests-extended` | `4292 / 5519` | **`77.77%`** | `████████░░` | PARTIAL |
+| CSS Reftest (Ext) | `wpt-css-reftests-extended` | `4293 / 5519` | **`77.79%`** | `████████░░` | PARTIAL |
 | CSS Reftest (Ext) | `reftest-ext:css-sizing` | `107 / 126` | **`84.92%`** | `████████░░` | PARTIAL |
 | CSS Reftest (Ext) | `reftest-ext:css-align` | `40 / 48` | **`83.33%`** | `████████░░` | PARTIAL |
 | CSS Reftest (Ext) | `reftest-ext:css-contain` | `209 / 215` | **`97.21%`** | `██████████` | PARTIAL |
@@ -63,7 +63,7 @@
 | CSS Reftest (Ext) | `reftest-ext:css-logical` | `5 / 5` | **`100.00%`** | `██████████` | PASS 100% |
 | CSS Reftest (Ext) | `reftest-ext:css-overflow` | `358 / 477` | **`75.05%`** | `████████░░` | PARTIAL |
 | CSS Reftest (Ext) | `reftest-ext:css-color` | `299 / 304` | **`98.36%`** | `██████████` | PARTIAL |
-| CSS Reftest (Ext) | `reftest-ext:css-color-adjust` | `3 / 4` | **`75.00%`** | `████████░░` | PARTIAL |
+| CSS Reftest (Ext) | `reftest-ext:css-color-adjust` | `4 / 4` | **`100.00%`** | `██████████` | PASS 100% |
 | CSS Reftest (Ext) | `reftest-ext:css-backgrounds` | `328 / 455` | **`72.09%`** | `███████░░░` | PARTIAL |
 | CSS Reftest (Ext) | `reftest-ext:css-text` | `746 / 1083` | **`68.88%`** | `███████░░░` | PARTIAL |
 | CSS Reftest (Ext) | `reftest-ext:css-fonts` | `36 / 96` | **`37.50%`** | `████░░░░░░` | PARTIAL |
@@ -180,14 +180,14 @@
 | WPT Crashtest | `crashtest:html/semantics/forms` | `49 / 49` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Crashtest | `crashtest:html/syntax/parsing` | `9 / 9` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Crashtest | `crashtest:svg` | `53 / 53` | **`100.00%`** | `██████████` | PASS 100% |
-| WPT Testharness | `dom (files)` | `513 / 514` | **`99.81%`** | `██████████` | PARTIAL |
-| WPT Testharness | `dom (subtests)` | `58071 / 58072` | **`100.00%`** | `██████████` | PARTIAL |
+| WPT Testharness | `dom (files)` | `514 / 514` | **`100.00%`** | `██████████` | PASS 100% |
+| WPT Testharness | `dom (subtests)` | `58072 / 58072` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Testharness | `html (files)` | `65 / 66` | **`98.48%`** | `██████████` | PARTIAL |
 | WPT Testharness | `html (subtests)` | `2821 / 2822` | **`99.96%`** | `██████████` | PARTIAL |
 | WPT Testharness | `fetch (files)` | `4 / 4` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Testharness | `fetch (subtests)` | `10 / 10` | **`100.00%`** | `██████████` | PASS 100% |
-| WPT Testharness | `css (files)` | `3871 / 4408` | **`87.82%`** | `█████████░` | PARTIAL |
-| WPT Testharness | `css (subtests)` | `113947 / 117383` | **`97.07%`** | `██████████` | PARTIAL |
+| WPT Testharness | `css (files)` | `3870 / 4408` | **`87.79%`** | `█████████░` | PARTIAL |
+| WPT Testharness | `css (subtests)` | `113964 / 117474` | **`97.01%`** | `██████████` | PARTIAL |
 | WPT Testharness | `url (files)` | `4 / 4` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Testharness | `url (subtests)` | `1775 / 1775` | **`100.00%`** | `██████████` | PASS 100% |
 | WPT Testharness | `compat (files)` | `13 / 13` | **`100.00%`** | `██████████` | PASS 100% |
@@ -197,11 +197,11 @@
 | WPT Testharness | `html-forms (files)` | `358 / 397` | **`90.18%`** | `█████████░` | PARTIAL |
 | WPT Testharness | `html-forms (subtests)` | `4545 / 4605` | **`98.70%`** | `██████████` | PARTIAL |
 | WPT Testharness | `svg (files)` | `519 / 597` | **`86.93%`** | `█████████░` | PARTIAL |
-| WPT Testharness | `svg (subtests)` | `12325 / 12722` | **`96.88%`** | `██████████` | PARTIAL |
+| WPT Testharness | `svg (subtests)` | `12327 / 12722` | **`96.90%`** | `██████████` | PARTIAL |
 | WPT Testharness | `TOTAL (files)` | `5979 / 6708` | **`89.13%`** | `█████████░` | PARTIAL |
-| WPT Testharness | `TOTAL (subtests)` | `197048 / 201044` | **`98.01%`** | `██████████` | PARTIAL |
+| WPT Testharness | `TOTAL (subtests)` | `197068 / 201135` | **`97.98%`** | `██████████` | PARTIAL |
 | WPT Testharness (Extra) | `extra:dom (files)` | `68 / 157` | **`43.31%`** | `████░░░░░░` | PARTIAL |
-| WPT Testharness (Extra) | `extra:dom (subtests)` | `142 / 201` | **`70.65%`** | `███████░░░` | PARTIAL |
+| WPT Testharness (Extra) | `extra:dom (subtests)` | `142 / 197` | **`72.08%`** | `███████░░░` | PARTIAL |
 | WPT Testharness (Extra) | `extra:css (files)` | `41 / 194` | **`21.13%`** | `██░░░░░░░░` | PARTIAL |
 | WPT Testharness (Extra) | `extra:css (subtests)` | `1185 / 1665` | **`71.17%`** | `███████░░░` | PARTIAL |
 | WPT Testharness (Extra) | `extra:url (files)` | `2 / 2` | **`100.00%`** | `██████████` | PASS 100% |
@@ -213,7 +213,7 @@
 | WPT Testharness (Extra) | `extra:svg (files)` | `58 / 235` | **`24.68%`** | `██░░░░░░░░` | PARTIAL |
 | WPT Testharness (Extra) | `extra:svg (subtests)` | `593 / 1319` | **`44.96%`** | `████░░░░░░` | PARTIAL |
 | WPT Testharness (Extra) | `EXTRA TOTAL (files)` | `191 / 771` | **`24.77%`** | `██░░░░░░░░` | PARTIAL |
-| WPT Testharness (Extra) | `EXTRA TOTAL (subtests)` | `2574 / 4312` | **`59.69%`** | `██████░░░░` | PARTIAL |
+| WPT Testharness (Extra) | `EXTRA TOTAL (subtests)` | `2574 / 4308` | **`59.75%`** | `██████░░░░` | PARTIAL |
 | WPT Testharness (JS-Gen) | `jsgen:dom (files)` | `22 / 77` | **`28.57%`** | `███░░░░░░░` | PARTIAL |
 | WPT Testharness (JS-Gen) | `jsgen:dom (subtests)` | `233 / 393` | **`59.29%`** | `██████░░░░` | PARTIAL |
 | WPT Testharness (JS-Gen) | `jsgen:html (files)` | `0 / 1` | **`0.00%`** | `░░░░░░░░░░` | PARTIAL |
@@ -331,6 +331,7 @@
 | `2026-12-31 00:14` | `f3a36c6` | `55076cd3` | Parallel Master Plan Wave 2 | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 99.02% (99.02% raw) · th 83.51% (97.04% alt)` | `94.23%` (10/10) | `Δsvg -0.00% · Δth +22.31% · ΔSSIM +3.71%` |
 | `2026-12-31 23:36` | `825e206` | `55076cd3` | 10-Track Rapid Sprint | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 99.02% (99.02% raw) · th 89.16% (97.98% alt)` | `94.16%` (10/10) | `Δsvg -0.00% · Δth +5.65% · ΔSSIM -0.07%` |
 | `2027-01-01 01:14` | `a984222` | `55076cd3` | Live Chrome Regression Fix | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 99.02% (99.02% raw) · th 89.13% (98.01% alt)` | `94.16%` (10/10) | `Δsvg -0.00% · Δth -0.03% · ΔSSIM +0.00%` |
+| `2027-01-01 01:50` | `6a4e261` | `55076cd3` | Tier 1: DOM & CSS Color-Adjust 100% | `34/34` (21899 dosya) | `core 100.00% · reftest 100.00% · svg 99.02% (99.02% raw) · th 89.13% (97.98% alt)` | `94.16%` (10/10) | `Δsvg -0.00% · Δth +0.00% · ΔSSIM +0.00%` |
 <!-- HISTORY:END -->
 
 ## 5. Güncelleme Komutları

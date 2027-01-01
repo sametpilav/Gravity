@@ -11891,6 +11891,74 @@ void resolve_inline_svg_clip_path_urls(const GravityDocument* doc,
     }
 }
 
+static void apply_meta_color_scheme_override(const GravityDocument* doc,
+                                             GravityCssResolveOptions& opts) {
+    if (doc == nullptr) return;
+    const GravityNodeId root = gravity_document_root(doc);
+    if (root == GRAVITY_NODE_INVALID) return;
+    const GravityAtomTable* atoms = gravity_document_atoms_const(doc);
+    if (atoms == nullptr) return;
+    const GravityAtom meta_atom = GRAVITY_ATOM_META;
+    const GravityAtom name_atom = GRAVITY_ATOM_ATTR_NAME;
+    const GravityAtom content_atom = GRAVITY_ATOM_ATTR_CONTENT;
+
+    bool found_meta = false;
+    bool has_light = false;
+    bool has_dark = false;
+    std::vector<GravityNodeId> stk;
+    stk.push_back(root);
+    while (!stk.empty() && !found_meta) {
+        const GravityNodeId cur = stk.back();
+        stk.pop_back();
+        const GravityNodeKind kind = gravity_dom_node_kind(doc, cur);
+        if (kind == GRAVITY_NODE_ELEMENT || kind == GRAVITY_NODE_DOCUMENT) {
+            if (kind == GRAVITY_NODE_ELEMENT &&
+                gravity_dom_node_local_name(doc, cur) == meta_atom) {
+                GravityStrSpan nm{};
+                GravityStrSpan ct{};
+                if (gravity_dom_element_get_attr(doc, cur, name_atom, &nm) &&
+                    nm.data != nullptr &&
+                    ascii_lower(std::string_view(nm.data, nm.length)) == "color-scheme" &&
+                    gravity_dom_element_get_attr(doc, cur, content_atom, &ct) &&
+                    ct.data != nullptr && ct.length > 0U) {
+                    const std::string low = ascii_lower(std::string_view(ct.data, ct.length));
+                    size_t i = 0U;
+                    while (i < low.size()) {
+                        while (i < low.size() && (low[i] == ' ' || low[i] == '\t' || low[i] == '\n' ||
+                                                  low[i] == '\r' || low[i] == '\f')) {
+                            ++i;
+                        }
+                        const size_t start = i;
+                        while (i < low.size() && low[i] != ' ' && low[i] != '\t' && low[i] != '\n' &&
+                               low[i] != '\r' && low[i] != '\f') {
+                            ++i;
+                        }
+                        const std::string_view tok(low.data() + start, i - start);
+                        if (tok == "light") has_light = true;
+                        else if (tok == "dark") has_dark = true;
+                    }
+                    if (has_light || has_dark) {
+                        found_meta = true;
+                        break;
+                    }
+                }
+            }
+            for (GravityNodeId ch = gravity_dom_node_last_child(doc, cur);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_prev_sibling(doc, ch)) {
+                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) stk.push_back(ch);
+            }
+        }
+    }
+    /* CSS Color Adjust 1 §2.2 / w3c/csswg-drafts#13377:
+       <meta name="color-scheme" content="dark"> selects dark; "light" selects light;
+       "light dark" / "dark light" preserves the user preference. */
+    if (found_meta) {
+        if (has_dark && !has_light) opts.prefers_dark_color_scheme = true;
+        else if (has_light && !has_dark) opts.prefers_dark_color_scheme = false;
+    }
+}
+
 GravityStatus resolve_styles_core(
     const GravityDocument* doc,
     const GravityCssStylesheet* const* sheets,
@@ -11910,8 +11978,9 @@ GravityStatus resolve_styles_core(
     }
     *out_styles = nullptr;
 
-    const GravityCssResolveOptions opts =
+    GravityCssResolveOptions opts =
         options != nullptr ? *options : gravity_css_default_resolve_options();
+    apply_meta_color_scheme_override(doc, opts);
     const GravityAllocator* alloc =
         allocator != nullptr ? allocator : gravity_default_allocator();
 
@@ -12944,8 +13013,9 @@ GravityStatus gravity_css_resolve_styles_incremental(
     if (doc == nullptr || inout_styles == nullptr || (sheets == nullptr && sheet_count > 0U)) {
         return GRAVITY_ERR_INVALID_ARG;
     }
-    const GravityCssResolveOptions opts =
+    GravityCssResolveOptions opts =
         options != nullptr ? *options : gravity_css_default_resolve_options();
+    gravity::css_internal::apply_meta_color_scheme_override(doc, opts);
     const GravityAllocator* alloc =
         allocator != nullptr ? allocator : gravity_default_allocator();
 

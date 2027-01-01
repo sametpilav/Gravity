@@ -998,6 +998,41 @@ try {
     return 0;
 }
 
+int test_scroll_snap_reset_clears_saved_scroll() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html>
+<html><body>
+<style>
+  .scroller { scroll-snap-type: x mandatory; overflow-x: auto; overflow-y: hidden; position: relative; height: 200px; width: 200px; }
+  .box { scroll-snap-align: start; width: 150px; height: 150px; position: absolute; top: 0; }
+  #b1 { left: 0; }
+  #b2 { left: 300.5px; }
+  #b3 { left: 600px; }
+</style>
+<div id="sc" class="scroller"><div id="b1" class="box"></div><div id="b2" class="box"></div><div id="b3" class="box"></div></div>
+<script>
+(function(){
+try {
+  const assert = (c, m) => { if (!c) throw new Error(m); };
+  const sc = document.getElementById('sc');
+  const b2 = document.getElementById('b2');
+  sc.scrollTo({ left: b2.offsetLeft + b2.clientWidth / 2 });
+  assert(Math.abs(sc.scrollLeft - 300.5) <= 1.0, 'snapped to fractional offset: ' + sc.scrollLeft);
+  sc.scrollTo({ left: 0 });
+  assert(sc.scrollLeft === 0, 'scrollTo({left:0}) must reset immediately without restoring stale saved scroll: ' + sc.scrollLeft);
+  assert(typeof globalThis.orientation === 'number', 'window.orientation must exist');
+  assert('onorientationchange' in globalThis, 'window.onorientationchange must exist');
+  assert('onorientationchange' in HTMLBodyElement.prototype, 'HTMLBodyElement.prototype.onorientationchange must exist');
+  console.log('PASS');
+} catch (e) { console.log('FAIL: ' + (e && e.message ? e.message : String(e))); }
+})();
+</script></body></html>)HTML";
+
+    std::string log;
+    GRAVITY_TEST_CHECK(run_w1d_js_page(kHtml, log));
+    GRAVITY_TEST_CHECK(log == kPassSentinel);
+    return 0;
+}
+
 #endif /* GRAVITY_HAVE_QUICKJS */
 
 } /* namespace */
@@ -1018,6 +1053,7 @@ int main() {
     GRAVITY_RUN_TEST(test_s3_t07_quickjs_svg_geom_text_hittest);
     GRAVITY_RUN_TEST(test_s3_t07_quickjs_detached_iframe_svg_length_no_uaf);
     GRAVITY_RUN_TEST(test_cssom_fast_doc_caches_and_large_dom_mutation_perf);
+    GRAVITY_RUN_TEST(test_scroll_snap_reset_clears_saved_scroll);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

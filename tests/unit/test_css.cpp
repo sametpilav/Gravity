@@ -3265,6 +3265,51 @@ int test_s3_t09_css_parser_selectors_and_values() {
     return 0;
 }
 
+int test_meta_color_scheme_overrides_prefers_color_scheme() {
+    constexpr uint8_t kChannelMax = 255U;
+    constexpr uint8_t kPurpleR = 128U;
+    constexpr uint8_t kPurpleB = 128U;
+    auto resolve_div_bg = [](std::string_view html, bool host_prefers_dark, GravityCssColor& out_bg) -> bool {
+        GravityDocument* doc = nullptr;
+        if (gravity_html_parse_utf8(html.data(), html.size(), nullptr, &doc) != GRAVITY_OK) return false;
+        GravityCssResolveOptions copts = gravity_css_default_resolve_options();
+        copts.prefers_dark_color_scheme = host_prefers_dark;
+        auto st = gravity::StyleTree::resolve_document(doc, &copts);
+        if (!st.valid()) {
+            gravity_document_destroy(doc);
+            return false;
+        }
+        const GravityNodeId div_node = gravity::CssSelector::parse("div").query_first(doc);
+        const GravityComputedStyle* cs =
+            (div_node != GRAVITY_NODE_INVALID) ? gravity_css_style_for_node(st.handle(), div_node) : nullptr;
+        const bool ok = (cs != nullptr);
+        if (ok) out_bg = cs->background_color;
+        gravity_document_destroy(doc);
+        return ok;
+    };
+
+    const std::string kDarkMeta =
+        "<!doctype html><meta name='color-scheme' content='dark'>"
+        "<style>div{background:blue;}@media(prefers-color-scheme:dark){div{background:purple;}}</style><div></div>";
+    const std::string kLightMeta =
+        "<!doctype html><meta name='color-scheme' content='light'>"
+        "<style>div{background:blue;}@media(prefers-color-scheme:dark){div{background:purple;}}</style><div></div>";
+    const std::string kBothMeta =
+        "<!doctype html><meta name='color-scheme' content='light dark'>"
+        "<style>div{background:blue;}@media(prefers-color-scheme:dark){div{background:purple;}}</style><div></div>";
+
+    GravityCssColor c{};
+    GRAVITY_TEST_CHECK(resolve_div_bg(kDarkMeta, false, c));
+    GRAVITY_TEST_CHECK(c.r == kPurpleR && c.g == 0U && c.b == kPurpleB && c.a == kChannelMax);
+    GRAVITY_TEST_CHECK(resolve_div_bg(kLightMeta, true, c));
+    GRAVITY_TEST_CHECK(c.r == 0U && c.g == 0U && c.b == kChannelMax && c.a == kChannelMax);
+    GRAVITY_TEST_CHECK(resolve_div_bg(kBothMeta, true, c));
+    GRAVITY_TEST_CHECK(c.r == kPurpleR && c.g == 0U && c.b == kPurpleB && c.a == kChannelMax);
+    GRAVITY_TEST_CHECK(resolve_div_bg(kBothMeta, false, c));
+    GRAVITY_TEST_CHECK(c.r == 0U && c.g == 0U && c.b == kChannelMax && c.a == kChannelMax);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3306,5 +3351,6 @@ int main() {
     GRAVITY_RUN_TEST(test_visual_parity_scrollbar_gutter_font_face_pseudo_and_ua);
     GRAVITY_RUN_TEST(test_visual_parity_90_ex_cap_font_metric_callbacks);
     GRAVITY_RUN_TEST(test_s3_t09_css_parser_selectors_and_values);
+    GRAVITY_RUN_TEST(test_meta_color_scheme_overrides_prefers_color_scheme);
     GRAVITY_TEST_SUMMARY();
 }
