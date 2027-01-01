@@ -886,6 +886,118 @@ try {
     return 0;
 }
 
+int test_cssom_fast_doc_caches_and_large_dom_mutation_perf() {
+    constexpr std::string_view kHtml = R"HTML(<!DOCTYPE html>
+<html><head><style>
+  ul li:nth-child(2n) { color: #3366cc; }
+  .active { opacity: 0.9; }
+  #has-parent { color: rgb(1, 2, 3); }
+  #has-parent:has(.flag) { color: rgb(10, 20, 30); }
+</style></head>
+<body>
+<div id="has-parent"><span id="has-child"></span></div>
+<ul id="list"></ul>
+<div id="host"></div>
+<script>
+(function(){
+try {
+  const assert = (c, m) => { if (!c) throw new Error(m); };
+  const ul = document.getElementById('list');
+  const kNodeCount = 1200;
+  const kSampleCount = 16;
+  const sampleItems = [];
+  for (let i = 0; i < kNodeCount; i++) {
+    const li = document.createElement('li');
+    li.textContent = 'item-' + i;
+    ul.appendChild(li);
+    if (i < kSampleCount) sampleItems.push(li);
+  }
+  assert(globalThis._gravityDocHasShadow(document) === false, 'initial no shadow');
+  assert(globalThis._gravityDocHasIframe(document) === false, 'initial no iframe');
+  assert(globalThis._gravityDocHasPopover(document) === false, 'initial no popover');
+  assert(globalThis._gravityDocHasCssKw(document, 'content-visibility') === false, 'initial no cv');
+
+  /* High-frequency classList churn on a large :nth-child DOM must stay O(1) without O(N) JS tree walks. */
+  const kChurnIter = 200;
+  for (let i = 0; i < kChurnIter; i++) {
+    const li = sampleItems[i % kSampleCount];
+    li.classList.add('active');
+    li.classList.remove('active');
+  }
+  /* High-frequency getComputedStyle + negative CSS keyword cache queries must stay O(1) cached. */
+  const kStyleQueries = 80;
+  for (let i = 0; i < kStyleQueries; i++) {
+    const li = sampleItems[i % kSampleCount];
+    void getComputedStyle(li).color;
+    assert(globalThis._gravityDocHasCssKw(document, 'content-visibility') === false, 'negative kw cached');
+  }
+  /* Interleaved mutation + forced layout + computed style checks verify invalidation freshness. */
+  const kFlushCycles = 2;
+  let lastRectH = 0;
+  for (let i = 0; i < kFlushCycles; i++) {
+    const li = sampleItems[i];
+    li.classList.add('active');
+    lastRectH = li.getBoundingClientRect().height;
+    assert(lastRectH > 0, 'forced layout rect height positive');
+    assert(getComputedStyle(li).opacity === '0.9', 'active opacity applied');
+    li.classList.remove('active');
+  }
+  assert(lastRectH > 0, 'interleaved layout rects observed');
+  assert(globalThis._gravityDocHasCssKw(document, 'content-visibility') === false, 'still false after class churn');
+
+  /* Cross-node :has() invalidation must update untouched ancestors after descendant classList mutation. */
+  const hasP = document.getElementById('has-parent');
+  const hasC = document.getElementById('has-child');
+  assert(getComputedStyle(hasP).color === 'rgb(1, 2, 3)', 'initial :has parent color');
+  hasC.classList.add('flag');
+  assert(getComputedStyle(hasP).color === 'rgb(10, 20, 30)', 'updated :has parent color after child classList.add');
+  hasC.classList.remove('flag');
+  assert(getComputedStyle(hasP).color === 'rgb(1, 2, 3)', 'restored :has parent color after child classList.remove');
+
+  /* Dynamic invalidation when content-visibility, shadowRoot, iframe, and popover are added */
+  const cvEl = document.createElement('div');
+  cvEl.setAttribute('style', 'content-visibility: hidden');
+  document.body.appendChild(cvEl);
+  assert(globalThis._gravityDocHasCssKw(document, 'content-visibility') === true, 'cv detected after mutation');
+
+  const host = document.getElementById('host');
+  host.attachShadow({ mode: 'open' });
+  assert(globalThis._gravityDocHasShadow(document) === true, 'shadow detected after attachShadow');
+
+  const ifr = document.createElement('iframe');
+  document.body.appendChild(ifr);
+  assert(globalThis._gravityDocHasIframe(document) === true, 'iframe detected after append');
+
+  const pop = document.createElement('div');
+  pop.setAttribute('popover', '');
+  document.body.appendChild(pop);
+  assert(globalThis._gravityDocHasPopover(document) === true, 'popover detected after setAttribute');
+
+  /* Form-associated custom element fast-path must still fire formDisabledCallback once defined */
+  let disabledCalls = 0;
+  class MyFace extends HTMLElement {
+    static formAssociated = true;
+    formDisabledCallback(d) { if (d) disabledCalls++; }
+  }
+  customElements.define('my-face-cache-test', MyFace);
+  const fs = document.createElement('fieldset');
+  const mf = document.createElement('my-face-cache-test');
+  fs.appendChild(mf);
+  document.body.appendChild(fs);
+  fs.disabled = true;
+  assert(disabledCalls >= 1, 'FACE formDisabledCallback fired: ' + disabledCalls);
+
+  console.log('PASS');
+} catch (e) { console.log('FAIL: ' + (e && e.message ? e.message : String(e))); }
+})();
+</script></body></html>)HTML";
+
+    std::string log;
+    GRAVITY_TEST_CHECK(run_w1d_js_page(kHtml, log));
+    GRAVITY_TEST_CHECK(log == kPassSentinel);
+    return 0;
+}
+
 #endif /* GRAVITY_HAVE_QUICKJS */
 
 } /* namespace */
@@ -905,6 +1017,7 @@ int main() {
     GRAVITY_RUN_TEST(test_s3_t07_quickjs_smil_engine);
     GRAVITY_RUN_TEST(test_s3_t07_quickjs_svg_geom_text_hittest);
     GRAVITY_RUN_TEST(test_s3_t07_quickjs_detached_iframe_svg_length_no_uaf);
+    GRAVITY_RUN_TEST(test_cssom_fast_doc_caches_and_large_dom_mutation_perf);
 #endif
     GRAVITY_TEST_SUMMARY();
 }

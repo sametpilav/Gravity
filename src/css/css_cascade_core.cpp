@@ -1,5 +1,6 @@
 #include "css_cascade_internal.hpp"
 #include "css_color.hpp"
+#include "../dom/dom_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13290,6 +13291,7 @@ GravityStatus gravity_css_resolve_styles_incremental(
             has_dirty_root_child = true;
         }
         if (ci_ptr != nullptr && ci_ptr->matches_media_opts(opts) &&
+            !gravity::dom_internal::document_force_full_style_recalc(doc) &&
             !ci_ptr->has_complex_non_subj_has && !ci_ptr->has_scope_rule &&
             !ci_ptr->has_property_rules &&
             !existing->has_container_queries && unvis_ok &&

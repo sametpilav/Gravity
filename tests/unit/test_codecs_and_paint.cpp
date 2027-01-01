@@ -4452,6 +4452,23 @@ int test_sprint3_icc_exif_opentype_default_gsub_and_bounds() {
             gp.free_glyph(tok_it, gp.user_ctx);
         }
 
+        /* CSS Text 3 §4.1.2 / CSS Fonts 3 §5.2: C0/C1 control characters must never paint .notdef tofu boxes. */
+        static constexpr std::array<uint32_t, 5U> kCtrlCps = {0x0000U, 0x000AU, 0x000DU, 0x007FU, 0x0085U};
+        for (const uint32_t ctrl_cp : kCtrlCps) {
+            GravityGlyphBitmap ctrl_bmp{};
+            void* ctrl_tok = nullptr;
+            GRAVITY_TEST_CHECK(gp.rasterize_codepoint_family(
+                ctrl_cp, kSampleFs, 400U, nullptr, 0U, false, &ctrl_bmp, &ctrl_tok, gp.user_ctx));
+            GRAVITY_TEST_CHECK(ctrl_bmp.width == 0U && ctrl_bmp.height == 0U &&
+                               std::fabs(ctrl_bmp.advance_px) <= 0.001F);
+            if (gp.free_glyph != nullptr && ctrl_tok != nullptr) gp.free_glyph(ctrl_tok, gp.user_ctx);
+        }
+        float w_ctrl_wrapped = 0.0F;
+        const std::string ctrl_run("\n\rA\n\x7F", 5U);
+        sp.shape_run(ctrl_run.data(), ctrl_run.size(), kSampleFs, 400U,
+                     GRAVITY_DIRECTION_LTR, &w_ctrl_wrapped, sp.user_ctx);
+        GRAVITY_TEST_CHECK(std::fabs(w_ctrl_wrapped - w_a) < 0.5F);
+
         /* Non-finite font size guard (no UB/crash). */
         GravityGlyphBitmap bmp_nan{};
         void* tok_nan = nullptr;

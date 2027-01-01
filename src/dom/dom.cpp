@@ -104,6 +104,7 @@ struct GravityDocument {
     GravityNodeId style_dirty_leaves[kMaxIncrementalStyleDirtyLeaves];
     uint32_t style_dirty_leaf_count;
     bool style_dirty_all;
+    bool force_full_style_recalc;
 };
 
 namespace gravity::dom_internal {
@@ -130,6 +131,10 @@ bool document_style_dirty_all(const GravityDocument* doc) noexcept {
     return doc == nullptr || doc->style_dirty_all;
 }
 
+bool document_force_full_style_recalc(const GravityDocument* doc) noexcept {
+    return doc != nullptr && doc->force_full_style_recalc;
+}
+
 const GravityNodeId* document_style_dirty_leaves(const GravityDocument* doc, size_t* out_count) noexcept {
     if (doc == nullptr) {
         if (out_count != nullptr) *out_count = 0U;
@@ -142,6 +147,7 @@ const GravityNodeId* document_style_dirty_leaves(const GravityDocument* doc, siz
 void document_clear_style_dirty(GravityDocument* doc) noexcept {
     if (doc == nullptr) return;
     doc->style_dirty_all = false;
+    doc->force_full_style_recalc = false;
     doc->style_dirty_leaf_count = 0U;
 }
 
@@ -918,6 +924,7 @@ GravityDocument* gravity_document_create(const GravityAllocator* allocator, size
     doc->quirks_mode = GRAVITY_QUIRKS_NO;
     doc->mutation_version = 1U;
     doc->style_dirty_all = true;
+    doc->force_full_style_recalc = false;
     doc->style_dirty_leaf_count = 0U;
     return doc;
 }
@@ -2610,6 +2617,9 @@ void gravity_dom_mark_dirty(GravityDocument* doc, GravityNodeId node, uint32_t d
     doc->mutation_version += 1U;
     doc->style_dirty_all = true;
     doc->style_dirty_leaf_count = 0U;
+    if (node == doc->root_node && (dirty_flags & GRAVITY_DIRTY_STYLE) != 0U) {
+        doc->force_full_style_recalc = true;
+    }
     GravityNodeId cur = node;
     const size_t max_hops = doc->node_count + 1U;
     size_t hops = 0U;
@@ -2641,6 +2651,9 @@ void gravity_dom_clear_dirty_subtree(GravityDocument* doc, GravityNodeId root) {
     if (doc == nullptr) return;
     const GravityNodeId start = (root == GRAVITY_NODE_INVALID) ? doc->root_node : root;
     if (!is_valid_node(doc, start)) return;
+    if (start == doc->root_node) {
+        doc->force_full_style_recalc = false;
+    }
     std::vector<GravityNodeId> stack{start};
     while (!stack.empty()) {
         const GravityNodeId cur = stack.back();

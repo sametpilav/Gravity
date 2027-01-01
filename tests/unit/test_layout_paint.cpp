@@ -3654,6 +3654,85 @@ int test_sprint3_display_list_fidelity() {
     return 0;
 }
 
+int test_wrapped_inline_fragment_borders_and_zero_area_text_skip() {
+    static constexpr float kVpW = 240.0F;
+    static constexpr float kVpH = 240.0F;
+    static constexpr float kLeftBorderPx = 2.0F;
+    static constexpr float kRightBorderPx = 3.0F;
+    static constexpr float kBottomBorderPx = 1.0F;
+    static constexpr float kBorderEps = 0.01F;
+    static constexpr float kMaxWrappedSecondLineW = 140.0F;
+    static const std::string kHtml =
+        "<!DOCTYPE html><html><head><style>"
+        "body{margin:0;font:16px/1.4 Ahem;}"
+        ".wrap{width:180px;}"
+        ".wrap a{border-bottom:1px solid #ffdf76;border-left:2px solid #00ff00;border-right:3px solid #0000ff;}"
+        ".rtl{width:180px;direction:rtl;}"
+        ".rtl a{border-bottom:1px solid #ffdf76;border-left:2px solid #00ff00;border-right:3px solid #0000ff;}"
+        "pre{margin:0;white-space:pre;}"
+        "code{display:inline-block;color:#0d870d;}"
+        "</style></head><body>"
+        "<div class='wrap'>AAAAA <a id='lnk'>BBB CCC</a></div>"
+        "<div class='rtl'>AAAAA <a id='rlnk'>BBB CCC</a></div>"
+        "<pre><code><span id='s1'>LINE1</span>\n<span id='s2'>LINE2</span>\n</code></pre>"
+        "</body></html>";
+
+    GravityDocument* doc = nullptr;
+    GRAVITY_TEST_CHECK(gravity_html_parse_utf8(kHtml.data(), kHtml.size(), nullptr, &doc) == GRAVITY_OK);
+    auto st = gravity::StyleTree::resolve_document(doc);
+    GRAVITY_TEST_CHECK(st.valid());
+    GravityLayoutOptions l_opts = gravity_layout_default_options();
+    l_opts.viewport_width_px = kVpW;
+    l_opts.viewport_height_px = kVpH;
+    l_opts.text_port.measure_text = wpt100_ahem_measure;
+    auto lt = gravity::LayoutTree::compute(doc, st.handle(), &l_opts);
+    GRAVITY_TEST_CHECK(lt.valid());
+    GravityDisplayList* dl = nullptr;
+    GRAVITY_TEST_CHECK(gravity_paint_build_display_list_ex(lt.handle(), nullptr, 0U, nullptr, &dl) == GRAVITY_OK);
+
+    const GravityNodeId lnk_node = gravity::CssSelector::parse("#lnk").query_first(doc);
+    const GravityNodeId rlnk_node = gravity::CssSelector::parse("#rlnk").query_first(doc);
+    GRAVITY_TEST_CHECK(lnk_node != GRAVITY_NODE_INVALID);
+    GRAVITY_TEST_CHECK(rlnk_node != GRAVITY_NODE_INVALID);
+
+    std::vector<GravityPaintCommand> ltr_strokes;
+    std::vector<GravityPaintCommand> rtl_strokes;
+    const size_t ncmd = gravity_display_list_command_count(dl);
+    for (size_t i = 0U; i < ncmd; ++i) {
+        GravityPaintCommand cmd{};
+        GRAVITY_TEST_CHECK(gravity_display_list_get_command(dl, i, &cmd));
+        if (cmd.kind == GRAVITY_PAINT_STROKE_BORDER) {
+            if (cmd.dom_node == lnk_node) ltr_strokes.push_back(cmd);
+            else if (cmd.dom_node == rlnk_node) rtl_strokes.push_back(cmd);
+        } else if (cmd.kind == GRAVITY_PAINT_DRAW_TEXT) {
+            /* Zero-area unplaced text boxes (such as standalone "\n" in <pre><code>) must not emit DRAW_TEXT. */
+            GRAVITY_TEST_CHECK(cmd.rect.width > 0.0F || cmd.rect.height > 0.0F);
+        }
+    }
+
+    /* CSS Fragmentation 3 §5: wrapped LTR inline emits 2 sliced border fragments; neither stretches full union width. */
+    GRAVITY_TEST_CHECK(ltr_strokes.size() == 2U);
+    GRAVITY_TEST_CHECK(ltr_strokes[0].rect.y < ltr_strokes[1].rect.y);
+    GRAVITY_TEST_CHECK(std::fabs(ltr_strokes[0].border_widths.left - kLeftBorderPx) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(ltr_strokes[0].border_widths.right) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(ltr_strokes[1].border_widths.left) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(ltr_strokes[1].border_widths.right - kRightBorderPx) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(ltr_strokes[0].border_widths.bottom - kBottomBorderPx) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(ltr_strokes[1].border_widths.bottom - kBottomBorderPx) <= kBorderEps);
+    GRAVITY_TEST_CHECK(ltr_strokes[1].rect.width < kMaxWrappedSecondLineW);
+
+    /* RTL inline slices right border onto first visual fragment and left border onto last visual fragment. */
+    GRAVITY_TEST_CHECK(rtl_strokes.size() == 2U);
+    GRAVITY_TEST_CHECK(std::fabs(rtl_strokes[0].border_widths.right - kRightBorderPx) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(rtl_strokes[0].border_widths.left) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(rtl_strokes[1].border_widths.left - kLeftBorderPx) <= kBorderEps);
+    GRAVITY_TEST_CHECK(std::fabs(rtl_strokes[1].border_widths.right) <= kBorderEps);
+
+    gravity_display_list_destroy(dl);
+    gravity_document_destroy(doc);
+    return 0;
+}
+
 } /* namespace */
 
 int main() {
@@ -3693,5 +3772,6 @@ int main() {
     GRAVITY_RUN_TEST(test_visual_parity_layout_transforms_flex_shadow_and_markers);
     GRAVITY_RUN_TEST(test_visual_parity_90_valign_button_nowrap_contents_and_shadow_svg);
     GRAVITY_RUN_TEST(test_sprint3_display_list_fidelity);
+    GRAVITY_RUN_TEST(test_wrapped_inline_fragment_borders_and_zero_area_text_skip);
     GRAVITY_TEST_SUMMARY();
 }

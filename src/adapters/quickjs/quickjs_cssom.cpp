@@ -896,46 +896,255 @@ JSValue js_native_register_font_bytes(JSContext* ctx, JSValueConst, int argc, JS
     return ret;
 }
 
-static void collect_doc_style_texts(const GravityDocument* doc, std::vector<std::string>& out) {
-    if (doc == nullptr) return;
-    const GravityNodeId root = gravity_document_root(doc);
-    if (root == GRAVITY_NODE_INVALID) return;
-    constexpr size_t kStyleWalkInitCap = 64U;
-    std::vector<GravityNodeId> stk;
-    stk.reserve(kStyleWalkInitCap);
-    stk.push_back(root);
-    while (!stk.empty()) {
-        const GravityNodeId cur = stk.back();
-        stk.pop_back();
-        const GravityNodeKind k = gravity_dom_node_kind(doc, cur);
-        if (k == GRAVITY_NODE_ELEMENT && gravity_dom_node_local_name(doc, cur) == GRAVITY_ATOM_STYLE) {
-            std::string txt;
-            for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
-                 ch != GRAVITY_NODE_INVALID;
-                 ch = gravity_dom_node_next_sibling(doc, ch)) {
-                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_TEXT) {
-                    const GravityStrSpan sp = gravity_dom_node_text(doc, ch);
-                    if (sp.data != nullptr && sp.length > 0U) txt.append(sp.data, sp.length);
-                }
-            }
-            out.push_back(std::move(txt));
-            continue;
+constexpr size_t kFastDocStyleWalkInitCap = 64U;
+constexpr size_t kMaxFastDocKwCacheEntries = 64U;
+constexpr uint8_t kFastDocFlagHasShadow = 1U << 0U;
+constexpr uint8_t kFastDocFlagHasIframe = 1U << 1U;
+constexpr uint8_t kFastDocFlagHasPopover = 1U << 2U;
+
+struct FastCssomDocCache {
+    const GravityDocument* style_doc = nullptr;
+    uint64_t style_epoch = 0ULL;
+    size_t style_ncount = 0U;
+    std::vector<std::string> style_texts;
+
+    const GravityDocument* flags_doc = nullptr;
+    uint64_t flags_epoch = 0ULL;
+    size_t flags_ncount = 0U;
+    uint8_t doc_flags = 0U;
+
+    const GravityDocument* kw_doc = nullptr;
+    uint64_t kw_epoch = 0ULL;
+    size_t kw_ncount = 0U;
+    std::unordered_map<std::string, bool> kw_map;
+
+    void reset() noexcept {
+        style_doc = nullptr;
+        style_epoch = 0ULL;
+        style_ncount = 0U;
+        style_texts.clear();
+        flags_doc = nullptr;
+        flags_epoch = 0ULL;
+        flags_ncount = 0U;
+        doc_flags = 0U;
+        kw_doc = nullptr;
+        kw_epoch = 0ULL;
+        kw_ncount = 0U;
+        kw_map.clear();
+    }
+};
+
+static FastCssomDocCache& fast_cssom_doc_cache() {
+    static thread_local FastCssomDocCache cache;
+    return cache;
+}
+
+static bool sv_contains_ascii_ci(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (hay.size() < needle.size()) return false;
+    const size_t limit = hay.size() - needle.size();
+    for (size_t i = 0U; i <= limit; ++i) {
+        size_t j = 0U;
+        while (j < needle.size()) {
+            unsigned char a = static_cast<unsigned char>(hay[i + j]);
+            unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + ('a' - 'A'));
+            if (a != b) break;
+            ++j;
         }
-        for (GravityNodeId ch = gravity_dom_node_last_child(doc, cur);
-             ch != GRAVITY_NODE_INVALID;
-             ch = gravity_dom_node_prev_sibling(doc, ch)) {
-            if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) stk.push_back(ch);
+        if (j == needle.size()) return true;
+    }
+    return false;
+}
+
+static const std::vector<std::string>& cached_doc_style_texts(const GravityDocument* doc) {
+    static const std::vector<std::string> kEmpty;
+    if (doc == nullptr) return kEmpty;
+    const uint64_t ep = gravity_dom_style_epoch(doc);
+    const size_t ncnt = gravity_document_node_count(doc);
+    FastCssomDocCache& c = fast_cssom_doc_cache();
+    if (c.style_doc == doc && c.style_epoch == ep && c.style_ncount == ncnt) {
+        return c.style_texts;
+    }
+    c.style_texts.clear();
+    const GravityNodeId root = gravity_document_root(doc);
+    if (root != GRAVITY_NODE_INVALID) {
+        std::vector<GravityNodeId> stk;
+        stk.reserve(kFastDocStyleWalkInitCap);
+        stk.push_back(root);
+        while (!stk.empty()) {
+            const GravityNodeId cur = stk.back();
+            stk.pop_back();
+            const GravityNodeKind k = gravity_dom_node_kind(doc, cur);
+            if (k == GRAVITY_NODE_ELEMENT && gravity_dom_node_local_name(doc, cur) == GRAVITY_ATOM_STYLE) {
+                std::string txt;
+                for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
+                     ch != GRAVITY_NODE_INVALID;
+                     ch = gravity_dom_node_next_sibling(doc, ch)) {
+                    if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_TEXT) {
+                        const GravityStrSpan sp = gravity_dom_node_text(doc, ch);
+                        if (sp.data != nullptr && sp.length > 0U) txt.append(sp.data, sp.length);
+                    }
+                }
+                c.style_texts.push_back(std::move(txt));
+                continue;
+            }
+            for (GravityNodeId ch = gravity_dom_node_last_child(doc, cur);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_prev_sibling(doc, ch)) {
+                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) stk.push_back(ch);
+            }
         }
     }
+    c.style_doc = doc;
+    c.style_epoch = ep;
+    c.style_ncount = ncnt;
+    return c.style_texts;
+}
+
+static GravityDocument* resolve_optional_doc_arg(QuickJsVmState* vm,
+                                                 int argc,
+                                                 JSValueConst* argv,
+                                                 std::shared_ptr<DetachedDocRc>& out_rc) {
+    if (vm == nullptr) return nullptr;
+    GravityDocument* target_doc = nullptr;
+    if (argc >= 1 && !JS_IsNull(argv[0]) && !JS_IsUndefined(argv[0])) {
+        (void)resolve_doc_node(vm, argv[0], &target_doc, &out_rc);
+    }
+    if (target_doc == nullptr) target_doc = get_host_doc(vm);
+    return target_doc;
+}
+
+static uint8_t cached_doc_scan_flags(const GravityDocument* doc) {
+    if (doc == nullptr) return 0U;
+    const uint64_t ep = gravity_dom_style_epoch(doc);
+    const size_t ncnt = gravity_document_node_count(doc);
+    FastCssomDocCache& c = fast_cssom_doc_cache();
+    if (c.flags_doc == doc && c.flags_epoch == ep && c.flags_ncount == ncnt) {
+        return c.doc_flags;
+    }
+    uint8_t flags = 0U;
+    const GravityAtomTable* atoms = gravity_document_atoms_const(doc);
+    const GravityAtom iframe_atom =
+        (atoms != nullptr) ? gravity_atom_lookup(atoms, "iframe", 6U) : GRAVITY_ATOM_INVALID;
+    const GravityAtom popover_atom =
+        (atoms != nullptr) ? gravity_atom_lookup(atoms, "popover", 7U) : GRAVITY_ATOM_INVALID;
+    const GravityNodeId root = gravity_document_root(doc);
+    if (root != GRAVITY_NODE_INVALID) {
+        std::vector<GravityNodeId> stk;
+        stk.reserve(kFastDocStyleWalkInitCap);
+        stk.push_back(root);
+        const uint8_t all_flags =
+            static_cast<uint8_t>(kFastDocFlagHasShadow | kFastDocFlagHasIframe | kFastDocFlagHasPopover);
+        while (!stk.empty() && flags != all_flags) {
+            const GravityNodeId cur = stk.back();
+            stk.pop_back();
+            if (gravity_dom_node_kind(doc, cur) == GRAVITY_NODE_ELEMENT) {
+                if ((flags & kFastDocFlagHasShadow) == 0U &&
+                    gravity_dom_shadow_root(doc, cur) != GRAVITY_NODE_INVALID) {
+                    flags |= kFastDocFlagHasShadow;
+                }
+                if ((flags & kFastDocFlagHasIframe) == 0U &&
+                    iframe_atom != GRAVITY_ATOM_INVALID &&
+                    gravity_dom_node_local_name(doc, cur) == iframe_atom) {
+                    flags |= kFastDocFlagHasIframe;
+                }
+                if ((flags & kFastDocFlagHasPopover) == 0U &&
+                    popover_atom != GRAVITY_ATOM_INVALID) {
+                    GravityStrSpan pv{};
+                    if (gravity_dom_element_get_attr(doc, cur, popover_atom, &pv)) {
+                        flags |= kFastDocFlagHasPopover;
+                    }
+                }
+            }
+            for (GravityNodeId ch = gravity_dom_node_last_child(doc, cur);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_prev_sibling(doc, ch)) {
+                if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_ELEMENT) stk.push_back(ch);
+            }
+        }
+    }
+    c.flags_doc = doc;
+    c.flags_epoch = ep;
+    c.flags_ncount = ncnt;
+    c.doc_flags = flags;
+    return flags;
+}
+
+static bool cached_doc_has_css_kw(const GravityDocument* doc, const std::string& kw) {
+    if (doc == nullptr) return false;
+    if (kw.empty()) return true;
+    const uint64_t ep = gravity_dom_style_epoch(doc);
+    const size_t ncnt = gravity_document_node_count(doc);
+    FastCssomDocCache& c = fast_cssom_doc_cache();
+    if (c.kw_doc != doc || c.kw_epoch != ep || c.kw_ncount != ncnt) {
+        c.kw_doc = doc;
+        c.kw_epoch = ep;
+        c.kw_ncount = ncnt;
+        c.kw_map.clear();
+    } else {
+        if (const auto it = c.kw_map.find(kw); it != c.kw_map.end()) {
+            return it->second;
+        }
+    }
+    bool found = false;
+    const GravityNodeId root = gravity_document_root(doc);
+    if (root != GRAVITY_NODE_INVALID) {
+        std::vector<GravityNodeId> stk;
+        stk.reserve(kFastDocStyleWalkInitCap);
+        stk.push_back(root);
+        while (!stk.empty() && !found) {
+            const GravityNodeId cur = stk.back();
+            stk.pop_back();
+            const GravityNodeKind k = gravity_dom_node_kind(doc, cur);
+            if (k == GRAVITY_NODE_ELEMENT) {
+                if (gravity_dom_node_local_name(doc, cur) == GRAVITY_ATOM_STYLE) {
+                    for (GravityNodeId ch = gravity_dom_node_first_child(doc, cur);
+                         ch != GRAVITY_NODE_INVALID;
+                         ch = gravity_dom_node_next_sibling(doc, ch)) {
+                        if (gravity_dom_node_kind(doc, ch) == GRAVITY_NODE_TEXT) {
+                            const GravityStrSpan sp = gravity_dom_node_text(doc, ch);
+                            if (sp.data != nullptr && sp.length > 0U &&
+                                sv_contains_ascii_ci(std::string_view(sp.data, sp.length), kw)) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (found) break;
+                }
+                GravityStrSpan st_attr{};
+                if (gravity_dom_element_get_attr(doc, cur, GRAVITY_ATOM_ATTR_STYLE, &st_attr) &&
+                    st_attr.data != nullptr && st_attr.length > 0U &&
+                    sv_contains_ascii_ci(std::string_view(st_attr.data, st_attr.length), kw)) {
+                    found = true;
+                    break;
+                }
+                const GravityNodeId sr = gravity_dom_shadow_root(doc, cur);
+                if (sr != GRAVITY_NODE_INVALID) stk.push_back(sr);
+            }
+            for (GravityNodeId ch = gravity_dom_node_last_child(doc, cur);
+                 ch != GRAVITY_NODE_INVALID;
+                 ch = gravity_dom_node_prev_sibling(doc, ch)) {
+                const GravityNodeKind ck = gravity_dom_node_kind(doc, ch);
+                if (ck == GRAVITY_NODE_ELEMENT || ck == GRAVITY_NODE_SHADOW_ROOT) {
+                    stk.push_back(ch);
+                }
+            }
+        }
+    }
+    if (c.kw_map.size() < kMaxFastDocKwCacheEntries) {
+        c.kw_map.emplace(kw, found);
+    }
+    return found;
 }
 
 JSValue js_fast_style_texts(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     JSValue arr = JS_NewArray(ctx);
     if (vm == nullptr) return arr;
-    const GravityDocument* doc = get_host_doc(vm);
-    std::vector<std::string> txts;
-    collect_doc_style_texts(doc, txts);
+    const std::vector<std::string>& txts = cached_doc_style_texts(get_host_doc(vm));
     for (uint32_t i = 0U; i < static_cast<uint32_t>(txts.size()); ++i) {
         JS_SetPropertyUint32(ctx, arr, i, JS_NewStringLen(ctx, txts[i].data(), txts[i].size()));
     }
@@ -945,9 +1154,7 @@ JSValue js_fast_style_texts(JSContext* ctx, JSValueConst, int, JSValueConst*) {
 JSValue js_fast_style_sig(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     QuickJsVmState* vm = vm_from_ctx(ctx);
     if (vm == nullptr) return JS_NewString(ctx, "0");
-    const GravityDocument* doc = get_host_doc(vm);
-    std::vector<std::string> txts;
-    collect_doc_style_texts(doc, txts);
+    const std::vector<std::string>& txts = cached_doc_style_texts(get_host_doc(vm));
     std::string sig = std::to_string(txts.size());
     for (const auto& t : txts) {
         sig.push_back(':');
@@ -962,13 +1169,54 @@ JSValue js_fast_style_has(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
     if (vm == nullptr) return JS_FALSE;
     const std::string needle = js_to_std_string(ctx, argv[0]);
     if (needle.empty()) return JS_TRUE;
-    const GravityDocument* doc = get_host_doc(vm);
-    std::vector<std::string> txts;
-    collect_doc_style_texts(doc, txts);
+    const std::vector<std::string>& txts = cached_doc_style_texts(get_host_doc(vm));
     for (const auto& t : txts) {
         if (t.find(needle) != std::string::npos) return JS_TRUE;
     }
     return JS_FALSE;
+}
+
+JSValue js_fast_doc_has_shadow(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityDocument* doc = resolve_optional_doc_arg(vm, argc, argv, rc);
+    return ((cached_doc_scan_flags(doc) & kFastDocFlagHasShadow) != 0U) ? JS_TRUE : JS_FALSE;
+}
+
+JSValue js_fast_doc_has_iframe(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityDocument* doc = resolve_optional_doc_arg(vm, argc, argv, rc);
+    return ((cached_doc_scan_flags(doc) & kFastDocFlagHasIframe) != 0U) ? JS_TRUE : JS_FALSE;
+}
+
+JSValue js_fast_doc_has_popover(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityDocument* doc = resolve_optional_doc_arg(vm, argc, argv, rc);
+    return ((cached_doc_scan_flags(doc) & kFastDocFlagHasPopover) != 0U) ? JS_TRUE : JS_FALSE;
+}
+
+JSValue js_fast_doc_has_css_kw(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 2) return JS_FALSE;
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::shared_ptr<DetachedDocRc> rc;
+    const GravityDocument* doc = resolve_optional_doc_arg(vm, 1, argv, rc);
+    const std::string kw = js_to_std_string(ctx, argv[1]);
+    return cached_doc_has_css_kw(doc, kw) ? JS_TRUE : JS_FALSE;
+}
+
+JSValue js_fast_mark_selector_dirty(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    QuickJsVmState* vm = vm_from_ctx(ctx);
+    std::shared_ptr<DetachedDocRc> rc;
+    GravityDocument* doc = resolve_optional_doc_arg(vm, argc, argv, rc);
+    if (doc == nullptr) return JS_UNDEFINED;
+    const GravityNodeId root = gravity_document_root(doc);
+    if (root != GRAVITY_NODE_INVALID) {
+        /* Sets doc->style_dirty_all = true in O(1) without bumping mutation_version per descendant. */
+        gravity_dom_mark_dirty(doc, root, GRAVITY_DIRTY_STYLE);
+    }
+    return JS_UNDEFINED;
 }
 
 JSValue js_get_computed_style(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -1013,6 +1261,7 @@ JSValue js_sync_live_control_value(JSContext* ctx, JSValueConst, int argc, JSVal
 } /* namespace */
 
 void register_cssom_bindings(QuickJsVmState* vm, JSContext* ctx, JSValue global) {
+    fast_cssom_doc_cache().reset();
     if (vm != nullptr) {
         gravity_css_selectors_reset_doc_live_values(get_host_doc(vm));
     }
@@ -1041,6 +1290,11 @@ void register_cssom_bindings(QuickJsVmState* vm, JSContext* ctx, JSValue global)
     JS_SetPropertyStr(ctx, global, "_gravityFastStyleTexts", JS_NewCFunction(ctx, &js_fast_style_texts, "_gravityFastStyleTexts", 0));
     JS_SetPropertyStr(ctx, global, "_gravityFastStyleSig", JS_NewCFunction(ctx, &js_fast_style_sig, "_gravityFastStyleSig", 0));
     JS_SetPropertyStr(ctx, global, "_gravityFastStyleHas", JS_NewCFunction(ctx, &js_fast_style_has, "_gravityFastStyleHas", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityDocHasShadow", JS_NewCFunction(ctx, &js_fast_doc_has_shadow, "_gravityDocHasShadow", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityDocHasIframe", JS_NewCFunction(ctx, &js_fast_doc_has_iframe, "_gravityDocHasIframe", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityDocHasPopover", JS_NewCFunction(ctx, &js_fast_doc_has_popover, "_gravityDocHasPopover", 1));
+    JS_SetPropertyStr(ctx, global, "_gravityDocHasCssKw", JS_NewCFunction(ctx, &js_fast_doc_has_css_kw, "_gravityDocHasCssKw", 2));
+    JS_SetPropertyStr(ctx, global, "_gravityMarkSelectorDirty", JS_NewCFunction(ctx, &js_fast_mark_selector_dirty, "_gravityMarkSelectorDirty", 1));
 }
 
 void install_cssom_post_boot(QuickJsVmState* vm) {
@@ -2003,12 +2257,8 @@ void install_cssom_post_boot(QuickJsVmState* vm) {
         "    const de = doc && doc.documentElement;\n"
         "    if (!de) return;\n"
         "    if (globalThis._gravityFastStyleHas && (globalThis._gravityFastStyleHas(':has(') || globalThis._gravityFastStyleHas(':nth-child(') || globalThis._gravityFastStyleHas(':nth-last-child(') || globalThis._gravityFastStyleHas(':target'))) {\n"
-        "      globalThis._gravityMarkNodeDirty(de);\n"
-        "      if (doc.querySelectorAll) {\n"
-        "        const _all = doc.querySelectorAll('*');\n"
-        "        const _lim = Math.min(_all.length, 256);\n"
-        "        for (let _i = 0; _i < _lim; _i++) globalThis._gravityMarkNodeDirty(_all[_i]);\n"
-        "      }\n"
+        "      if (globalThis._gravityMarkSelectorDirty) globalThis._gravityMarkSelectorDirty(doc);\n"
+        "      else globalThis._gravityMarkNodeDirty(de);\n"
         "    }\n"
         "  };\n"
         "  const _epS = globalThis.Element && globalThis.Element.prototype;\n"
@@ -2152,24 +2402,25 @@ void install_cssom_post_boot(QuickJsVmState* vm) {
         "  const _docHasCssKw = (doc, kw, propKey) => {\n"
         "    if (!doc) return false;\n"
         "    const ver = (globalThis._gravityStyleTextVer || 0);\n"
-        "    if (doc[propKey + 'Ver'] === ver && doc[propKey + 'Val'] === true) return true;\n"
-        "    let has = false;\n"
-        "    if (doc === globalThis.document && globalThis._gravityFastStyleHas && globalThis._gravityFastStyleHas(kw)) has = true;\n"
-        "    if (!has && doc.querySelectorAll) {\n"
-        "      for (const s of doc.querySelectorAll('style')) { if ((s.textContent || '').indexOf(kw) >= 0) { has = true; break; } }\n"
+        "    const mut = (globalThis._gravityStyleEpoch ? globalThis._gravityStyleEpoch(doc) : 0);\n"
+        "    if (doc[propKey + 'Ver'] === ver && doc[propKey + 'Mut'] === mut && doc[propKey + 'Val'] !== undefined) return doc[propKey + 'Val'];\n"
+        "    let has = !!(globalThis._gravityDocHasCssKw && globalThis._gravityDocHasCssKw(doc, kw));\n"
+        "    if (!has && doc.adoptedStyleSheets && doc.adoptedStyleSheets.length) {\n"
+        "      for (const sh of doc.adoptedStyleSheets) { if (sh && String(sh._cssText || '').indexOf(kw) >= 0) { has = true; break; } }\n"
         "    }\n"
-        "    if (!has && doc.querySelector && doc.querySelector('[style*=\"' + kw + '\"]')) has = true;\n"
-        "    if (!has && doc.querySelectorAll) {\n"
+        "    if (!has && ver > 0 && doc.styleSheets && doc.styleSheets.length) {\n"
+        "      for (let i = 0; i < doc.styleSheets.length; i++) { const sh = doc.styleSheets[i]; if (sh && sh._gMutated && String(sh._cssText || '').indexOf(kw) >= 0) { has = true; break; } }\n"
+        "    }\n"
+        "    if (!has && globalThis._gravityDocHasShadow && globalThis._gravityDocHasShadow(doc) && doc.querySelectorAll) {\n"
         "      for (const el of doc.querySelectorAll('*')) {\n"
         "        const sr = el.shadowRoot;\n"
-        "        if (sr && sr.querySelectorAll) {\n"
-        "          for (const s of sr.querySelectorAll('style')) { if ((s.textContent || '').indexOf(kw) >= 0) { has = true; break; } }\n"
-        "          if (!has && sr.querySelector && sr.querySelector('[style*=\"' + kw + '\"]')) has = true;\n"
+        "        if (sr && sr.adoptedStyleSheets && sr.adoptedStyleSheets.length) {\n"
+        "          for (const sh of sr.adoptedStyleSheets) { if (sh && String(sh._cssText || '').indexOf(kw) >= 0) { has = true; break; } }\n"
         "          if (has) break;\n"
         "        }\n"
         "      }\n"
         "    }\n"
-        "    doc[propKey + 'Ver'] = ver; doc[propKey + 'Val'] = has;\n"
+        "    doc[propKey + 'Ver'] = ver; doc[propKey + 'Mut'] = mut; doc[propKey + 'Val'] = has;\n"
         "    return has;\n"
         "  };\n"
         "  const _docHasCv = doc => _docHasCssKw(doc, 'content-visibility', '_gHasCv');\n"
@@ -2422,7 +2673,7 @@ void install_cssom_post_boot(QuickJsVmState* vm) {
         "  const _runFrameLifecycle = () => {\n"
         "    const doc = globalThis.document;\n"
         "    try { _updateCisRemembered(doc); } catch (_) {}\n"
-        "    if (doc && doc.querySelectorAll) {\n"
+        "    if (doc && doc.querySelectorAll && (!globalThis._gravityDocHasIframe || globalThis._gravityDocHasIframe(doc))) {\n"
         "      for (const fr of doc.querySelectorAll('iframe')) {\n"
         "        try { if (fr.contentDocument) _updateCisRemembered(fr.contentDocument); } catch (_) {}\n"
         "      }\n"
@@ -3778,7 +4029,9 @@ void install_cssom_post_boot(QuickJsVmState* vm) {
         "      }\n"
         "    };\n"
         "    scanOne(doc);\n"
-        "    for (const fr of doc.querySelectorAll('iframe')) { try { if (fr.contentDocument) scanOne(fr.contentDocument); } catch (_) {} }\n"
+        "    if (!globalThis._gravityDocHasIframe || globalThis._gravityDocHasIframe(doc)) {\n"
+        "      for (const fr of doc.querySelectorAll('iframe')) { try { if (fr.contentDocument) scanOne(fr.contentDocument); } catch (_) {} }\n"
+        "    }\n"
         "  };\n"
         "  if (globalThis._gravityOnFrame) {\n"
         "    globalThis._gravityOnFrame(() => {\n"
@@ -4287,11 +4540,7 @@ void install_cssom_post_boot(QuickJsVmState* vm) {
         "    }\n"
         "    return false;\n"
         "  };\n"
-        "  const _docHasShadow = doc => {\n"
-        "    if (!doc || !doc.querySelectorAll) return false;\n"
-        "    for (const n of doc.querySelectorAll('*')) { if (n.shadowRoot) return true; }\n"
-        "    return false;\n"
-        "  };\n"
+        "  const _docHasShadow = doc => !!(doc && globalThis._gravityDocHasShadow && globalThis._gravityDocHasShadow(doc));\n"
         "  const _resolveAnchorGeom = el => {\n"
         "    if (!el || el.nodeType !== 1 || !el.isConnected || _ancBusy.has(el) || globalThis._gravityInAncResolve) return null;\n"
         "    if (!globalThis._gravityDocHasAnchorCss || !globalThis._gravityDocHasAnchorCss(el)) return null;\n"
@@ -13278,7 +13527,7 @@ void append_cssom_boot_trav_anim_interp_js(std::string& out) {
     "    if (globalThis.HTMLElement && globalThis.HTMLElement.prototype && globalThis.HTMLElement.prototype !== ep) _popProtos.push(globalThis.HTMLElement.prototype);\n"
     "    const _snapPopovers = (selfEl) => {\n"
     "      const doc = selfEl && selfEl.ownerDocument; const list = [selfEl];\n"
-    "      if (doc && doc.querySelectorAll) { try { for (const po of doc.querySelectorAll('[popover]')) { if (po !== selfEl) list.push(po); } } catch (_) {} }\n"
+    "      if (doc && doc.querySelectorAll && (!globalThis._gravityDocHasPopover || globalThis._gravityDocHasPopover(doc))) { try { for (const po of doc.querySelectorAll('[popover]')) { if (po !== selfEl) list.push(po); } } catch (_) {} }\n"
     "      _inPreClassSnap = true;\n"
     "      try { for (const pEl of list) { if (pEl && pEl.isConnected && globalThis.getComputedStyle) globalThis.getComputedStyle(pEl).getPropertyValue('overlay'); } } finally { _inPreClassSnap = false; }\n"
     "    };\n"

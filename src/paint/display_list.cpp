@@ -1816,7 +1816,7 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 const std::string& fstored = list->text_storage.back();
                 emit_text_fragment(fv.content_box, GravityStrSpan{fstored.data(), fstored.size()});
             }
-        } else {
+        } else if (v.content_box.width > 0.0F || v.content_box.height > 0.0F) {
             emit_text_fragment(v.content_box, text_span);
         }
         (void)box_id;
@@ -1827,6 +1827,202 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
         return;
     }
 
+    /* CSS Fragmentation 3 §5 / CSS 2.2 §9.4.2: when a non-replaced horizontal inline box wraps
+       across 2+ line fragments, emit backgrounds and sliced borders per line fragment rather than
+       across the union bounding box (prevents full-width border-bottom spanning across wrapped lines). */
+    constexpr float kInlineLineMatchEpsPx = 0.75F;
+    constexpr float kInlineTrimMinDeltaPx = 1.0F;
+    constexpr float kInlineLineBandMinEpsPx = 2.0F;
+    constexpr float kInlineSameLineOverlapRatio = 0.5F;
+    constexpr float kInlineHalf = 0.5F;
+    constexpr float kDefaultFontBoxRatio =
+        static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_NUM) /
+        static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_DEN);
+
+    auto trim_inline_box_to_font_height = [&](GravityLayoutBoxView& bv) noexcept {
+        if (bv.style.font_size_px <= 0.0F || bv.style.line_height_px <= 0.0F) return;
+        const float font_box_h = std::round(bv.style.font_size_px * kDefaultFontBoxRatio);
+        if (std::fabs(bv.content_box.height - bv.style.line_height_px) <= kInlineLineMatchEpsPx &&
+            bv.content_box.height > font_box_h + kInlineTrimMinDeltaPx) {
+            const float trim_total = bv.content_box.height - font_box_h;
+            const float trim_top = std::floor(trim_total * kInlineHalf);
+            bv.content_box.y += trim_top;
+            bv.content_box.height = font_box_h;
+            bv.border_box.y += trim_top;
+            bv.border_box.height = std::max(0.0F, bv.border_box.height - trim_total);
+        }
+    };
+
+    std::vector<GravityLayoutBoxView> inline_frag_views;
+    const bool inline_has_special_paint =
+        v.style.background_gradient.has_gradient ||
+        (ext != nullptr &&
+         (box_area_from_legacy_clip(ext->background_clip) == GRAVITY_BOX_AREA_TEXT ||
+          ext->border_image.active || ext->box_shadow_inset || ext->extra_shadow_count > 0U ||
+          ext->extra_bg_layer_count > 0U || ext->background_image_url[0] != '\0' ||
+          (ext->outline_style != GRAVITY_BORDER_NONE && ext->outline_width.value > 0.0F))) ||
+        v.style.box_shadow.has_shadow;
+    if (!inline_has_special_paint &&
+        v.kind == GRAVITY_BOX_INLINE &&
+        (ext == nullptr || ext->writing_mode == GRAVITY_WM_HORIZONTAL_TB) &&
+        v.first_child != GRAVITY_BOX_INVALID) {
+        std::vector<GravityRect> raw_rects;
+        std::vector<GravityBoxId> walk_stk;
+        walk_stk.push_back(v.first_child);
+        bool pure_inline_subtree = true;
+        while (!walk_stk.empty() && pure_inline_subtree) {
+            const GravityBoxId cid = walk_stk.back();
+            walk_stk.pop_back();
+            for (GravityBoxId cur = cid; cur != GRAVITY_BOX_INVALID;) {
+                GravityLayoutBoxView cv{};
+                if (!gravity_layout_get_box(layout, cur, &cv)) {
+                    pure_inline_subtree = false;
+                    break;
+                }
+                if (cv.style.position == GRAVITY_POSITION_ABSOLUTE ||
+                    cv.style.position == GRAVITY_POSITION_FIXED ||
+                    cv.style.float_mode != GRAVITY_FLOAT_NONE) {
+                    cur = cv.next_sibling;
+                    continue;
+                }
+                if (cv.kind == GRAVITY_BOX_TEXT) {
+                    const size_t fc = gravity_layout_box_text_fragment_count(layout, cur);
+                    if (fc > 1U) {
+                        for (size_t fi = 0U; fi < fc; ++fi) {
+                            GravityTextLineFragmentView fv{};
+                            if (gravity_layout_box_text_fragment_at(layout, cur, fi, &fv) &&
+                                fv.content_box.width > 0.0F && fv.content_box.height > 0.0F) {
+                                raw_rects.push_back(fv.content_box);
+                            }
+                        }
+                    } else if (cv.content_box.width > 0.0F && cv.content_box.height > 0.0F) {
+                        raw_rects.push_back(cv.content_box);
+                    }
+                } else if (cv.kind == GRAVITY_BOX_INLINE) {
+                    if (cv.first_child != GRAVITY_BOX_INVALID) walk_stk.push_back(cv.first_child);
+                } else if (cv.kind == GRAVITY_BOX_INLINE_BLOCK) {
+                    if (cv.border_box.width > 0.0F && cv.border_box.height > 0.0F) {
+                        raw_rects.push_back(cv.border_box);
+                    }
+                } else {
+                    pure_inline_subtree = false;
+                    break;
+                }
+                cur = cv.next_sibling;
+            }
+        }
+        if (pure_inline_subtree && raw_rects.size() >= 2U) {
+            std::sort(raw_rects.begin(), raw_rects.end(),
+                      [](const GravityRect& a, const GravityRect& b) noexcept {
+                          const float ca = a.y + a.height * kInlineHalf;
+                          const float cb = b.y + b.height * kInlineHalf;
+                          if (ca != cb) return ca < cb;
+                          return a.x < b.x;
+                      });
+            std::vector<GravityRect> line_rects;
+            for (const GravityRect& r : raw_rects) {
+                const float r_cy = r.y + r.height * kInlineHalf;
+                bool merged = false;
+                for (GravityRect& lr : line_rects) {
+                    const float lr_cy = lr.y + lr.height * kInlineHalf;
+                    const float ov_top = std::max(lr.y, r.y);
+                    const float ov_bot = std::min(lr.y + lr.height, r.y + r.height);
+                    const float min_h = std::min(lr.height, r.height);
+                    const bool same_line =
+                        (ov_bot - ov_top >= min_h * kInlineSameLineOverlapRatio) ||
+                        (std::fabs(r_cy - lr_cy) <= kInlineLineBandMinEpsPx);
+                    if (same_line) {
+                        const float nx0 = std::min(lr.x, r.x);
+                        const float ny0 = std::min(lr.y, r.y);
+                        const float nx1 = std::max(lr.x + lr.width, r.x + r.width);
+                        const float ny1 = std::max(lr.y + lr.height, r.y + r.height);
+                        lr = GravityRect{nx0, ny0, nx1 - nx0, ny1 - ny0};
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) line_rects.push_back(r);
+            }
+            if (line_rects.size() >= 2U) {
+                std::sort(line_rects.begin(), line_rects.end(),
+                          [](const GravityRect& a, const GravityRect& b) noexcept {
+                              return a.y < b.y;
+                          });
+                const bool is_rtl_inline = (v.style.direction == GRAVITY_DIRECTION_RTL);
+                inline_frag_views.reserve(line_rects.size());
+                for (size_t fi = 0U; fi < line_rects.size(); ++fi) {
+                    const bool is_first = (fi == 0U);
+                    const bool is_last = (fi + 1U == line_rects.size());
+                    const bool keep_left = is_rtl_inline ? is_last : is_first;
+                    const bool keep_right = is_rtl_inline ? is_first : is_last;
+                    GravityLayoutBoxView fv = v;
+                    fv.padding.left = keep_left ? v.padding.left : 0.0F;
+                    fv.padding.right = keep_right ? v.padding.right : 0.0F;
+                    fv.border.left = keep_left ? v.border.left : 0.0F;
+                    fv.border.right = keep_right ? v.border.right : 0.0F;
+                    if (!keep_left) {
+                        fv.style.border_radius.top_left = 0.0F;
+                        fv.style.border_radius.bottom_left = 0.0F;
+                    }
+                    if (!keep_right) {
+                        fv.style.border_radius.top_right = 0.0F;
+                        fv.style.border_radius.bottom_right = 0.0F;
+                    }
+                    fv.content_box = line_rects[fi];
+                    fv.border_box = GravityRect{
+                        fv.content_box.x - fv.padding.left - fv.border.left,
+                        fv.content_box.y - fv.padding.top - fv.border.top,
+                        fv.content_box.width + fv.padding.left + fv.padding.right +
+                            fv.border.left + fv.border.right,
+                        fv.content_box.height + fv.padding.top + fv.padding.bottom +
+                            fv.border.top + fv.border.bottom};
+                    trim_inline_box_to_font_height(fv);
+                    inline_frag_views.push_back(fv);
+                }
+            }
+        }
+    }
+
+    if (!inline_frag_views.empty()) {
+        for (const GravityLayoutBoxView& fv : inline_frag_views) {
+            if (fv.border_box.width <= 0.0F || fv.border_box.height <= 0.0F) continue;
+            if (box_id != list->propagated_bg_box) {
+                GravityRect bg_rect = fv.border_box;
+                GravityCssCornerRadii bg_radii = fv.style.border_radius;
+                const uint8_t clip_mode = ext != nullptr ? ext->background_clip : 0U;
+                if (clip_mode == kLegacyBgClipPaddingBox) {
+                    bg_rect = compute_padding_box(fv);
+                    bg_radii = compute_box_area_radii(fv, GRAVITY_BOX_AREA_PADDING_BOX);
+                } else if (clip_mode == kLegacyBgClipContentBox) {
+                    bg_rect = fv.content_box;
+                    bg_radii = compute_box_area_radii(fv, GRAVITY_BOX_AREA_CONTENT_BOX);
+                }
+                const GravityCssBoxArea default_origin_area =
+                    (ext != nullptr && ext->has_background_origin)
+                        ? ext->background_origin
+                        : GRAVITY_BOX_AREA_PADDING_BOX;
+                const GravityRect grad_origin = compute_box_area_rect(fv, default_origin_area);
+                emit_box_background_commands(bg_rect, bg_radii, fv, ext, out_cmds, nullptr, &grad_origin, true,
+                                             nullptr, nullptr);
+            }
+            if (has_non_zero_borders(fv.border)) {
+                GravityPaintCommand brd{};
+                brd.kind = GRAVITY_PAINT_STROKE_BORDER;
+                brd.rect = fv.border_box;
+                brd.border_widths = fv.border;
+                brd.radii = fv.style.border_radius;
+                for (size_t e = 0U; e < 4U; ++e) brd.border_styles[e] = fv.style.border_style[e];
+                brd.border_colors[0] = fv.style.border_top_color;
+                brd.border_colors[1] = fv.style.border_right_color;
+                brd.border_colors[2] = fv.style.border_bottom_color;
+                brd.border_colors[3] = fv.style.border_left_color;
+                brd.dom_node = fv.dom_node;
+                out_cmds.push_back(brd);
+            }
+        }
+        return;
+    }
+
     /* CSS 2.2 §10.6.1: For non-replaced inline boxes, background and border height wraps the font
        content area (not an expanded line-height). When a single-line inline box's content box equals
        an expanded line-height > normal font content height, center the painted box to the font area. */
@@ -1834,11 +2030,6 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
     if (v.kind == GRAVITY_BOX_INLINE &&
         (ext == nullptr || ext->writing_mode == GRAVITY_WM_HORIZONTAL_TB) &&
         v.style.font_size_px > 0.0F && v.style.line_height_px > 0.0F) {
-        constexpr float kInlineLineMatchEpsPx = 0.75F;
-        constexpr float kInlineTrimMinDeltaPx = 1.0F;
-        constexpr float kDefaultFontBoxRatio =
-            static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_NUM) /
-            static_cast<float>(GRAVITY_CSS_LINE_HEIGHT_SCALE_DEN);
         const float font_box_h = std::round(v.style.font_size_px * kDefaultFontBoxRatio);
         if (std::fabs(v.content_box.height - v.style.line_height_px) <= kInlineLineMatchEpsPx &&
             v.content_box.height > font_box_h + kInlineTrimMinDeltaPx) {
@@ -1856,12 +2047,7 @@ void emit_box_self_paint(const GravityLayoutTree* layout,
                 ch = cv.next_sibling;
             }
             if (pure_inline_text) {
-                const float trim_total = v.content_box.height - font_box_h;
-                const float trim_top = std::floor(trim_total * 0.5F);
-                v_paint.content_box.y += trim_top;
-                v_paint.content_box.height = font_box_h;
-                v_paint.border_box.y += trim_top;
-                v_paint.border_box.height = std::max(0.0F, v.border_box.height - trim_total);
+                trim_inline_box_to_font_height(v_paint);
             }
         }
     }

@@ -69,6 +69,11 @@ constexpr float kF2Dot14Scale = 16384.0F;
 constexpr float kSyntheticItalicShearTan = 0.24932800F;
 /* CSS Values 4 §5.1.1: fallback advance ratio for 'ch' when U+0030 ('0') is absent from the font. */
 constexpr float kCssFallbackChAdvanceRatio = 0.5F;
+/* Unicode General Category Cc non-rendering control bounds (CSS Text 3 §4.1.2 / CSS Fonts 3 §5.2). */
+constexpr uint32_t kAsciiControlEnd = 0x001FU;
+constexpr uint32_t kAsciiTab = 0x0009U;
+constexpr uint32_t kAsciiDel = 0x007FU;
+constexpr uint32_t kC1ControlEnd = 0x009FU;
 /* Unicode General Category Zl/Zp line & paragraph separators (CSS Text 3 §4.1.2 / HarfBuzz). */
 constexpr uint32_t kUnicodeLineSeparator = 0x2028U;
 constexpr uint32_t kUnicodeParagraphSeparator = 0x2029U;
@@ -1225,6 +1230,11 @@ void expand_css_family_candidates(std::string_view fam_list, std::vector<std::st
     }
 }
 
+bool is_non_rendering_control_cp(uint32_t cp) noexcept {
+    return (cp <= kAsciiControlEnd && cp != kAsciiTab) ||
+           (cp >= kAsciiDel && cp <= kC1ControlEnd);
+}
+
 bool is_bidi_format_skip_cp(uint32_t cp) noexcept {
     return (cp >= static_cast<uint32_t>(GRAVITY_UNICODE_ZWSP) &&
             cp <= static_cast<uint32_t>(GRAVITY_UNICODE_RLM)) ||
@@ -1636,6 +1646,11 @@ bool font_engine_rasterize_family(GravityLoadedFont* f,
                                   GravityGlyphBitmap* out_bmp,
                                   void** out_tok) {
     if (!font_engine_has_font(f) || out_bmp == nullptr) return false;
+    if (is_bidi_format_skip_cp(cp) || is_non_rendering_control_cp(cp)) {
+        *out_bmp = GravityGlyphBitmap{};
+        if (out_tok != nullptr) *out_tok = nullptr;
+        return true;
+    }
     std::vector<std::string> fam_tmp;
     const std::vector<std::string>* fam_ptr =
         (font_family_utf8 != nullptr && font_family_len > 0U)
@@ -1930,7 +1945,7 @@ void shape_utf8_run_internal(const GravityLoadedFont* f,
     bool has_rtl_script = false;
     while (i < len) {
         uint32_t cp = decode_utf8_step(utf8, len, i);
-        if (is_bidi_format_skip_cp(cp)) continue;
+        if (is_bidi_format_skip_cp(cp) || is_non_rendering_control_cp(cp)) continue;
         /* CSS Text 3 §4.1.2 / Unicode FAQ: render U+2028/U+2029 separators as U+0020 SPACE. */
         if (cp == kUnicodeLineSeparator || cp == kUnicodeParagraphSeparator) {
             cp = static_cast<uint32_t>(GRAVITY_UNICODE_SPACE);
